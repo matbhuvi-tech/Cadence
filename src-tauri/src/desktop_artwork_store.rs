@@ -12,7 +12,7 @@ pub struct Cursor { pub database_id: Option<String>, pub offset: u64 }
 #[derive(Debug)]
 pub struct ArtworkChange { pub kind: String, pub id: String }
 #[derive(Debug)]
-pub struct Entry { pub bytes: Vec<u8>, pub etag: Option<String>, pub stale: bool }
+pub struct Entry { pub bytes: Vec<u8>, pub content_type: String, pub etag: Option<String>, pub stale: bool }
 #[derive(Debug)]
 pub struct Lookup { pub entry: Option<Entry>, pub generation: u64 }
 
@@ -49,10 +49,12 @@ impl DesktopArtworkStore {
         let conn = Connection::open(path).map_err(sql_error)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=1000;
             CREATE TABLE IF NOT EXISTS engine_state (engine TEXT PRIMARY KEY, database_id TEXT, offset INTEGER NOT NULL DEFAULT 0, epoch INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS artwork (engine TEXT NOT NULL, item TEXT NOT NULL, image BLOB NOT NULL, etag TEXT, epoch INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, serial INTEGER NOT NULL, PRIMARY KEY(engine,item));
+            CREATE TABLE IF NOT EXISTS artwork (engine TEXT NOT NULL, item TEXT NOT NULL, image BLOB NOT NULL, content_type TEXT NOT NULL DEFAULT 'image/jpeg', etag TEXT, epoch INTEGER NOT NULL, dirty INTEGER NOT NULL DEFAULT 0, serial INTEGER NOT NULL, PRIMARY KEY(engine,item));
             CREATE INDEX IF NOT EXISTS artwork_eviction ON artwork(serial);
             CREATE TABLE IF NOT EXISTS cache_serial (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
             INSERT OR IGNORE INTO cache_serial VALUES(1,0);").map_err(sql_error)?;
+        let has_content_type: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('artwork') WHERE name='content_type')", [], |row| row.get(0)).map_err(sql_error)?;
+        if !has_content_type { conn.execute("ALTER TABLE artwork ADD COLUMN content_type TEXT NOT NULL DEFAULT 'image/jpeg'", []).map_err(sql_error)?; }
         let mut recency = Recency::default();
         {
             let mut statement = conn.prepare("SELECT engine,item FROM artwork ORDER BY serial").map_err(sql_error)?;
@@ -72,24 +74,24 @@ impl DesktopArtworkStore {
     pub fn get(&self, engine: &str, item: &str) -> Result<Lookup, String> {
         validate_key(engine)?; validate_key(item)?;
         let (epoch, generation): (u64,u64) = self.conn.query_row("SELECT epoch,generation FROM engine_state WHERE engine=?1", [engine], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql_error)?.unwrap_or((0,0));
-        let entry = self.conn.query_row("SELECT image,etag,epoch,dirty FROM artwork WHERE engine=?1 AND item=?2", params![engine,item], |r| {
-            let stored_epoch: u64 = r.get(2)?; let dirty: bool = r.get(3)?;
-            Ok(Entry { bytes: r.get(0)?, etag: r.get(1)?, stale: dirty || stored_epoch != epoch })
+        let entry = self.conn.query_row("SELECT image,content_type,etag,epoch,dirty FROM artwork WHERE engine=?1 AND item=?2", params![engine,item], |r| {
+            let stored_epoch: u64 = r.get(3)?; let dirty: bool = r.get(4)?;
+            Ok(Entry { bytes: r.get(0)?, content_type: r.get(1)?, etag: r.get(2)?, stale: dirty || stored_epoch != epoch })
         }).optional().map_err(sql_error)?;
         if entry.is_some() { self.recency.borrow_mut().touch((engine.to_owned(), item.to_owned())); }
         Ok(Lookup { entry, generation })
     }
 
     /// Rejects a response started before a change page was applied.
-    pub fn put(&mut self, engine: &str, item: &str, image: &[u8], etag: Option<&str>, expected_generation: u64) -> Result<bool, String> {
+    pub fn put(&mut self, engine: &str, item: &str, image: &[u8], content_type: &str, etag: Option<&str>, expected_generation: u64) -> Result<bool, String> {
         validate_key(engine)?; validate_key(item)?;
-        if image.is_empty() || image.len() > self.limits.image_bytes || etag.is_some_and(|v| v.len() > 1024) { return Err("invalid artwork size or etag".into()); }
+        if image.is_empty() || image.len() > self.limits.image_bytes || etag.is_some_and(|v| v.len() > 1024) || !matches!(content_type, "image/jpeg" | "image/png" | "image/webp" | "image/gif") { return Err("invalid artwork size, type or etag".into()); }
         let tx = self.conn.transaction().map_err(sql_error)?;
         tx.execute("INSERT OR IGNORE INTO engine_state(engine) VALUES(?1)", [engine]).map_err(sql_error)?;
         let (epoch,generation): (u64,u64) = tx.query_row("SELECT epoch,generation FROM engine_state WHERE engine=?1", [engine], |r| Ok((r.get(0)?,r.get(1)?))).map_err(sql_error)?;
         if generation != expected_generation { return Ok(false); }
         tx.execute("UPDATE cache_serial SET value=value+1 WHERE id=1", []).map_err(sql_error)?;
-        tx.execute("INSERT INTO artwork(engine,item,image,etag,epoch,dirty,serial) VALUES(?1,?2,?3,?4,?5,0,(SELECT value FROM cache_serial WHERE id=1)) ON CONFLICT(engine,item) DO UPDATE SET image=excluded.image,etag=excluded.etag,epoch=excluded.epoch,dirty=0,serial=excluded.serial", params![engine,item,image,etag,epoch]).map_err(sql_error)?;
+        tx.execute("INSERT INTO artwork(engine,item,image,content_type,etag,epoch,dirty,serial) VALUES(?1,?2,?3,?4,?5,?6,0,(SELECT value FROM cache_serial WHERE id=1)) ON CONFLICT(engine,item) DO UPDATE SET image=excluded.image,content_type=excluded.content_type,etag=excluded.etag,epoch=excluded.epoch,dirty=0,serial=excluded.serial", params![engine,item,image,content_type,etag,epoch]).map_err(sql_error)?;
         let key = (engine.to_owned(), item.to_owned());
         let candidates: Vec<_> = self.recency.borrow().ordered.values().filter(|candidate| **candidate != key).cloned().collect();
         let mut removed = Vec::new();
