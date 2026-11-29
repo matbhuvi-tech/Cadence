@@ -508,6 +508,7 @@ export function createEngineArtworkCache(options: {
   const inFlight = new Map<string, Promise<string | null>>()
   const waitQueue: Array<() => void> = []
   let active = 0
+  let generation = 0
 
   function makeKey(engineId: string, releaseId: string): string {
     return `${engineId}::${releaseId}`
@@ -568,12 +569,14 @@ export function createEngineArtworkCache(options: {
           return existing.objectUrl
         }
       }
-      const inFlightKey = `${key}::${revision}`
+      const requestGeneration = generation
+      const inFlightKey = `${key}::${revision}::${requestGeneration}`
       const pending = inFlight.get(inFlightKey)
       if (pending) return pending
 
       const promise = withSlot(async (): Promise<string | null> => {
         try {
+          if (requestGeneration !== generation) return null
           const res = await options.fetchArtwork(
             {
               baseUrl: profile.baseUrl,
@@ -584,6 +587,7 @@ export function createEngineArtworkCache(options: {
             cleanId,
             existing?.etag ?? undefined,
           )
+          if (requestGeneration !== generation) return null
           if (res.status === 304 && existing?.objectUrl) {
             const refreshed = { ...existing, revision }
             touchEntry(key, refreshed)
@@ -621,7 +625,7 @@ export function createEngineArtworkCache(options: {
           touchEntry(key, { objectUrl, etag: res.etag, revision })
           return objectUrl
         } catch {
-          return existing?.objectUrl ?? null
+          return requestGeneration === generation ? existing?.objectUrl ?? null : null
         } finally {
           inFlight.delete(inFlightKey)
         }
@@ -632,6 +636,7 @@ export function createEngineArtworkCache(options: {
     },
 
     invalidate(releaseId) {
+      generation++
       if (releaseId) {
         const clean = stripCoreReleasePrefix(releaseId.trim())
         if (!clean) return
@@ -658,6 +663,7 @@ export function createEngineArtworkCache(options: {
     },
 
     clear() {
+      generation++
       for (const entry of cache.values()) {
         if (entry.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
           URL.revokeObjectURL(entry.objectUrl)
