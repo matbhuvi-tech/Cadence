@@ -33,12 +33,21 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS artwork_change_{table}_{suffix} AFTER {event} ON {table} BEGIN INSERT INTO engine_artwork_changes(kind,entity_id) VALUES('{kind}',{reference}.{id}); END;"))?;
         }
         // Record both IDs for a key change; an unchanged key needs one record.
-        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS artwork_change_{table}_update AFTER UPDATE OF {fields} ON {table} BEGIN INSERT INTO engine_artwork_changes(kind,entity_id) VALUES('{kind}',NEW.{id}); INSERT INTO engine_artwork_changes(kind,entity_id) SELECT '{kind}',OLD.{id} WHERE OLD.{id} IS NOT NEW.{id}; END;"))?;
+        let changed = fields.split(',').map(|field| {
+            let field = field.trim();
+            format!("OLD.{field} IS NOT NEW.{field}")
+        }).collect::<Vec<_>>().join(" OR ");
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS artwork_change_{table}_update; CREATE TRIGGER IF NOT EXISTS artwork_change_{table}_update_v2 AFTER UPDATE OF {fields} ON {table} WHEN {changed} BEGIN INSERT INTO engine_artwork_changes(kind,entity_id) VALUES('{kind}',NEW.{id}); INSERT INTO engine_artwork_changes(kind,entity_id) SELECT '{kind}',OLD.{id} WHERE OLD.{id} IS NOT NEW.{id}; END;"))?;
     }
     for (event, reference, suffix) in [("INSERT", "NEW", "insert"), ("DELETE", "OLD", "delete")] {
         conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS artwork_change_items_{suffix} AFTER {event} ON artwork_items BEGIN INSERT INTO engine_artwork_changes(kind,entity_id) VALUES(CASE {reference}.entity_kind WHEN 'album' THEN 'release' ELSE 'artist' END,{reference}.entity_id); END;"))?;
     }
-    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS artwork_change_items_update AFTER UPDATE OF entity_kind, entity_id, status, image_hash ON artwork_items BEGIN
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS artwork_change_track_replaced BEFORE INSERT ON tracks BEGIN
+        INSERT INTO engine_artwork_changes(kind,entity_id) SELECT 'track',id FROM tracks WHERE file_path=NEW.file_path AND id IS NOT NEW.id;
+        END;
+        DROP TRIGGER IF EXISTS artwork_change_items_update;
+        CREATE TRIGGER IF NOT EXISTS artwork_change_items_update_v2 AFTER UPDATE OF entity_kind, entity_id, status, image_hash ON artwork_items
+        WHEN OLD.entity_kind IS NOT NEW.entity_kind OR OLD.entity_id IS NOT NEW.entity_id OR OLD.status IS NOT NEW.status OR OLD.image_hash IS NOT NEW.image_hash BEGIN
         INSERT INTO engine_artwork_changes(kind,entity_id) VALUES(CASE NEW.entity_kind WHEN 'album' THEN 'release' ELSE 'artist' END,NEW.entity_id);
         INSERT INTO engine_artwork_changes(kind,entity_id) SELECT CASE OLD.entity_kind WHEN 'album' THEN 'release' ELSE 'artist' END,OLD.entity_id WHERE OLD.entity_kind IS NOT NEW.entity_kind OR OLD.entity_id IS NOT NEW.entity_id;
         END;")?;
