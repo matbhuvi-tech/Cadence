@@ -107,3 +107,23 @@ fn read_access_updates_eviction_order_without_writing_to_disk() {
     assert!(store.get("e", "one").unwrap().entry.is_some());
     assert!(store.get("e", "two").unwrap().entry.is_none());
 }
+
+#[test]
+fn conditional_revalidation_marks_matching_art_fresh_without_replacing_bytes() {
+    let (_dir, mut store) = setup();
+    assert!(store.put("e", "r", b"old", "image/png", Some("etag"), 0).unwrap());
+    let cursor = store.cursor("e").unwrap();
+    store.apply_page("e", &cursor, "db", 1, &[], true).unwrap();
+    let stale = store.get("e", "r").unwrap();
+    assert!(stale.entry.as_ref().unwrap().stale);
+    assert!(!store.mark_fresh("e", "r", "wrong", stale.generation).unwrap());
+    assert!(store.mark_fresh("e", "r", "etag", stale.generation).unwrap());
+    let fresh = store.get("e", "r").unwrap().entry.unwrap();
+    assert!(!fresh.stale);
+    assert_eq!(fresh.bytes, b"old");
+    assert_eq!(fresh.content_type, "image/png");
+    let cursor = store.cursor("e").unwrap();
+    store.apply_page("e", &cursor, "db", 2, &[], true).unwrap();
+    assert!(!store.mark_fresh("e", "r", "etag", stale.generation).unwrap());
+    assert!(store.get("e", "r").unwrap().entry.unwrap().stale);
+}
