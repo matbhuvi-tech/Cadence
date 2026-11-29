@@ -38,3 +38,16 @@ fn pages_are_bounded_and_report_pruned_history_and_database_reset() {
     assert!(page(&conn, Some(&initial.database_id), 99, 2).unwrap().gap);
     assert!(!page(&conn, Some(&initial.database_id), 2, 2).unwrap().gap);
 }
+
+#[test]
+fn unchanged_updates_do_not_flood_history_and_replaced_track_is_invalidated() {
+    let conn = db();
+    conn.execute_batch("CREATE UNIQUE INDEX tracks_path_unique ON tracks(file_path); INSERT INTO tracks VALUES('old','r','same',1,1);").unwrap();
+    let first = page(&conn, None, 0, 20).unwrap();
+    conn.execute("UPDATE tracks SET mtime=mtime, has_embedded_art=has_embedded_art WHERE id='old'", []).unwrap();
+    assert_eq!(page(&conn, Some(&first.database_id), first.high_water, 20).unwrap().high_water, first.high_water);
+    conn.execute("INSERT OR REPLACE INTO tracks VALUES('new','r','same',2,1)", []).unwrap();
+    let next = page(&conn, Some(&first.database_id), first.high_water, 20).unwrap();
+    assert!(next.changes.iter().any(|c| c.kind == "track" && c.id == "old"));
+    assert!(next.changes.iter().any(|c| c.kind == "track" && c.id == "new"));
+}
