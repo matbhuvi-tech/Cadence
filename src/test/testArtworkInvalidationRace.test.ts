@@ -34,7 +34,7 @@ test('a late response for an older catalog revision cannot replace newer artwork
     completions[1](result('new'))
     expect(await fresh).toBe('blob:1')
     completions[0](result('old'))
-    await old
+    expect(await old).toBe('blob:1')
     expect(cache.getCached('engine', 'release', 2)).toBe('blob:1')
   } finally {
     cache.clear()
