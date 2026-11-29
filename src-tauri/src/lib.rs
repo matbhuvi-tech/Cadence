@@ -6,6 +6,7 @@ pub mod build_info;
 pub mod commands;
 pub mod core_runtime;
 pub mod core_session;
+pub mod desktop_artwork_store;
 pub mod curation;
 pub mod db;
 pub mod diagnostics;
