@@ -2038,3 +2038,6 @@ fn encode_base64_bytes(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod artwork_changes_tests;
