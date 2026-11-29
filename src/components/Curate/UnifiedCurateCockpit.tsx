@@ -2714,32 +2714,52 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Enrichment Filter">
                 {(
                   [
-                    { key: 'all', label: `Backlog (${filteredAlbums.length})` },
-                    { key: 'auto_applied', label: `Auto (${enrichmentStatus.autoAppliedAlbums})` },
-                    { key: 'needs_review', label: `Review (${enrichmentStatus.needsReviewAlbums})` },
-                    { key: 'user_locked', label: `Locked (${enrichmentStatus.userLockedAlbums})` },
+                    {
+                      key: 'auto_applied',
+                      label: `Auto (${enrichmentStatus.autoAppliedAlbums})`,
+                      tooltip:
+                        "Albums where automated enrichment found a high-confidence match and auto-applied metadata/artwork to Cadence's cache.",
+                    },
+                    {
+                      key: 'needs_review',
+                      label: `Review (${enrichmentStatus.needsReviewAlbums})`,
+                      tooltip:
+                        'Albums where automated enrichment found possible matches or ambiguous results that need your manual review.',
+                    },
+                    {
+                      key: 'user_locked',
+                      label: `Locked (${enrichmentStatus.userLockedAlbums})`,
+                      tooltip:
+                        'Albums you have manually edited or locked, preventing automated enrichment from overwriting your choices.',
+                    },
                   ] as const
-                ).map((pill) => (
-                  <button
-                    key={pill.key}
-                    type="button"
-                    onClick={() => {
-                      setEnrichmentFilter(pill.key)
-                      if (pill.key === 'all') {
-                        setSelectedAlbumId((cur) =>
-                          cur && filteredAlbums.some((a) => a.id === cur) ? cur : filteredAlbums[0]?.id ?? null,
-                        )
-                      }
-                    }}
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium border transition-colors cursor-pointer ${
-                      enrichmentFilter === pill.key
-                        ? 'bg-[#D4AF37]/20 text-[#D4AF37] border-[#D4AF37]/40'
-                        : 'bg-white/[0.04] text-white/60 border-white/10 hover:text-white'
-                    }`}
-                  >
-                    {pill.label}
-                  </button>
-                ))}
+                ).map((pill) => {
+                  const isActive = enrichmentFilter === pill.key
+                  return (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      title={pill.tooltip}
+                      aria-pressed={isActive}
+                      onClick={() => {
+                        const nextKey = isActive ? 'all' : pill.key
+                        setEnrichmentFilter(nextKey)
+                        if (nextKey === 'all') {
+                          setSelectedAlbumId((cur) =>
+                            cur && filteredAlbums.some((a) => a.id === cur) ? cur : filteredAlbums[0]?.id ?? null,
+                          )
+                        }
+                      }}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium border transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-[#D4AF37]/20 text-[#D4AF37] border-[#D4AF37]/40'
+                          : 'bg-white/[0.04] text-white/60 border-white/10 hover:text-white'
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  )
+                })}
               </div>
             )}
 
