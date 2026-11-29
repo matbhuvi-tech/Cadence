@@ -2218,7 +2218,9 @@ pub fn enqueue_rerun_with_options(
             _ => {
                 if duplicate_report
                     .as_ref()
-                    .is_some_and(|rep| rep.flagged_release_ids.contains(rid))
+                    .is_some_and(|rep| rep.flagged_release_ids.contains(rid)
+                        || rep.coverless_release_ids.contains(rid)
+                        || rep.missing_title_release_ids.contains(rid))
                 {
                     "folder_evidence"
                 } else {
@@ -2300,11 +2302,13 @@ pub fn enqueue_rerun_with_options(
                 |r| r.get(0),
             )
             .optional()?;
-        if cur_status.as_deref() == Some("user_locked") {
+        if cur_status.as_deref() == Some("user_locked") || is_entity_or_field_user_locked(conn, "release", rid, "*")? {
             continue;
         }
         if only_missing_or_failed
             && !matches!(cur_status.as_deref(), None | Some("pending" | "failed" | "no_match"))
+            && !duplicate_report.as_ref().is_some_and(|rep| rep.coverless_release_ids.contains(rid)
+                || rep.missing_title_release_ids.contains(rid))
         {
             continue;
         }
@@ -2461,6 +2465,10 @@ pub struct CorruptedDuplicateReport {
     pub duplicate_title_clusters: Vec<DuplicateTitleCluster>,
     #[serde(skip)]
     pub flagged_release_ids: HashSet<String>,
+    #[serde(skip)]
+    pub coverless_release_ids: HashSet<String>,
+    #[serde(skip)]
+    pub missing_title_release_ids: HashSet<String>,
     #[serde(skip)]
     pub split_compilation_release_ids: HashSet<String>,
     pub flagged_release_count: usize,
@@ -2646,6 +2654,11 @@ pub fn build_catalogue_folder_vocabulary(
     Ok(vocab)
 }
 
+fn is_missing_album_title(title: &str) -> bool {
+    super::matcher::is_placeholder_value(title)
+        || title.trim_start().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("unknown"))
+}
+
 pub fn detect_corrupted_duplicate_releases(conn: &Connection) -> Result<CorruptedDuplicateReport> {
     let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
     let vocab = build_catalogue_folder_vocabulary(conn).unwrap_or_default();
@@ -2666,12 +2679,15 @@ pub fn detect_corrupted_duplicate_releases(conn: &Connection) -> Result<Corrupte
                 COALESCE(
                     NULLIF(TRIM(r.scan_cover_hash), ''),
                     CASE WHEN ai.source IN ('embedded', 'folder', 'sidecar') THEN NULLIF(TRIM(ai.image_hash), '') ELSE NULL END
-                ) AS effective_hash
+                ) AS effective_hash,
+                (NULLIF(TRIM(r.scan_cover_hash), '') IS NOT NULL OR
+                 (ai.status IN ('found', 'user_override') AND NULLIF(TRIM(ai.image_hash), '') IS NOT NULL)) AS has_cover
          FROM releases r
          LEFT JOIN artwork_items ai ON ai.entity_kind = 'album' AND ai.entity_id = r.id
          WHERE EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online != 0)",
     )?;
 
+    let mut coverless_ids = HashSet::new();
     let mut rows_out: Vec<ReleaseScanRow> = Vec::new();
     let mut exact_folder_counts: HashMap<String, usize> = HashMap::new();
     for row in stmt.query_map([], |r| {
@@ -2681,9 +2697,11 @@ pub fn detect_corrupted_duplicate_releases(conn: &Connection) -> Result<Corrupte
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
+            r.get::<_, bool>(5)?,
         ))
     })? {
-        let (release_id, title, artist, folder_path, cover_hash) = row?;
+        let (release_id, title, artist, folder_path, cover_hash, has_cover) = row?;
+        if !has_cover { coverless_ids.insert(release_id.clone()); }
         let exact_folder_norm = super::matcher::split_normalized_path_segments(&folder_path).join("/");
         *exact_folder_counts.entry(exact_folder_norm.clone()).or_insert(0) += 1;
         let canonical_folder = super::matcher::canonical_album_folder(&folder_path);
@@ -2702,6 +2720,13 @@ pub fn detect_corrupted_duplicate_releases(conn: &Connection) -> Result<Corrupte
     }
 
     let mut report = CorruptedDuplicateReport {
+        missing_title_release_ids: rows_out.iter()
+            .filter(|row| is_missing_album_title(&row.title)
+                && !is_missing_album_title(&row.folder_evidence.album_title)
+                && exact_folder_counts.get(&row.exact_folder_norm).copied().unwrap_or(0) < 3)
+            .map(|row| row.release_id.clone())
+            .collect(),
+        coverless_release_ids: coverless_ids,
         total_online_releases: rows_out.len(),
         releases_with_cover_hash: rows_out.iter().filter(|r| r.cover_hash.is_some()).count(),
         ..Default::default()
@@ -2810,7 +2835,7 @@ pub fn detect_corrupted_duplicate_releases(conn: &Connection) -> Result<Corrupte
     let mut by_norm_title: HashMap<String, Vec<&ReleaseScanRow>> = HashMap::new();
     for row in &rows_out {
         if report.split_compilation_release_ids.contains(&row.release_id)
-            || super::matcher::is_placeholder_value(&row.title)
+            || is_missing_album_title(&row.title)
         {
             continue;
         }
@@ -2895,12 +2920,22 @@ pub fn enqueue_duplicate_hash_folder_enrichment(
     only_missing_or_stale: bool,
 ) -> Result<usize> {
     let report = detect_corrupted_duplicate_releases(conn)?;
+    enqueue_corrupted_folder_evidence(conn, &report, force_requeue_already_routed, only_missing_or_stale)
+}
+
+fn enqueue_corrupted_folder_evidence(
+    conn: &mut Connection,
+    report: &CorruptedDuplicateReport,
+    force_requeue_already_routed: bool,
+    only_missing_or_stale: bool,
+) -> Result<usize> {
     if report.flagged_release_ids.is_empty() {
         return Ok(0);
     }
     let now = epoch_secs();
     let mut queued = 0usize;
     for rid in &report.flagged_release_ids {
+        if is_entity_or_field_user_locked(conn, "release", rid, "*")? { continue; }
         let cur: Option<(String, String)> = conn
             .query_row(
                 "SELECT status, COALESCE(enrichment_route, 'standard')
@@ -2965,6 +3000,28 @@ pub fn enqueue_duplicate_hash_folder_enrichment(
             params![rid, now],
         );
         queued += 1;
+    }
+    Ok(queued)
+}
+
+/// Seed folder evidence for missing titles or covers independently of corruption detection.
+pub fn enqueue_folder_evidence_candidates(conn: &mut Connection) -> Result<usize> {
+    let report = detect_corrupted_duplicate_releases(conn)?;
+    let mut queued = enqueue_corrupted_folder_evidence(conn, &report, false, false)?;
+    for rid in report.coverless_release_ids.union(&report.missing_title_release_ids) {
+        if report.flagged_release_ids.contains(rid)
+            || is_entity_or_field_user_locked(conn, "release", rid, "*")? {
+            continue;
+        }
+        queued += conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, enrichment_route, next_retry_at)
+             VALUES(?1, 'pending', 'folder_evidence', 0)
+             ON CONFLICT(release_id) DO UPDATE SET status='pending', enrichment_route='folder_evidence',
+                 attempt_count=0, next_retry_at=0, last_error=NULL, updated_at=CURRENT_TIMESTAMP
+             WHERE enrichment_album_state.status != 'user_locked'
+               AND COALESCE(enrichment_album_state.enrichment_route, 'standard') != 'folder_evidence'",
+            params![rid],
+        )?;
     }
     Ok(queued)
 }
@@ -3063,7 +3120,10 @@ pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::V
             ))
         })? {
             let (rid, title, artist, folder_path, cover_hash, status, route, provider, dist, fe_json) = row?;
-            if !report.flagged_release_ids.contains(&rid) && route != "folder_evidence" {
+            if !report.flagged_release_ids.contains(&rid)
+                && !report.coverless_release_ids.contains(&rid)
+                && !report.missing_title_release_ids.contains(&rid)
+                && route != "folder_evidence" {
                 continue;
             }
             if flagged_samples.len() >= 100 {
@@ -3091,6 +3151,11 @@ pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::V
                 }
             }
             flagged_samples.push(serde_json::json!({
+                "routeReasons": {
+                    "corruptedDuplicate": report.flagged_release_ids.contains(&rid),
+                    "missingCover": report.coverless_release_ids.contains(&rid),
+                    "missingTitle": report.missing_title_release_ids.contains(&rid)
+                },
                 "releaseId": rid,
                 "dbTitle": title,
                 "dbArtist": artist,
@@ -3113,6 +3178,8 @@ pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::V
             "duplicateCoverClusterCount": report.duplicate_cover_clusters.len(),
             "duplicateTitleClusterCount": report.duplicate_title_clusters.len(),
             "flaggedReleaseCount": report.flagged_release_count,
+            "coverlessReleaseCount": report.coverless_release_ids.len(),
+            "missingTitleReleaseCount": report.missing_title_release_ids.len(),
             "splitCompilationExcludedCount": report.split_compilation_excluded_count,
             "multiDiscCollapsedCount": report.multi_disc_collapsed_count,
             "safeEditionExcludedCount": report.safe_edition_excluded_count,

@@ -475,7 +475,7 @@ fn live_overlay_curate_backlog_sync_user_history_and_watched_root_progress() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let changed = {
         let mut conn = db.conn.lock();
-        rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &[provider], &idle_gate))
+        rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &[provider], &idle_gate, None))
     };
     assert!(changed, "rel_1 missing album artist + clean Roja title must apply");
 
@@ -635,7 +635,10 @@ fn audiophile_idle_guard_blocks_during_playback_and_cancels_inflight_request() {
     assert_eq!(calls.load(Ordering::SeqCst), 0, "must stay silent during post-playback cooldown");
 
     // Wait past 100ms test cooldown -> worker runs, then playback starts mid-request and aborts it!
-    std::thread::sleep(Duration::from_millis(180));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let started_calls = calls.load(Ordering::SeqCst);
     assert!(started_calls >= 1, "worker should engage once cooldown finishes");
     idle_gate.set_transport_active(true);
@@ -1481,6 +1484,16 @@ fn duplicate_hash_detection_excludes_multicd_split_comps_and_same_stem_editions(
         assert_eq!(report.split_compilation_excluded_count, 3);
         assert!(report.multi_disc_collapsed_count >= 1);
         assert_eq!(report.safe_edition_excluded_count, 2);
+
+        add_release("same_name_one", "Original Release", "Artist", "/music/Artist/Original Release", Some("cover_a"));
+        add_release("same_name_two", "Original Release", "Artist", "/music/Artist/Unrelated Soundtrack", Some("cover_b"));
+        let report = detect_corrupted_duplicate_releases(&conn).unwrap();
+        assert!(!report.flagged_release_ids.contains("same_name_two"));
+        add_release("same_name_three", "original release", "Artist", "/music/Other/Original Release", Some("cover_c"));
+        let report = detect_corrupted_duplicate_releases(&conn).unwrap();
+        assert!(report.flagged_release_ids.contains("same_name_two"));
+        assert!(!report.flagged_release_ids.contains("same_name_one"));
+        assert!(!report.flagged_release_ids.contains("same_name_three"));
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1664,7 +1677,7 @@ fn folder_evidence_worker_ignores_polluted_tags_and_replaces_duplicate_cover() {
 
     {
         let mut conn = db.conn.lock();
-        let changed = rt.block_on(process_text_enrichment_album(&mut conn, "rel_k", &providers, &gate));
+        let changed = rt.block_on(process_text_enrichment_album(&mut conn, "rel_k", &providers, &gate, None));
         assert!(changed);
     }
 
@@ -1830,7 +1843,7 @@ fn folder_evidence_applies_release_overlay_on_track_mismatch_and_nomatch_fallbac
 
     {
         let mut conn = db.conn.lock();
-        let changed_dm = rt.block_on(process_text_enrichment_album(&mut conn, "rel_dm", &partial_provs, &gate));
+        let changed_dm = rt.block_on(process_text_enrichment_album(&mut conn, "rel_dm", &partial_provs, &gate, None));
         assert!(changed_dm);
         let det_dm = get_enrichment_album_detail(&conn, "rel_dm").unwrap().unwrap();
         assert_eq!(det_dm.status, "needs_review");
@@ -1838,7 +1851,7 @@ fn folder_evidence_applies_release_overlay_on_track_mismatch_and_nomatch_fallbac
         assert_eq!(ov_dm.value_text.as_deref(), Some("Thevar Magan (Original Motion Picture Soundtrack)"));
         assert_eq!(ov_dm.provider.as_deref(), Some("apple_music"));
 
-        let changed_nm = rt.block_on(process_text_enrichment_album(&mut conn, "rel_nm", &empty_provs, &gate));
+        let changed_nm = rt.block_on(process_text_enrichment_album(&mut conn, "rel_nm", &empty_provs, &gate, None));
         assert!(changed_nm);
         let det_nm = get_enrichment_album_detail(&conn, "rel_nm").unwrap().unwrap();
         assert_eq!(det_nm.status, "no_match");
@@ -2004,4 +2017,54 @@ fn transient_defer_is_bounded_and_backs_off() {
     assert_eq!(compute_transient_defer_secs(1, None, false), Some(60));
     assert_eq!(compute_transient_defer_secs(2, None, false), Some(120));
     assert_eq!(compute_transient_defer_secs(3, None, false), None);
+}
+
+#[test]
+fn folder_seed_handles_missing_covers_and_unknown_titles_once() {
+    use super::schema::{detect_corrupted_duplicate_releases, enqueue_folder_evidence_candidates};
+    let db = AppDb::new(temp_dir("coverless-route").join("test.db")).unwrap();
+    let mut conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES('m', 'M', 'C:/Music', 'local', 'ntfs', CURRENT_TIMESTAMP)", []).unwrap();
+    for (id, title, folder, cover) in [
+        ("missing", "Missing Album", "Missing Album", None),
+        ("healthy", "Healthy Album", "Healthy Album", Some("valid")),
+        ("unknown", "  uNkNoWn Album (Boys)", "Boys", Some("boys-cover")),
+        ("blank", " ", "Kaadhalan", Some("kaadhalan-cover")),
+    ] {
+        conn.execute("INSERT INTO releases(id, title, artist_credit, folder_path, folder_name, scan_cover_hash, created_at) VALUES(?1, ?2, 'Artist', ?3, ?4, ?5, CURRENT_TIMESTAMP)", params![id, title, format!("C:/Music/{folder}"), folder, cover]).unwrap();
+        conn.execute("INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, genre, track_number, duration_secs, format, is_online, created_at) VALUES(?1, ?2, 'm', ?3, ?4, ?5, 'song.flac', 100, 1, 'Song', 'Artist', ?4, '', 1, 100, 'FLAC', 1, CURRENT_TIMESTAMP)", params![format!("t-{id}"), id, format!("C:/Music/{folder}"), folder, format!("C:/Music/{folder}/song.flac")]).unwrap();
+    }
+    let report = detect_corrupted_duplicate_releases(&conn).unwrap();
+    assert!(report.coverless_release_ids.contains("missing"));
+    assert!(!report.coverless_release_ids.contains("healthy"));
+    assert!(!report.flagged_release_ids.contains("missing"));
+    assert!(report.missing_title_release_ids.contains("unknown"));
+    assert!(report.missing_title_release_ids.contains("blank"));
+    assert!(!report.coverless_release_ids.contains("unknown"));
+    assert!(!report.flagged_release_ids.contains("unknown"));
+    assert_eq!(enqueue_folder_evidence_candidates(&mut conn).unwrap(), 3);
+    assert_eq!(enqueue_folder_evidence_candidates(&mut conn).unwrap(), 0);
+    let route: String = conn.query_row("SELECT enrichment_route FROM enrichment_album_state WHERE release_id='missing'", [], |r| r.get(0)).unwrap();
+    assert_eq!(route, "folder_evidence");
+    let gate = EnrichmentIdleGate::new(Arc::new(GateRegistry::new()));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(runtime.block_on(process_text_enrichment_album(&mut conn, "unknown", &[], &gate, None)));
+    let (title, cover): (String, String) = conn.query_row(
+        "SELECT o.value_text, r.scan_cover_hash FROM releases r JOIN metadata_overlays o
+         ON o.entity_type='release' AND o.entity_id=r.id AND o.field_name='album' WHERE r.id='unknown'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!((title.as_str(), cover.as_str()), ("Boys", "boys-cover"));
+}
+
+#[test]
+fn audit_and_batch_rerun_guard_transport_before_database_access() {
+    let db = AppDb::new(temp_dir("audit-guard").join("test.db")).unwrap();
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+    gate.set_transport_active(true);
+    for (op, request) in [("enrichment.audit", json!({})), ("enrichment.control", json!({"action":"rerun_all"}))] {
+        let (response, _) = super::handle_enrichment_request(&db, &gate, op, &request, &std::collections::HashMap::new());
+        assert_eq!(response["error"]["code"], "transport_busy");
+    }
 }

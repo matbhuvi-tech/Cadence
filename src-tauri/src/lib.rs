@@ -9,6 +9,7 @@ pub mod core_session;
 pub mod curation;
 pub mod db;
 pub mod diagnostics;
+pub mod gemini;
 pub mod support_bundle;
 #[cfg(feature = "desktop")]
 pub mod maintenance;

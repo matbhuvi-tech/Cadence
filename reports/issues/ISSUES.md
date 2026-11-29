@@ -1,5 +1,12 @@
 # Issue Log
 
+## Folder evidence for duplicate titles and missing covers
+
+- **Branch:** `feat/folder-evidence-grounded-fallback`
+- Repeated suspicious album titles and missing artwork can enter the folder-evidence route. If normal providers fail, the engine can use a configured Gemini Flash-Lite model to propose an album identity supported by Google Search citations.
+- If Search is unavailable, the engine can use ordinary Gemini inference to propose a review-only candidate checked against the local track list.
+- Blank and Unknown-prefixed album titles can use folder evidence even when cover art is present.
+
 ## GitHub #70 — Duplicate cover art & corrupted tag recovery via scan cover-hash detection, folder-path/filename evidence route, and Support/Re-enrich APIs
 
 - [Issue #70](https://github.com/matbhuvi-tech/Cadence/issues/70)

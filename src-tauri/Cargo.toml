@@ -74,8 +74,6 @@ desktop = [
     "dep:symphonia",
     "dep:base64",
     "dep:walkdir",
-    "dep:chrono-tz",
-    "dep:httpdate",
     "dep:socket2",
     "dep:axum",
     "dep:axum-server",
@@ -111,8 +109,8 @@ walkdir = { version = "2", optional = true }
 rusqlite = { version = "0.31", features = ["blob"] }
 uuid = { version = "1.8", features = ["v4", "fast-rng"] }
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = { version = "0.10", optional = true }
-httpdate = { version = "1", optional = true }
+chrono-tz = "0.10"
+httpdate = "1"
 socket2 = { version = "0.6", optional = true }
 axum = { version = "0.7", default-features = false, features = ["ws", "tokio", "http1", "json", "query"], optional = true }
 axum-server = { version = "0.7", features = ["tls-rustls"], optional = true }

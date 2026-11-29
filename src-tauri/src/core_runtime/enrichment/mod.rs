@@ -1,5 +1,6 @@
 pub mod artwork_worker;
 pub mod gate;
+mod grounded;
 pub mod image_store;
 pub mod matcher;
 pub mod providers;
@@ -63,6 +64,9 @@ pub fn handle_enrichment_request(
             }
         }
         "enrichment.audit" => {
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Enrichment audit requires idle transport and cooldown".into());
+            }
             let conn = db.conn.lock();
             if let Err(e) = schema::ensure_schema(&conn) {
                 return fail("invalid_payload", e.to_string());
@@ -78,6 +82,9 @@ pub fn handle_enrichment_request(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let route_opt = req.get("route").and_then(Value::as_str);
+            if action.starts_with("rerun_") && !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Enrichment rerun requires idle transport and cooldown".into());
+            }
             let mut conn = db.conn.lock();
             if let Err(e) = schema::ensure_schema(&conn) {
                 return fail("invalid_payload", e.to_string());

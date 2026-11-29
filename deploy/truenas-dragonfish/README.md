@@ -68,7 +68,7 @@ for supported operations, writer limits and release gates.
 Avoid `scp -r src-tauri` because `src-tauri/target/` contains multi-GB Windows build artifacts. Package only the files needed by `Dockerfile` and copy the archive to TrueNAS:
 
 ```powershell
-tar -cf cadence-core-src.tar deploy/truenas-dragonfish src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/build.rs src-tauri/src
+tar -cf cadence-core-src.tar deploy/truenas-dragonfish deploy/playback-engine/Dockerfile src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/build.rs src-tauri/src
 scp cadence-core-src.tar <user>@<truenas-ip>:~/
 ```
 
@@ -77,6 +77,26 @@ On TrueNAS:
 ```bash
 mkdir -p ~/cadence-core-build && tar -xf ~/cadence-core-src.tar -C ~/cadence-core-build && cd ~/cadence-core-build
 ```
+
+For an existing TrueNAS Docker Compose installation, use the installer in the
+archive to rebuild and recreate the current Playback Engine app:
+
+```bash
+tar -xf ~/cadence-core-src.tar deploy/truenas-dragonfish/install-local.sh
+bash deploy/truenas-dragonfish/install-local.sh ~/cadence-core-src.tar
+```
+
+Grounded Gemini fallback is optional. Provide the Gemini key in a file named
+`gemini-api-key` next to the engine's database in its persistent app-data
+dataset (normally `/var/lib/cadence/gemini-api-key` inside the container).
+Restrict it to the engine's account with mode `0600`. Alternatively, set
+`CADENCE_GEMINI_API_KEY_FILE` to a readable secret file in the container.
+Set `CADENCE_GEMINI_MODEL` to override the default
+`gemini-3.5-flash-lite`. The fallback prefers Google Search after ordinary
+metadata providers fail to identify a release and retains grounding sources
+in the enrichment proposal. When Search is unavailable, ordinary Gemini
+inference can supply a review-only proposal checked against local track titles
+and durations.
 
 ### 2. Build and run the container
 

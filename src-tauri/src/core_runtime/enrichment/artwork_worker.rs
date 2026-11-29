@@ -935,8 +935,7 @@ pub async fn process_album_artwork_item(
         super::matcher::is_placeholder_value(rt)
             || super::matcher::flexible_text_dist(&local_album.title, rt) > 0.25
     });
-    let in_dup_cluster = local_album.folder_evidence_mode
-        || super::schema::is_release_in_corrupted_duplicate_cluster(conn, release_id);
+    let in_dup_cluster = super::schema::is_release_in_corrupted_duplicate_cluster(conn, release_id);
     let polluted_local_cover = in_dup_cluster && title_diverges_from_raw;
 
     let local_short_edge = local_best

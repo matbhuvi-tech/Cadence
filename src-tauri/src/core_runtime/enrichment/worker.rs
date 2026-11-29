@@ -12,7 +12,7 @@ use super::providers::{
 };
 use super::schema::{
     build_catalogue_folder_vocabulary, compute_release_raw_signature, ensure_schema,
-    enqueue_duplicate_hash_folder_enrichment, epoch_secs, get_enrichment_config,
+    enqueue_folder_evidence_candidates, epoch_secs, get_enrichment_config,
     is_entity_or_field_user_locked, is_release_in_corrupted_duplicate_cluster,
     list_watched_root_paths, mark_curate_queue_projection_stale,
     seed_pending_albums_and_artwork, ProviderGateSnapshot,
@@ -424,7 +424,7 @@ fn run_worker_loop(
 
     let mut pending_catalog_flush = 0usize;
     let mut last_change_at: Option<Instant> = None;
-    let mut checked_duplicates_after_drain = false;
+    let mut folder_evidence_seeded = false;
 
     let flush_coalesced_if_needed =
         |force: bool, count: &mut usize, last_at: &mut Option<Instant>| {
@@ -508,8 +508,18 @@ fn run_worker_loop(
                 continue;
             }
             let seeded = seed_pending_albums_and_artwork(&conn).unwrap_or((0, 0));
+            if gate.is_idle_now() && (!folder_evidence_seeded || seeded.0 > 0) {
+                if let Ok(queued) = enqueue_folder_evidence_candidates(&mut conn) {
+                    folder_evidence_seeded = true;
+                    if queued > 0 {
+                        gate.push_event(
+                            "enrichment.updated",
+                            json!({ "queuedFolderEvidence": queued }),
+                        );
+                    }
+                }
+            }
             if seeded.0 > 0 || seeded.1 > 0 {
-                checked_duplicates_after_drain = false;
             }
 
             let mut did_work = false;
@@ -577,27 +587,14 @@ fn run_worker_loop(
 
             // Step B: Text Metadata Enrichment (1 album per step)
             if !providers.is_empty() {
-                let mut next_rid = next_pending_album(&conn);
-                if next_rid.is_none() && !checked_duplicates_after_drain {
-                    checked_duplicates_after_drain = true;
-                    if let Ok(queued_dups) = enqueue_duplicate_hash_folder_enrichment(&mut conn, false, false) {
-                        if queued_dups > 0 {
-                            gate.push_event(
-                                "enrichment.updated",
-                                json!({ "queuedDuplicateFolderEvidence": queued_dups }),
-                            );
-                            next_rid = next_pending_album(&conn);
-                        }
-                    }
-                }
-                if let Some(release_id) = next_rid {
+                if let Some(release_id) = next_pending_album(&conn) {
                     did_work = true;
-                    checked_duplicates_after_drain = false;
                     let changed = rt.block_on(process_text_enrichment_album(
                         &mut conn,
                         &release_id,
                         &providers,
                         &gate,
+                        config.db_path.parent(),
                     ));
                     gate.set_current_album(None);
                     if changed {
@@ -974,6 +971,7 @@ pub async fn process_text_enrichment_album(
     release_id: &str,
     providers: &[Arc<dyn MetadataProvider>],
     gate: &EnrichmentIdleGate,
+    gemini_data_dir: Option<&std::path::Path>,
 ) -> bool {
     if !gate.is_idle_now() {
         return false;
@@ -1056,7 +1054,7 @@ pub async fn process_text_enrichment_album(
         return false;
     }
 
-    let eval = evaluate_album_candidates(&local, &all_candidates);
+    let mut eval = evaluate_album_candidates(&local, &all_candidates);
 
     if eval.outcome == MatchOutcome::NoMatch {
         if let Some((err_msg, retry_delay)) = transient_error {
@@ -1095,19 +1093,67 @@ pub async fn process_text_enrichment_album(
         }
     }
 
+    let mut grounding_sources = Vec::new();
+    if let Some(data_dir) = gemini_data_dir.filter(|_| super::grounded::should_lookup(&local, eval.outcome)) {
+        let cancelled = gate.cancel_notify().notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        if !gate.is_idle_now() {
+            return false;
+        }
+        let grounded = tokio::select! {
+            biased;
+            _ = &mut cancelled => return false,
+            result = super::grounded::lookup(&local, data_dir) => result,
+        };
+        if !gate.is_idle_now() {
+            return false;
+        }
+        match grounded {
+            super::grounded::Lookup::Matched(grounded_eval, sources) => {
+                if eval.outcome == MatchOutcome::NoMatch || grounded_eval.outcome == MatchOutcome::AutoApply {
+                    eval = grounded_eval;
+                    grounding_sources = sources;
+                }
+            }
+            super::grounded::Lookup::Deferred => {
+                let attempts = conn.query_row(
+                    "SELECT attempt_count FROM enrichment_album_state WHERE release_id = ?1",
+                    params![release_id],
+                    |row| row.get::<_, i64>(0),
+                ).unwrap_or(0);
+                if attempts < 4 {
+                    let _ = conn.execute(
+                        "UPDATE enrichment_album_state SET attempt_count = ?2, next_retry_at = ?3,
+                         last_error = 'Gemini is temporarily unavailable', updated_at = CURRENT_TIMESTAMP
+                         WHERE release_id = ?1",
+                        params![release_id, attempts + 1, epoch_secs() + 120],
+                    );
+                    return false;
+                }
+            }
+            super::grounded::Lookup::NoMatch => {}
+        }
+    }
+
     let sig = compute_release_raw_signature(conn, release_id)
         .ok()
         .flatten()
         .unwrap_or_default();
 
-    let is_dup_cluster = route == "folder_evidence"
-        || is_release_in_corrupted_duplicate_cluster(conn, release_id);
+    let is_dup_cluster = is_release_in_corrupted_duplicate_cluster(conn, release_id);
 
     let vetoes_json = serde_json::to_string(&eval.vetoes).unwrap_or_else(|_| "[]".into());
     let proposal_json = eval
         .proposal
         .as_ref()
-        .and_then(|p| serde_json::to_string(p).ok());
+        .and_then(|proposal| {
+            let mut value = serde_json::to_value(proposal).ok()?;
+            if proposal.provider == "gemini" {
+                value["groundingSources"] = json!(grounding_sources);
+            }
+            serde_json::to_string(&value).ok()
+        });
 
     let mut applied_any = false;
     let mut wrote_release_album = false;
@@ -1301,7 +1347,8 @@ pub async fn process_text_enrichment_album(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if matched_art_url.is_some() || is_dup_cluster {
+    let grounded_album_applied = !grounding_sources.is_empty() && wrote_release_album;
+    if matched_art_url.is_some() || is_dup_cluster || grounded_album_applied {
         let art_status: Option<String> = tx
             .query_row(
                 "SELECT status FROM artwork_items WHERE entity_kind='album' AND entity_id=?1",
