@@ -35,6 +35,7 @@ import type {
 import type { CaptureMode, DebugLogState } from '../core/diagnostics'
 import { parseDeliverySnapshot, type DeliverySnapshot } from '../core/upnpDelivery'
 import type { DeliveryCaptureOptions } from './upnpDeliveryCapture'
+import type { ArtworkChangePage } from './artworkChangeSync'
 
 export interface EngineRpcTarget {
   baseUrl: string
@@ -136,6 +137,7 @@ export interface EngineClient {
     coverArtUrl?: string
   }): Promise<EngineEnrichmentAlbumDetail>
   fetchEvents(): Promise<EngineEventRecord[]>
+  fetchArtworkChanges(input: { databaseId: string | null; after: number; limit: number }): Promise<ArtworkChangePage>
   getDiagnosticsStatus(): Promise<DebugLogState>
   controlDiagnostics(input: {
     action: 'set_mode' | 'flush_if_idle' | 'clear_logs'
@@ -227,6 +229,7 @@ export function createEngineClient(
 
   return {
     profile,
+    fetchArtworkChanges: (input) => call<ArtworkChangePage>('artwork.changes', input),
     getUpnpDelivery: async (options = {}) => parseDeliverySnapshot(await call<unknown>('player.upnp_delivery', { ...options })),
     setUpnpPacer: async (enabled) => {
       const data = await call<{ pacerEnabled: unknown }>('player.upnp_pacer', { enabled })
