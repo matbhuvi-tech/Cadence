@@ -583,10 +583,13 @@ export function createEngineArtworkCache(options: {
       latestRequests.set(groupKey, group)
       const isCurrent = () => requestGeneration === generation && group.revision === revision &&
         (cache.get(key)?.revision ?? revision) <= revision
+      const currentUrl = () => requestGeneration === generation
+        ? cache.get(key)?.objectUrl ?? null
+        : null
 
       const promise = withSlot(async (): Promise<string | null> => {
         try {
-          if (!isCurrent()) return null
+          if (!isCurrent()) return currentUrl()
           const res = await options.fetchArtwork(
             {
               baseUrl: profile.baseUrl,
@@ -597,7 +600,7 @@ export function createEngineArtworkCache(options: {
             cleanId,
             existing?.etag ?? undefined,
           )
-          if (!isCurrent()) return null
+          if (!isCurrent()) return currentUrl()
           if (res.status === 304 && existing?.objectUrl) {
             const refreshed = { ...existing, revision }
             touchEntry(key, refreshed)
@@ -635,7 +638,7 @@ export function createEngineArtworkCache(options: {
           touchEntry(key, { objectUrl, etag: res.etag, revision })
           return objectUrl
         } catch {
-          return isCurrent() ? existing?.objectUrl ?? null : null
+          return isCurrent() ? existing?.objectUrl ?? null : currentUrl()
         } finally {
           inFlight.delete(inFlightKey)
           group.count--
