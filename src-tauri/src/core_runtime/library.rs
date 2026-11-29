@@ -1633,6 +1633,19 @@ mod artwork_regression_tests {
         (root, lib, wav)
     }
 
+    #[test]
+    fn artwork_change_requests_are_idle_guarded_and_follow_committed_scans() {
+        let (_root, mut lib, wav) = fixture();
+        let request = json!({"after": 0, "limit": 2});
+        assert_eq!(lib.request("artwork.changes", &request, false).unwrap_err(), "deferred_until_idle");
+        let initial = lib.request("artwork.changes", &request, true).unwrap();
+        let identity = initial["databaseId"].as_str().unwrap().to_owned();
+        lib.scan_path("w", &wav).unwrap();
+        let page = lib.request("artwork.changes", &json!({"databaseId": identity, "after": 0, "limit": 2}), true).unwrap();
+        assert!(!page["gap"].as_bool().unwrap());
+        assert!(!page["changes"].as_array().unwrap().is_empty());
+        assert!(page["changes"].as_array().unwrap().len() <= 2);
+    }
     fn cover(path: &Path, color: [u8; 3]) {
         image::RgbImage::from_pixel(3, 3, image::Rgb(color)).save(path).unwrap();
     }
