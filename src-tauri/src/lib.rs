@@ -21,6 +21,8 @@ pub mod scanner;
 #[cfg(feature = "desktop")]
 use commands::artist_portrait::*;
 #[cfg(feature = "desktop")]
+use commands::artwork_cache::*;
+#[cfg(feature = "desktop")]
 use commands::audio::*;
 #[cfg(feature = "desktop")]
 use commands::diagnostics::*;
@@ -163,6 +165,7 @@ pub fn run() {
         )
         .manage(PendingOpenFilesState::new())
         .manage(CoreEventStreamState::default())
+        .manage(DesktopArtworkStoreState::default())
         .setup(move |app| {
             let startup_args: Vec<String> = std::env::args().collect();
             let startup_files = extract_audio_file_args(&startup_args, None);
@@ -176,6 +179,15 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             diagnostics::install_panic_hook("cadence-desktop", app_data_dir.clone());
+            let artwork_cache_dir = app
+                .path()
+                .app_cache_dir()
+                .or_else(|_| app.path().app_local_data_dir())
+                .unwrap_or_else(|_| app_data_dir.clone())
+                .join("artwork-cache");
+            if let Some(artwork_state) = app.try_state::<DesktopArtworkStoreState>() {
+                let _ = artwork_state.initialize_in(&artwork_cache_dir);
+            }
             let _ = diagnostics::configure_persistence(
                 app_data_dir,
                 std::sync::Arc::new(|| diagnostics::HygieneState::Idle),
@@ -235,6 +247,11 @@ pub fn run() {
             core_probe_endpoint,
             core_control_request,
             core_fetch_artwork,
+            desktop_artwork_get,
+            desktop_artwork_put,
+            desktop_artwork_mark_fresh,
+            desktop_artwork_read_cursor,
+            desktop_artwork_apply_page,
             core_connect_events,
             core_disconnect_events,
             discover_core_nodes,

@@ -249,6 +249,11 @@ impl Library {
     fn changed(&mut self) -> Result<()> {
         self.revision += 1;
         self.persist()?;
+        {
+            let conn = self.db.conn.lock();
+            crate::core_runtime::artwork_changes::prune(&conn, 50_000)
+                .map_err(|e| e.to_string())?;
+        }
         self.events
             .progress("catalog.changed", json!({"revision":self.revision}));
         Ok(())
@@ -1656,6 +1661,26 @@ mod artwork_regression_tests {
         assert!(!page["gap"].as_bool().unwrap());
         assert!(!page["changes"].as_array().unwrap().is_empty());
         assert!(page["changes"].as_array().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn library_changed_prunes_artwork_change_history_when_idle() {
+        let (_root, mut lib, _wav) = fixture();
+        {
+            let conn = lib.db.conn.lock();
+            conn.execute_batch(
+                "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x < 50010)
+                 INSERT INTO engine_artwork_changes(kind, entity_id)
+                 SELECT 'release', 'r-' || x FROM seq;",
+            )
+            .unwrap();
+        }
+        lib.changed().unwrap();
+        let conn = lib.db.conn.lock();
+        let count: usize = conn
+            .query_row("SELECT COUNT(*) FROM engine_artwork_changes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 50_000);
     }
     fn cover(path: &Path, color: [u8; 3]) {
         image::RgbImage::from_pixel(3, 3, image::Rgb(color)).save(path).unwrap();

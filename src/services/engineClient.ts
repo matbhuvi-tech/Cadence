@@ -36,6 +36,7 @@ import type { CaptureMode, DebugLogState } from '../core/diagnostics'
 import { parseDeliverySnapshot, type DeliverySnapshot } from '../core/upnpDelivery'
 import type { DeliveryCaptureOptions } from './upnpDeliveryCapture'
 import type { ArtworkChangePage } from './artworkChangeSync'
+import type { DesktopArtworkLookup } from './tauriBridge'
 
 export interface EngineRpcTarget {
   baseUrl: string
@@ -446,6 +447,61 @@ export function createEngineClient(
   }
 }
 
+export const DEFAULT_ARTWORK_MEMORY_ENTRIES = 1024
+export const MIN_ARTWORK_MEMORY_ENTRIES = 128
+export const MAX_ARTWORK_MEMORY_ENTRIES = 4096
+export const ARTWORK_MEMORY_ENTRIES_STORAGE_KEY = 'cadence:artwork_memory_cache_entries'
+
+export function clampArtworkMemoryEntries(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_ARTWORK_MEMORY_ENTRIES
+  return Math.min(MAX_ARTWORK_MEMORY_ENTRIES, Math.max(MIN_ARTWORK_MEMORY_ENTRIES, Math.round(value)))
+}
+
+export function readStoredArtworkMemoryEntries(): number {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(ARTWORK_MEMORY_ENTRIES_STORAGE_KEY)
+      if (raw !== null) {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed)) return clampArtworkMemoryEntries(parsed)
+      }
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return DEFAULT_ARTWORK_MEMORY_ENTRIES
+}
+
+export function writeStoredArtworkMemoryEntries(entries: number): number {
+  const clamped = clampArtworkMemoryEntries(entries)
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(ARTWORK_MEMORY_ENTRIES_STORAGE_KEY, String(clamped))
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return clamped
+}
+
+export interface PersistentArtworkStoreAdapter {
+  get(engineId: string, item: string): Promise<DesktopArtworkLookup | null>
+  put(
+    engineId: string,
+    item: string,
+    base64: string,
+    contentType: string,
+    etag: string | null,
+    expectedGeneration: number,
+  ): Promise<boolean>
+  markFresh(
+    engineId: string,
+    item: string,
+    etag: string,
+    expectedGeneration: number,
+  ): Promise<boolean>
+}
+
 export interface EngineArtworkCache {
   getOrFetch(
     profile: EngineClientProfile,
@@ -453,6 +509,11 @@ export interface EngineArtworkCache {
     revision: number,
   ): Promise<string | null>
   getCached(engineId: string, rawReleaseId: string, revision: number): string | null
+  getLastKnown(engineId: string, rawReleaseId: string): string | null
+  isStale(engineId: string, rawReleaseId: string, revision: number): boolean
+  markStale(engineId: string, items?: string[]): void
+  setMaxEntries(maxEntries: number): void
+  getMaxEntries(): number
   invalidate(releaseId?: string): void
   clear(): void
 }
@@ -464,6 +525,15 @@ function base64ToUint8Array(base64: string): Uint8Array {
     out[i] = binary.charCodeAt(i)
   }
   return out
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
 }
 
 export function createBrowserArtworkFetch(): EngineArtworkFetchFn {
@@ -501,44 +571,71 @@ export function createEngineArtworkCache(options: {
   fetchArtwork: EngineArtworkFetchFn
   maxEntries?: number
   maxConcurrent?: number
+  getMaxConcurrent?: () => number
+  isFullyIdle?: () => boolean
+  persistentStore?: PersistentArtworkStoreAdapter
+  maxDiskReadConcurrent?: number
+  onArtworkUpdated?: (engineId: string, item: string) => void
 }): EngineArtworkCache {
-  const maxEntries = options.maxEntries ?? 512
-  const maxConcurrent = Math.max(1, options.maxConcurrent ?? 2)
-  const cache = new Map<
-    string,
-    { objectUrl: string | null; etag: string | null; revision: number; miss?: boolean }
-  >()
+  let maxEntries = clampArtworkMemoryEntries(options.maxEntries ?? DEFAULT_ARTWORK_MEMORY_ENTRIES)
+  if (options.maxEntries !== undefined && options.maxEntries > 0 && options.maxEntries < MIN_ARTWORK_MEMORY_ENTRIES) {
+    // Preserve small explicit bounds used by unit tests (e.g. maxEntries: 2).
+    maxEntries = Math.floor(options.maxEntries)
+  }
+  const isFullyIdle = options.isFullyIdle ?? (() => true)
+  const resolveMaxConcurrent = () =>
+    Math.max(1, options.getMaxConcurrent?.() ?? options.maxConcurrent ?? (isFullyIdle() ? 6 : 2))
+  const maxDiskReadConcurrent = Math.max(1, options.maxDiskReadConcurrent ?? 4)
+
+  interface CacheEntry {
+    objectUrl: string | null
+    etag: string | null
+    revision: number
+    miss?: boolean
+    stale?: boolean
+    diskGeneration?: number
+  }
+
+  const cache = new Map<string, CacheEntry>()
   const inFlight = new Map<string, Promise<string | null>>()
+  const bgRevalidations = new Set<string>()
   const latestRequests = new Map<string, { revision: number; count: number }>()
   const waitQueue: Array<() => void> = []
   let active = 0
+  const diskWaitQueue: Array<() => void> = []
+  let diskActive = 0
   let generation = 0
 
   function makeKey(engineId: string, releaseId: string): string {
     return `${engineId}::${releaseId}`
   }
 
-  function touchEntry(
-    key: string,
-    value: { objectUrl: string | null; etag: string | null; revision: number; miss?: boolean },
-  ) {
-    if (cache.has(key)) {
-      cache.delete(key)
+  function revokeUrl(url: string | null | undefined) {
+    if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url)
     }
-    cache.set(key, value)
+  }
+
+  function evictOverflow() {
     while (cache.size > maxEntries) {
       const oldestKey = cache.keys().next().value
       if (!oldestKey) break
       const evicted = cache.get(oldestKey)
       cache.delete(oldestKey)
-      if (evicted?.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(evicted.objectUrl)
-      }
+      revokeUrl(evicted?.objectUrl)
     }
   }
 
+  function touchEntry(key: string, value: CacheEntry) {
+    if (cache.has(key)) {
+      cache.delete(key)
+    }
+    cache.set(key, value)
+    evictOverflow()
+  }
+
   async function withSlot<T>(task: () => Promise<T>): Promise<T> {
-    if (active >= maxConcurrent) {
+    while (active >= resolveMaxConcurrent()) {
       await new Promise<void>((resolve) => {
         waitQueue.push(resolve)
       })
@@ -548,17 +645,241 @@ export function createEngineArtworkCache(options: {
       return await task()
     } finally {
       active--
-      const next = waitQueue.shift()
+      const slotsAvailable = Math.max(0, resolveMaxConcurrent() - active)
+      for (let i = 0; i < slotsAvailable && waitQueue.length > 0; i++) {
+        waitQueue.shift()?.()
+      }
+    }
+  }
+
+  async function withDiskReadSlot<T>(task: () => Promise<T>): Promise<T> {
+    if (diskActive >= maxDiskReadConcurrent) {
+      await new Promise<void>((resolve) => {
+        diskWaitQueue.push(resolve)
+      })
+    }
+    diskActive++
+    try {
+      return await task()
+    } finally {
+      diskActive--
+      const next = diskWaitQueue.shift()
       next?.()
     }
+  }
+
+  function createUrlFromBytes(bytes: Uint8Array, contentType: string): string | null {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      return null
+    }
+    const arrayBuffer = bytes.slice().buffer
+    const blob = new Blob([arrayBuffer], { type: contentType || 'image/jpeg' })
+    return URL.createObjectURL(blob)
+  }
+
+  async function resolveDiskGeneration(
+    engineId: string,
+    cleanId: string,
+    cachedGen: number | undefined,
+  ): Promise<number | undefined> {
+    if (!options.persistentStore) return undefined
+    if (cachedGen !== undefined) return cachedGen
+    try {
+      const lookup = await withDiskReadSlot(() => options.persistentStore!.get(engineId, cleanId))
+      return lookup?.generation
+    } catch {
+      return undefined
+    }
+  }
+
+  async function fetchAndStoreFromEngine(params: {
+    profile: EngineClientProfile
+    cleanId: string
+    key: string
+    revision: number
+    requestGeneration: number
+    group: { revision: number; count: number }
+    isCurrent: () => boolean
+    currentUrl: () => string | null
+    diskGeneration?: number
+  }): Promise<{ url: string | null; changed: boolean }> {
+    const { profile, cleanId, key, revision, isCurrent, currentUrl } = params
+    const existing = cache.get(key)
+    let expectedDiskGen = params.diskGeneration ?? existing?.diskGeneration
+    if (options.persistentStore && expectedDiskGen === undefined) {
+      expectedDiskGen = await resolveDiskGeneration(profile.engineId, cleanId, undefined)
+      if (!isCurrent()) return { url: currentUrl(), changed: false }
+    }
+
+    const res = await options.fetchArtwork(
+      {
+        baseUrl: profile.baseUrl,
+        pairingToken: profile.pairingToken,
+        certFingerprint: profile.certFingerprint,
+        trustInsecure: profile.trustInsecure,
+      },
+      cleanId,
+      existing?.etag ?? undefined,
+    )
+    if (!isCurrent()) return { url: currentUrl(), changed: false }
+
+    if (res.status === 304 && existing?.objectUrl) {
+      touchEntry(key, {
+        ...existing,
+        revision,
+        stale: false,
+        diskGeneration: expectedDiskGen,
+      })
+      if (options.persistentStore && isFullyIdle() && existing.etag && expectedDiskGen !== undefined) {
+        void options.persistentStore
+          .markFresh(profile.engineId, cleanId, existing.etag, expectedDiskGen)
+          .catch(() => {})
+      }
+      return { url: existing.objectUrl, changed: false }
+    }
+
+    if (res.status === 404) {
+      const hadUrl = Boolean(existing?.objectUrl)
+      revokeUrl(existing?.objectUrl)
+      touchEntry(key, { objectUrl: null, etag: res.etag, revision, miss: true, stale: false })
+      return { url: null, changed: hadUrl }
+    }
+
+    if (res.status === 503) {
+      // Playback/cooldown active on Engine — preserve any prior objectUrl and do not cache as permanent miss
+      return { url: existing?.objectUrl ?? null, changed: false }
+    }
+
+    const rawBytes = res.bytes ?? (res.base64 ? base64ToUint8Array(res.base64) : null)
+    if (!rawBytes || rawBytes.byteLength === 0) {
+      return { url: existing?.objectUrl ?? null, changed: false }
+    }
+    const objectUrl = createUrlFromBytes(rawBytes, res.contentType)
+    if (!objectUrl) {
+      return { url: null, changed: false }
+    }
+    if (existing?.objectUrl && existing.objectUrl !== objectUrl) {
+      revokeUrl(existing.objectUrl)
+    }
+    touchEntry(key, {
+      objectUrl,
+      etag: res.etag,
+      revision,
+      stale: false,
+      diskGeneration: expectedDiskGen,
+    })
+
+    if (options.persistentStore && isFullyIdle() && expectedDiskGen !== undefined && isCurrent()) {
+      const base64Payload = res.base64 ?? uint8ArrayToBase64(rawBytes)
+      void options.persistentStore
+        .put(
+          profile.engineId,
+          cleanId,
+          base64Payload,
+          res.contentType || 'image/jpeg',
+          res.etag,
+          expectedDiskGen,
+        )
+        .catch(() => {})
+    }
+    return { url: objectUrl, changed: true }
+  }
+
+  function scheduleBackgroundRevalidation(
+    profile: EngineClientProfile,
+    cleanId: string,
+    key: string,
+    revision: number,
+    requestGeneration: number,
+    group: { revision: number; count: number },
+    isCurrent: () => boolean,
+    currentUrl: () => string | null,
+    diskGeneration: number,
+  ) {
+    const bgKey = `${key}::${requestGeneration}`
+    if (bgRevalidations.has(bgKey)) return
+    bgRevalidations.add(bgKey)
+    group.count++
+    void withSlot(async () => {
+      try {
+        if (!isCurrent() || !isFullyIdle()) return
+        const result = await fetchAndStoreFromEngine({
+          profile,
+          cleanId,
+          key,
+          revision,
+          requestGeneration,
+          group,
+          isCurrent,
+          currentUrl,
+          diskGeneration,
+        })
+        if (result.changed && isCurrent()) {
+          options.onArtworkUpdated?.(profile.engineId, cleanId)
+        }
+      } catch {
+        // Keep last known cached artwork visible on revalidation error
+      } finally {
+        bgRevalidations.delete(bgKey)
+        group.count--
+        if (group.count === 0) latestRequests.delete(`${key}::${requestGeneration}`)
+      }
+    })
   }
 
   return {
     getCached(engineId, rawReleaseId, revision) {
       const cleanId = stripCoreReleasePrefix(rawReleaseId)
       const entry = cache.get(makeKey(engineId, cleanId))
-      if (!entry || entry.revision !== revision) return null
+      if (!entry || entry.revision !== revision || entry.stale) return null
       return entry.objectUrl ?? null
+    },
+
+    getLastKnown(engineId, rawReleaseId) {
+      const cleanId = stripCoreReleasePrefix(rawReleaseId)
+      if (!cleanId) return null
+      const entry = cache.get(makeKey(engineId, cleanId))
+      return entry?.objectUrl ?? null
+    },
+
+    isStale(engineId, rawReleaseId, revision) {
+      const cleanId = stripCoreReleasePrefix(rawReleaseId)
+      if (!cleanId) return false
+      const entry = cache.get(makeKey(engineId, cleanId))
+      if (!entry) return false
+      return Boolean(entry.stale) || entry.revision < revision
+    },
+
+    markStale(engineId, items) {
+      generation++
+      if (!items) {
+        const prefix = `${engineId}::`
+        for (const [key, entry] of cache.entries()) {
+          if (key.startsWith(prefix)) {
+            entry.stale = true
+            entry.diskGeneration = undefined
+          }
+        }
+        return
+      }
+      for (const rawItem of items) {
+        const clean = stripCoreReleasePrefix(rawItem.trim())
+        if (!clean) continue
+        const entry = cache.get(makeKey(engineId, clean))
+        if (entry) {
+          entry.stale = true
+          entry.diskGeneration = undefined
+        }
+      }
+    },
+
+    setMaxEntries(next) {
+      maxEntries = clampArtworkMemoryEntries(next)
+      evictOverflow()
+    },
+
+    getMaxEntries() {
+      return maxEntries
     },
 
     async getOrFetch(profile, rawReleaseId, revision) {
@@ -567,13 +888,18 @@ export function createEngineArtworkCache(options: {
       const key = makeKey(profile.engineId, cleanId)
       const existing = cache.get(key)
       if (existing && existing.revision > revision) return existing.objectUrl ?? null
-      if (existing && existing.revision === revision) {
+      if (existing && existing.revision === revision && !existing.stale) {
         if (existing.miss) return null
         if (existing.objectUrl) {
           touchEntry(key, existing)
           return existing.objectUrl
         }
       }
+      if (existing?.objectUrl && (existing.stale || existing.revision < revision) && !isFullyIdle()) {
+        touchEntry(key, existing)
+        return existing.objectUrl
+      }
+
       const requestGeneration = generation
       const inFlightKey = `${key}::${revision}::${requestGeneration}`
       const pending = inFlight.get(inFlightKey)
@@ -584,70 +910,82 @@ export function createEngineArtworkCache(options: {
       group.revision = revision
       group.count++
       latestRequests.set(groupKey, group)
-      const isCurrent = () => requestGeneration === generation && group.revision === revision &&
+      const isCurrent = () =>
+        requestGeneration === generation &&
+        group.revision === revision &&
         (cache.get(key)?.revision ?? revision) <= revision
-      const currentUrl = () => requestGeneration === generation
-        ? cache.get(key)?.objectUrl ?? null
-        : null
+      const currentUrl = () =>
+        requestGeneration === generation ? cache.get(key)?.objectUrl ?? null : null
 
-      const promise = withSlot(async (): Promise<string | null> => {
+      const promise = (async (): Promise<string | null> => {
         try {
           if (!isCurrent()) return currentUrl()
-          const res = await options.fetchArtwork(
-            {
-              baseUrl: profile.baseUrl,
-              pairingToken: profile.pairingToken,
-              certFingerprint: profile.certFingerprint,
-              trustInsecure: profile.trustInsecure,
-            },
-            cleanId,
-            existing?.etag ?? undefined,
-          )
-          if (!isCurrent()) return currentUrl()
-          if (res.status === 304 && existing?.objectUrl) {
-            const refreshed = { ...existing, revision }
-            touchEntry(key, refreshed)
-            return existing.objectUrl
-          }
-          if (res.status === 404) {
-            if (existing?.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-              URL.revokeObjectURL(existing.objectUrl)
+          let diskGeneration: number | undefined = existing?.diskGeneration
+
+          if (!existing && options.persistentStore) {
+            try {
+              const lookup = await withDiskReadSlot(() =>
+                options.persistentStore!.get(profile.engineId, cleanId),
+              )
+              if (!isCurrent()) return currentUrl()
+              if (lookup) {
+                diskGeneration = lookup.generation
+                if (lookup.entry) {
+                  const bytes = base64ToUint8Array(lookup.entry.base64)
+                  const objectUrl = createUrlFromBytes(bytes, lookup.entry.contentType)
+                  if (objectUrl) {
+                    touchEntry(key, {
+                      objectUrl,
+                      etag: lookup.entry.etag,
+                      revision,
+                      stale: lookup.entry.stale,
+                      diskGeneration: lookup.generation,
+                    })
+                    if (lookup.entry.stale && isFullyIdle()) {
+                      scheduleBackgroundRevalidation(
+                        profile,
+                        cleanId,
+                        key,
+                        revision,
+                        requestGeneration,
+                        group,
+                        isCurrent,
+                        currentUrl,
+                        lookup.generation,
+                      )
+                    }
+                    return objectUrl
+                  }
+                }
+              }
+            } catch {
+              // Fall through to engine fetch if persistent lookup fails
             }
-            touchEntry(key, { objectUrl: null, etag: res.etag, revision, miss: true })
-            return null
           }
-          if (res.status === 503) {
-            // Playback/cooldown active on Engine — preserve any prior objectUrl and do not cache as permanent miss
-            return existing?.objectUrl ?? null
-          }
-          const rawBytes = res.bytes ?? (res.base64 ? base64ToUint8Array(res.base64) : null)
-          if (!rawBytes || rawBytes.byteLength === 0) {
-            return existing?.objectUrl ?? null
-          }
-          if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-            return null
-          }
-          const arrayBuffer = rawBytes.slice().buffer
-          const blob = new Blob([arrayBuffer], { type: res.contentType || 'image/jpeg' })
-          const objectUrl = URL.createObjectURL(blob)
-          if (
-            existing?.objectUrl &&
-            existing.objectUrl !== objectUrl &&
-            typeof URL !== 'undefined' &&
-            typeof URL.revokeObjectURL === 'function'
-          ) {
-            URL.revokeObjectURL(existing.objectUrl)
-          }
-          touchEntry(key, { objectUrl, etag: res.etag, revision })
-          return objectUrl
+
+          return await withSlot(async (): Promise<string | null> => {
+            if (!isCurrent()) return currentUrl()
+            const result = await fetchAndStoreFromEngine({
+              profile,
+              cleanId,
+              key,
+              revision,
+              requestGeneration,
+              group,
+              isCurrent,
+              currentUrl,
+              diskGeneration,
+            })
+            return result.url
+          })
         } catch {
-          return isCurrent() ? existing?.objectUrl ?? null : currentUrl()
+          return isCurrent() ? cache.get(key)?.objectUrl ?? existing?.objectUrl ?? null : currentUrl()
         } finally {
           inFlight.delete(inFlightKey)
           group.count--
           if (group.count === 0) latestRequests.delete(groupKey)
         }
-      })
+      })()
 
       inFlight.set(inFlightKey, promise)
       return promise
@@ -663,9 +1001,7 @@ export function createEngineArtworkCache(options: {
           const sepIdx = key.indexOf('::')
           const keyId = sepIdx >= 0 ? key.slice(sepIdx + 2) : key
           if (targets.has(keyId)) {
-            if (entry.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-              URL.revokeObjectURL(entry.objectUrl)
-            }
+            revokeUrl(entry.objectUrl)
             cache.delete(key)
           }
         }
@@ -683,12 +1019,11 @@ export function createEngineArtworkCache(options: {
     clear() {
       generation++
       for (const entry of cache.values()) {
-        if (entry.objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-          URL.revokeObjectURL(entry.objectUrl)
-        }
+        revokeUrl(entry.objectUrl)
       }
       cache.clear()
       inFlight.clear()
+      bgRevalidations.clear()
       latestRequests.clear()
     },
   }

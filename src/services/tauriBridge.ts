@@ -30,6 +30,19 @@ import type { CurateCommitRow } from '../core/curateCommit'
 import type { CoreHealthMetadata, DiscoveredCoreNode } from './coreControllerTransport'
 import { CoreServiceError, type CoreErrorCode } from '../core/coreProtocol'
 import type { CommitQueueSummary, CommitTelemetryPayload, EnqueueBatchPayload } from '../types/commit'
+import type { ArtworkChange, ArtworkSyncCursor } from './artworkChangeSync'
+
+export interface DesktopArtworkEntry {
+  base64: string
+  contentType: string
+  etag: string | null
+  stale: boolean
+}
+
+export interface DesktopArtworkLookup {
+  entry: DesktopArtworkEntry | null
+  generation: number
+}
 
 export interface AudioStreamTelemetry {
   filePath: string
@@ -1088,6 +1101,76 @@ class TauriBridgeService {
       }
       throw new CoreServiceError('unavailable')
     }
+  }
+
+  public async desktopArtworkGet(
+    engineId: string,
+    item: string,
+  ): Promise<DesktopArtworkLookup | null> {
+    if (!this.isTauri()) return null
+    return invoke<DesktopArtworkLookup>('desktop_artwork_get', { engineId, item })
+  }
+
+  public async desktopArtworkPut(
+    engineId: string,
+    item: string,
+    base64: string,
+    contentType: string,
+    etag: string | null,
+    expectedGeneration: number,
+  ): Promise<boolean> {
+    if (!this.isTauri()) return false
+    return invoke<boolean>('desktop_artwork_put', {
+      engineId,
+      item,
+      base64,
+      contentType,
+      etag,
+      expectedGeneration,
+    })
+  }
+
+  public async desktopArtworkMarkFresh(
+    engineId: string,
+    item: string,
+    etag: string,
+    expectedGeneration: number,
+  ): Promise<boolean> {
+    if (!this.isTauri()) return false
+    return invoke<boolean>('desktop_artwork_mark_fresh', {
+      engineId,
+      item,
+      etag,
+      expectedGeneration,
+    })
+  }
+
+  public async desktopArtworkReadCursor(engineId: string): Promise<ArtworkSyncCursor> {
+    if (!this.isTauri()) return { databaseId: null, offset: 0 }
+    return invoke<ArtworkSyncCursor>('desktop_artwork_read_cursor', { engineId })
+  }
+
+  public async desktopArtworkApplyPage(
+    engineId: string,
+    update: {
+      expectedCursor: ArtworkSyncCursor
+      invalidateAll: boolean
+      changes: ArtworkChange[]
+      cursor: ArtworkSyncCursor
+    },
+  ): Promise<void> {
+    if (!this.isTauri()) return
+    if (!update.cursor.databaseId) {
+      throw new Error('Invalid artwork sync cursor databaseId')
+    }
+    await invoke<void>('desktop_artwork_apply_page', {
+      engineId,
+      expectedCursor: update.expectedCursor,
+      databaseId: update.cursor.databaseId,
+      offset: update.cursor.offset,
+      changes: update.changes.map((c) => ({ kind: c.kind, id: c.id })),
+      invalidateAll: update.invalidateAll,
+    })
   }
 
   public async coreConnectEvents(

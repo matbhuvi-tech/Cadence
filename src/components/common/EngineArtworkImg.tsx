@@ -27,7 +27,9 @@ export function useResolvedMediaUrl(src?: string | null, enabled: boolean = true
   const engine = useOptionalEngineController()
   const rawReleaseId = extractEngineArtworkReleaseId(src)
   const syncUrl = rawReleaseId
-    ? engine?.getCachedCoreArtworkUrl(rawReleaseId) ?? ''
+    ? engine?.getCachedCoreArtworkUrl(rawReleaseId) ??
+      engine?.getLastKnownCoreArtworkUrl?.(rawReleaseId) ??
+      ''
     : resolveMediaUrl(src)
 
   const [resolved, setResolved] = useState<string>(syncUrl)
@@ -47,11 +49,14 @@ export function useResolvedMediaUrl(src?: string | null, enabled: boolean = true
       setResolved(cached)
       return
     }
+    const lastKnown = engine?.getLastKnownCoreArtworkUrl?.(rawReleaseId)
+    if (lastKnown) {
+      setResolved(lastKnown)
+    } else if (releaseChanged) {
+      setResolved('')
+    }
     if (!enabled) {
       return
-    }
-    if (releaseChanged) {
-      setResolved('')
     }
     if (!engine?.isCoreActive) return
     let cancelled = false

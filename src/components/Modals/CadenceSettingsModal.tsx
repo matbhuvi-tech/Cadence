@@ -6,6 +6,15 @@ import { DebugDiagnosticsPanel } from '../CommandBar/DebugDiagnosticsPanel'
 import { CuratePrioritySettingsForm } from '../Curate/CuratePriorityPopover'
 import { GeminiConfigForm } from '../GeminiSetupScreen'
 import { PlaybackEnginePanel } from './PlaybackEnginePanel'
+import { useOptionalEngineController } from '../../context/EngineControllerContext'
+import {
+  DEFAULT_ARTWORK_MEMORY_ENTRIES,
+  MAX_ARTWORK_MEMORY_ENTRIES,
+  MIN_ARTWORK_MEMORY_ENTRIES,
+  clampArtworkMemoryEntries,
+  readStoredArtworkMemoryEntries,
+  writeStoredArtworkMemoryEntries,
+} from '../../services/engineClient'
 
 export type CadenceSettingsTab = 'diagnostics' | 'engine' | 'priorities' | 'gemini'
 
@@ -51,6 +60,26 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
   })
   const [activeTab, setActiveTab] = useState<CadenceSettingsTab>(initialTab)
   const [pacerEnabled, setPacerEnabled] = useState<boolean>(true)
+  const engine = useOptionalEngineController()
+  const [artworkCapacityInput, setArtworkCapacityInput] = useState<number>(() =>
+    engine?.artworkMemoryCapacity ?? readStoredArtworkMemoryEntries(),
+  )
+
+  useEffect(() => {
+    if (isOpen) {
+      setArtworkCapacityInput(engine?.artworkMemoryCapacity ?? readStoredArtworkMemoryEntries())
+    }
+  }, [isOpen, engine?.artworkMemoryCapacity])
+
+  const applyArtworkCapacity = (nextValue: number) => {
+    const clamped = clampArtworkMemoryEntries(nextValue)
+    setArtworkCapacityInput(clamped)
+    if (engine) {
+      engine.setArtworkMemoryCapacity(clamped)
+    } else {
+      writeStoredArtworkMemoryEntries(clamped)
+    }
+  }
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'engine') return
@@ -247,6 +276,51 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                     }`}
                   />
                 </button>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.08] bg-black/35 p-4">
+                <div className="min-w-[200px] flex-1">
+                  <h3 className="text-sm font-semibold text-white">Desktop Artwork Memory Cache</h3>
+                  <p className="mt-0.5 text-xs text-white/50">
+                    Maximum album and artist covers kept decoded in desktop memory (default {DEFAULT_ARTWORK_MEMORY_ENTRIES.toLocaleString()} entries, range {MIN_ARTWORK_MEMORY_ENTRIES}–{MAX_ARTWORK_MEMORY_ENTRIES.toLocaleString()}).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {[512, 1024, 2048, 4096].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => applyArtworkCapacity(preset)}
+                      className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                        artworkCapacityInput === preset
+                          ? 'border-[#D4AF37]/60 bg-[#D4AF37]/15 text-[#D4AF37]'
+                          : 'border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    aria-label="Desktop Artwork Memory Cache capacity"
+                    min={MIN_ARTWORK_MEMORY_ENTRIES}
+                    max={MAX_ARTWORK_MEMORY_ENTRIES}
+                    step={128}
+                    value={artworkCapacityInput}
+                    onChange={(e) => {
+                      const val = Number(e.target.value)
+                      if (Number.isFinite(val)) {
+                        setArtworkCapacityInput(val)
+                      }
+                    }}
+                    onBlur={() => applyArtworkCapacity(artworkCapacityInput)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        applyArtworkCapacity(artworkCapacityInput)
+                      }
+                    }}
+                    className="w-20 rounded-lg border border-white/15 bg-black/50 px-2.5 py-1 text-right text-xs text-white focus:border-[#D4AF37]/60 focus:outline-none"
+                  />
+                </div>
               </div>
             </div>
 

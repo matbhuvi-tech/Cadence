@@ -19,10 +19,13 @@ import {
   createBrowserArtworkFetch,
   createEngineArtworkCache,
   createEngineClient,
+  readStoredArtworkMemoryEntries,
   stripCoreReleasePrefix,
+  writeStoredArtworkMemoryEntries,
   type EngineArtworkCache,
   type EngineClient,
 } from '../services/engineClient'
+import { synchronizeArtworkChanges, type ArtworkSyncStore } from '../services/artworkChangeSync'
 import {
   CoreServiceError,
   type CoreCatalogTrack,
@@ -91,8 +94,11 @@ export interface EngineControllerContextValue {
   coreRefreshCatalog: () => Promise<void>
   resolveCoreArtworkUrl: (rawReleaseId: string) => Promise<string | null>
   getCachedCoreArtworkUrl: (rawReleaseId: string) => string | null
+  getLastKnownCoreArtworkUrl: (rawReleaseId: string) => string | null
   invalidateCoreArtwork: (rawReleaseId?: string) => void
   artworkVersion: number
+  artworkMemoryCapacity: number
+  setArtworkMemoryCapacity: (entries: number) => void
   artistPortraits: Record<string, string>
   subscribeEngineEvents: (listener: (event: EngineEventRecord) => void) => () => void
   selectLocalEndpointWithCoreGuard: (endpoint: AudioEndpoint) => Promise<void>
@@ -421,8 +427,33 @@ export const EngineControllerProvider: React.FC<{
   const eventListenersRef = useRef(new Set<(event: EngineEventRecord) => void>())
   const pendingCatalogRefreshRef = useRef(false)
   const [artworkVersion, setArtworkVersion] = useState(0)
+  const [artworkMemoryCapacity, setArtworkMemoryCapacityState] = useState<number>(() =>
+    readStoredArtworkMemoryEntries(),
+  )
   const [artistPortraitNonce, setArtistPortraitNonce] = useState(0)
   const [artistPortraits, setArtistPortraits] = useState<Record<string, string>>({})
+  const initialCoreSnapActivity = state.view.session.active.kind === 'core'
+    ? state.view.snapshot?.playback.activity
+    : undefined
+  const isTransportActiveNow =
+    isPlaying ||
+    isPaused ||
+    initialCoreSnapActivity === 'playing' ||
+    initialCoreSnapActivity === 'paused' ||
+    initialCoreSnapActivity === 'loading'
+  const isTransportActiveRef = useRef(isTransportActiveNow)
+  isTransportActiveRef.current = isTransportActiveNow
+  const wasTransportActiveRef = useRef(isTransportActiveNow)
+  const cooldownUntilRef = useRef(0)
+  const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [isCooldownActive, setIsCooldownActive] = useState(false)
+  const pendingArtworkSyncRef = useRef(false)
+  const syncInFlightRef = useRef<Promise<void> | null>(null)
+  const syncQueuedRef = useRef(false)
+  const isFullyIdleRef = useRef<() => boolean>(() => false)
+  isFullyIdleRef.current = () =>
+    !isTransportActiveRef.current && Date.now() >= cooldownUntilRef.current
+
   const artworkCacheRef = useRef<EngineArtworkCache | null>(null)
   if (!artworkCacheRef.current) {
     artworkCacheRef.current = createEngineArtworkCache({
@@ -430,10 +461,72 @@ export const EngineControllerProvider: React.FC<{
         ? (target, releaseId, ifNoneMatch) =>
             tauriBridge.coreFetchArtwork(target, releaseId, ifNoneMatch)
         : createBrowserArtworkFetch(),
-      maxEntries: 512,
-      maxConcurrent: 2,
+      maxEntries: artworkMemoryCapacity,
+      isFullyIdle: () => isFullyIdleRef.current(),
+      getMaxConcurrent: () => (isFullyIdleRef.current() ? 6 : 2),
+      persistentStore: tauriBridge.isTauri()
+        ? {
+            get: (engineId, item) => tauriBridge.desktopArtworkGet(engineId, item),
+            put: (engineId, item, base64, contentType, etag, expectedGeneration) =>
+              tauriBridge.desktopArtworkPut(
+                engineId,
+                item,
+                base64,
+                contentType,
+                etag,
+                expectedGeneration,
+              ),
+            markFresh: (engineId, item, etag, expectedGeneration) =>
+              tauriBridge.desktopArtworkMarkFresh(engineId, item, etag, expectedGeneration),
+          }
+        : undefined,
+      onArtworkUpdated: () => {
+        setArtworkVersion((v) => v + 1)
+      },
     })
   }
+
+  const setArtworkMemoryCapacity = useCallback((entries: number) => {
+    const clamped = writeStoredArtworkMemoryEntries(entries)
+    setArtworkMemoryCapacityState(clamped)
+    artworkCacheRef.current?.setMaxEntries(clamped)
+  }, [])
+
+  useEffect(() => {
+    if (isTransportActiveNow) {
+      wasTransportActiveRef.current = true
+      cooldownUntilRef.current = 0
+      if (cooldownTimerRef.current !== null) {
+        clearTimeout(cooldownTimerRef.current)
+        cooldownTimerRef.current = null
+      }
+      setIsCooldownActive(false)
+      return
+    }
+    if (wasTransportActiveRef.current) {
+      wasTransportActiveRef.current = false
+      cooldownUntilRef.current = Date.now() + 30_000
+      setIsCooldownActive(true)
+      if (cooldownTimerRef.current !== null) {
+        clearTimeout(cooldownTimerRef.current)
+      }
+      cooldownTimerRef.current = setTimeout(() => {
+        cooldownTimerRef.current = null
+        cooldownUntilRef.current = 0
+        setIsCooldownActive(false)
+        setArtworkVersion((v) => v + 1)
+      }, 30_000)
+    }
+  }, [isTransportActiveNow])
+
+  useEffect(() => {
+    return () => {
+      if (cooldownTimerRef.current !== null) {
+        clearTimeout(cooldownTimerRef.current)
+        cooldownTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     setState(store.getState())
@@ -465,6 +558,11 @@ export const EngineControllerProvider: React.FC<{
   const activeCoreSnapshot = isCoreActive ? state.view.snapshot : null
   const activeProfile = isCoreActive ? state.activeProfile : null
   const catalogRevision = activeCoreSnapshot?.catalog.revision ?? 0
+  const activeCapabilities = state.activeDescriptor?.capabilities
+  const supportsArtworkChangesRef = useRef(false)
+  supportsArtworkChangesRef.current = Boolean(
+    activeCapabilities?.includes('artwork.changes'),
+  )
 
   const engineClient = useMemo(() => {
     if (!isCoreActive || !activeProfile || !bridgeRef.current) return null
@@ -473,6 +571,88 @@ export const EngineControllerProvider: React.FC<{
       bridge.postCoreRequest(target, body),
     )
   }, [isCoreActive, activeProfile])
+
+  const runArtworkChangeSync = useCallback(async () => {
+    if (!isCoreActive || !activeProfile || !engineClient || !tauriBridge.isTauri()) return
+    if (!isFullyIdleRef.current()) {
+      pendingArtworkSyncRef.current = true
+      return
+    }
+    if (syncInFlightRef.current) {
+      syncQueuedRef.current = true
+      return
+    }
+    const engineId = activeProfile.engineId
+    const storeAdapter: ArtworkSyncStore = {
+      readCursor: (id) => tauriBridge.desktopArtworkReadCursor(id),
+      applyPage: async (id, update) => {
+        await tauriBridge.desktopArtworkApplyPage(id, update)
+        if (update.invalidateAll) {
+          artworkCacheRef.current?.markStale(id)
+          setArtworkVersion((v) => v + 1)
+        } else if (update.changes.length > 0) {
+          const keys = update.changes.map((c) =>
+            c.kind === 'artist' ? `artist/${c.id}` : c.id,
+          )
+          artworkCacheRef.current?.markStale(id, keys)
+          setArtworkVersion((v) => v + 1)
+        }
+      },
+    }
+    pendingArtworkSyncRef.current = false
+    const task = (async () => {
+      try {
+        await synchronizeArtworkChanges({
+          engineId,
+          store: storeAdapter,
+          fetchPage: (input) => engineClient.fetchArtworkChanges(input),
+          canContinue: () => isFullyIdleRef.current(),
+        })
+        if (!isFullyIdleRef.current()) {
+          pendingArtworkSyncRef.current = true
+        }
+      } catch (err) {
+        if (err instanceof CoreServiceError && err.code === 'unsupported_capability') {
+          pendingArtworkSyncRef.current = false
+          return
+        }
+        pendingArtworkSyncRef.current = true
+      } finally {
+        syncInFlightRef.current = null
+        if (syncQueuedRef.current) {
+          syncQueuedRef.current = false
+          if (isFullyIdleRef.current()) {
+            void runArtworkChangeSync()
+          } else {
+            pendingArtworkSyncRef.current = true
+          }
+        }
+      }
+    })()
+    syncInFlightRef.current = task
+    await task
+  }, [isCoreActive, activeProfile, engineClient])
+
+  const runArtworkChangeSyncRef = useRef(runArtworkChangeSync)
+  runArtworkChangeSyncRef.current = runArtworkChangeSync
+
+  useEffect(() => {
+    if (!isCoreActive || !activeProfile || !engineClient) {
+      pendingArtworkSyncRef.current = false
+      syncQueuedRef.current = false
+      return
+    }
+    pendingArtworkSyncRef.current = true
+    if (isFullyIdleRef.current()) {
+      void runArtworkChangeSync()
+    }
+  }, [isCoreActive, activeProfile, engineClient, runArtworkChangeSync])
+
+  useEffect(() => {
+    if (isCoreActive && !isTransportActiveNow && !isCooldownActive && pendingArtworkSyncRef.current) {
+      void runArtworkChangeSync()
+    }
+  }, [isCoreActive, isTransportActiveNow, isCooldownActive, runArtworkChangeSync])
 
   useEffect(() => {
     if (!engineClient) {
@@ -549,6 +729,8 @@ export const EngineControllerProvider: React.FC<{
           .then(() => {
             if (!cancelled) {
               scheduleCatalogRefresh()
+              pendingArtworkSyncRef.current = true
+              void runArtworkChangeSyncRef.current()
             }
           })
           .catch(() => {
@@ -563,8 +745,13 @@ export const EngineControllerProvider: React.FC<{
         const payload = ev.payload as EngineEventRecord | null
         if (!payload || typeof payload.event !== 'string') return
         if (payload.event === 'catalog.changed') {
-          artworkCacheRef.current?.invalidate()
-          setArtworkVersion((v) => v + 1)
+          if (supportsArtworkChangesRef.current) {
+            pendingArtworkSyncRef.current = true
+            void runArtworkChangeSyncRef.current()
+          } else {
+            artworkCacheRef.current?.markStale(activeProfile.engineId)
+            setArtworkVersion((v) => v + 1)
+          }
           setArtistPortraitNonce((n) => n + 1)
           scheduleCatalogRefresh()
         } else if (payload.event === 'enrichment.updated') {
@@ -575,6 +762,10 @@ export const EngineControllerProvider: React.FC<{
           if (data.artworkOutcome || act === 'save_overlay' || act === 'accept_proposal' || act === 'revert_to_file') {
             artworkCacheRef.current?.invalidate(aid ? `artist/${aid}` : rid)
             setArtworkVersion((v) => v + 1)
+            if (supportsArtworkChangesRef.current) {
+              pendingArtworkSyncRef.current = true
+              void runArtworkChangeSyncRef.current()
+            }
             if (aid) {
               setArtistPortraitNonce((n) => n + 1)
             }
@@ -851,6 +1042,20 @@ export const EngineControllerProvider: React.FC<{
     [isCoreActive, activeProfile, catalogRevision],
   )
 
+  const getLastKnownCoreArtworkUrl = useCallback(
+    (rawReleaseId: string): string | null => {
+      if (!isCoreActive || !activeProfile || !artworkCacheRef.current) return null
+      const cacheKey = rawReleaseId.startsWith('artist/')
+        ? rawReleaseId
+        : stripCoreReleasePrefix(rawReleaseId)
+      return artworkCacheRef.current.getLastKnown(
+        activeProfile.engineId,
+        cacheKey,
+      )
+    },
+    [isCoreActive, activeProfile],
+  )
+
   const invalidateCoreArtwork = useCallback((rawReleaseId?: string) => {
     artworkCacheRef.current?.invalidate(rawReleaseId)
     setArtworkVersion((v) => v + 1)
@@ -1063,8 +1268,11 @@ export const EngineControllerProvider: React.FC<{
       },
       resolveCoreArtworkUrl,
       getCachedCoreArtworkUrl,
+      getLastKnownCoreArtworkUrl,
       invalidateCoreArtwork,
       artworkVersion,
+      artworkMemoryCapacity,
+      setArtworkMemoryCapacity,
       artistPortraits,
       subscribeEngineEvents,
       selectLocalEndpointWithCoreGuard: async (endpoint) => {
@@ -1093,8 +1301,11 @@ export const EngineControllerProvider: React.FC<{
     selectEndpoint,
     resolveCoreArtworkUrl,
     getCachedCoreArtworkUrl,
+    getLastKnownCoreArtworkUrl,
     invalidateCoreArtwork,
     artworkVersion,
+    artworkMemoryCapacity,
+    setArtworkMemoryCapacity,
     artistPortraits,
     subscribeEngineEvents,
     beginPendingPlay,
