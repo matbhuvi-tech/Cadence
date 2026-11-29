@@ -13,11 +13,13 @@ use crate::db::AppDb;
 use image_store::ImageStore;
 use rusqlite::{params, OptionalExtension};
 use schema::{
-    accept_album_proposal, apply_user_overlay, compute_enrichment_status, enqueue_rerun,
-    get_enrichment_album_detail, get_enrichment_config, list_enrichment_albums,
-    list_enrichment_artist_portraits, lock_album_file_tags, revert_album_to_file_tags,
-    seed_pending_albums_and_artwork, set_enrichment_config, strip_core_release_prefix,
-    unlock_album_for_enrichment, UserTrackOverlayEdit,
+    accept_album_proposal, apply_user_overlay, build_enrichment_support_audit,
+    compute_enrichment_status, enqueue_duplicate_hash_folder_enrichment, enqueue_rerun,
+    enqueue_rerun_all, enqueue_rerun_with_options, get_enrichment_album_detail,
+    get_enrichment_config, list_enrichment_albums, list_enrichment_artist_portraits,
+    lock_album_file_tags, revert_album_to_file_tags, seed_pending_albums_and_artwork,
+    set_enrichment_config, strip_core_release_prefix, unlock_album_for_enrichment,
+    UserTrackOverlayEdit,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -60,11 +62,22 @@ pub fn handle_enrichment_request(
                 Err(e) => fail("invalid_payload", e.to_string()),
             }
         }
+        "enrichment.audit" => {
+            let conn = db.conn.lock();
+            if let Err(e) = schema::ensure_schema(&conn) {
+                return fail("invalid_payload", e.to_string());
+            }
+            match build_enrichment_support_audit(&conn) {
+                Ok(audit) => (json!({ "ok": true, "data": audit }), false),
+                Err(e) => fail("invalid_payload", e.to_string()),
+            }
+        }
         "enrichment.control" => {
             let action = req
                 .get("action")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let route_opt = req.get("route").and_then(Value::as_str);
             let mut conn = db.conn.lock();
             if let Err(e) = schema::ensure_schema(&conn) {
                 return fail("invalid_payload", e.to_string());
@@ -99,7 +112,11 @@ pub fn handle_enrichment_request(
                     let Some(fid) = req.get("folderId").and_then(Value::as_str) else {
                         return fail("invalid_payload", "Missing folderId".into());
                     };
-                    if let Err(e) = enqueue_rerun(&mut conn, None, Some(fid), false) {
+                    let res = match route_opt {
+                        Some(route) => enqueue_rerun_with_options(&mut conn, None, Some(fid), false, route),
+                        None => enqueue_rerun(&mut conn, None, Some(fid), false),
+                    };
+                    if let Err(e) = res {
                         return fail("invalid_payload", e.to_string());
                     }
                     gate.wake();
@@ -108,14 +125,46 @@ pub fn handle_enrichment_request(
                     let Some(rid) = req.get("releaseId").and_then(Value::as_str) else {
                         return fail("invalid_payload", "Missing releaseId".into());
                     };
-                    if let Err(e) = enqueue_rerun(&mut conn, Some(rid), None, false) {
+                    let res = match route_opt {
+                        Some(route) => enqueue_rerun_with_options(&mut conn, Some(rid), None, false, route),
+                        None => enqueue_rerun(&mut conn, Some(rid), None, false),
+                    };
+                    if let Err(e) = res {
                         return fail("invalid_payload", e.to_string());
                     }
                     gate.wake();
                 }
                 "rerun_missing" => {
                     let _ = seed_pending_albums_and_artwork(&conn);
-                    if let Err(e) = enqueue_rerun(&mut conn, None, None, true) {
+                    let res = match route_opt {
+                        Some(route) => enqueue_rerun_with_options(&mut conn, None, None, true, route),
+                        None => enqueue_rerun(&mut conn, None, None, true),
+                    };
+                    if let Err(e) = res {
+                        return fail("invalid_payload", e.to_string());
+                    }
+                    gate.wake();
+                }
+                "rerun_duplicates" => {
+                    let _ = seed_pending_albums_and_artwork(&conn);
+                    let only_missing = req
+                        .get("onlyMissing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if let Err(e) = enqueue_duplicate_hash_folder_enrichment(&mut conn, true, only_missing) {
+                        return fail("invalid_payload", e.to_string());
+                    }
+                    gate.wake();
+                }
+                "rerun_all" => {
+                    let _ = seed_pending_albums_and_artwork(&conn);
+                    let only_dups = req
+                        .get("onlyDuplicates")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if let Err(e) =
+                        enqueue_rerun_all(&mut conn, only_dups, route_opt.unwrap_or("auto"))
+                    {
                         return fail("invalid_payload", e.to_string());
                     }
                     gate.wake();

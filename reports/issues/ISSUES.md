@@ -1,5 +1,12 @@
 # Issue Log
 
+## GitHub #70 — Duplicate cover art & corrupted tag recovery via scan cover-hash detection, folder-path/filename evidence route, and Support/Re-enrich APIs
+
+- [Issue #70](https://github.com/matbhuvi-tech/Cadence/issues/70)
+- **Branch:** `fix/70-folder-evidence-enrichment`
+- **Reported behavior:** Hundreds of unrelated album folders share identical cover art hashes and corrupted album title tags committed into the audio files by an earlier Curate bug, causing standard enrichment to query poisoned titles (`no_match`) and skip external cover upgrades on `>= 500px` embedded covers.
+- **Status:** In progress on `fix/70-folder-evidence-enrichment` (Phase 1: scan cover-hash persistence + backfill, duplicate detection, universal folder-path + filename evidence route, Support/Re-enrich `/v1/core` APIs, and `install-local.sh` for TrueNAS integration testing).
+
 ## GitHub #69 — Composer/artist portrait resolution, folder-add seeding, and watched-root tracking
 
 - [Issue #69](https://github.com/matbhuvi-tech/Cadence/issues/69)

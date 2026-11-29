@@ -1,6 +1,9 @@
 use super::gate::{GateOutcome, GateRegistry};
 use super::image_store::MAX_IMAGE_BYTES;
-use super::matcher::{is_placeholder_value, is_va_artist, string_dist, CandidateAlbum, CandidateTrack, LocalAlbum};
+use super::matcher::{
+    flexible_text_dist, is_placeholder_value, is_va_artist, string_dist, CandidateAlbum,
+    CandidateTrack, LocalAlbum,
+};
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -507,6 +510,147 @@ impl MetadataProvider for MusicBrainzProvider {
                     out.push(cand);
                 }
             }
+
+            // Fallback query: if primary exact quoted query missed (e.g., transliteration variants like
+            // "Vayadhinilae" vs "Vayathinile" or folder-only title without clean artist), retry relaxed title-only Lucene query.
+            let needs_fallback = !is_placeholder_value(&local.title)
+                && (out.is_empty()
+                    || (local.folder_evidence_mode
+                        && out
+                            .iter()
+                            .all(|c| flexible_text_dist(&local.title, &c.album) > 0.35)));
+            if needs_fallback {
+                let relaxed_query = format!(
+                    "release:({})",
+                    local
+                        .title
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .map(escape_lucene)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                if relaxed_query != "release:()" {
+                    let fallback_json = match gated_get_json(
+                        &self.client,
+                        &self.gates,
+                        "musicbrainz",
+                        "https://musicbrainz.org/ws/2/release",
+                        &[
+                            ("query", relaxed_query),
+                            ("limit", "10".to_string()),
+                            ("fmt", "json".to_string()),
+                        ],
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(v) => Some(v),
+                        Err(ProviderError::NotFound) => None,
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(fallback_json) = fallback_json {
+                        let mut fallback_ids = Vec::new();
+                        if let Some(releases) = fallback_json.get("releases").and_then(Value::as_array) {
+                            let mut ranked: Vec<(i64, String)> = releases
+                                .iter()
+                                .filter_map(|r| {
+                                    let id = r.get("id").and_then(Value::as_str)?.to_string();
+                                    let rtitle = r.get("title").and_then(Value::as_str).unwrap_or("");
+                                    let trk_cnt = r
+                                        .get("track-count")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0) as i64;
+                                    let count_diff = (trk_cnt - local.tracks.len() as i64).abs();
+                                    let title_pen =
+                                        (flexible_text_dist(&local.title, rtitle) * 100.0) as i64;
+                                    Some((count_diff * 50 + title_pen, id))
+                                })
+                                .collect();
+                            ranked.sort_by_key(|(k, _)| *k);
+                            for (_, id) in ranked.into_iter().take(3) {
+                                if seen.insert(id.clone()) {
+                                    fallback_ids.push(id);
+                                }
+                            }
+                        }
+                        for mbid in fallback_ids {
+                            if let Some(cand) = self.hydrate_release(&mbid, cancel).await? {
+                                out.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Track-filename song search fallback for folder_evidence mode when album queries miss
+            let needs_song_fallback = local.folder_evidence_mode
+                && (out.is_empty()
+                    || (!is_placeholder_value(&local.title)
+                        && out
+                            .iter()
+                            .all(|c| flexible_text_dist(&local.title, &c.album) > 0.30)));
+            if needs_song_fallback {
+                let mut probe_titles: Vec<String> = local
+                    .tracks
+                    .iter()
+                    .map(|t| t.title.trim())
+                    .filter(|t| !is_placeholder_value(t) && t.len() >= 4)
+                    .map(str::to_string)
+                    .collect();
+                probe_titles.truncate(2);
+                let mut song_ids = Vec::new();
+                for ttitle in probe_titles {
+                    let rec_q = format!("recording:\"{}\"", escape_lucene(&ttitle));
+                    let rec_json = match gated_get_json(
+                        &self.client,
+                        &self.gates,
+                        "musicbrainz",
+                        "https://musicbrainz.org/ws/2/release",
+                        &[
+                            ("query", rec_q),
+                            ("limit", "6".to_string()),
+                            ("fmt", "json".to_string()),
+                        ],
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(v) => Some(v),
+                        Err(ProviderError::NotFound) => None,
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(rec_json) = rec_json {
+                        if let Some(releases) = rec_json.get("releases").and_then(Value::as_array) {
+                            let mut ranked: Vec<(i64, String)> = releases
+                                .iter()
+                                .filter_map(|r| {
+                                    let id = r.get("id").and_then(Value::as_str)?.to_string();
+                                    let rtitle = r.get("title").and_then(Value::as_str).unwrap_or("");
+                                    let trk_cnt = r.get("track-count").and_then(Value::as_u64).unwrap_or(0) as i64;
+                                    let count_diff = (trk_cnt - local.tracks.len() as i64).abs();
+                                    let title_pen = (flexible_text_dist(&local.title, rtitle) * 100.0) as i64;
+                                    Some((count_diff * 40 + title_pen, id))
+                                })
+                                .collect();
+                            ranked.sort_by_key(|(k, _)| *k);
+                            for (_, id) in ranked.into_iter().take(2) {
+                                if seen.insert(id.clone()) {
+                                    song_ids.push(id);
+                                }
+                            }
+                        }
+                    }
+                    if song_ids.len() >= 2 {
+                        break;
+                    }
+                }
+                for mbid in song_ids.into_iter().take(2) {
+                    if let Some(cand) = self.hydrate_release(&mbid, cancel).await? {
+                        out.push(cand);
+                    }
+                }
+            }
             Ok(out)
         })
     }
@@ -712,7 +856,7 @@ impl MetadataProvider for AppleMusicProvider {
                         let name_pen = if is_placeholder_value(&local.title) {
                             0.0
                         } else {
-                            string_dist(Some(&local.title), Some(cname))
+                            flexible_text_dist(&local.title, cname)
                         };
                         Some((count_pen * 0.5 + name_pen, cid))
                     })
@@ -729,6 +873,140 @@ impl MetadataProvider for AppleMusicProvider {
             for cid in collection_ids {
                 if let Some(cand) = self.lookup_collection(cid, cancel).await? {
                     out.push(cand);
+                }
+            }
+
+            // Title-only fallback search when title+artist missed or produced weak phonetic matches
+            let has_artist_in_primary =
+                !is_placeholder_value(&local.artist) && !is_va_artist(&local.artist);
+            let needs_fallback = !is_placeholder_value(&local.title)
+                && has_artist_in_primary
+                && (out.is_empty()
+                    || out
+                        .iter()
+                        .all(|c| flexible_text_dist(&local.title, &c.album) > 0.35));
+            if needs_fallback {
+                let fallback_json = match gated_get_json(
+                    &self.client,
+                    &self.gates,
+                    "apple_music",
+                    "https://itunes.apple.com/search",
+                    &[
+                        ("term", local.title.trim().to_string()),
+                        ("entity", "album".to_string()),
+                        ("limit", "10".to_string()),
+                    ],
+                    cancel,
+                )
+                .await
+                {
+                    Ok(v) => Some(v),
+                    Err(ProviderError::NotFound) => None,
+                    Err(e) => return Err(e),
+                };
+                if let Some(fallback_json) = fallback_json {
+                    let mut fallback_ids = Vec::new();
+                    if let Some(results) = fallback_json.get("results").and_then(Value::as_array) {
+                        let mut scored: Vec<(f64, i64)> = results
+                            .iter()
+                            .filter_map(|r| {
+                                let cid = r.get("collectionId").and_then(Value::as_i64)?;
+                                let cname = r.get("collectionName").and_then(Value::as_str).unwrap_or("");
+                                let trk_cnt = r.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as isize;
+                                let count_pen = (trk_cnt - local.tracks.len() as isize).abs() as f64;
+                                let name_pen = flexible_text_dist(&local.title, cname);
+                                Some((count_pen * 0.5 + name_pen, cid))
+                            })
+                            .collect();
+                        scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                        for (_, cid) in scored.into_iter().take(3) {
+                            if seen.insert(cid) {
+                                fallback_ids.push(cid);
+                            }
+                        }
+                    }
+                    for cid in fallback_ids {
+                        if let Some(cand) = self.lookup_collection(cid, cancel).await? {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+
+            // Track-filename song search fallback for folder_evidence mode (discovers soundtrack via hit track names)
+            let needs_song_fallback = local.folder_evidence_mode
+                && (out.is_empty()
+                    || (!is_placeholder_value(&local.title)
+                        && out
+                            .iter()
+                            .all(|c| flexible_text_dist(&local.title, &c.album) > 0.30)));
+            if needs_song_fallback {
+                let mut probe_tracks: Vec<String> = local
+                    .tracks
+                    .iter()
+                    .map(|t| t.title.trim())
+                    .filter(|t| !is_placeholder_value(t) && t.len() >= 4)
+                    .map(str::to_string)
+                    .collect();
+                probe_tracks.truncate(2);
+                let mut song_cids = Vec::new();
+                for ttitle in probe_tracks {
+                    let song_term = if !is_placeholder_value(&local.artist) && !is_va_artist(&local.artist) {
+                        format!("{ttitle} {}", local.artist.trim())
+                    } else {
+                        ttitle
+                    };
+                    let sjson = match gated_get_json(
+                        &self.client,
+                        &self.gates,
+                        "apple_music",
+                        "https://itunes.apple.com/search",
+                        &[
+                            ("term", song_term),
+                            ("entity", "song".to_string()),
+                            ("limit", "8".to_string()),
+                        ],
+                        cancel,
+                    )
+                    .await
+                    {
+                        Ok(v) => Some(v),
+                        Err(ProviderError::NotFound) => None,
+                        Err(e) => return Err(e),
+                    };
+                    if let Some(sjson) = sjson {
+                        if let Some(results) = sjson.get("results").and_then(Value::as_array) {
+                            let mut scored: Vec<(f64, i64)> = results
+                                .iter()
+                                .filter_map(|r| {
+                                    let cid = r.get("collectionId").and_then(Value::as_i64)?;
+                                    let cname = r.get("collectionName").and_then(Value::as_str).unwrap_or("");
+                                    let trk_cnt = r.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as isize;
+                                    let count_pen = (trk_cnt - local.tracks.len() as isize).abs() as f64;
+                                    let name_pen = if is_placeholder_value(&local.title) {
+                                        0.0
+                                    } else {
+                                        flexible_text_dist(&local.title, cname)
+                                    };
+                                    Some((name_pen * 3.0 + count_pen * 0.25, cid))
+                                })
+                                .collect();
+                            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                            for (_, cid) in scored.into_iter().take(2) {
+                                if seen.insert(cid) {
+                                    song_cids.push(cid);
+                                }
+                            }
+                        }
+                    }
+                    if song_cids.len() >= 2 {
+                        break;
+                    }
+                }
+                for cid in song_cids.into_iter().take(2) {
+                    if let Some(cand) = self.lookup_collection(cid, cancel).await? {
+                        out.push(cand);
+                    }
                 }
             }
             Ok(out)
@@ -768,13 +1046,15 @@ impl ExternalArtworkProvider for CompositeArtworkProvider {
             let mut last_transient: Option<ProviderError> = None;
 
             if let Some(url) = artwork_url_hint.filter(|u| u.starts_with("https://")) {
-                let provider = if url.contains("coverartarchive.org") {
-                    "coverartarchive"
+                let (provider_label, gate_key) = if url.contains("coverartarchive.org") {
+                    ("coverartarchive", "coverartarchive")
+                } else if url.contains("mzstatic.com") {
+                    ("apple_music", "itunes_cdn")
                 } else {
-                    "apple_music"
+                    ("apple_music", "apple_music")
                 };
-                match gated_get_bytes(&self.client, &self.gates, provider, url, cancel).await {
-                    Ok(bytes) => return Ok((bytes, provider.to_string())),
+                match gated_get_bytes(&self.client, &self.gates, gate_key, url, cancel).await {
+                    Ok(bytes) => return Ok((bytes, provider_label.to_string())),
                     Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
                     Err(ProviderError::NotFound) => {}
                     Err(e) => last_transient = Some(e),
@@ -793,13 +1073,26 @@ impl ExternalArtworkProvider for CompositeArtworkProvider {
 
             if !is_placeholder_value(&local.title) {
                 match self.apple.lookup_album(local, cancel).await {
-                    Ok(cands) => {
+                    Ok(mut cands) => {
+                        cands.sort_by(|a, b| {
+                            let da = flexible_text_dist(&local.title, &a.album);
+                            let db = flexible_text_dist(&local.title, &b.album);
+                            let ca = (a.tracks.len() as isize - local.tracks.len() as isize).abs();
+                            let cb = (b.tracks.len() as isize - local.tracks.len() as isize).abs();
+                            (da, ca)
+                                .partial_cmp(&(db, cb))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
                         for c in cands {
-                            let same_album = string_dist(Some(&local.title), Some(&c.album)) <= 0.25;
-                            let same_count = c.tracks.len() == local.tracks.len() || local.tracks.is_empty();
-                            if same_album && same_count {
+                            let same_album = flexible_text_dist(&local.title, &c.album) <= 0.35;
+                            if same_album {
                                 if let Some(ref art_url) = c.artwork_url {
-                                    match gated_get_bytes(&self.client, &self.gates, "apple_music", art_url, cancel).await {
+                                    let gate_key = if art_url.contains("mzstatic.com") {
+                                        "itunes_cdn"
+                                    } else {
+                                        "apple_music"
+                                    };
+                                    match gated_get_bytes(&self.client, &self.gates, gate_key, art_url, cancel).await {
                                         Ok(bytes) => return Ok((bytes, "apple_music".to_string())),
                                         Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
                                         Err(ProviderError::NotFound) => {}

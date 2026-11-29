@@ -2,16 +2,19 @@ use super::artwork_worker::{process_album_artwork_item, process_artist_artwork_i
 use super::gate::GateRegistry;
 use super::image_store::ImageStore;
 use super::matcher::{
-    evaluate_album_candidates, is_placeholder_value, CandidateAlbum, LocalAlbum, LocalTrack,
-    MatchOutcome,
+    evaluate_album_candidates, is_placeholder_value, parse_filename_evidence,
+    parse_folder_path_evidence, CandidateAlbum, CatalogueFolderVocabulary, LocalAlbum,
+    LocalTrack, MatchOutcome, ParsedFolderEvidence,
 };
 use super::providers::{
     AppleMusicProvider, ExternalArtworkProvider, MetadataProvider, MusicBrainzProvider,
     ProviderError,
 };
 use super::schema::{
-    compute_release_raw_signature, ensure_schema, epoch_secs, get_enrichment_config,
-    is_entity_or_field_user_locked, mark_curate_queue_projection_stale,
+    build_catalogue_folder_vocabulary, compute_release_raw_signature, ensure_schema,
+    enqueue_duplicate_hash_folder_enrichment, epoch_secs, get_enrichment_config,
+    is_entity_or_field_user_locked, is_release_in_corrupted_duplicate_cluster,
+    list_watched_root_paths, mark_curate_queue_projection_stale,
     seed_pending_albums_and_artwork, ProviderGateSnapshot,
 };
 use crate::db::AppDb;
@@ -421,6 +424,7 @@ fn run_worker_loop(
 
     let mut pending_catalog_flush = 0usize;
     let mut last_change_at: Option<Instant> = None;
+    let mut checked_duplicates_after_drain = false;
 
     let flush_coalesced_if_needed =
         |force: bool, count: &mut usize, last_at: &mut Option<Instant>| {
@@ -503,7 +507,10 @@ fn run_worker_loop(
             if !gate.is_idle_now() {
                 continue;
             }
-            let _ = seed_pending_albums_and_artwork(&conn);
+            let seeded = seed_pending_albums_and_artwork(&conn).unwrap_or((0, 0));
+            if seeded.0 > 0 || seeded.1 > 0 {
+                checked_duplicates_after_drain = false;
+            }
 
             let mut did_work = false;
 
@@ -570,8 +577,22 @@ fn run_worker_loop(
 
             // Step B: Text Metadata Enrichment (1 album per step)
             if !providers.is_empty() {
-                if let Some(release_id) = next_pending_album(&conn) {
+                let mut next_rid = next_pending_album(&conn);
+                if next_rid.is_none() && !checked_duplicates_after_drain {
+                    checked_duplicates_after_drain = true;
+                    if let Ok(queued_dups) = enqueue_duplicate_hash_folder_enrichment(&mut conn, false, false) {
+                        if queued_dups > 0 {
+                            gate.push_event(
+                                "enrichment.updated",
+                                json!({ "queuedDuplicateFolderEvidence": queued_dups }),
+                            );
+                            next_rid = next_pending_album(&conn);
+                        }
+                    }
+                }
+                if let Some(release_id) = next_rid {
                     did_work = true;
+                    checked_duplicates_after_drain = false;
                     let changed = rt.block_on(process_text_enrichment_album(
                         &mut conn,
                         &release_id,
@@ -842,7 +863,110 @@ pub fn load_local_album_for_matching(
         locked_release_fields,
         album_locked,
         tracks,
+        ..Default::default()
     }))
+}
+
+pub fn load_local_album_from_folder_evidence(
+    conn: &Connection,
+    release_id: &str,
+    watched_roots: &[String],
+    vocab: &CatalogueFolderVocabulary,
+) -> rusqlite::Result<Option<(LocalAlbum, ParsedFolderEvidence)>> {
+    let folder_path: Option<String> = conn
+        .query_row(
+            "SELECT folder_path FROM releases WHERE id = ?1",
+            params![release_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(folder_path) = folder_path else {
+        return Ok(None);
+    };
+
+    let album_locked = is_entity_or_field_user_locked(conn, "release", release_id, "*")?;
+    let mut locked_release_fields = HashSet::new();
+    for f in ["album", "album_artist", "year", "composer", "genre"] {
+        if is_entity_or_field_user_locked(conn, "release", release_id, f)? {
+            locked_release_fields.insert(f.to_string());
+        }
+    }
+
+    let folder_ev = parse_folder_path_evidence(&folder_path, watched_roots, vocab);
+
+    let mut tracks = Vec::new();
+    let mut max_disc = folder_ev.disc_number.unwrap_or(1);
+    let mut stmt = conn.prepare(
+        "SELECT id, file_name, folder_path, duration_secs
+         FROM tracks
+         WHERE release_id = ?1 AND is_online != 0
+         ORDER BY file_name ASC, id ASC",
+    )?;
+    for row in stmt.query_map(params![release_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, f64>(3)?,
+        ))
+    })? {
+        let (track_id, file_name, track_folder_path, duration_secs) = row?;
+        let fn_ev = parse_filename_evidence(&file_name);
+        let track_disc = fn_ev
+            .disc_number
+            .or_else(|| parse_folder_path_evidence(&track_folder_path, watched_roots, vocab).disc_number)
+            .or(folder_ev.disc_number);
+        if let Some(d) = track_disc {
+            max_disc = max_disc.max(d);
+        }
+        let mut locked_fields = HashSet::new();
+        for f in ["track_title", "track_artist", "year"] {
+            if is_entity_or_field_user_locked(conn, "track", &track_id, f)? {
+                locked_fields.insert(f.to_string());
+            }
+        }
+        tracks.push(LocalTrack {
+            track_id,
+            title: fn_ev.clean_title,
+            artist: fn_ev.artist_hint.unwrap_or_default(),
+            album_artist: folder_ev.album_artist.clone(),
+            track_number: fn_ev.track_number,
+            disc_number: track_disc,
+            duration_secs,
+            release_year: folder_ev.year_hint,
+            mb_recording_id: None,
+            original_album: None,
+            is_compilation: folder_ev.is_compilation_hint,
+            locked_fields,
+        });
+    }
+
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+
+    let effective_artist = if folder_ev.is_compilation_hint {
+        "Various Artists".to_string()
+    } else {
+        folder_ev.album_artist.clone().unwrap_or_default()
+    };
+
+    let local = LocalAlbum {
+        release_id: release_id.to_string(),
+        title: folder_ev.album_title.clone(),
+        artist: effective_artist,
+        year: folder_ev.year_hint,
+        is_compilation: folder_ev.is_compilation_hint,
+        discs_total: max_disc,
+        locked_release_fields,
+        album_locked,
+        tracks,
+        language_hint: folder_ev.language.clone(),
+        raw_artist_alias: folder_ev.raw_artist_folder.clone(),
+        folder_evidence_mode: true,
+    };
+
+    Ok(Some((local, folder_ev)))
 }
 
 pub async fn process_text_enrichment_album(
@@ -854,12 +978,41 @@ pub async fn process_text_enrichment_album(
     if !gate.is_idle_now() {
         return false;
     }
-    let Ok(Some(local)) = load_local_album_for_matching(conn, release_id) else {
-        let _ = conn.execute(
-            "DELETE FROM enrichment_album_state WHERE release_id = ?1",
+
+    let route: String = conn
+        .query_row(
+            "SELECT COALESCE(enrichment_route, 'standard') FROM enrichment_album_state WHERE release_id = ?1",
             params![release_id],
-        );
-        return false;
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or_else(|| "standard".into());
+
+    let (local, folder_evidence_json) = if route == "folder_evidence" {
+        let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
+        let vocab = build_catalogue_folder_vocabulary(conn).unwrap_or_default();
+        match load_local_album_from_folder_evidence(conn, release_id, &watched_roots, &vocab) {
+            Ok(Some((loc, fe))) => (loc, serde_json::to_string(&fe).ok()),
+            _ => {
+                let _ = conn.execute(
+                    "DELETE FROM enrichment_album_state WHERE release_id = ?1",
+                    params![release_id],
+                );
+                return false;
+            }
+        }
+    } else {
+        match load_local_album_for_matching(conn, release_id) {
+            Ok(Some(loc)) => (loc, None),
+            _ => {
+                let _ = conn.execute(
+                    "DELETE FROM enrichment_album_state WHERE release_id = ?1",
+                    params![release_id],
+                );
+                return false;
+            }
+        }
     };
 
     if local.album_locked {
@@ -875,15 +1028,21 @@ pub async fn process_text_enrichment_album(
 
     let mut all_candidates: Vec<CandidateAlbum> = Vec::new();
     let mut transient_error: Option<(String, Option<Duration>)> = None;
+    let mut any_provider_succeeded = false;
 
     for provider in providers {
         if !gate.is_idle_now() {
             return false;
         }
         match provider.lookup_album(&local, gate.cancel_notify()).await {
-            Ok(cands) => all_candidates.extend(cands),
+            Ok(cands) => {
+                any_provider_succeeded = true;
+                all_candidates.extend(cands);
+            }
             Err(ProviderError::Cancelled) => return false,
-            Err(ProviderError::NotFound) => {}
+            Err(ProviderError::NotFound) => {
+                any_provider_succeeded = true;
+            }
             Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
                 transient_error = Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
             }
@@ -897,7 +1056,9 @@ pub async fn process_text_enrichment_album(
         return false;
     }
 
-    if all_candidates.is_empty() {
+    let eval = evaluate_album_candidates(&local, &all_candidates);
+
+    if eval.outcome == MatchOutcome::NoMatch {
         if let Some((err_msg, retry_delay)) = transient_error {
             let attempts: i64 = conn
                 .query_row(
@@ -906,38 +1067,41 @@ pub async fn process_text_enrichment_album(
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let delay = retry_delay
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or_else(|| (30i64 * (1i64 << attempts.clamp(0, 7))).min(3600));
-            let next_retry = epoch_secs() + delay.max(10);
-            let _ = conn.execute(
-                "UPDATE enrichment_album_state
-                 SET attempt_count = ?2, next_retry_at = ?3, last_error = ?4, updated_at = CURRENT_TIMESTAMP
-                 WHERE release_id = ?1",
-                params![release_id, attempts + 1, next_retry, err_msg],
-            );
-            let dur_us = enrich_t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
-            crate::diag_log!(
-                crate::diagnostics::DiagCategory::Enrichment,
-                0,
-                0,
-                dur_us,
-                "enrichment_album_deferred",
-                "release={} attempts={} retry_s={} err={}",
-                release_id,
-                attempts + 1,
-                delay.max(10),
-                err_msg
-            );
-            return false;
+            if let Some(delay) =
+                compute_transient_defer_secs(attempts, retry_delay, any_provider_succeeded)
+            {
+                let next_retry = epoch_secs() + delay;
+                let _ = conn.execute(
+                    "UPDATE enrichment_album_state
+                     SET attempt_count = ?2, next_retry_at = ?3, last_error = ?4, updated_at = CURRENT_TIMESTAMP
+                     WHERE release_id = ?1",
+                    params![release_id, attempts + 1, next_retry, err_msg],
+                );
+                let dur_us = enrich_t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                crate::diag_log!(
+                    crate::diagnostics::DiagCategory::Enrichment,
+                    0,
+                    0,
+                    dur_us,
+                    "enrichment_album_deferred",
+                    "release={} attempts={} retry_s={} err={}",
+                    release_id,
+                    attempts + 1,
+                    delay,
+                    err_msg
+                );
+                return false;
+            }
         }
     }
 
-    let eval = evaluate_album_candidates(&local, &all_candidates);
     let sig = compute_release_raw_signature(conn, release_id)
         .ok()
         .flatten()
         .unwrap_or_default();
+
+    let is_dup_cluster = route == "folder_evidence"
+        || is_release_in_corrupted_duplicate_cluster(conn, release_id);
 
     let vetoes_json = serde_json::to_string(&eval.vetoes).unwrap_or_else(|_| "[]".into());
     let proposal_json = eval
@@ -946,6 +1110,8 @@ pub async fn process_text_enrichment_album(
         .and_then(|p| serde_json::to_string(p).ok());
 
     let mut applied_any = false;
+    let mut wrote_release_album = false;
+    let mut wrote_release_artist = false;
     let Ok(tx) = conn.transaction() else {
         return false;
     };
@@ -979,6 +1145,11 @@ pub async fn process_text_enrichment_album(
                         updated_at = CURRENT_TIMESTAMP",
                     params![release_id, field, v, prop.provider, conf, eval.distance, sig],
                 );
+                if field == "album" {
+                    wrote_release_album = true;
+                } else if field == "album_artist" {
+                    wrote_release_artist = true;
+                }
                 applied_any = true;
             }
         }
@@ -1012,6 +1183,51 @@ pub async fn process_text_enrichment_album(
         }
     }
 
+    // Folder-path fallback overlay: when in folder_evidence mode, never leave polluted duplicate album titles/artists
+    // in place just because an online provider returned NeedsReview or NoMatch.
+    if route == "folder_evidence" && !local.album_locked {
+        if !wrote_release_album
+            && !is_placeholder_value(&local.title)
+            && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
+        {
+            let _ = tx.execute(
+                "INSERT INTO metadata_overlays
+                    (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
+                 VALUES('release', ?1, 'album', ?2, 'auto', 'folder_evidence', 0.72, ?3, 0, ?4, CURRENT_TIMESTAMP)
+                 ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                    value_text = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.value_text ELSE excluded.value_text END,
+                    origin = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.origin ELSE 'auto' END,
+                    provider = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.provider ELSE excluded.provider END,
+                    confidence = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.confidence ELSE excluded.confidence END,
+                    distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
+                    source_signature = excluded.source_signature,
+                    updated_at = CURRENT_TIMESTAMP",
+                params![release_id, local.title.trim(), eval.distance, sig],
+            );
+            applied_any = true;
+        }
+        if !wrote_release_artist
+            && !is_placeholder_value(&local.artist)
+            && !is_entity_or_field_user_locked(&tx, "release", release_id, "album_artist").unwrap_or(true)
+        {
+            let _ = tx.execute(
+                "INSERT INTO metadata_overlays
+                    (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
+                 VALUES('release', ?1, 'album_artist', ?2, 'auto', 'folder_evidence', 0.72, ?3, 0, ?4, CURRENT_TIMESTAMP)
+                 ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                    value_text = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.value_text ELSE excluded.value_text END,
+                    origin = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.origin ELSE 'auto' END,
+                    provider = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.provider ELSE excluded.provider END,
+                    confidence = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.confidence ELSE excluded.confidence END,
+                    distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
+                    source_signature = excluded.source_signature,
+                    updated_at = CURRENT_TIMESTAMP",
+                params![release_id, local.artist.trim(), eval.distance, sig],
+            );
+            applied_any = true;
+        }
+    }
+
     let status_str = match eval.outcome {
         MatchOutcome::AutoApply => "auto_applied",
         MatchOutcome::NeedsReview => "needs_review",
@@ -1026,8 +1242,8 @@ pub async fn process_text_enrichment_album(
 
     let _ = tx.execute(
         "INSERT INTO enrichment_album_state
-            (release_id, status, provider, external_release_id, distance, runner_up_distance, vetoes_json, proposal_json, raw_signature, attempt_count, next_retry_at, last_error, updated_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, NULL, CURRENT_TIMESTAMP)
+            (release_id, status, provider, external_release_id, distance, runner_up_distance, vetoes_json, proposal_json, raw_signature, enrichment_route, folder_evidence_json, attempt_count, next_retry_at, last_error, updated_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, NULL, CURRENT_TIMESTAMP)
          ON CONFLICT(release_id) DO UPDATE SET
             status = excluded.status,
             provider = excluded.provider,
@@ -1037,6 +1253,8 @@ pub async fn process_text_enrichment_album(
             vetoes_json = excluded.vetoes_json,
             proposal_json = excluded.proposal_json,
             raw_signature = excluded.raw_signature,
+            enrichment_route = excluded.enrichment_route,
+            folder_evidence_json = COALESCE(excluded.folder_evidence_json, enrichment_album_state.folder_evidence_json),
             attempt_count = 0,
             next_retry_at = 0,
             last_error = NULL,
@@ -1050,7 +1268,9 @@ pub async fn process_text_enrichment_album(
             eval.runner_up_distance,
             vetoes_json,
             proposal_json,
-            sig
+            sig,
+            route,
+            folder_evidence_json
         ],
     );
 
@@ -1058,7 +1278,30 @@ pub async fn process_text_enrichment_album(
         let _ = mark_curate_queue_projection_stale(&tx, release_id);
     }
 
-    if eval.proposal.as_ref().and_then(|p| p.artwork_url.as_ref()).is_some() {
+    if is_dup_cluster {
+        // Demote polluted local artwork so artwork worker fetches authentic artwork instead of keeping a shared corrupted cover
+        let updated_art = tx
+            .execute(
+                "UPDATE artwork_items SET status = 'found_stale'
+                 WHERE entity_kind='album' AND entity_id=?1
+                   AND source IN ('embedded', 'folder', 'sidecar')
+                   AND status = 'found'",
+                params![release_id],
+            )
+            .unwrap_or(0);
+        if updated_art > 0 {
+            applied_any = true;
+        }
+    }
+
+    let matched_art_url = eval
+        .proposal
+        .as_ref()
+        .and_then(|p| p.artwork_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if matched_art_url.is_some() || is_dup_cluster {
         let art_status: Option<String> = tx
             .query_row(
                 "SELECT status FROM artwork_items WHERE entity_kind='album' AND entity_id=?1",
@@ -1067,15 +1310,24 @@ pub async fn process_text_enrichment_album(
             )
             .optional()
             .unwrap_or(None);
-        if matches!(art_status.as_deref(), None | Some("absent" | "found_stale")) {
+        let should_queue = is_dup_cluster
+            || matches!(art_status.as_deref(), None | Some("absent" | "found_stale"));
+        if should_queue {
             let now = epoch_secs();
+            let prio = if eval.outcome == MatchOutcome::AutoApply {
+                5i64
+            } else {
+                15i64
+            };
             let _ = tx.execute(
                 "INSERT INTO artwork_queue(entity_kind, entity_id, priority, attempts, next_retry_at, enqueued_at, last_error)
-                 VALUES('album', ?1, 18, 0, 0, ?2, NULL)
+                 VALUES('album', ?1, ?2, 0, 0, ?3, NULL)
                  ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
-                    priority = MIN(artwork_queue.priority, 18),
-                    next_retry_at = 0",
-                params![release_id, now],
+                    priority = MIN(artwork_queue.priority, excluded.priority),
+                    attempts = 0,
+                    next_retry_at = 0,
+                    last_error = NULL",
+                params![release_id, prio, now],
             );
         }
     }
@@ -1109,4 +1361,27 @@ pub async fn process_text_enrichment_album(
     );
 
     applied_any
+}
+
+pub(crate) const MAX_TRANSIENT_DEFER_ATTEMPTS: i64 = 3;
+
+/// Returns the backoff delay in seconds when a transient provider error (rate limit,
+/// circuit breaker, HTTP 5xx/network error) should defer an album, or `None` once the
+/// bounded retry budget has been exhausted so the worker finalizes the album cleanly
+/// instead of looping indefinitely.
+pub(crate) fn compute_transient_defer_secs(
+    attempts: i64,
+    retry_delay: Option<Duration>,
+    any_provider_succeeded: bool,
+) -> Option<i64> {
+    let max_attempts = if any_provider_succeeded {
+        2
+    } else {
+        MAX_TRANSIENT_DEFER_ATTEMPTS
+    };
+    if attempts >= max_attempts {
+        return None;
+    }
+    let base = retry_delay.map(|d| d.as_secs() as i64).unwrap_or(30).max(10);
+    Some((base * (1i64 << attempts.clamp(0, 4))).min(600))
 }

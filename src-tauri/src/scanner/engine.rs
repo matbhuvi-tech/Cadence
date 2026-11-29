@@ -809,6 +809,39 @@ impl ScannerController {
                                 front_cover_url = find_local_cover_art(parent_dir);
                             }
 
+                            let (scan_cover_hash, scan_cover_source) = {
+                                use crate::core_runtime::enrichment::image_store::{ImageStore, MAX_IMAGE_BYTES};
+                                if let Some(pic) = tag.and_then(crate::scanner::media::select_best_picture) {
+                                    let raw = pic.data();
+                                    if !raw.is_empty() && raw.len() <= MAX_IMAGE_BYTES {
+                                        (Some(ImageStore::hash_bytes(raw)), Some("embedded".to_string()))
+                                    } else {
+                                        (None, None)
+                                    }
+                                } else if let Some(ref cov_path) = front_cover_url {
+                                    let cp = Path::new(cov_path);
+                                    if cp.is_file() {
+                                        if let Ok(meta) = fs::metadata(cp) {
+                                            if meta.len() > 0 && (meta.len() as usize) <= MAX_IMAGE_BYTES {
+                                                if let Ok(bytes) = fs::read(cp) {
+                                                    (Some(ImageStore::hash_bytes(&bytes)), Some("folder".to_string()))
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            } else {
+                                                (None, None)
+                                            }
+                                        } else {
+                                            (None, None)
+                                        }
+                                    } else {
+                                        (None, None)
+                                    }
+                                } else {
+                                    (None, None)
+                                }
+                            };
+
                             // Determine container release artist credit via Album Artist / Composer Promotion / Track Artist:
                             let release_artist = if let Some(ref aa) = album_artist {
                                 let aa_t = aa.trim();
@@ -852,6 +885,8 @@ impl ScannerController {
                                     created_at: Utc::now().to_rfc3339(),
                                     master_album_id: None,
                                     is_favorite: false,
+                                    scan_cover_hash,
+                                    scan_cover_source,
                                 },
                             );
                         }

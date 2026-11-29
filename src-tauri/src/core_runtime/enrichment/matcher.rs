@@ -27,7 +27,7 @@ pub struct LocalTrack {
     pub locked_fields: HashSet<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalAlbum {
     pub release_id: String,
@@ -39,6 +39,12 @@ pub struct LocalAlbum {
     pub locked_release_fields: HashSet<String>,
     pub album_locked: bool,
     pub tracks: Vec<LocalTrack>,
+    #[serde(default)]
+    pub language_hint: Option<String>,
+    #[serde(default)]
+    pub raw_artist_alias: Option<String>,
+    #[serde(default)]
+    pub folder_evidence_mode: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -491,15 +497,34 @@ pub fn track_distance(
     cand: &CandidateTrack,
     incl_artist: bool,
 ) -> Distance {
+    track_distance_with_mode(local, cand, incl_artist, false)
+}
+
+pub fn track_distance_with_mode(
+    local: &LocalTrack,
+    cand: &CandidateTrack,
+    incl_artist: bool,
+    folder_evidence_mode: bool,
+) -> Distance {
     let mut d = Distance::default();
-    if let Some(cand_len) = cand.duration_secs.filter(|&v| v > 0.0) {
-        if local.duration_secs > 0.0 {
-            let diff = (local.duration_secs - cand_len).abs() - TRACK_LENGTH_GRACE_SECS;
-            d.add_ratio("track_length", diff, TRACK_LENGTH_MAX_SECS);
-        }
+    let dur_diff = cand
+        .duration_secs
+        .filter(|&v| v > 0.0)
+        .filter(|_| local.duration_secs > 0.0)
+        .map(|cand_len| (local.duration_secs - cand_len).abs());
+    if let Some(diff_abs) = dur_diff {
+        let diff = diff_abs - TRACK_LENGTH_GRACE_SECS;
+        d.add_ratio("track_length", diff, TRACK_LENGTH_MAX_SECS);
     }
     if !is_placeholder_value(&local.title) {
-        d.add_string("track_title", Some(&local.title), Some(&cand.title));
+        if folder_evidence_mode {
+            d.add(
+                "track_title",
+                filename_title_dist(&local.title, &cand.title, dur_diff),
+            );
+        } else {
+            d.add_string("track_title", Some(&local.title), Some(&cand.title));
+        }
     } else {
         // Placeholder track title cannot corroborate by title alone, penalize mildly if empty
         d.add("track_title", 0.0);
@@ -509,7 +534,14 @@ pub fn track_distance(
         && !is_va_artist(&local.artist)
         && !is_placeholder_value(&local.artist)
     {
-        d.add_string("track_artist", Some(&local.artist), Some(&cand.artist));
+        if folder_evidence_mode {
+            d.add(
+                "track_artist",
+                flexible_text_dist(&local.artist, &cand.artist),
+            );
+        } else {
+            d.add_string("track_artist", Some(&local.artist), Some(&cand.artist));
+        }
     }
     if cand.index > 0 {
         if let Some(local_trk) = local.track_number.filter(|&t| t > 0) {
@@ -522,9 +554,11 @@ pub fn track_distance(
             d.add_expr("medium", local_disc != cand.medium);
         }
     }
-    if let (Some(ref l_id), Some(ref c_id)) = (&local.mb_recording_id, &cand.track_id) {
-        if !l_id.trim().is_empty() && !c_id.trim().is_empty() {
-            d.add_expr("track_id", l_id != c_id);
+    if !folder_evidence_mode {
+        if let (Some(ref l_id), Some(ref c_id)) = (&local.mb_recording_id, &cand.track_id) {
+            if !l_id.trim().is_empty() && !c_id.trim().is_empty() {
+                d.add_expr("track_id", l_id != c_id);
+            }
         }
     }
     d
@@ -617,6 +651,15 @@ pub fn assign_tracks(
     cand_tracks: &[CandidateTrack],
     incl_artist: bool,
 ) -> (Vec<(usize, usize, Distance)>, Vec<usize>, Vec<usize>) {
+    assign_tracks_with_mode(local_tracks, cand_tracks, incl_artist, false)
+}
+
+pub fn assign_tracks_with_mode(
+    local_tracks: &[LocalTrack],
+    cand_tracks: &[CandidateTrack],
+    incl_artist: bool,
+    folder_evidence_mode: bool,
+) -> (Vec<(usize, usize, Distance)>, Vec<usize>, Vec<usize>) {
     if local_tracks.is_empty() || cand_tracks.is_empty() {
         return (
             Vec::new(),
@@ -629,7 +672,7 @@ pub fn assign_tracks(
         .map(|lt| {
             cand_tracks
                 .iter()
-                .map(|ct| track_distance(lt, ct, incl_artist).distance())
+                .map(|ct| track_distance_with_mode(lt, ct, incl_artist, folder_evidence_mode).distance())
                 .collect()
         })
         .collect();
@@ -640,7 +683,7 @@ pub fn assign_tracks(
     for (li, opt_ci) in assigned.into_iter().enumerate() {
         if let Some(ci) = opt_ci {
             used_cand.insert(ci);
-            let td = track_distance(&local_tracks[li], &cand_tracks[ci], incl_artist);
+            let td = track_distance_with_mode(&local_tracks[li], &cand_tracks[ci], incl_artist, folder_evidence_mode);
             pairs.push((li, ci, td));
         } else {
             extra_local.push(li);
@@ -670,13 +713,33 @@ fn compute_album_distance_pair(
     let mut relaxed = Distance::default();
 
     if !cand.is_va && !is_placeholder_value(&local.artist) {
-        let sd = string_dist(Some(&local.artist), Some(&cand.artist));
+        let sd = if local.folder_evidence_mode {
+            let d1 = flexible_text_dist(&local.artist, &cand.artist);
+            let d2 = local
+                .raw_artist_alias
+                .as_deref()
+                .filter(|a| !is_placeholder_value(a))
+                .map(|a| flexible_text_dist(a, &cand.artist))
+                .unwrap_or(1.0);
+            d1.min(d2)
+        } else {
+            string_dist(Some(&local.artist), Some(&cand.artist))
+        };
         strict.add("artist", sd);
         relaxed.add("artist", sd);
     }
 
     if !is_placeholder_value(&local.title) {
-        let sd = string_dist(Some(&local.title), Some(&cand.album));
+        let mut sd = if local.folder_evidence_mode {
+            flexible_text_dist(&local.title, &cand.album)
+        } else {
+            string_dist(Some(&local.title), Some(&cand.album))
+        };
+        if let Some(ref lang_hint) = local.language_hint {
+            if has_conflicting_language_marker(&cand.album, lang_hint) {
+                sd = (sd + 0.45).min(1.0);
+            }
+        }
         strict.add("album", sd);
         relaxed.add("album", sd);
     }
@@ -808,7 +871,12 @@ pub fn evaluate_album_candidates(
         .iter()
         .filter(|c| !c.tracks.is_empty())
         .map(|cand| {
-            let (pairs, extra_local, _) = assign_tracks(&local.tracks, &cand.tracks, cand.is_va);
+            let (pairs, extra_local, _) = assign_tracks_with_mode(
+                &local.tracks,
+                &cand.tracks,
+                cand.is_va,
+                local.folder_evidence_mode,
+            );
             let (strict_dist, relaxed_dist) =
                 compute_album_distance_pair(local, cand, &pairs, extra_local.len());
             ScoredCandidate {
@@ -897,8 +965,9 @@ pub fn evaluate_album_candidates(
     }
 
     // Veto 3: Ambiguous runner-up
-    let has_missing_release_fields =
-        is_placeholder_value(&local.title) || is_placeholder_value(&local.artist);
+    let has_missing_release_fields = local.folder_evidence_mode
+        || is_placeholder_value(&local.title)
+        || is_placeholder_value(&local.artist);
     let gap_thresh = if has_missing_release_fields {
         RELAXED_RUNNER_UP_GAP
     } else {
@@ -906,9 +975,13 @@ pub fn evaluate_album_candidates(
     };
     if let Some(ru) = runner_up {
         let gap = ru.relaxed_dist.distance() - relaxed_d;
-        let conflicting_identity =
-            string_dist(Some(&best.cand.album), Some(&ru.cand.album)) > 0.08
-                || string_dist(Some(&best.cand.artist), Some(&ru.cand.artist)) > 0.08;
+        let same_album_edition = clean_folder_album_stem(&best.cand.album)
+            == clean_folder_album_stem(&ru.cand.album)
+            || (local.folder_evidence_mode
+                && flexible_text_dist(&best.cand.album, &ru.cand.album) <= 0.22);
+        let conflicting_identity = !same_album_edition
+            && (string_dist(Some(&best.cand.album), Some(&ru.cand.album)) > 0.08
+                || string_dist(Some(&best.cand.artist), Some(&ru.cand.artist)) > 0.08);
         if gap < gap_thresh && conflicting_identity {
             vetoes.push(VetoReason {
                 code: VetoCode::AmbiguousRunnerUp,
@@ -958,18 +1031,36 @@ pub fn evaluate_album_candidates(
         best.pairs.iter().map(|(_, _, td)| td.distance()).sum::<f64>() / best.pairs.len() as f64
     };
     let album_div = if !is_placeholder_value(&local.title) {
-        string_dist(Some(&local.title), Some(&best.cand.album))
+        if local.folder_evidence_mode {
+            flexible_text_dist(&local.title, &best.cand.album)
+        } else {
+            string_dist(Some(&local.title), Some(&best.cand.album))
+        }
     } else {
         0.0
     };
     let artist_div = if !is_placeholder_value(&local.artist) && !best.cand.is_va {
-        string_dist(Some(&local.artist), Some(&best.cand.artist))
+        if local.folder_evidence_mode {
+            let d1 = flexible_text_dist(&local.artist, &best.cand.artist);
+            let d2 = local
+                .raw_artist_alias
+                .as_deref()
+                .filter(|a| !is_placeholder_value(a))
+                .map(|a| flexible_text_dist(a, &best.cand.artist))
+                .unwrap_or(1.0);
+            d1.min(d2)
+        } else {
+            string_dist(Some(&local.artist), Some(&best.cand.artist))
+        }
     } else {
         0.0
     };
-    let strongly_corroborated =
-        local.tracks.len() >= 3 && avg_track_dist <= 0.08 && max_dur_diff <= 5.0;
-    if (album_div > 0.50 || artist_div > 0.50) && !strongly_corroborated {
+    let strongly_corroborated = local.tracks.len() >= 3 && avg_track_dist <= 0.08 && max_dur_diff <= 5.0;
+    let folder_corroborated = local.folder_evidence_mode
+        && best.pairs.len() == local.tracks.len()
+        && avg_track_dist <= 0.14
+        && max_dur_diff <= TRACK_LENGTH_GRACE_SECS;
+    if (album_div > 0.50 || artist_div > 0.50) && !strongly_corroborated && !folder_corroborated {
         vetoes.push(VetoReason {
             code: VetoCode::SevereTextDivergence,
             message: format!(
@@ -988,6 +1079,22 @@ pub fn evaluate_album_candidates(
     }
 
     let corroborates_missing = has_strong_track_corroboration(local, best.cand, &best.pairs);
+    let has_blocking_release_veto = vetoes.iter().any(|v| {
+        matches!(
+            v.code,
+            VetoCode::CompilationOrVaFlip
+                | VetoCode::DestructiveOrEmptyReplacement
+                | VetoCode::UserHistoryLocked
+                | VetoCode::SevereTextDivergence
+        )
+    });
+    let folder_release_corroborated = local.folder_evidence_mode
+        && !has_blocking_release_veto
+        && !best.pairs.is_empty()
+        && !is_placeholder_value(&local.title)
+        && flexible_text_dist(&local.title, &best.cand.album) <= 0.25
+        && avg_track_dist <= 0.22
+        && relaxed_d <= 0.32;
 
     // Evaluate per-field decisions with asymmetric thresholds
     let mut auto_apply_release_fields = Vec::new();
@@ -1001,19 +1108,20 @@ pub fn evaluate_album_candidates(
         if cand_val.trim().is_empty() || is_placeholder_value(cand_val) {
             return;
         }
-        if local_val.trim() == cand_val.trim() {
+        if !local.folder_evidence_mode && local_val.trim() == cand_val.trim() {
             return;
         }
         if local.locked_release_fields.contains(field_key) || local.album_locked {
             return;
         }
-        let is_missing = is_placeholder_value(local_val);
+        let is_missing = is_placeholder_value(local_val) || local.folder_evidence_mode;
         let eligible = if is_missing {
-            relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing
+            (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+                || folder_release_corroborated
         } else {
-            strict_d <= STRICT_OVERWRITE_THRESHOLD
+            vetoes.is_empty() && strict_d <= STRICT_OVERWRITE_THRESHOLD
         };
-        if vetoes.is_empty() && eligible {
+        if eligible {
             auto_fields.push(field_key.to_string());
         } else {
             rev_fields.push(field_key.to_string());
@@ -1036,14 +1144,43 @@ pub fn evaluate_album_candidates(
     );
 
     if let Some(cy) = best.cand.year.or(best.cand.original_year) {
-        if local.year.unwrap_or(0) < 1889 && !local.locked_release_fields.contains("year") && !local.album_locked {
-            if vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing {
+        if (local.year.unwrap_or(0) < 1889 || local.folder_evidence_mode)
+            && !local.locked_release_fields.contains("year")
+            && !local.album_locked
+        {
+            if (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+                || folder_release_corroborated
+            {
                 auto_apply_release_fields.push("year".to_string());
             } else {
                 review_release_fields.push("year".to_string());
             }
         }
         let _ = cy;
+    }
+    if best.cand.composer.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && !local.locked_release_fields.contains("composer")
+        && !local.album_locked
+    {
+        if (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+            || folder_release_corroborated
+        {
+            auto_apply_release_fields.push("composer".to_string());
+        } else if local.folder_evidence_mode {
+            review_release_fields.push("composer".to_string());
+        }
+    }
+    if best.cand.genre.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && !local.locked_release_fields.contains("genre")
+        && !local.album_locked
+    {
+        if (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+            || folder_release_corroborated
+        {
+            auto_apply_release_fields.push("genre".to_string());
+        } else if local.folder_evidence_mode {
+            review_release_fields.push("genre".to_string());
+        }
     }
 
     let mut track_proposals = Vec::with_capacity(best.pairs.len());
@@ -1058,11 +1195,11 @@ pub fn evaluate_album_candidates(
 
         if !ct.artist.trim().is_empty()
             && !is_placeholder_value(&ct.artist)
-            && lt.artist.trim() != ct.artist.trim()
+            && (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
             && !lt.locked_fields.contains("track_artist")
             && !local.album_locked
         {
-            let is_missing = is_placeholder_value(&lt.artist);
+            let is_missing = is_placeholder_value(&lt.artist) || local.folder_evidence_mode;
             let eligible = if is_missing {
                 relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing
             } else {
@@ -1077,11 +1214,11 @@ pub fn evaluate_album_candidates(
             }
         }
 
-        // Track title is auto-filled ONLY when currently empty/placeholder
+        // Track title is auto-filled when currently empty/placeholder or in folder_evidence_mode (where local title came from filename, not trusted tags)
         if !ct.title.trim().is_empty()
             && !is_placeholder_value(&ct.title)
-            && is_placeholder_value(&lt.title)
-            && lt.title.trim() != ct.title.trim()
+            && (is_placeholder_value(&lt.title) || local.folder_evidence_mode)
+            && (local.folder_evidence_mode || lt.title.trim() != ct.title.trim())
             && !lt.locked_fields.contains("track_title")
             && !local.album_locked
         {
@@ -1098,19 +1235,35 @@ pub fn evaluate_album_candidates(
             local_track_id: lt.track_id.clone(),
             candidate_title: ct.title.clone(),
             candidate_artist: ct.artist.clone(),
-            proposed_title: (lt.title.trim() != ct.title.trim()).then(|| ct.title.clone()),
-            proposed_artist: (lt.artist.trim() != ct.artist.trim()).then(|| ct.artist.clone()),
+            proposed_title: (local.folder_evidence_mode || lt.title.trim() != ct.title.trim())
+                .then(|| ct.title.clone()),
+            proposed_artist: (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
+                .then(|| ct.artist.clone()),
             track_distance: (td.distance() * 10_000.0).round() / 10_000.0,
             auto_apply_fields: auto_fields,
             review_fields: rev_fields,
         });
     }
 
-    let in_review_band = relaxed_d <= REVIEW_THRESHOLD || strict_d <= REVIEW_THRESHOLD || !vetoes.is_empty();
+    let effective_review_threshold = if local.folder_evidence_mode
+        && !is_placeholder_value(&local.title)
+        && flexible_text_dist(&local.title, &best.cand.album) <= 0.25
+        && !best.pairs.is_empty()
+    {
+        0.36
+    } else {
+        REVIEW_THRESHOLD
+    };
+    let in_review_band = relaxed_d <= effective_review_threshold
+        || strict_d <= effective_review_threshold
+        || !vetoes.is_empty();
     let has_auto_changes = !auto_apply_release_fields.is_empty() || any_track_auto;
     let has_review_changes = !review_release_fields.is_empty() || any_track_review;
 
-    let outcome = if relaxed_d > REVIEW_THRESHOLD && strict_d > REVIEW_THRESHOLD && vetoes.iter().all(|v| v.code != VetoCode::UserHistoryLocked) {
+    let outcome = if relaxed_d > effective_review_threshold
+        && strict_d > effective_review_threshold
+        && vetoes.iter().all(|v| v.code != VetoCode::UserHistoryLocked)
+    {
         MatchOutcome::NoMatch
     } else if has_review_changes || (!vetoes.is_empty() && in_review_band) {
         // Note: if `has_auto_changes` is also true (e.g., empty fields fixed while overwrite fields wait for review),
@@ -1150,3 +1303,960 @@ pub fn evaluate_album_candidates(
         proposal,
     }
 }
+
+// ============================================================================
+// Universal Folder-Path & Filename Evidence Engine (Phase 1)
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedFolderEvidence {
+    pub album_title: String,
+    pub raw_album_folder: String,
+    pub album_artist: Option<String>,
+    pub raw_artist_folder: Option<String>,
+    pub language: Option<String>,
+    pub genre_hint: Option<String>,
+    pub year_hint: Option<i32>,
+    pub edition_hint: Option<String>,
+    pub disc_number: Option<u32>,
+    pub is_compilation_hint: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedFilenameEvidence {
+    pub clean_title: String,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub artist_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CatalogueFolderVocabulary {
+    /// lowercase canonical language -> display name
+    pub known_languages: BTreeMap<String, String>,
+    /// lowercase canonical genre -> display name
+    pub known_genres: BTreeMap<String, String>,
+    /// normalized artist alias (alphanumeric lowercase) -> (canonical display name, weight/frequency)
+    pub known_artists: BTreeMap<String, (String, usize)>,
+}
+
+impl CatalogueFolderVocabulary {
+    pub fn add_language(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_placeholder_value(trimmed) {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.known_languages
+            .entry(lower)
+            .or_insert_with(|| title_case_token(trimmed));
+    }
+
+    pub fn add_genre(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || is_placeholder_value(trimmed)
+            || trimmed.eq_ignore_ascii_case("library import")
+        {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if self.known_languages.contains_key(&lower) {
+            return;
+        }
+        self.known_genres
+            .entry(lower)
+            .or_insert_with(|| trimmed.to_string());
+    }
+
+    pub fn add_artist(&mut self, raw: &str, weight: usize) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || is_placeholder_value(trimmed)
+            || is_va_artist(trimmed)
+            || is_structural_bucket_name(trimmed)
+            || looks_like_numbered_track_tag(trimmed)
+        {
+            return;
+        }
+        let norm = normalize_alnum_string(trimmed);
+        if norm.is_empty() {
+            return;
+        }
+        if self.known_languages.contains_key(&trimmed.to_ascii_lowercase()) {
+            return;
+        }
+        match self.known_artists.get_mut(&norm) {
+            Some((existing, cur_w)) => {
+                if weight > *cur_w {
+                    *existing = trimmed.to_string();
+                }
+                *cur_w = cur_w.saturating_add(weight);
+            }
+            None => {
+                self.known_artists
+                    .insert(norm, (trimmed.to_string(), weight.max(1)));
+            }
+        }
+    }
+
+    pub fn add_artist_alias(&mut self, alias: &str, canonical: &str, weight: usize) {
+        let alias_trim = alias.trim();
+        let canon_trim = canonical.trim();
+        if alias_trim.is_empty()
+            || canon_trim.is_empty()
+            || is_placeholder_value(alias_trim)
+            || is_placeholder_value(canon_trim)
+            || is_va_artist(alias_trim)
+            || is_structural_bucket_name(alias_trim)
+        {
+            return;
+        }
+        let norm = normalize_alnum_string(alias_trim);
+        if norm.is_empty() || self.known_languages.contains_key(&alias_trim.to_ascii_lowercase()) {
+            return;
+        }
+        self.known_artists
+            .entry(norm)
+            .and_modify(|(existing, cur_w)| {
+                if weight >= *cur_w {
+                    *existing = canon_trim.to_string();
+                    *cur_w = (*cur_w).saturating_add(weight);
+                }
+            })
+            .or_insert_with(|| (canon_trim.to_string(), weight.max(1)));
+        self.add_artist(canon_trim, weight);
+    }
+
+    pub fn match_language(&self, segment: &str) -> Option<String> {
+        let lower = segment.trim().to_ascii_lowercase();
+        if let Some(display) = self.known_languages.get(&lower) {
+            return Some(display.clone());
+        }
+        standard_language_token(&lower).map(str::to_string)
+    }
+
+    pub fn match_genre(&self, segment: &str) -> Option<String> {
+        let lower = segment.trim().to_ascii_lowercase();
+        self.known_genres.get(&lower).cloned()
+    }
+
+    pub fn match_artist(&self, segment: &str) -> Option<String> {
+        let trimmed = segment.trim();
+        if trimmed.is_empty()
+            || is_placeholder_value(trimmed)
+            || is_va_artist(trimmed)
+            || is_structural_bucket_name(trimmed)
+            || self.match_language(trimmed).is_some()
+        {
+            return None;
+        }
+        let norm = normalize_alnum_string(trimmed);
+        if norm.is_empty() {
+            return None;
+        }
+        if let Some((canonical, exact_weight)) = self.known_artists.get(&norm) {
+            // If another canonical spelling with significantly higher authority weight exists nearby
+            // (e.g., canonical "Ilaiyaraaja" vs polluted tag "Ilayaraja"), prefer the canonical spelling.
+            let exact_w = *exact_weight;
+            let mut better: Option<(f64, usize, &str)> = None;
+            let seg_chars: Vec<char> = norm.chars().collect();
+            for (cand_norm, (cand_disp, cand_w)) in &self.known_artists {
+                if *cand_w < exact_w.saturating_mul(2) || cand_norm == &norm || cand_norm.len() < 4 {
+                    continue;
+                }
+                let cand_chars: Vec<char> = cand_norm.chars().collect();
+                let max_l = seg_chars.len().max(cand_chars.len());
+                let lev_d = levenshtein_chars(&seg_chars, &cand_chars) as f64 / max_l as f64;
+                let phon_d = phonetic_string_dist(trimmed, cand_disp);
+                if lev_d <= 0.22 || phon_d <= 0.18 {
+                    let take = match better {
+                        None => true,
+                        Some((bd, bw, _)) => *cand_w > bw || (*cand_w == bw && lev_d < bd),
+                    };
+                    if take {
+                        better = Some((lev_d, *cand_w, cand_disp.as_str()));
+                    }
+                }
+            }
+            if let Some((_, _, better_disp)) = better {
+                return Some(better_disp.to_string());
+            }
+            return Some(canonical.clone());
+        }
+        // Fuzzy alias match (handles "Aniruth" vs "Anirudh", "Harris Jeyaraj" vs "Harris Jayaraj", "Ilayaraja" vs "Ilaiyaraaja")
+        if norm.len() >= 4 {
+            let mut best: Option<(f64, usize, &str)> = None;
+            let seg_chars: Vec<char> = norm.chars().collect();
+            for (cand_norm, (cand_disp, weight)) in &self.known_artists {
+                if cand_norm.len() < 4 {
+                    continue;
+                }
+                let cand_chars: Vec<char> = cand_norm.chars().collect();
+                let max_l = seg_chars.len().max(cand_chars.len());
+                let dist = levenshtein_chars(&seg_chars, &cand_chars) as f64 / max_l as f64;
+                if dist <= 0.22 {
+                    let take = match best {
+                        None => true,
+                        Some((bd, bw, _)) => dist < bd - 1e-6 || ((dist - bd).abs() <= 1e-6 && *weight > bw),
+                    };
+                    if take {
+                        best = Some((dist, *weight, cand_disp.as_str()));
+                    }
+                } else if !trimmed.contains(' ') && trimmed.len() >= 5 {
+                    // Single-token folder name matching first name of a multi-word catalogue artist (e.g. "Aniruth" -> "Anirudh Ravichander")
+                    if let Some(first_word) = cand_disp.split_whitespace().next() {
+                        let fw_norm = normalize_alnum_string(first_word);
+                        if fw_norm.len() >= 5 {
+                            let fw_chars: Vec<char> = fw_norm.chars().collect();
+                            let fw_max = seg_chars.len().max(fw_chars.len());
+                            let fw_dist = levenshtein_chars(&seg_chars, &fw_chars) as f64 / fw_max as f64;
+                            if fw_dist <= 0.20 {
+                                let eff = fw_dist + 0.05;
+                                let take = match best {
+                                    None => true,
+                                    Some((bd, bw, _)) => eff < bd - 1e-6 || ((eff - bd).abs() <= 1e-6 && *weight > bw),
+                                };
+                                if take {
+                                    best = Some((eff, *weight, cand_disp.as_str()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, disp)) = best {
+                return Some(disp.to_string());
+            }
+        }
+        None
+    }
+}
+
+pub fn standard_language_token(lower: &str) -> Option<&'static str> {
+    match lower.trim() {
+        "tamil" => Some("Tamil"),
+        "hindi" => Some("Hindi"),
+        "english" => Some("English"),
+        "telugu" => Some("Telugu"),
+        "malayalam" => Some("Malayalam"),
+        "kannada" => Some("Kannada"),
+        "punjabi" => Some("Punjabi"),
+        "bengali" => Some("Bengali"),
+        "marathi" => Some("Marathi"),
+        "gujarati" => Some("Gujarati"),
+        "urdu" => Some("Urdu"),
+        "sanskrit" => Some("Sanskrit"),
+        "spanish" => Some("Spanish"),
+        "french" => Some("French"),
+        "german" => Some("German"),
+        "italian" => Some("Italian"),
+        "japanese" => Some("Japanese"),
+        "korean" => Some("Korean"),
+        "chinese" | "mandarin" | "cantonese" => Some("Chinese"),
+        "arabic" => Some("Arabic"),
+        "persian" => Some("Persian"),
+        "portuguese" => Some("Portuguese"),
+        "russian" => Some("Russian"),
+        _ => None,
+    }
+}
+
+pub fn extract_language_tokens_from_text(raw: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for tok in raw.split(|c: char| !c.is_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(lang) = standard_language_token(&tok.to_ascii_lowercase()) {
+            if !found.contains(&lang) {
+                found.push(lang);
+            }
+        }
+    }
+    found
+}
+
+pub fn is_structural_bucket_name(segment: &str) -> bool {
+    let trimmed = segment.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    // Single-letter or numeric alphabetical sharding folders ("A", "B", "0-9", "#")
+    if lower.len() == 1 || lower == "0-9" || lower == "0 - 9" || lower == "#" {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "music"
+            | "music collection"
+            | "audio"
+            | "master"
+            | "master-test"
+            | "mastertest"
+            | "library"
+            | "albums"
+            | "album"
+            | "tidal"
+            | "qobuz"
+            | "flac"
+            | "dsd"
+            | "wav"
+            | "mp3"
+            | "m4a"
+            | "sacd"
+            | "hi-res"
+            | "hires"
+            | "lossless"
+            | "remastered"
+            | "torrents"
+            | "to burn"
+            | "new folder"
+            | "others"
+            | "other"
+            | "ost"
+            | "soundtrack"
+            | "soundtracks"
+            | "compilations"
+            | "compilation"
+            | "various"
+            | "various artists"
+            | "compilations - various artists"
+            | "cadence-mounts"
+            | "tmp"
+            | "mnt"
+            | "media"
+    )
+}
+
+fn looks_like_numbered_track_tag(s: &str) -> bool {
+    let mut chars = s.trim().chars();
+    let Some(c0) = chars.next() else { return false };
+    let Some(c1) = chars.next() else { return false };
+    c0.is_ascii_digit() && c1.is_ascii_digit() && chars.next() == Some(' ')
+}
+
+fn title_case_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    format!("{}{}", first.to_uppercase(), chars.as_str())
+}
+
+pub fn normalize_alnum_string(input: &str) -> String {
+    normalize_alnum(input).into_iter().collect()
+}
+
+pub fn phonetic_fold_alnum(input: &str) -> Vec<char> {
+    let raw: String = normalize_alnum(input).into_iter().collect();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    // Fold common Indian/transliteration phonetic variants, aspirated/voiced stops, and geminated consonants
+    let mut s = raw
+        .replace("aa", "a")
+        .replace("ee", "i")
+        .replace("oo", "u")
+        .replace("ae", "e")
+        .replace("ey", "e")
+        .replace("ay", "e")
+        .replace("iy", "i")
+        .replace("dh", "d")
+        .replace("th", "t")
+        .replace("bh", "b")
+        .replace("gh", "g")
+        .replace("kh", "k")
+        .replace("ph", "f")
+        .replace("sh", "s")
+        .replace("zh", "l");
+    if s.starts_with("ye") && s.len() >= 4 {
+        s = format!("e{}", &s[2..]);
+    }
+    let mut collapsed = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let folded = match ch {
+            'd' => 't',
+            'g' => 'k',
+            'b' => 'p',
+            'w' => 'v',
+            other => other,
+        };
+        if collapsed.last().copied() != Some(folded) {
+            collapsed.push(folded);
+        }
+    }
+    collapsed
+}
+
+pub fn phonetic_string_dist(s1: &str, s2: &str) -> f64 {
+    let a = phonetic_fold_alnum(s1);
+    let b = phonetic_fold_alnum(s2);
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let max_len = a.len().max(b.len());
+    levenshtein_chars(&a, &b) as f64 / max_len as f64
+}
+
+pub fn flexible_text_dist(s1: &str, s2: &str) -> f64 {
+    let exact = string_dist(Some(s1), Some(s2));
+    // Also check stripped subtitle variants (e.g. "16 Vayadhinilae" vs "16 Vayathinile (Original Motion Picture Soundtrack)")
+    let c1 = clean_folder_album_title(s1).0;
+    let c2 = clean_folder_album_title(s2).0;
+    let phon = (phonetic_string_dist(&c1, &c2) + 0.03).min(1.0);
+    exact.min(phon)
+}
+
+pub fn filename_title_dist(
+    local_filename_title: &str,
+    candidate_title: &str,
+    duration_diff_secs: Option<f64>,
+) -> f64 {
+    let base = flexible_text_dist(local_filename_title, candidate_title);
+    if base <= 0.12 {
+        return base;
+    }
+    let l_norm = normalize_alnum_string(local_filename_title);
+    let c_norm = normalize_alnum_string(candidate_title);
+    let duration_ok = duration_diff_secs
+        .map(|d| d <= TRACK_LENGTH_GRACE_SECS)
+        .unwrap_or(true);
+    if duration_ok && l_norm.len() >= 5 && c_norm.len() > l_norm.len() {
+        // Check truncated filename prefix (e.g., "ENDRENDRUM" -> "Endrendrum Punnagai")
+        if c_norm.starts_with(&l_norm) {
+            return 0.06;
+        }
+        let l_phon: String = phonetic_fold_alnum(local_filename_title).into_iter().collect();
+        let c_phon: String = phonetic_fold_alnum(candidate_title).into_iter().collect();
+        if l_phon.len() >= 4 && c_phon.starts_with(&l_phon) {
+            return 0.08;
+        }
+        if let Some(first_word) = candidate_title.split_whitespace().next() {
+            if phonetic_string_dist(local_filename_title, first_word) <= 0.20 {
+                return 0.09;
+            }
+        }
+    }
+    base
+}
+
+fn has_conflicting_language_marker(candidate_title: &str, expected_language: &str) -> bool {
+    let expected_lower = expected_language.trim().to_ascii_lowercase();
+    let langs = extract_language_tokens_from_text(candidate_title);
+    if langs.is_empty() {
+        return false;
+    }
+    let has_expected = langs.iter().any(|l| l.eq_ignore_ascii_case(&expected_lower));
+    !has_expected
+}
+
+pub fn split_normalized_path_segments(raw_path: &str) -> Vec<String> {
+    let normalized = raw_path.trim().replace('\\', "/");
+    let stripped = normalized
+        .strip_prefix("//?/UNC/")
+        .or_else(|| normalized.strip_prefix("//?/"))
+        .unwrap_or(&normalized);
+    stripped
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn is_disc_or_ost_sub_folder(name: &str) -> Option<Option<u32>> {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "ost" || lower == "bonus" || lower == "bonus disc" || lower == "extras" {
+        return Some(None);
+    }
+    // Check "CD1", "CD 2", "Disc 1 - History Begins", "Rahmania CD3", etc.
+    for prefix in ["cd", "disc", "disk", "vol", "volume"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits: String = rest
+                .trim_start_matches([' ', '-', '_', '.'])
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(num) = digits.parse::<u32>() {
+                if num > 0 && num <= 99 {
+                    return Some(Some(num));
+                }
+            }
+        }
+    }
+    // Check trailing "CD 1" / "CD02" inside a folder name like "The Passion ... CD 1" or "Signature Collection 2 - CD1"
+    for marker in [" cd ", " cd", " disc ", " disk "] {
+        if let Some(pos) = lower.rfind(marker) {
+            let after = lower[pos + marker.len()..].trim();
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() && digits.len() == after.len() {
+                if let Ok(num) = digits.parse::<u32>() {
+                    if num > 0 && num <= 99 {
+                        return Some(Some(num));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn canonical_album_folder(folder_path: &str) -> String {
+    let segs = split_normalized_path_segments(folder_path);
+    if segs.len() >= 2 {
+        if let Some(last) = segs.last() {
+            if is_disc_or_ost_sub_folder(last).is_some() {
+                return segs[..segs.len() - 1].join("/");
+            }
+        }
+    }
+    segs.join("/")
+}
+
+/// Cleans technical/rip/label noise from an album folder name while preserving semantic musical qualifiers
+/// like `(Acoustic)`, `(Deluxe)`, `(Remix)`, `(Live)`, `(Instrumental)`, `(Unplugged)`.
+/// Returns `(cleaned_title, year_hint, edition_hint)`.
+pub fn clean_folder_album_title(raw: &str) -> (String, Option<i32>, Option<String>) {
+    let mut s = raw.trim().to_string();
+    let mut year_hint: Option<i32> = None;
+    let mut editions: Vec<String> = Vec::new();
+
+    // 1. Extract leading year prefix like "1982 - Thriller"
+    if s.len() >= 7 {
+        let bytes = s.as_bytes();
+        if bytes[0..4].iter().all(|b| b.is_ascii_digit()) {
+            if let Ok(y) = s[0..4].parse::<i32>() {
+                if (1940..=2035).contains(&y) {
+                    let rest = s[4..].trim_start();
+                    if let Some(after_dash) = rest.strip_prefix('-').or_else(|| rest.strip_prefix('.')) {
+                        year_hint = Some(y);
+                        s = after_dash.trim().to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Inspect bracketed `[...]` and parenthesized `(...)` blocks
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '[' || ch == '(' {
+            let close = if ch == '[' { ']' } else { ')' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == close) {
+                let inner: String = chars[i + 1..i + 1 + rel_end].iter().collect();
+                let inner_trim = inner.trim();
+                let inner_lower = inner_trim.to_ascii_lowercase();
+                let is_semantic = !inner_trim.is_empty()
+                    && [
+                        "acoustic",
+                        "deluxe",
+                        "remix",
+                        "remixes",
+                        "live",
+                        "instrumental",
+                        "karaoke",
+                        "unplugged",
+                        "expanded",
+                        "orchestral",
+                        "collector",
+                        "anniversary",
+                        "remaster",
+                        "remastered",
+                    ]
+                    .iter()
+                    .any(|kw| inner_lower.contains(kw))
+                    && !inner_lower.contains("cd rip")
+                    && !inner_lower.contains("pggb");
+                if is_semantic && ch == '(' {
+                    out.push('(');
+                    out.push_str(inner_trim);
+                    out.push(')');
+                } else {
+                    if let Ok(y) = inner_trim.parse::<i32>() {
+                        if (1940..=2035).contains(&y) && year_hint.is_none() {
+                            year_hint = Some(y);
+                        } else if (1..=20).contains(&y) {
+                            editions.push(inner_trim.to_string());
+                        }
+                    } else if !inner_trim.is_empty()
+                        && !inner_lower.contains("original motion picture")
+                        && !inner_lower.contains("from ")
+                    {
+                        editions.push(inner_trim.to_string());
+                    }
+                }
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    // 3. Strip trailing/inline rip & version noise outside brackets
+    let mut tokens: Vec<&str> = out.split_whitespace().collect();
+    loop {
+        let Some(last) = tokens.last().copied() else { break };
+        let l = last.to_ascii_lowercase();
+        let prev = tokens
+            .len()
+            .checked_sub(2)
+            .and_then(|idx| tokens.get(idx))
+            .map(|p| p.to_ascii_lowercase());
+        if l == "cdrip" || l == "cd-rip" || l == "v2.0" || l == "pggb" || l == "flac" || l == "dsd" {
+            tokens.pop();
+            continue;
+        }
+        if l == "rip" && matches!(prev.as_deref(), Some("cd" | "cd-" | "sacd" | "eac" | "web" | "flac" | "wav")) {
+            tokens.pop();
+            tokens.pop();
+            continue;
+        }
+        if let Ok(num) = l.parse::<u32>() {
+            if (1950..=2035).contains(&num) && tokens.len() >= 2 && year_hint.is_none() {
+                // e.g. "Kaaki Sattai 2014 CD RIP" (after popping CD RIP)
+                year_hint = Some(num as i32);
+                tokens.pop();
+                continue;
+            }
+            if (1..=20).contains(&num)
+                && tokens.len() >= 3
+                && matches!(prev.as_deref(), Some("-" | "–" | "vol" | "copy" | "part"))
+            {
+                // Strip copy/volume suffixes like "Sethu - 2" or "Album Vol 2"
+                editions.push(num.to_string());
+                tokens.pop();
+                tokens.pop();
+                continue;
+            }
+        }
+        if l == "-" || l == "–" {
+            tokens.pop();
+            continue;
+        }
+        break;
+    }
+
+    let cleaned = tokens
+        .join(" ")
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | ':'))
+        .to_string();
+    let final_title = if cleaned.is_empty() {
+        raw.trim().to_string()
+    } else {
+        cleaned
+    };
+    let edition_hint = (!editions.is_empty()).then(|| editions.join(" · "));
+    (final_title, year_hint, edition_hint)
+}
+
+pub fn clean_folder_album_stem(raw: &str) -> String {
+    let (clean, _, _) = clean_folder_album_title(raw);
+    normalize_alnum_string(&clean)
+}
+
+pub fn strip_semantic_edition_suffix_for_clustering(raw: &str) -> String {
+    let (clean, _, _) = clean_folder_album_title(raw);
+    let no_parens = strip_paired_delimited(&clean, '(', ')');
+    let no_brackets = strip_paired_delimited(&no_parens, '[', ']');
+    let norm = normalize_alnum_string(&no_brackets);
+    if norm.is_empty() {
+        normalize_alnum_string(&clean)
+    } else {
+        norm
+    }
+}
+
+pub fn parse_folder_path_evidence(
+    folder_path: &str,
+    watched_roots: &[String],
+    vocab: &CatalogueFolderVocabulary,
+) -> ParsedFolderEvidence {
+    let mut segs = split_normalized_path_segments(folder_path);
+
+    // Strip longest matching watched_root prefix so root directory names never pollute segment classification
+    let mut best_prefix_len = 0usize;
+    for root in watched_roots {
+        let root_segs = split_normalized_path_segments(root);
+        if !root_segs.is_empty()
+            && segs.len() > root_segs.len()
+            && segs[..root_segs.len()]
+                .iter()
+                .zip(root_segs.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            && root_segs.len() > best_prefix_len
+        {
+            best_prefix_len = root_segs.len();
+        }
+    }
+    if best_prefix_len > 0 {
+        segs.drain(0..best_prefix_len);
+    } else {
+        // Also strip container/SMB mount wrapper prefixes like /tmp/cadence-mounts/smb_xxx or drive letters "E:"
+        if segs.len() >= 3 && segs[0] == "tmp" && segs[1] == "cadence-mounts" {
+            segs.drain(0..3);
+        }
+        while segs.len() > 1
+            && (segs[0].ends_with(':')
+                || matches!(
+                    segs[0].to_ascii_lowercase().as_str(),
+                    "mnt" | "media" | "music" | "music collection" | "master" | "master-test"
+                ))
+        {
+            segs.remove(0);
+        }
+        // Skip leading server IP + share segments on UNC paths like //192.168.1.6/Mathan/Music Collection/Master/...
+        if let Some(master_pos) = segs
+            .iter()
+            .position(|s| matches!(s.to_ascii_lowercase().as_str(), "master" | "tidal"))
+        {
+            if master_pos + 1 < segs.len() {
+                segs.drain(0..=master_pos);
+            }
+        }
+    }
+
+    if segs.is_empty() {
+        return ParsedFolderEvidence::default();
+    }
+
+    let mut disc_number: Option<u32> = None;
+    let mut is_compilation_hint = false;
+
+    // Step 1: Collapse trailing disc/OST/duplicate wrapper folders from the leaf upward
+    while segs.len() >= 2 {
+        let last = segs.last().unwrap().clone();
+        if let Some(opt_disc) = is_disc_or_ost_sub_folder(&last) {
+            if disc_number.is_none() {
+                disc_number = opt_disc;
+            }
+            segs.pop();
+            continue;
+        }
+        let parent = &segs[segs.len() - 2];
+        let last_stem = clean_folder_album_stem(&last);
+        let parent_stem = clean_folder_album_stem(parent);
+        if !last_stem.is_empty() && last_stem == parent_stem {
+            // e.g. "Mayavi CD RIP/Mayavi" -> collapse into parent so we keep rip/edition context
+            segs.pop();
+            continue;
+        }
+        break;
+    }
+
+    // Step 2: Detect reversed ".../<Album>/<Artist>" leaf (e.g. "December Pookal CD RIP/Illayaraja")
+    let mut raw_artist_folder: Option<String> = None;
+    let mut album_artist: Option<String> = None;
+    if segs.len() >= 2 {
+        let leaf = segs.last().unwrap().clone();
+        let parent = segs[segs.len() - 2].clone();
+        if is_va_artist(&leaf) {
+            is_compilation_hint = true;
+            segs.pop();
+        } else if let Some(leaf_artist) = vocab.match_artist(&leaf) {
+            // Only treat leaf as artist if parent is NOT already an artist (or structural/language bucket)
+            if vocab.match_artist(&parent).is_none()
+                && vocab.match_language(&parent).is_none()
+                && !is_structural_bucket_name(&parent)
+            {
+                raw_artist_folder = Some(leaf);
+                album_artist = Some(leaf_artist);
+                segs.pop();
+            }
+        }
+    }
+
+    // Step 3: Extract Album Title, Year Hint, and Edition Hint from current leaf
+    let raw_album_folder = segs.pop().unwrap_or_default();
+    let (mut album_title, year_hint, edition_hint) = clean_folder_album_title(&raw_album_folder);
+
+    // Step 4: Walk ancestor segments upward to classify Language, Genre, and Album Artist
+    let mut language: Option<String> = None;
+    let mut genre_hint: Option<String> = None;
+    for ancestor in segs.iter().rev() {
+        let anc_trim = ancestor.trim();
+        let anc_lower = anc_trim.to_ascii_lowercase();
+        if anc_lower.contains("various artists") || anc_lower.contains("compilation") {
+            is_compilation_hint = true;
+            continue;
+        }
+        if is_structural_bucket_name(anc_trim) {
+            continue;
+        }
+        if language.is_none() {
+            if let Some(lang) = vocab.match_language(anc_trim) {
+                language = Some(lang);
+                continue;
+            }
+        }
+        if album_artist.is_none() {
+            if let Some(matched) = vocab.match_artist(anc_trim) {
+                raw_artist_folder = Some(anc_trim.to_string());
+                album_artist = Some(matched);
+                continue;
+            }
+        }
+        if genre_hint.is_none() {
+            if let Some(g) = vocab.match_genre(anc_trim) {
+                genre_hint = Some(g);
+                continue;
+            }
+        }
+    }
+
+    // Step 5: Handle single-folder "<Artist> - <Album>" layout when no ancestor artist was found
+    if album_artist.is_none() {
+        if let Some((left, right)) = album_title.split_once(" - ") {
+            if let Some(matched) = vocab.match_artist(left.trim()) {
+                if !right.trim().is_empty() {
+                    raw_artist_folder = Some(left.trim().to_string());
+                    album_artist = Some(matched);
+                    album_title = right.trim().to_string();
+                }
+            }
+        }
+    }
+
+    // Universal fallback: if there is an unclassified non-structural ancestor immediately above album
+    // and below language/genre, treat it as the raw artist folder when album_artist is still None
+    if album_artist.is_none() && !segs.is_empty() {
+        let immediate_parent = segs.last().unwrap().trim();
+        let parent_lower = immediate_parent.to_ascii_lowercase();
+        if !is_structural_bucket_name(immediate_parent)
+            && vocab.match_language(immediate_parent).is_none()
+            && vocab.match_genre(immediate_parent).is_none()
+            && !parent_lower.contains("various")
+            && !parent_lower.contains("compilation")
+            && !vocab.known_genres.contains_key(&parent_lower)
+        {
+            raw_artist_folder = Some(immediate_parent.to_string());
+            album_artist = Some(immediate_parent.to_string());
+        }
+    }
+
+    ParsedFolderEvidence {
+        album_title,
+        raw_album_folder,
+        album_artist,
+        raw_artist_folder,
+        language,
+        genre_hint,
+        year_hint,
+        edition_hint,
+        disc_number,
+        is_compilation_hint,
+    }
+}
+
+pub fn parse_filename_evidence(file_name: &str) -> ParsedFilenameEvidence {
+    // Strip extension
+    let stem = match file_name.trim().rsplit_once('.') {
+        Some((s, ext)) if ext.len() <= 6 => s.trim(),
+        _ => file_name.trim(),
+    };
+
+    // Strip PGGB / sample-rate technical conversion tags like "(16_44_1_DSD256 PGGB)"
+    let mut clean = stem.to_string();
+    for marker in ["(16_", "(24_", "(32_", "[PGGB", "(PGGB"] {
+        if let Some(pos) = clean.find(marker) {
+            clean = clean[..pos].trim().to_string();
+        }
+    }
+
+    // Collapse duplicated "X - X" filenames like "01 PAKKAM VANTHU - 01 PAKKAM VANTHU"
+    if let Some((left, right)) = clean.split_once(" - ") {
+        if left.trim().eq_ignore_ascii_case(right.trim()) {
+            clean = left.trim().to_string();
+        }
+    }
+
+    let mut disc_number: Option<u32> = None;
+    let mut track_number: Option<u32> = None;
+
+    let strip_leading_track_num = |input: &str| -> (Option<u32>, Option<u32>, String) {
+        let mut s = input.trim().trim_start_matches(['-', '_', '.']).trim();
+        // Check "D-TT " (e.g. "1-03 Song")
+        if s.len() >= 4 {
+            let b = s.as_bytes();
+            if b[0].is_ascii_digit() && (b[1] == b'-' || b[1] == b'.') {
+                let rest = &s[2..];
+                let trk_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !trk_digits.is_empty() && trk_digits.len() <= 2 {
+                    let after = rest[trk_digits.len()..].trim_start();
+                    if after.starts_with(['.', '-', '_', ' ']) || !after.is_empty() {
+                        let d = (b[0] - b'0') as u32;
+                        let t = trk_digits.parse::<u32>().ok();
+                        let cleaned = after.trim_start_matches(['.', '-', '_', ' ']).trim().to_string();
+                        if !cleaned.is_empty() {
+                            return (Some(d), t, cleaned);
+                        }
+                    }
+                }
+            }
+        }
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && digits.len() <= 3 {
+            let after = &s[digits.len()..];
+            let sep_ok = after.is_empty()
+                || after.starts_with([' ', '.', '-', '_']);
+            if sep_ok {
+                if let Ok(num) = digits.parse::<u32>() {
+                    if num > 0 && num <= 200 {
+                        let rest = after
+                            .trim_start_matches([' ', '.', '-', '_'])
+                            .trim()
+                            .to_string();
+                        if !rest.is_empty() {
+                            return (None, Some(num), rest);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = &mut s;
+        (None, None, input.trim().to_string())
+    };
+
+    let (d0, t0, after_num) = strip_leading_track_num(&clean);
+    if d0.is_some() {
+        disc_number = d0;
+    }
+    if t0.is_some() {
+        track_number = t0;
+    }
+
+    let mut artist_hint: Option<String> = None;
+    let mut final_title = after_num.clone();
+
+    // Check "<Artist> - <TrackNum>? <Title>" or "<TrackNum> <Artist> - <Title>"
+    if let Some((left, right)) = after_num.split_once(" - ") {
+        let l_trim = left.trim();
+        let r_trim = right.trim();
+        if !l_trim.is_empty() && !r_trim.is_empty() {
+            let (_, r_trk, r_title) = strip_leading_track_num(r_trim);
+            if r_trk.is_some() && track_number.is_none() {
+                track_number = r_trk;
+            }
+            // Also check "<TrackNum> <Artist> - <Title>" where l_trim didn't consume track number inside "01  Karthik, Andrea - Oheesa"
+            artist_hint = Some(l_trim.to_string());
+            final_title = if !r_title.is_empty() { r_title } else { r_trim.to_string() };
+        }
+    }
+
+    ParsedFilenameEvidence {
+        clean_title: final_title.trim().to_string(),
+        track_number,
+        disc_number,
+        artist_hint,
+    }
+}
+

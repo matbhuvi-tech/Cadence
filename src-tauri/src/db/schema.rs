@@ -89,6 +89,8 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
             physical_combo_title TEXT,
             master_album_id TEXT REFERENCES master_albums(id) ON DELETE SET NULL,
             is_favorite INTEGER NOT NULL DEFAULT 0,
+            scan_cover_hash TEXT,
+            scan_cover_source TEXT,
             created_at TEXT NOT NULL
         );
 
@@ -336,6 +338,23 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
     let _ = conn.execute("ALTER TABLE releases ADD COLUMN is_compilation INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE releases ADD COLUMN physical_combo_title TEXT", []);
     let _ = conn.execute("ALTER TABLE releases ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0", []);
+    let has_scan_cover_hash = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('releases') WHERE name = 'scan_cover_hash')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_scan_cover_hash {
+        let _ = conn.execute("ALTER TABLE releases ADD COLUMN scan_cover_hash TEXT", []);
+    }
+    let has_scan_cover_source = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('releases') WHERE name = 'scan_cover_source')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !has_scan_cover_source {
+        let _ = conn.execute("ALTER TABLE releases ADD COLUMN scan_cover_source TEXT", []);
+    }
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_releases_scan_cover_hash ON releases(scan_cover_hash)", []);
     let _ = conn.execute("ALTER TABLE tracks ADD COLUMN is_compilation INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE tracks ADD COLUMN album_artist TEXT", []);
     let _ = conn.execute("ALTER TABLE tracks ADD COLUMN original_album TEXT", []);

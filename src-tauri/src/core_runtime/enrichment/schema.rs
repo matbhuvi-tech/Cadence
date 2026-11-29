@@ -123,6 +123,10 @@ pub struct EnrichmentAlbumSummary {
     pub artwork_width: Option<u32>,
     pub artwork_height: Option<u32>,
     pub updated_at: String,
+    #[serde(default)]
+    pub enrichment_route: String,
+    #[serde(default)]
+    pub scan_cover_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -166,6 +170,12 @@ pub struct EnrichmentAlbumDetail {
     pub pending_artwork_attempts: Option<u32>,
     pub pending_artwork_error: Option<String>,
     pub user_actions: Vec<UserActionRecord>,
+    #[serde(default)]
+    pub enrichment_route: String,
+    #[serde(default)]
+    pub folder_evidence: Option<serde_json::Value>,
+    #[serde(default)]
+    pub scan_cover_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -291,6 +301,123 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         .unwrap_or(false);
     if !has_override_url {
         conn.execute("ALTER TABLE artwork_queue ADD COLUMN override_url TEXT", [])?;
+    }
+
+    let has_scan_cover_hash: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('releases') WHERE name = 'scan_cover_hash')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_scan_cover_hash {
+        let _ = conn.execute("ALTER TABLE releases ADD COLUMN scan_cover_hash TEXT", []);
+    }
+    let has_scan_cover_source: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('releases') WHERE name = 'scan_cover_source')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_scan_cover_source {
+        let _ = conn.execute("ALTER TABLE releases ADD COLUMN scan_cover_source TEXT", []);
+    }
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_releases_scan_cover_hash ON releases(scan_cover_hash)",
+        [],
+    );
+
+    let has_enrichment_route: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('enrichment_album_state') WHERE name = 'enrichment_route')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_enrichment_route {
+        conn.execute(
+            "ALTER TABLE enrichment_album_state ADD COLUMN enrichment_route TEXT NOT NULL DEFAULT 'standard'",
+            [],
+        )?;
+    }
+    let has_folder_evidence_json: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('enrichment_album_state') WHERE name = 'folder_evidence_json')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_folder_evidence_json {
+        conn.execute(
+            "ALTER TABLE enrichment_album_state ADD COLUMN folder_evidence_json TEXT",
+            [],
+        )?;
+    }
+
+    backfill_scan_cover_hashes(conn)?;
+    Ok(())
+}
+
+pub fn backfill_scan_cover_hashes(conn: &Connection) -> Result<()> {
+    let has_releases_col: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('releases') WHERE name = 'scan_cover_hash')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_releases_col {
+        return Ok(());
+    }
+
+    let _ = conn.execute(
+        "UPDATE releases
+         SET scan_cover_hash = (
+                 SELECT ai.image_hash FROM artwork_items ai
+                 WHERE ai.entity_kind = 'album' AND ai.entity_id = releases.id
+                   AND ai.source IN ('embedded', 'folder', 'sidecar')
+                   AND ai.image_hash IS NOT NULL AND TRIM(ai.image_hash) != ''
+             ),
+             scan_cover_source = (
+                 SELECT ai.source FROM artwork_items ai
+                 WHERE ai.entity_kind = 'album' AND ai.entity_id = releases.id
+                   AND ai.source IN ('embedded', 'folder', 'sidecar')
+                   AND ai.image_hash IS NOT NULL AND TRIM(ai.image_hash) != ''
+             )
+         WHERE scan_cover_hash IS NULL
+           AND EXISTS (
+               SELECT 1 FROM artwork_items ai
+               WHERE ai.entity_kind = 'album' AND ai.entity_id = releases.id
+                 AND ai.source IN ('embedded', 'folder', 'sidecar')
+                 AND ai.image_hash IS NOT NULL AND TRIM(ai.image_hash) != ''
+           )",
+        [],
+    );
+
+    let has_engine_artwork: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_artwork')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_engine_artwork {
+        let _ = conn.execute(
+            "UPDATE releases
+             SET scan_cover_hash = (
+                     SELECT ea.etag FROM engine_artwork ea WHERE ea.release_id = releases.id
+                 ),
+                 scan_cover_source = COALESCE(scan_cover_source, 'scan_etag')
+             WHERE scan_cover_hash IS NULL
+               AND EXISTS (SELECT 1 FROM engine_artwork ea WHERE ea.release_id = releases.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM artwork_items ai
+                   WHERE ai.entity_kind = 'album' AND ai.entity_id = releases.id
+                     AND (ai.source LIKE 'external:%' OR ai.source = 'user_override')
+               )",
+            [],
+        );
     }
     Ok(())
 }
@@ -1016,7 +1143,9 @@ pub fn list_enrichment_albums(
                 ai.width,
                 ai.height,
                 COALESCE(e.updated_at, r.created_at),
-                r.folder_path
+                r.folder_path,
+                COALESCE(e.enrichment_route, 'standard'),
+                r.scan_cover_hash
          FROM releases r
          LEFT JOIN enrichment_album_state e ON e.release_id = r.id
          LEFT JOIN metadata_overlays ov_alb ON ov_alb.entity_type='release' AND ov_alb.entity_id=r.id AND ov_alb.field_name='album'
@@ -1049,6 +1178,8 @@ pub fn list_enrichment_albums(
                 artwork_width: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u32),
                 artwork_height: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u32),
                 updated_at: r.get(15)?,
+                enrichment_route: r.get(17)?,
+                scan_cover_hash: r.get(18)?,
             },
             r.get::<_, String>(16)?,
         ))
@@ -1184,9 +1315,11 @@ pub fn get_enrichment_album_detail(
         Option<f64>,
         String,
         Option<String>,
+        String,
+        Option<String>,
     )> = conn
         .query_row(
-            "SELECT status, provider, external_release_id, distance, runner_up_distance, vetoes_json, proposal_json
+            "SELECT status, provider, external_release_id, distance, runner_up_distance, vetoes_json, proposal_json, COALESCE(enrichment_route, 'standard'), folder_evidence_json
              FROM enrichment_album_state WHERE release_id = ?1",
             params![rid],
             |r| {
@@ -1198,25 +1331,57 @@ pub fn get_enrichment_album_detail(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             },
         )
         .optional()?;
 
-    let (status, provider, external_release_id, distance, runner_up_distance, vetoes, proposal) =
-        if let Some((st, prov, ext, d, r_d, vetoes_s, prop_s)) = state_row {
-            (
-                st,
-                prov,
-                ext,
-                d,
-                r_d,
-                serde_json::from_str::<Vec<serde_json::Value>>(&vetoes_s).unwrap_or_default(),
-                prop_s.and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()),
-            )
-        } else {
-            ("pending".into(), None, None, None, None, Vec::new(), None)
-        };
+    let scan_cover_hash: Option<String> = conn
+        .query_row(
+            "SELECT scan_cover_hash FROM releases WHERE id = ?1",
+            params![rid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    let (
+        status,
+        provider,
+        external_release_id,
+        distance,
+        runner_up_distance,
+        vetoes,
+        proposal,
+        enrichment_route,
+        folder_evidence,
+    ) = if let Some((st, prov, ext, d, r_d, vetoes_s, prop_s, route_s, fe_s)) = state_row {
+        (
+            st,
+            prov,
+            ext,
+            d,
+            r_d,
+            serde_json::from_str::<Vec<serde_json::Value>>(&vetoes_s).unwrap_or_default(),
+            prop_s.and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()),
+            route_s,
+            fe_s.and_then(|f| serde_json::from_str::<serde_json::Value>(&f).ok()),
+        )
+    } else {
+        (
+            "pending".into(),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            "standard".into(),
+            None,
+        )
+    };
 
     let mut tracks = Vec::new();
     let mut track_ids = Vec::new();
@@ -1362,6 +1527,9 @@ pub fn get_enrichment_album_detail(
         pending_artwork_attempts,
         pending_artwork_error,
         user_actions,
+        enrichment_route,
+        folder_evidence,
+        scan_cover_hash,
     }))
 }
 
@@ -2022,19 +2190,58 @@ pub fn enqueue_rerun(
     folder_id: Option<&str>,
     only_missing_or_failed: bool,
 ) -> Result<usize> {
+    enqueue_rerun_with_options(conn, release_id, folder_id, only_missing_or_failed, "auto")
+}
+
+pub fn enqueue_rerun_with_options(
+    conn: &mut Connection,
+    release_id: Option<&str>,
+    folder_id: Option<&str>,
+    only_missing_or_failed: bool,
+    route_mode: &str,
+) -> Result<usize> {
     let now = epoch_secs();
+    let normalized_route = match route_mode.trim().to_ascii_lowercase().as_str() {
+        "folder_evidence" | "standard" => route_mode.trim().to_ascii_lowercase(),
+        _ => "auto".to_string(),
+    };
+    let duplicate_report = if normalized_route == "auto" {
+        detect_corrupted_duplicate_releases(conn).ok()
+    } else {
+        None
+    };
+
+    let resolve_route_for = |rid: &str| -> &'static str {
+        match normalized_route.as_str() {
+            "folder_evidence" => "folder_evidence",
+            "standard" => "standard",
+            _ => {
+                if duplicate_report
+                    .as_ref()
+                    .is_some_and(|rep| rep.flagged_release_ids.contains(rid))
+                {
+                    "folder_evidence"
+                } else {
+                    "standard"
+                }
+            }
+        }
+    };
+
     if let Some(raw_rid) = release_id {
         let rid = strip_core_release_prefix(raw_rid);
+        let route = resolve_route_for(rid);
         let changed = conn.execute(
-            "INSERT INTO enrichment_album_state(release_id, status, attempt_count, next_retry_at, last_error, updated_at)
-             VALUES(?1, 'pending', 0, 0, NULL, CURRENT_TIMESTAMP)
+            "INSERT INTO enrichment_album_state(release_id, status, attempt_count, next_retry_at, last_error, enrichment_route, updated_at)
+             VALUES(?1, 'pending', 0, 0, NULL, ?2, CURRENT_TIMESTAMP)
              ON CONFLICT(release_id) DO UPDATE SET
                 status = CASE WHEN enrichment_album_state.status = 'user_locked' THEN 'user_locked' ELSE 'pending' END,
                 attempt_count = 0,
                 next_retry_at = 0,
                 last_error = NULL,
+                enrichment_route = ?2,
                 updated_at = CURRENT_TIMESTAMP",
-            params![rid],
+            params![rid, route],
         )?;
         let _ = conn.execute(
             "INSERT INTO artwork_queue(entity_kind, entity_id, priority, attempts, next_retry_at, enqueued_at, last_error)
@@ -2101,12 +2308,13 @@ pub fn enqueue_rerun(
         {
             continue;
         }
+        let route = resolve_route_for(rid);
         conn.execute(
-            "INSERT INTO enrichment_album_state(release_id, status, attempt_count, next_retry_at, last_error, updated_at)
-             VALUES(?1, 'pending', 0, 0, NULL, CURRENT_TIMESTAMP)
+            "INSERT INTO enrichment_album_state(release_id, status, attempt_count, next_retry_at, last_error, enrichment_route, updated_at)
+             VALUES(?1, 'pending', 0, 0, NULL, ?2, CURRENT_TIMESTAMP)
              ON CONFLICT(release_id) DO UPDATE SET
-                status = 'pending', attempt_count = 0, next_retry_at = 0, last_error = NULL, updated_at = CURRENT_TIMESTAMP",
-            params![rid],
+                status = 'pending', attempt_count = 0, next_retry_at = 0, last_error = NULL, enrichment_route = ?2, updated_at = CURRENT_TIMESTAMP",
+            params![rid, route],
         )?;
         conn.execute(
             "INSERT INTO artwork_queue(entity_kind, entity_id, priority, attempts, next_retry_at, enqueued_at, last_error)
@@ -2217,4 +2425,707 @@ pub fn list_enrichment_artist_portraits(
         out.push(row?);
     }
     Ok(out)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateCoverCluster {
+    pub cover_hash: String,
+    pub release_count: usize,
+    pub canonical_folder_count: usize,
+    pub excluded_multi_disc_count: usize,
+    pub distinct_artists: Vec<String>,
+    pub distinct_canonical_folders: Vec<String>,
+    pub sample_titles: Vec<String>,
+    pub release_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateTitleCluster {
+    pub normalized_title: String,
+    pub display_title: String,
+    pub release_count: usize,
+    pub divergent_folder_count: usize,
+    pub cover_hashes: Vec<String>,
+    pub distinct_canonical_folders: Vec<String>,
+    pub release_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorruptedDuplicateReport {
+    pub total_online_releases: usize,
+    pub releases_with_cover_hash: usize,
+    pub duplicate_cover_clusters: Vec<DuplicateCoverCluster>,
+    pub duplicate_title_clusters: Vec<DuplicateTitleCluster>,
+    #[serde(skip)]
+    pub flagged_release_ids: HashSet<String>,
+    #[serde(skip)]
+    pub split_compilation_release_ids: HashSet<String>,
+    pub flagged_release_count: usize,
+    pub split_compilation_excluded_count: usize,
+    pub multi_disc_collapsed_count: usize,
+    pub safe_edition_excluded_count: usize,
+}
+
+pub fn list_watched_root_paths(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT folder_path FROM watched_folders ORDER BY length(folder_path) DESC")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn build_catalogue_folder_vocabulary(
+    conn: &Connection,
+) -> Result<super::matcher::CatalogueFolderVocabulary> {
+    let mut vocab = super::matcher::CatalogueFolderVocabulary::default();
+
+    // 1. Existing DB genre & language values (languages are extracted from genres/genre_tags & folder segments)
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT TRIM(genre) FROM tracks WHERE is_online != 0 AND COALESCE(TRIM(genre), '') != ''",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let g_raw = row?;
+            for lang in super::matcher::extract_language_tokens_from_text(&g_raw) {
+                vocab.add_language(lang);
+            }
+            for part in g_raw.split([',', ';', '/']) {
+                vocab.add_genre(part);
+            }
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT genre_tags FROM releases WHERE COALESCE(TRIM(genre_tags), '') != ''",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            let s = row?;
+            for lang in super::matcher::extract_language_tokens_from_text(&s) {
+                vocab.add_language(lang);
+            }
+            if let Ok(arr) = serde_json::from_str::<Vec<String>>(&s) {
+                for g in arr {
+                    vocab.add_genre(&g);
+                }
+            } else {
+                for part in s.split([',', ';', '/']) {
+                    vocab.add_genre(part);
+                }
+            }
+        }
+    }
+
+    // 2. Folder ancestor language discovery across online release folders (handles unpopulated language tags too)
+    let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
+    let mut folder_paths = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT folder_path FROM releases r
+             WHERE COALESCE(TRIM(r.folder_path), '') != ''
+               AND EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online != 0)",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            folder_paths.push(row?);
+        }
+    }
+    for fp in &folder_paths {
+        for seg in super::matcher::split_normalized_path_segments(fp) {
+            if let Some(lang) = super::matcher::standard_language_token(&seg.to_ascii_lowercase()) {
+                vocab.add_language(lang);
+            }
+        }
+    }
+
+    // 3. Canonical artists, aliases, track album_artist/composer, release artist_credit/composer
+    {
+        let mut stmt = conn.prepare("SELECT name FROM canonical_artists WHERE COALESCE(TRIM(name), '') != ''")?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            vocab.add_artist(&row?, 500);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ca.name, aa.alias_norm
+             FROM artist_aliases aa
+             JOIN canonical_artists ca ON ca.id = aa.canonical_artist_id",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (canon, alias_norm) = row?;
+            vocab.add_artist_alias(&alias_norm, &canon, 8);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT TRIM(artist_credit), COUNT(*) FROM releases
+             WHERE COALESCE(TRIM(artist_credit), '') != ''
+             GROUP BY TRIM(artist_credit)",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (name, cnt) = row?;
+            vocab.add_artist(&name, (cnt.max(1) as usize).saturating_mul(2));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT TRIM(composer_name), COUNT(*) FROM releases
+             WHERE COALESCE(TRIM(composer_name), '') != ''
+             GROUP BY TRIM(composer_name)",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (name, cnt) = row?;
+            vocab.add_artist(&name, (cnt.max(1) as usize).saturating_mul(2));
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT TRIM(album_artist), COUNT(*) FROM tracks
+             WHERE is_online != 0 AND COALESCE(TRIM(album_artist), '') != ''
+             GROUP BY TRIM(album_artist)",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (name, cnt) = row?;
+            vocab.add_artist(&name, cnt.max(1) as usize);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT TRIM(composer), COUNT(*) FROM tracks
+             WHERE is_online != 0 AND COALESCE(TRIM(composer), '') != ''
+             GROUP BY TRIM(composer)",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (name, cnt) = row?;
+            vocab.add_artist(&name, cnt.max(1) as usize);
+        }
+    }
+
+    // 4. Universal folder-hierarchy reinforcement: if a non-structural ancestor immediately parents >= 3 distinct
+    //    canonical album folders and is not a language or genre, add it as a low-weight candidate artist folder name.
+    let mut parent_child_albums: HashMap<String, HashSet<String>> = HashMap::new();
+    for fp in &folder_paths {
+        let canon_album = super::matcher::canonical_album_folder(fp);
+        let mut segs = super::matcher::split_normalized_path_segments(&canon_album);
+        // Strip watched_root prefixes before inspecting parent segments
+        let mut best_prefix = 0usize;
+        for root in &watched_roots {
+            let root_segs = super::matcher::split_normalized_path_segments(root);
+            if !root_segs.is_empty()
+                && segs.len() > root_segs.len()
+                && segs[..root_segs.len()]
+                    .iter()
+                    .zip(root_segs.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                && root_segs.len() > best_prefix
+            {
+                best_prefix = root_segs.len();
+            }
+        }
+        if best_prefix > 0 {
+            segs.drain(0..best_prefix);
+        }
+        if segs.len() >= 2 {
+            let parent = segs[segs.len() - 2].trim().to_string();
+            let leaf = segs[segs.len() - 1].trim().to_string();
+            if !super::matcher::is_structural_bucket_name(&parent)
+                && vocab.match_language(&parent).is_none()
+                && vocab.match_genre(&parent).is_none()
+            {
+                parent_child_albums.entry(parent).or_default().insert(leaf);
+            }
+        }
+    }
+    for (parent, children) in parent_child_albums {
+        if children.len() >= 3 {
+            vocab.add_artist(&parent, 2);
+        }
+    }
+
+    Ok(vocab)
+}
+
+pub fn detect_corrupted_duplicate_releases(conn: &Connection) -> Result<CorruptedDuplicateReport> {
+    let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
+    let vocab = build_catalogue_folder_vocabulary(conn).unwrap_or_default();
+
+    struct ReleaseScanRow {
+        release_id: String,
+        title: String,
+        artist: String,
+        _folder_path: String,
+        canonical_folder: String,
+        exact_folder_norm: String,
+        cover_hash: Option<String>,
+        folder_evidence: super::matcher::ParsedFolderEvidence,
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT r.id, r.title, r.artist_credit, r.folder_path,
+                COALESCE(
+                    NULLIF(TRIM(r.scan_cover_hash), ''),
+                    CASE WHEN ai.source IN ('embedded', 'folder', 'sidecar') THEN NULLIF(TRIM(ai.image_hash), '') ELSE NULL END
+                ) AS effective_hash
+         FROM releases r
+         LEFT JOIN artwork_items ai ON ai.entity_kind = 'album' AND ai.entity_id = r.id
+         WHERE EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online != 0)",
+    )?;
+
+    let mut rows_out: Vec<ReleaseScanRow> = Vec::new();
+    let mut exact_folder_counts: HashMap<String, usize> = HashMap::new();
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })? {
+        let (release_id, title, artist, folder_path, cover_hash) = row?;
+        let exact_folder_norm = super::matcher::split_normalized_path_segments(&folder_path).join("/");
+        *exact_folder_counts.entry(exact_folder_norm.clone()).or_insert(0) += 1;
+        let canonical_folder = super::matcher::canonical_album_folder(&folder_path);
+        let folder_evidence =
+            super::matcher::parse_folder_path_evidence(&folder_path, &watched_roots, &vocab);
+        rows_out.push(ReleaseScanRow {
+            release_id,
+            title,
+            artist,
+            _folder_path: folder_path,
+            canonical_folder,
+            exact_folder_norm,
+            cover_hash: cover_hash.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            folder_evidence,
+        });
+    }
+
+    let mut report = CorruptedDuplicateReport {
+        total_online_releases: rows_out.len(),
+        releases_with_cover_hash: rows_out.iter().filter(|r| r.cover_hash.is_some()).count(),
+        ..Default::default()
+    };
+
+    // Split-compilation exclusion: an exact folder containing >= 3 distinct releases is treated as a split-compilation folder.
+    for row in &rows_out {
+        if exact_folder_counts
+            .get(&row.exact_folder_norm)
+            .copied()
+            .unwrap_or(0)
+            >= 3
+        {
+            report
+                .split_compilation_release_ids
+                .insert(row.release_id.clone());
+        }
+    }
+    report.split_compilation_excluded_count = report.split_compilation_release_ids.len();
+
+    // Group non-split-comp releases by cover hash
+    let mut by_hash: HashMap<String, Vec<&ReleaseScanRow>> = HashMap::new();
+    for row in &rows_out {
+        if report.split_compilation_release_ids.contains(&row.release_id) {
+            continue;
+        }
+        if let Some(ref h) = row.cover_hash {
+            by_hash.entry(h.clone()).or_default().push(row);
+        }
+    }
+
+    for (cover_hash, members) in by_hash {
+        let mut by_canon: HashMap<String, Vec<&ReleaseScanRow>> = HashMap::new();
+        for m in &members {
+            by_canon
+                .entry(m.canonical_folder.clone())
+                .or_default()
+                .push(*m);
+        }
+        let canon_count = by_canon.len();
+        let excluded_multi_disc = members.len().saturating_sub(canon_count);
+        if canon_count <= 1 {
+            if excluded_multi_disc > 0 {
+                report.multi_disc_collapsed_count += excluded_multi_disc;
+            }
+            continue;
+        }
+
+        // Check same-stem multi-version exclusion: if all canonical folders share the same base stem AND match their DB titles
+        let base_stems: HashSet<String> = members
+            .iter()
+            .map(|m| super::matcher::strip_semantic_edition_suffix_for_clustering(&m.folder_evidence.album_title))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let all_titles_match_folders = members.iter().all(|m| {
+            !super::matcher::is_placeholder_value(&m.title)
+                && super::matcher::flexible_text_dist(&m.folder_evidence.album_title, &m.title) <= 0.30
+        });
+        if base_stems.len() == 1 && all_titles_match_folders {
+            report.safe_edition_excluded_count += members.len();
+            continue;
+        }
+
+        let mut distinct_artists: Vec<String> = members
+            .iter()
+            .filter_map(|m| m.folder_evidence.album_artist.clone().or_else(|| Some(m.artist.clone())))
+            .filter(|a| !a.trim().is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        distinct_artists.sort();
+
+        let mut distinct_canonical_folders: Vec<String> = by_canon.keys().cloned().collect();
+        distinct_canonical_folders.sort();
+
+        let mut sample_titles: Vec<String> = members
+            .iter()
+            .map(|m| m.title.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        sample_titles.sort();
+        sample_titles.truncate(12);
+
+        let release_ids: Vec<String> = members.iter().map(|m| m.release_id.clone()).collect();
+        for rid in &release_ids {
+            report.flagged_release_ids.insert(rid.clone());
+        }
+
+        report.duplicate_cover_clusters.push(DuplicateCoverCluster {
+            cover_hash,
+            release_count: members.len(),
+            canonical_folder_count: canon_count,
+            excluded_multi_disc_count: excluded_multi_disc,
+            distinct_artists,
+            distinct_canonical_folders,
+            sample_titles,
+            release_ids,
+        });
+    }
+    report
+        .duplicate_cover_clusters
+        .sort_by(|a, b| b.canonical_folder_count.cmp(&a.canonical_folder_count).then_with(|| a.cover_hash.cmp(&b.cover_hash)));
+
+    // Also detect corrupted duplicate titles (even without shared artwork, e.g. coverless albums stamped "Alaigal Oyivathillai")
+    let mut by_norm_title: HashMap<String, Vec<&ReleaseScanRow>> = HashMap::new();
+    for row in &rows_out {
+        if report.split_compilation_release_ids.contains(&row.release_id)
+            || super::matcher::is_placeholder_value(&row.title)
+        {
+            continue;
+        }
+        let stem = super::matcher::strip_semantic_edition_suffix_for_clustering(&row.title);
+        if stem.len() < 4
+            || matches!(
+                stem.as_str(),
+                "greatesthits" | "bestof" | "originals" | "gold" | "essential" | "collection" | "singles" | "live"
+            )
+        {
+            continue;
+        }
+        by_norm_title.entry(stem).or_default().push(row);
+    }
+    for (norm_title, members) in by_norm_title {
+        let distinct_canon: HashSet<String> = members.iter().map(|m| m.canonical_folder.clone()).collect();
+        if distinct_canon.len() < 2 {
+            continue;
+        }
+        let divergent_members: Vec<&ReleaseScanRow> = members
+            .iter()
+            .copied()
+            .filter(|m| {
+                !m.folder_evidence.album_title.trim().is_empty()
+                    && super::matcher::flexible_text_dist(&m.folder_evidence.album_title, &m.title) > 0.35
+            })
+            .collect();
+        if divergent_members.len() < 2
+            && !(divergent_members.len() == 1
+                && (distinct_canon.len() >= 3
+                    || members
+                        .iter()
+                        .any(|m| report.flagged_release_ids.contains(&m.release_id))))
+        {
+            continue;
+        }
+        for m in &divergent_members {
+            report.flagged_release_ids.insert(m.release_id.clone());
+        }
+        let mut distinct_canonical_folders: Vec<String> = distinct_canon.into_iter().collect();
+        distinct_canonical_folders.sort();
+        let mut cover_hashes: Vec<String> = members
+            .iter()
+            .filter_map(|m| m.cover_hash.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        cover_hashes.sort();
+        let display_title = members
+            .first()
+            .map(|m| m.title.clone())
+            .unwrap_or_else(|| norm_title.clone());
+        let release_ids: Vec<String> = members.iter().map(|m| m.release_id.clone()).collect();
+        report.duplicate_title_clusters.push(DuplicateTitleCluster {
+            normalized_title: norm_title,
+            display_title,
+            release_count: members.len(),
+            divergent_folder_count: divergent_members.len(),
+            cover_hashes,
+            distinct_canonical_folders,
+            release_ids,
+        });
+    }
+    report
+        .duplicate_title_clusters
+        .sort_by(|a, b| b.divergent_folder_count.cmp(&a.divergent_folder_count).then_with(|| b.release_count.cmp(&a.release_count)));
+
+    report.flagged_release_count = report.flagged_release_ids.len();
+    Ok(report)
+}
+
+pub fn is_release_in_corrupted_duplicate_cluster(conn: &Connection, release_id: &str) -> bool {
+    let rid = strip_core_release_prefix(release_id);
+    detect_corrupted_duplicate_releases(conn)
+        .map(|rep| rep.flagged_release_ids.contains(rid))
+        .unwrap_or(false)
+}
+
+pub fn enqueue_duplicate_hash_folder_enrichment(
+    conn: &mut Connection,
+    force_requeue_already_routed: bool,
+    only_missing_or_stale: bool,
+) -> Result<usize> {
+    let report = detect_corrupted_duplicate_releases(conn)?;
+    if report.flagged_release_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = epoch_secs();
+    let mut queued = 0usize;
+    for rid in &report.flagged_release_ids {
+        let cur: Option<(String, String)> = conn
+            .query_row(
+                "SELECT status, COALESCE(enrichment_route, 'standard')
+                 FROM enrichment_album_state WHERE release_id = ?1",
+                params![rid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((ref status, ref route)) = cur {
+            if status == "user_locked" {
+                continue;
+            }
+            if !force_requeue_already_routed && route == "folder_evidence" {
+                continue;
+            }
+            if only_missing_or_stale {
+                let art_state: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT status, source FROM artwork_items WHERE entity_kind='album' AND entity_id=?1",
+                        params![rid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let art_missing_or_stale = match art_state {
+                    None => true,
+                    Some((ref ast, ref asrc)) => {
+                        matches!(ast.as_str(), "absent" | "found_stale")
+                            || matches!(asrc.as_deref(), Some("embedded" | "folder" | "sidecar") | None)
+                    }
+                };
+                let text_missing = matches!(status.as_str(), "no_match" | "pending" | "failed");
+                if !text_missing && !art_missing_or_stale {
+                    continue;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, attempt_count, next_retry_at, last_error, enrichment_route, updated_at)
+             VALUES(?1, 'pending', 0, 0, NULL, 'folder_evidence', CURRENT_TIMESTAMP)
+             ON CONFLICT(release_id) DO UPDATE SET
+                status = 'pending',
+                attempt_count = 0,
+                next_retry_at = 0,
+                last_error = NULL,
+                enrichment_route = 'folder_evidence',
+                updated_at = CURRENT_TIMESTAMP",
+            params![rid],
+        )?;
+        // Also demote any polluted local cover so artwork worker fetches authentic artwork once match succeeds
+        let _ = conn.execute(
+            "UPDATE artwork_items SET status = 'found_stale'
+             WHERE entity_kind = 'album' AND entity_id = ?1
+               AND source IN ('embedded', 'folder', 'sidecar')
+               AND status = 'found'",
+            params![rid],
+        );
+        let _ = conn.execute(
+            "INSERT INTO artwork_queue(entity_kind, entity_id, priority, attempts, next_retry_at, enqueued_at, last_error)
+             VALUES('album', ?1, 20, 0, 0, ?2, NULL)
+             ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+                attempts = 0, next_retry_at = 0, last_error = NULL",
+            params![rid, now],
+        );
+        queued += 1;
+    }
+    Ok(queued)
+}
+
+pub fn enqueue_rerun_all(
+    conn: &mut Connection,
+    only_duplicates: bool,
+    route_mode: &str,
+) -> Result<usize> {
+    if only_duplicates {
+        return enqueue_duplicate_hash_folder_enrichment(conn, true, false);
+    }
+    enqueue_rerun_with_options(conn, None, None, false, route_mode)
+}
+
+pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::Value> {
+    let report = detect_corrupted_duplicate_releases(conn)?;
+    let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
+    let vocab = build_catalogue_folder_vocabulary(conn).unwrap_or_default();
+
+    let mut route_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(e.enrichment_route, 'standard'), COALESCE(e.status, 'pending')
+             FROM releases r
+             LEFT JOIN enrichment_album_state e ON e.release_id = r.id
+             WHERE EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online != 0)",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (route, st) = row?;
+            *route_counts.entry(route).or_insert(0) += 1;
+            *status_counts.entry(st).or_insert(0) += 1;
+        }
+    }
+
+    // Compact duplicate cover clusters & sample parsed folder evidence (capped to keep support/IPC payloads small)
+    let cover_clusters: Vec<serde_json::Value> = report
+        .duplicate_cover_clusters
+        .iter()
+        .take(50)
+        .map(|c| {
+            serde_json::json!({
+                "coverHash": c.cover_hash,
+                "releaseCount": c.release_count,
+                "canonicalFolderCount": c.canonical_folder_count,
+                "excludedMultiDiscCount": c.excluded_multi_disc_count,
+                "distinctArtists": c.distinct_artists.iter().take(12).collect::<Vec<_>>(),
+                "sampleTitles": c.sample_titles.iter().take(12).collect::<Vec<_>>(),
+                "sampleCanonicalFolders": c.distinct_canonical_folders.iter().take(12).collect::<Vec<_>>(),
+                "sampleReleaseIds": c.release_ids.iter().take(20).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let title_clusters: Vec<serde_json::Value> = report
+        .duplicate_title_clusters
+        .iter()
+        .take(50)
+        .map(|c| {
+            serde_json::json!({
+                "normalizedTitle": c.normalized_title,
+                "displayTitle": c.display_title,
+                "releaseCount": c.release_count,
+                "divergentFolderCount": c.divergent_folder_count,
+                "coverHashes": c.cover_hashes,
+                "sampleCanonicalFolders": c.distinct_canonical_folders.iter().take(12).collect::<Vec<_>>(),
+                "sampleReleaseIds": c.release_ids.iter().take(20).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let mut flagged_samples = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.title, r.artist_credit, r.folder_path, r.scan_cover_hash,
+                    COALESCE(e.status, 'pending'), COALESCE(e.enrichment_route, 'standard'),
+                    e.provider, e.distance, e.folder_evidence_json
+             FROM releases r
+             LEFT JOIN enrichment_album_state e ON e.release_id = r.id
+             WHERE EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online != 0)
+             ORDER BY r.title ASC, r.id ASC",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<f64>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })? {
+            let (rid, title, artist, folder_path, cover_hash, status, route, provider, dist, fe_json) = row?;
+            if !report.flagged_release_ids.contains(&rid) && route != "folder_evidence" {
+                continue;
+            }
+            if flagged_samples.len() >= 100 {
+                break;
+            }
+            let parsed = fe_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .unwrap_or_else(|| {
+                    serde_json::to_value(super::matcher::parse_folder_path_evidence(
+                        &folder_path,
+                        &watched_roots,
+                        &vocab,
+                    ))
+                    .unwrap_or(serde_json::Value::Null)
+                });
+            let mut track_names = Vec::new();
+            if let Ok(mut tstmt) = conn.prepare(
+                "SELECT file_name FROM tracks WHERE release_id = ?1 AND is_online != 0 ORDER BY disc_number, track_number, file_name LIMIT 12",
+            ) {
+                if let Ok(trows) = tstmt.query_map(params![rid], |tr| tr.get::<_, String>(0)) {
+                    for tr in trows.flatten() {
+                        track_names.push(tr);
+                    }
+                }
+            }
+            flagged_samples.push(serde_json::json!({
+                "releaseId": rid,
+                "dbTitle": title,
+                "dbArtist": artist,
+                "folder": super::matcher::canonical_album_folder(&folder_path),
+                "scanCoverHash": cover_hash,
+                "status": status,
+                "route": route,
+                "provider": provider,
+                "distance": dist,
+                "parsedFolderEvidence": parsed,
+                "sampleTrackFiles": track_names,
+            }));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "summary": {
+            "totalOnlineReleases": report.total_online_releases,
+            "releasesWithCoverHash": report.releases_with_cover_hash,
+            "duplicateCoverClusterCount": report.duplicate_cover_clusters.len(),
+            "duplicateTitleClusterCount": report.duplicate_title_clusters.len(),
+            "flaggedReleaseCount": report.flagged_release_count,
+            "splitCompilationExcludedCount": report.split_compilation_excluded_count,
+            "multiDiscCollapsedCount": report.multi_disc_collapsed_count,
+            "safeEditionExcludedCount": report.safe_edition_excluded_count,
+            "routeCounts": route_counts,
+            "statusCounts": status_counts,
+            "vocabularyStats": {
+                "languages": vocab.known_languages.len(),
+                "genres": vocab.known_genres.len(),
+                "artistAliases": vocab.known_artists.len(),
+            }
+        },
+        "duplicateCoverClusters": cover_clusters,
+        "duplicateTitleClusters": title_clusters,
+        "flaggedSamples": flagged_samples,
+    }))
 }

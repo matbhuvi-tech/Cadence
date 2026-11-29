@@ -1002,6 +1002,133 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         }
     }
 
+    fn build_diagnostics_snapshot_data(&mut self, now: Instant) -> Value {
+        let idle = self.ensure_storage_idle_at(now).is_ok();
+        let debug_state = crate::diagnostics::get_state();
+        let recent_logs = crate::diagnostics::get_recent_logs();
+        let persisted_log_tail = crate::diagnostics::read_persisted_log_tail(64 * 1024);
+
+        let (rt_state, cooldown_secs) = self.idle_gate.runtime_state();
+        let current_album = self.idle_gate.current_album();
+        let provider_gates = self.idle_gate.provider_gates_snapshot();
+        let curate_prep_in_flight = self.idle_gate.curate_prep_settle_remaining_ms(1) > 0;
+
+        let mut enrichment_counts: HashMap<String, i64> = HashMap::new();
+        let mut enrichment_errors: Vec<Value> = Vec::new();
+        let mut artwork_queue_count: i64 = 0;
+        let mut artwork_errors: Vec<Value> = Vec::new();
+        let mut shares: Vec<smb::NetworkShareRecord> = Vec::new();
+        let mut enrichment_audit: Value = Value::Null;
+
+        if idle {
+            if let Some(db) = self.db.as_ref() {
+                {
+                    let conn = db.conn.lock();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT status, COUNT(*) FROM enrichment_album_state GROUP BY status",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                        }) {
+                            for (st, cnt) in rows.flatten() {
+                                enrichment_counts.insert(st, cnt);
+                            }
+                        }
+                    }
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT release_id, attempt_count, next_retry_at, last_error, updated_at
+                         FROM enrichment_album_state
+                         WHERE last_error IS NOT NULL AND TRIM(last_error) != ''
+                         ORDER BY updated_at DESC LIMIT 15",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok(json!({
+                                "releaseId": r.get::<_, String>(0)?,
+                                "attemptCount": r.get::<_, i64>(1)?,
+                                "nextRetryAt": r.get::<_, i64>(2)?,
+                                "lastError": r.get::<_, String>(3)?,
+                                "updatedAt": r.get::<_, String>(4)?,
+                            }))
+                        }) {
+                            enrichment_errors.extend(rows.flatten());
+                        }
+                    }
+                    artwork_queue_count = conn
+                        .query_row("SELECT COUNT(*) FROM artwork_queue", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT entity_kind, entity_id, attempts, next_retry_at, last_error
+                         FROM artwork_queue
+                         WHERE last_error IS NOT NULL AND TRIM(last_error) != ''
+                         ORDER BY enqueued_at DESC LIMIT 15",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok(json!({
+                                "entityKind": r.get::<_, String>(0)?,
+                                "entityId": r.get::<_, String>(1)?,
+                                "attempts": r.get::<_, i64>(2)?,
+                                "nextRetryAt": r.get::<_, i64>(3)?,
+                                "lastError": r.get::<_, String>(4)?,
+                            }))
+                        }) {
+                            artwork_errors.extend(rows.flatten());
+                        }
+                    };
+                    if let Ok(audit) = enrichment::schema::build_enrichment_support_audit(&conn) {
+                        enrichment_audit = audit;
+                    }
+                }
+                shares = smb::list_shares(db).unwrap_or_default();
+            }
+        }
+
+        let scan_status = self
+            .library
+            .as_mut()
+            .and_then(|lib| lib.request("folders.scan.status", &json!({}), idle).ok())
+            .unwrap_or(Value::Null);
+        let watched_folders = if idle {
+            self.library
+                .as_mut()
+                .and_then(|lib| lib.request("folders.list", &json!({}), true).ok())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+
+        json!({
+            "idle": idle,
+            "activity": self.owner.activity(),
+            "debugState": debug_state,
+            "recentLogs": recent_logs,
+            "persistedLogTail": persisted_log_tail,
+            "enrichment": {
+                "runtimeState": rt_state,
+                "cooldownRemainingSecs": cooldown_secs,
+                "currentAlbum": current_album.map(|(id, title)| json!({ "releaseId": id, "title": title })),
+                "curatePrepInFlight": curate_prep_in_flight,
+                "providerGates": provider_gates,
+                "albumStatusCounts": enrichment_counts,
+                "recentAlbumErrors": enrichment_errors,
+                "artworkQueueCount": artwork_queue_count,
+                "recentArtworkErrors": artwork_errors,
+            },
+            "enrichmentAudit": enrichment_audit,
+            "smb": {
+                "support": smb::get_smb_mount_support(),
+                "shares": shares,
+            },
+            "libraryScan": scan_status,
+            "watchedFolders": watched_folders,
+            "memoryArena": {
+                "retainedLockedBytes": self.arena.retained_locked_bytes(),
+                "availableBudgetBytes": self.arena.available_budget_bytes(),
+            },
+            "build": crate::build_info::current_build_info(),
+            "appDataDir": self.config.db_path.parent().map(|p| p.to_string_lossy().to_string()),
+        })
+    }
+
     fn handle_diagnostics_request_at(&mut self, parsed: &Value, now: Instant) -> Value {
         if parsed.get("engineId").and_then(Value::as_str) != Some(self.config.engine_id.as_str())
             || parsed.get("libraryId").and_then(Value::as_str)
@@ -1046,128 +1173,101 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                 }
             }
             "diagnostics.snapshot" => {
-                let idle = self.ensure_storage_idle_at(now).is_ok();
-                let debug_state = crate::diagnostics::get_state();
-                let recent_logs = crate::diagnostics::get_recent_logs();
-                let persisted_log_tail = crate::diagnostics::read_persisted_log_tail(64 * 1024);
-
-                let (rt_state, cooldown_secs) = self.idle_gate.runtime_state();
-                let current_album = self.idle_gate.current_album();
-                let provider_gates = self.idle_gate.provider_gates_snapshot();
-                let curate_prep_in_flight = self.idle_gate.curate_prep_settle_remaining_ms(1) > 0;
-
-                let mut enrichment_counts: HashMap<String, i64> = HashMap::new();
-                let mut enrichment_errors: Vec<Value> = Vec::new();
-                let mut artwork_queue_count: i64 = 0;
-                let mut artwork_errors: Vec<Value> = Vec::new();
-                let mut shares: Vec<smb::NetworkShareRecord> = Vec::new();
-
-                if idle {
-                    if let Some(db) = self.db.as_ref() {
-                        {
-                            let conn = db.conn.lock();
-                            if let Ok(mut stmt) = conn.prepare(
-                                "SELECT status, COUNT(*) FROM enrichment_album_state GROUP BY status",
-                            ) {
-                                if let Ok(rows) = stmt.query_map([], |r| {
-                                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                                }) {
-                                    for (st, cnt) in rows.flatten() {
-                                        enrichment_counts.insert(st, cnt);
-                                    }
-                                }
-                            }
-                            if let Ok(mut stmt) = conn.prepare(
-                                "SELECT release_id, attempt_count, next_retry_at, last_error, updated_at
-                                 FROM enrichment_album_state
-                                 WHERE last_error IS NOT NULL AND TRIM(last_error) != ''
-                                 ORDER BY updated_at DESC LIMIT 15",
-                            ) {
-                                if let Ok(rows) = stmt.query_map([], |r| {
-                                    Ok(json!({
-                                        "releaseId": r.get::<_, String>(0)?,
-                                        "attemptCount": r.get::<_, i64>(1)?,
-                                        "nextRetryAt": r.get::<_, i64>(2)?,
-                                        "lastError": r.get::<_, String>(3)?,
-                                        "updatedAt": r.get::<_, String>(4)?,
-                                    }))
-                                }) {
-                                    enrichment_errors.extend(rows.flatten());
-                                }
-                            }
-                            artwork_queue_count = conn
-                                .query_row("SELECT COUNT(*) FROM artwork_queue", [], |r| r.get(0))
-                                .unwrap_or(0);
-                            if let Ok(mut stmt) = conn.prepare(
-                                "SELECT entity_kind, entity_id, attempts, next_retry_at, last_error
-                                 FROM artwork_queue
-                                 WHERE last_error IS NOT NULL AND TRIM(last_error) != ''
-                                 ORDER BY enqueued_at DESC LIMIT 15",
-                            ) {
-                                if let Ok(rows) = stmt.query_map([], |r| {
-                                    Ok(json!({
-                                        "entityKind": r.get::<_, String>(0)?,
-                                        "entityId": r.get::<_, String>(1)?,
-                                        "attempts": r.get::<_, i64>(2)?,
-                                        "nextRetryAt": r.get::<_, i64>(3)?,
-                                        "lastError": r.get::<_, String>(4)?,
-                                    }))
-                                }) {
-                                    artwork_errors.extend(rows.flatten());
-                                }
-                            };
-                        }
-                        shares = smb::list_shares(db).unwrap_or_default();
-                    }
-                }
-
-                let scan_status = self
-                    .library
-                    .as_mut()
-                    .and_then(|lib| lib.request("folders.scan.status", &json!({}), idle).ok())
-                    .unwrap_or(Value::Null);
-                let watched_folders = if idle {
-                    self.library
-                        .as_mut()
-                        .and_then(|lib| lib.request("folders.list", &json!({}), true).ok())
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                };
-
+                let snapshot = self.build_diagnostics_snapshot_data(now);
+                json!({ "ok": true, "data": snapshot })
+            }
+            "diagnostics.support.scenarios" => {
                 json!({
                     "ok": true,
                     "data": {
-                        "idle": idle,
-                        "activity": self.owner.activity(),
-                        "debugState": debug_state,
-                        "recentLogs": recent_logs,
-                        "persistedLogTail": persisted_log_tail,
-                        "enrichment": {
-                            "runtimeState": rt_state,
-                            "cooldownRemainingSecs": cooldown_secs,
-                            "currentAlbum": current_album.map(|(id, title)| json!({ "releaseId": id, "title": title })),
-                            "curatePrepInFlight": curate_prep_in_flight,
-                            "providerGates": provider_gates,
-                            "albumStatusCounts": enrichment_counts,
-                            "recentAlbumErrors": enrichment_errors,
-                            "artworkQueueCount": artwork_queue_count,
-                            "recentArtworkErrors": artwork_errors,
-                        },
-                        "smb": {
-                            "support": smb::get_smb_mount_support(),
-                            "shares": shares,
-                        },
-                        "libraryScan": scan_status,
-                        "watchedFolders": watched_folders,
-                        "memoryArena": {
-                            "retainedLockedBytes": self.arena.retained_locked_bytes(),
-                            "availableBudgetBytes": self.arena.available_budget_bytes(),
-                        },
-                        "build": crate::build_info::current_build_info(),
-                        "appDataDir": self.config.db_path.parent().map(|p| p.to_string_lossy().to_string()),
+                        "scenarios": crate::support_bundle::support_scenarios(),
                     }
                 })
+            }
+            "diagnostics.support.preview" => {
+                let scenario = parsed
+                    .get("scenarioId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("catalogue_duplicate_art_or_tags");
+                let engine_url = parsed.get("activeEngineUrl").and_then(Value::as_str);
+                let snapshot = self.build_diagnostics_snapshot_data(now);
+                let preview = crate::support_bundle::build_support_preview(
+                    scenario,
+                    engine_url,
+                    true,
+                    None,
+                    Some(&snapshot),
+                );
+                json!({ "ok": true, "data": preview })
+            }
+            "diagnostics.support.bundle" => {
+                let scenario = parsed
+                    .get("scenarioId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("catalogue_duplicate_art_or_tags")
+                    .to_string();
+                let consent_granted = parsed
+                    .get("consentGranted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let redact_paths = parsed.get("redactPaths").and_then(Value::as_bool);
+                let include_base64 = parsed
+                    .get("includeBase64")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let user_notes = parsed
+                    .get("userNotes")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let snapshot = self.build_diagnostics_snapshot_data(now);
+                let output_dir = self
+                    .config
+                    .db_path
+                    .parent()
+                    .map(|p| p.join("logs").join("support-bundles"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("cadence-support-bundles"));
+                let req = crate::support_bundle::SupportBundleRequest {
+                    scenario_id: scenario,
+                    user_notes,
+                    contact_email: parsed
+                        .get("contactEmail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    webhook_url: None,
+                    redact_paths,
+                    consent_granted,
+                    active_engine_url: parsed
+                        .get("activeEngineUrl")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    active_engine_reachable: Some(true),
+                    active_engine_probe_error: None,
+                    engine_snapshot: Some(snapshot),
+                    frontend_context: parsed.get("frontendContext").cloned(),
+                };
+                match crate::support_bundle::generate_support_bundle_to_dir(&output_dir, req) {
+                    Ok(bundle) => {
+                        let encoded_zip = if include_base64 {
+                            std::fs::read(&bundle.zip_path).ok().and_then(|bytes| {
+                                if bytes.len() <= 500_000 {
+                                    Some(encode_base64_bytes(&bytes))
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        json!({
+                            "ok": true,
+                            "data": {
+                                "bundle": bundle,
+                                "bundleBase64": encoded_zip,
+                            }
+                        })
+                    }
+                    Err(msg) => json!({ "ok": false, "error": { "code": "invalid_payload", "message": msg } }),
+                }
             }
             _ => json!({ "ok": false, "error": { "code": "unsupported_capability" } }),
         }
@@ -1869,10 +1969,72 @@ mod tests {
         assert_eq!(snap_resp["ok"], true, "{snap_resp}");
         assert_eq!(snap_resp["data"]["idle"], true);
         assert!(snap_resp["data"]["enrichment"].is_object());
+        assert!(snap_resp["data"]["enrichmentAudit"].is_object());
         assert!(snap_resp["data"]["smb"].is_object());
         assert!(snap_resp["data"]["memoryArena"].is_object());
+
+        let scenarios_req = serde_json::to_vec(&json!({
+            "protocolVersion": 2,
+            "engineId": "eng_diag",
+            "libraryId": "lib_diag",
+            "operation": "diagnostics.support.scenarios",
+        }))
+        .unwrap();
+        let scenarios_resp = rt.request(&scenarios_req);
+        assert_eq!(scenarios_resp["ok"], true, "{scenarios_resp}");
+        assert!(scenarios_resp["data"]["scenarios"].as_array().is_some_and(|a| !a.is_empty()));
+
+        let preview_req = serde_json::to_vec(&json!({
+            "protocolVersion": 2,
+            "engineId": "eng_diag",
+            "libraryId": "lib_diag",
+            "operation": "diagnostics.support.preview",
+            "scenarioId": "catalogue_duplicate_art_or_tags",
+        }))
+        .unwrap();
+        let preview_resp = rt.request(&preview_req);
+        assert_eq!(preview_resp["ok"], true, "{preview_resp}");
+        assert_eq!(preview_resp["data"]["scenarioId"], "catalogue_duplicate_art_or_tags");
+
+        let bundle_req = serde_json::to_vec(&json!({
+            "protocolVersion": 2,
+            "engineId": "eng_diag",
+            "libraryId": "lib_diag",
+            "operation": "diagnostics.support.bundle",
+            "scenarioId": "catalogue_duplicate_art_or_tags",
+            "consentGranted": true,
+        }))
+        .unwrap();
+        let bundle_resp = rt.request(&bundle_req);
+        assert_eq!(bundle_resp["ok"], true, "{bundle_resp}");
+        assert!(bundle_resp["data"]["bundle"]["fileName"].is_string());
+        assert!(bundle_resp["data"]["bundleBase64"].as_str().is_some_and(|s| !s.is_empty()));
 
         let _ = rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn encode_base64_bytes(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

@@ -109,6 +109,11 @@ pub fn support_scenarios() -> Vec<SupportScenarioInfo> {
             label: "Background actions stay paused ('deferred until idle')".into(),
             description: "Folder scans, speaker discovery, or metadata saving remain blocked after playback stops.".into(),
         },
+        SupportScenarioInfo {
+            id: "catalogue_duplicate_art_or_tags".into(),
+            label: "Albums share corrupted duplicate cover art or wrong album titles".into(),
+            description: "Multiple unrelated albums show the same cover art or identical album name caused by polluted tags and need folder-path evidence enrichment.".into(),
+        },
     ]
 }
 
@@ -126,7 +131,17 @@ pub fn resolve_scenario_from_input(raw_scenario_or_text: &str) -> SupportScenari
     let lower = trimmed.to_ascii_lowercase();
     let contains_any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
 
-    let inferred_id = if contains_any(&["stutter", "dropout", "drop out", "skip", "cut off", "cuts off", "glitch"]) {
+    let inferred_id = if contains_any(&[
+        "duplicate",
+        "same album art",
+        "same cover",
+        "wrong cover",
+        "corrupted",
+        "folder path",
+        "curate bug",
+    ]) {
+        Some("catalogue_duplicate_art_or_tags")
+    } else if contains_any(&["stutter", "dropout", "drop out", "skip", "cut off", "cuts off", "glitch"]) {
         Some("upnp_dropouts")
     } else if contains_any(&["vanish", "disappear", "upgrade", "empty library", "lost library", "missing track", "missing album", "missing playlist"]) {
         Some("lost_library_after_upgrade")
@@ -820,6 +835,28 @@ pub fn compute_self_diagnosis_hints(
             }
         }
 
+        if let Some(audit_summary) = snap.get("enrichmentAudit").and_then(|a| a.get("summary")) {
+            let dup_clusters = audit_summary
+                .get("duplicateCoverClusterCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let flagged_count = audit_summary
+                .get("flaggedReleaseCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if dup_clusters > 0 || flagged_count > 0 {
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "DUPLICATE_COVER_ART_CLUSTERS_DETECTED".into(),
+                    title: format!(
+                        "Detected {dup_clusters} duplicate cover art cluster(s) affecting {flagged_count} album(s)"
+                    ),
+                    detail: "Multiple unrelated album folders share identical embedded cover art hashes or polluted album names. Folder-path & filename evidence enrichment can re-match these albums without trusting corrupted tags.".into(),
+                    recommended_action: "Run Re-enrich (duplicate clusters / folder evidence route) and include enrichment-audit.json when contacting support.".into(),
+                });
+            }
+        }
+
         // 6. SMB checks
         if scenario_id == "smb_mount_failed" {
             if let Some(smb_support) = snap.get("smb").and_then(|s| s.get("support")) {
@@ -963,6 +1000,12 @@ pub fn build_support_preview(
         "logs/desktop-debug.log".to_string(),
         "logs/engine-debug.log".to_string(),
     ];
+    if engine_snapshot
+        .and_then(|s| s.get("enrichmentAudit"))
+        .is_some()
+    {
+        planned_bundle_files.push("enrichment-audit.json".to_string());
+    }
     for (_, dir) in &dirs {
         if dir.join("service.log").is_file() {
             planned_bundle_files.push("logs/service.log".to_string());
@@ -1076,6 +1119,16 @@ pub fn generate_support_bundle_to_dir(
         serde_json::to_string_pretty(&req.engine_snapshot.clone().unwrap_or(Value::Null))
             .unwrap_or_default(),
     );
+    if let Some(audit) = req
+        .engine_snapshot
+        .as_ref()
+        .and_then(|s| s.get("enrichmentAudit"))
+    {
+        push_redacted(
+            "enrichment-audit.json".into(),
+            serde_json::to_string_pretty(audit).unwrap_or_default(),
+        );
+    }
 
     // Desktop logs
     let mut desktop_log = diagnostics::read_persisted_log_tail(128 * 1024);
@@ -1842,5 +1895,65 @@ path=C:\Users\TestUser\Music\album.flac"#;
             hints.iter().any(|h| h.code == "CAPTURE_RECOMMENDED_FOR_ISSUE"),
             "expected CAPTURE_RECOMMENDED_FOR_ISSUE for runtime capture scenario, got: {hints:?}"
         );
+    }
+
+    #[test]
+    fn support_bundle_includes_duplicate_hash_audit_and_hint() {
+        let root = temp_dir("dup_audit_bundle");
+        let matched = resolve_scenario_from_input("Many albums show the same cover art after Curate bug");
+        assert_eq!(matched.id, "catalogue_duplicate_art_or_tags");
+
+        let snap = json!({
+            "idle": true,
+            "activity": "idle",
+            "enrichmentAudit": {
+                "summary": {
+                    "duplicateCoverClusterCount": 3,
+                    "flaggedReleaseCount": 42,
+                },
+                "duplicateCoverClusters": [{ "coverHash": "abc123", "releaseCount": 42 }],
+            }
+        });
+
+        let preview = build_support_preview(
+            "catalogue_duplicate_art_or_tags",
+            Some("https://192.168.1.6:4040"),
+            true,
+            None,
+            Some(&snap),
+        );
+        assert!(
+            preview
+                .hints
+                .iter()
+                .any(|h| h.code == "DUPLICATE_COVER_ART_CLUSTERS_DETECTED"),
+            "expected DUPLICATE_COVER_ART_CLUSTERS_DETECTED hint, got: {:?}",
+            preview.hints
+        );
+        assert!(
+            preview
+                .planned_bundle_files
+                .contains(&"enrichment-audit.json".to_string())
+        );
+
+        let gen = generate_support_bundle_to_dir(
+            &root,
+            SupportBundleRequest {
+                scenario_id: "catalogue_duplicate_art_or_tags".into(),
+                user_notes: Some("Duplicate cover regression audit".into()),
+                contact_email: None,
+                webhook_url: None,
+                redact_paths: Some(true),
+                consent_granted: true,
+                active_engine_url: Some("https://192.168.1.6:4040".into()),
+                active_engine_reachable: Some(true),
+                active_engine_probe_error: None,
+                engine_snapshot: Some(snap),
+                frontend_context: None,
+            },
+        )
+        .expect("generate support bundle");
+        assert!(gen.files_included.contains(&"enrichment-audit.json".to_string()));
+        let _ = fs::remove_dir_all(&root);
     }
 }

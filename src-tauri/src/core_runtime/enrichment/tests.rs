@@ -133,6 +133,7 @@ fn asymmetric_thresholds_strict_overwrite_vs_relaxed_missing_fill() {
             sample_local_track("t1", 1, "Chinna Chinna Aasai", "Minmini", 295.0),
             sample_local_track("t2", 2, "Rukkumani Rukkumani", "S. P. Balasubrahmanyam", 360.0),
         ],
+        ..Default::default()
     };
     let cand = CandidateAlbum {
         provider: "musicbrainz".into(),
@@ -169,6 +170,7 @@ fn asymmetric_thresholds_strict_overwrite_vs_relaxed_missing_fill() {
             sample_local_track("t1", 1, "Chinna Chinna Aasai", "Unknown Artist", 295.0),
             sample_local_track("t2", 2, "Rukkumani Rukkumani", "Unknown Artist", 360.0),
         ],
+        ..Default::default()
     };
     let eval_missing = evaluate_album_candidates(&local_missing, &[cand]);
     assert_eq!(eval_missing.outcome, MatchOutcome::AutoApply);
@@ -193,6 +195,7 @@ fn hard_safety_vetoes_block_unsafe_matches() {
             sample_local_track("t1", 1, "Chinna Chinna Aasai", "Minmini", 295.0),
             sample_local_track("t2", 2, "Pudhu Vellai Mazhai", "Sujatha", 315.0),
         ],
+        ..Default::default()
     };
     let base_cand = CandidateAlbum {
         provider: "musicbrainz".into(),
@@ -1320,4 +1323,685 @@ fn seed_syncs_canonical_artists_queues_portraits_and_tracks_per_root_coverage() 
         ).unwrap();
         assert_eq!(de_queued, 1);
     }
+}
+
+#[test]
+fn universal_folder_path_and_filename_parser_handles_diverse_catalogue_layouts() {
+    use super::matcher::{
+        canonical_album_folder, parse_filename_evidence, parse_folder_path_evidence,
+        CatalogueFolderVocabulary,
+    };
+
+    let mut vocab = CatalogueFolderVocabulary::default();
+    vocab.add_language("Tamil");
+    vocab.add_language("Hindi");
+    vocab.add_genre("Jazz");
+    vocab.add_genre("Rock");
+    vocab.add_artist("Anirudh Ravichander", 10);
+    vocab.add_artist_alias("Anirudh", "Anirudh Ravichander", 8);
+    vocab.add_artist("Ilaiyaraaja", 12);
+    vocab.add_artist_alias("Illayaraja", "Ilaiyaraaja", 6);
+    vocab.add_artist("Miles Davis", 10);
+    vocab.add_artist("Pink Floyd", 10);
+
+    let roots = vec![
+        "//192.168.1.6/Music/Master".to_string(),
+        "/srv/audio".to_string(),
+    ];
+
+    // 1. Language + Artist + Album
+    let ev1 = parse_folder_path_evidence("//192.168.1.6/Music/Master/Tamil/Anirudh/Kaththi", &roots, &vocab);
+    assert_eq!(ev1.language.as_deref(), Some("Tamil"));
+    assert_eq!(ev1.album_artist.as_deref(), Some("Anirudh Ravichander"));
+    assert_eq!(ev1.album_title, "Kaththi");
+
+    // 2. Language + Album (no artist directory)
+    let ev2 = parse_folder_path_evidence("//192.168.1.6/Music/Master/Tamil/Kumki", &roots, &vocab);
+    assert_eq!(ev2.language.as_deref(), Some("Tamil"));
+    assert_eq!(ev2.album_artist, None);
+    assert_eq!(ev2.album_title, "Kumki");
+
+    // 3. Genre + Artist + Year prefix + Technical rip bracket
+    let ev3 = parse_folder_path_evidence("/srv/audio/Jazz/Miles Davis/1959 - Kind of Blue [FLAC]", &roots, &vocab);
+    assert_eq!(ev3.genre_hint.as_deref(), Some("Jazz"));
+    assert_eq!(ev3.album_artist.as_deref(), Some("Miles Davis"));
+    assert_eq!(ev3.album_title, "Kind of Blue");
+    assert_eq!(ev3.year_hint, Some(1959));
+
+    // 4. Single-folder "Artist - Album"
+    let ev4 = parse_folder_path_evidence("/srv/audio/Rock/Pink Floyd - The Dark Side of the Moon", &roots, &vocab);
+    assert_eq!(ev4.genre_hint.as_deref(), Some("Rock"));
+    assert_eq!(ev4.album_artist.as_deref(), Some("Pink Floyd"));
+    assert_eq!(ev4.album_title, "The Dark Side of the Moon");
+
+    // 5. Reversed leaf ".../<Album>/<Artist>"
+    let ev5 = parse_folder_path_evidence("/srv/audio/Tamil/December Pookal CD RIP/Illayaraja", &roots, &vocab);
+    assert_eq!(ev5.language.as_deref(), Some("Tamil"));
+    assert_eq!(ev5.album_artist.as_deref(), Some("Ilaiyaraaja"));
+    assert_eq!(ev5.album_title, "December Pookal");
+
+    // 6. Multi-CD collapse
+    let ev6 = parse_folder_path_evidence("/srv/audio/Hindi/Rockstar/CD 2", &roots, &vocab);
+    assert_eq!(ev6.language.as_deref(), Some("Hindi"));
+    assert_eq!(ev6.album_title, "Rockstar");
+    assert_eq!(ev6.disc_number, Some(2));
+    assert_eq!(
+        canonical_album_folder("/srv/audio/Hindi/Rockstar/CD 1"),
+        canonical_album_folder("/srv/audio/Hindi/Rockstar/CD 2")
+    );
+
+    // 7. Semantic qualifiers preserved while rip noise stripped
+    let ev7 = parse_folder_path_evidence("/srv/audio/Pop/Ed Sheeran/Shape of You (Acoustic) [CD RIP]", &roots, &vocab);
+    assert_eq!(ev7.album_title, "Shape of You (Acoustic)");
+
+    // Filename evidence parsing
+    let fn1 = parse_filename_evidence("01 PAKKAM VANTHU - 01 PAKKAM VANTHU (16_44_1_DSD256 PGGB).dsf");
+    assert_eq!(fn1.track_number, Some(1));
+    assert_eq!(fn1.clean_title, "PAKKAM VANTHU");
+
+    let fn2 = parse_filename_evidence("1-03 Chinna Chinna Aasai.flac");
+    assert_eq!(fn2.disc_number, Some(1));
+    assert_eq!(fn2.track_number, Some(3));
+    assert_eq!(fn2.clean_title, "Chinna Chinna Aasai");
+
+    let fn3 = parse_filename_evidence("01 Karthik - Munbe Vaa.flac");
+    assert_eq!(fn3.track_number, Some(1));
+    assert_eq!(fn3.artist_hint.as_deref(), Some("Karthik"));
+    assert_eq!(fn3.clean_title, "Munbe Vaa");
+}
+
+#[test]
+fn duplicate_hash_detection_excludes_multicd_split_comps_and_same_stem_editions() {
+    use super::schema::detect_corrupted_duplicate_releases;
+
+    let tmp = std::env::temp_dir().join(format!("cadence_dup_detect_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = AppDb::new(tmp.join("cadence.db")).unwrap();
+
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES('m1', 'Music', '/music', 'local', 'ext4', CURRENT_TIMESTAMP)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO watched_folders(id, mount_id, folder_path, display_name, scan_mode) VALUES('wf1', 'm1', '/music', 'Music', 'manual')",
+            [],
+        ).unwrap();
+
+        let add_release = |id: &str, title: &str, artist: &str, folder: &str, hash: Option<&str>| {
+            let fname = folder.rsplit('/').next().unwrap_or(title);
+            conn.execute(
+                "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, scan_cover_hash, scan_cover_source, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'embedded', CURRENT_TIMESTAMP)",
+                params![id, title, folder, fname, artist, hash],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, duration_secs, format, is_online, created_at)
+                 VALUES(?1 || '_t1', ?1, 'm1', ?3, ?4, ?3 || '/' || ?1 || '.flac', ?1 || '.flac', 100, 1, '01 Track', ?5, ?2, 240.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+                params![id, title, folder, fname, artist],
+            ).unwrap();
+        };
+
+        // 1. Corrupted duplicate cover hash across 2 distinct albums (MUST BE FLAGGED)
+        add_release("rel_dup_1", "Raavanan", "A. R. Rahman", "/music/Tamil/Harris Jayaraj/Vaaranam Aayiram", Some("badhash_1111"));
+        add_release("rel_dup_2", "Raavanan", "A. R. Rahman", "/music/Tamil/HipHop Tamizha/Thani Oruvan", Some("badhash_1111"));
+
+        // 2. Corrupted duplicate title with NO cover art (MUST BE FLAGGED)
+        add_release("rel_title_1", "Alaigal Oyivathillai", "Ilaiyaraaja", "/music/Tamil/Ilaiyaraaja/Andhimantharai", None);
+        add_release("rel_title_2", "Alaigal Oyivathillai", "Ilaiyaraaja", "/music/Tamil/Ilaiyaraaja/Amaran", None);
+
+        // 3. Multi-CD album sharing same cover hash across CD1 & CD2 (MUST BE EXCLUDED)
+        add_release("rel_cd_1", "Rockstar", "A. R. Rahman", "/music/Hindi/Rockstar/CD1", Some("multicd_hash"));
+        add_release("rel_cd_2", "Rockstar", "A. R. Rahman", "/music/Hindi/Rockstar/CD2", Some("multicd_hash"));
+
+        // 4. Split-compilation: 3 distinct releases inside exact same folder sharing folder cover (MUST BE EXCLUDED)
+        add_release("rel_comp_1", "Film A", "Artist A", "/music/Compilations/Best Of 90s", Some("comp_hash"));
+        add_release("rel_comp_2", "Film B", "Artist B", "/music/Compilations/Best Of 90s", Some("comp_hash"));
+        add_release("rel_comp_3", "Film C", "Artist C", "/music/Compilations/Best Of 90s", Some("comp_hash"));
+
+        // 5. Same-stem / semantic edition versions matching their folder names (MUST BE EXCLUDED)
+        add_release("rel_ed_1", "Shape of You", "Ed Sheeran", "/music/English/Ed Sheeran/Shape of You", Some("ed_hash"));
+        add_release("rel_ed_2", "Shape of You (Acoustic)", "Ed Sheeran", "/music/English/Ed Sheeran/Shape of You (Acoustic)", Some("ed_hash"));
+
+        let report = detect_corrupted_duplicate_releases(&conn).unwrap();
+        assert!(report.flagged_release_ids.contains("rel_dup_1"), "expected rel_dup_1 flagged: {report:?}");
+        assert!(report.flagged_release_ids.contains("rel_dup_2"), "expected rel_dup_2 flagged: {report:?}");
+        assert!(report.flagged_release_ids.contains("rel_title_1"), "expected rel_title_1 flagged");
+        assert!(report.flagged_release_ids.contains("rel_title_2"), "expected rel_title_2 flagged");
+
+        assert!(!report.flagged_release_ids.contains("rel_cd_1"), "multi-CD must not be flagged");
+        assert!(!report.flagged_release_ids.contains("rel_cd_2"), "multi-CD must not be flagged");
+        assert!(!report.flagged_release_ids.contains("rel_comp_1"), "split comp must not be flagged");
+        assert!(!report.flagged_release_ids.contains("rel_comp_2"), "split comp must not be flagged");
+        assert!(!report.flagged_release_ids.contains("rel_comp_3"), "split comp must not be flagged");
+        assert!(!report.flagged_release_ids.contains("rel_ed_1"), "same-stem edition must not be flagged");
+        assert!(!report.flagged_release_ids.contains("rel_ed_2"), "same-stem edition must not be flagged");
+        assert_eq!(report.split_compilation_excluded_count, 3);
+        assert!(report.multi_disc_collapsed_count >= 1);
+        assert_eq!(report.safe_edition_excluded_count, 2);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+struct FolderEvidenceMockProvider {
+    seen_title: Arc<parking_lot::Mutex<Option<String>>>,
+    seen_folder_mode: Arc<parking_lot::Mutex<Option<bool>>>,
+    seen_track_titles: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+
+impl MetadataProvider for FolderEvidenceMockProvider {
+    fn name(&self) -> &'static str {
+        "apple_music"
+    }
+
+    fn lookup_album<'a>(
+        &'a self,
+        local: &'a LocalAlbum,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        *self.seen_title.lock() = Some(local.title.clone());
+        *self.seen_folder_mode.lock() = Some(local.folder_evidence_mode);
+        *self.seen_track_titles.lock() = local.tracks.iter().map(|t| t.title.clone()).collect();
+        Box::pin(async move {
+            Ok(vec![CandidateAlbum {
+                provider: "apple_music".into(),
+                external_release_id: "am_kaththi_1".into(),
+                album: "Kaththi (Original Motion Picture Soundtrack)".into(),
+                artist: "Anirudh Ravichander".into(),
+                is_va: false,
+                year: Some(2014),
+                original_year: Some(2014),
+                mediums: 1,
+                composer: Some("Anirudh Ravichander".into()),
+                genre: Some("Tamil Film".into()),
+                artwork_url: Some("https://example.invalid/kaththi-cover.jpg".into()),
+                tracks: vec![
+                    sample_cand_track(1, "Palam", "Anirudh Ravichander", 310.0),
+                    sample_cand_track(2, "Selfie Pulla", "Vijay & Sunidhi Chauhan", 290.0),
+                ],
+            }])
+        })
+    }
+}
+
+struct MockCoverExtProvider {
+    bytes: Vec<u8>,
+}
+
+impl ExternalArtworkProvider for MockCoverExtProvider {
+    fn name(&self) -> &'static str {
+        "apple_music"
+    }
+
+    fn fetch_album_cover<'a>(
+        &'a self,
+        _local: &'a LocalAlbum,
+        _mb_release_id: Option<&'a str>,
+        _artwork_url_hint: Option<&'a str>,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), ProviderError>> {
+        let bytes = self.bytes.clone();
+        Box::pin(async move { Ok((bytes, "apple_music".to_string())) })
+    }
+
+    fn fetch_artist_portrait<'a>(
+        &'a self,
+        _artist_name: &'a str,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), ProviderError>> {
+        Box::pin(async { Err(ProviderError::NotFound) })
+    }
+}
+
+#[test]
+fn folder_evidence_worker_ignores_polluted_tags_and_replaces_duplicate_cover() {
+    use super::handle_enrichment_request;
+    use super::schema::enqueue_duplicate_hash_folder_enrichment;
+    use std::collections::HashMap;
+
+    let tmp = std::env::temp_dir().join(format!("cadence_fe_worker_{}", uuid::Uuid::new_v4()));
+    let folder1 = tmp.join("Master").join("Tamil").join("Anirudh").join("Kaththi");
+    let folder2 = tmp.join("Master").join("Tamil").join("Deva").join("Baasha");
+    std::fs::create_dir_all(&folder1).unwrap();
+    std::fs::create_dir_all(&folder2).unwrap();
+
+    // Put a large local folder.jpg (1000x1000) in folder1 so only duplicate-polluted logic overrides it
+    let polluted_png = make_png_bytes(1000, 1000, [200, 10, 10]);
+    std::fs::write(folder1.join("folder.jpg"), &polluted_png).unwrap();
+
+    let db = AppDb::new(tmp.join("cadence.db")).unwrap();
+    let store = ImageStore::new(tmp.join("artwork"));
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        let watched = tmp.join("Master").to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES('m1', 'Master', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+            params![watched],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO watched_folders(id, mount_id, folder_path, display_name, scan_mode) VALUES('wf_m', 'm1', ?1, 'Master', 'manual')",
+            params![watched],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO canonical_artists(id, name, portrait_status, created_at) VALUES('ca_ani', 'Anirudh Ravichander', 'pending', CURRENT_TIMESTAMP)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO artist_aliases(alias_norm, canonical_artist_id) VALUES('anirudh', 'ca_ani')",
+            [],
+        ).unwrap();
+
+        let f1_str = folder1.to_string_lossy().to_string();
+        let f2_str = folder2.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO releases(id, title, artist_credit, folder_path, folder_name, scan_cover_hash, scan_cover_source, created_at)
+             VALUES('rel_k', 'Alaigal Oyivathillai', 'Ilaiyaraaja', ?1, 'Kaththi', 'dup_cover_123', 'folder', CURRENT_TIMESTAMP)",
+            params![f1_str],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, artist_credit, folder_path, folder_name, scan_cover_hash, scan_cover_source, created_at)
+             VALUES('rel_b', 'Alaigal Oyivathillai', 'Ilaiyaraaja', ?1, 'Baasha', 'dup_cover_123', 'folder', CURRENT_TIMESTAMP)",
+            params![f2_str],
+        ).unwrap();
+
+        // Polluted file tags on tracks, but accurate file_name + duration
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, genre, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_k1', 'rel_k', 'm1', ?2, 'Kaththi', ?1, '01 Palam.flac', 100, 1, 'Wrong Tag 1', 'Wrong Artist', 'Alaigal Oyivathillai', 'Tamil', 1, 310.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+            params![folder1.join("01 Palam.flac").to_string_lossy().to_string(), f1_str],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, genre, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_k2', 'rel_k', 'm1', ?2, 'Kaththi', ?1, '02 Selfie Pulla.flac', 100, 1, 'Wrong Tag 2', 'Wrong Artist', 'Alaigal Oyivathillai', 'Tamil', 2, 290.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+            params![folder1.join("02 Selfie Pulla.flac").to_string_lossy().to_string(), f1_str],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, genre, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_b1', 'rel_b', 'm1', ?2, 'Baasha', ?1, '01 Style Style.flac', 100, 1, 'Wrong Tag 3', 'Wrong Artist', 'Alaigal Oyivathillai', 'Tamil', 1, 280.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+            params![folder2.join("01 Style Style.flac").to_string_lossy().to_string(), f2_str],
+        ).unwrap();
+    }
+
+    // Exercise enrichment.audit and enrichment.control rerun_duplicates APIs
+    let track_map = HashMap::new();
+    let (audit_resp, _) = handle_enrichment_request(&db, &gate, "enrichment.audit", &json!({}), &track_map);
+    assert_eq!(audit_resp["ok"], true, "{audit_resp}");
+    assert_eq!(audit_resp["data"]["summary"]["duplicateCoverClusterCount"], 1);
+    assert_eq!(audit_resp["data"]["summary"]["flaggedReleaseCount"], 2);
+
+    let (ctrl_resp, _) = handle_enrichment_request(
+        &db,
+        &gate,
+        "enrichment.control",
+        &json!({ "action": "rerun_duplicates" }),
+        &track_map,
+    );
+    assert_eq!(ctrl_resp["ok"], true, "{ctrl_resp}");
+
+    {
+        let mut conn = db.conn.lock();
+        let _ = enqueue_duplicate_hash_folder_enrichment(&mut conn, true, false).unwrap();
+        let route: String = conn
+            .query_row("SELECT enrichment_route FROM enrichment_album_state WHERE release_id='rel_k'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(route, "folder_evidence");
+    }
+
+    let seen_title = Arc::new(parking_lot::Mutex::new(None));
+    let seen_folder_mode = Arc::new(parking_lot::Mutex::new(None));
+    let seen_track_titles = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let providers: Vec<Arc<dyn MetadataProvider>> = vec![Arc::new(FolderEvidenceMockProvider {
+        seen_title: Arc::clone(&seen_title),
+        seen_folder_mode: Arc::clone(&seen_folder_mode),
+        seen_track_titles: Arc::clone(&seen_track_titles),
+    })];
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    {
+        let mut conn = db.conn.lock();
+        let changed = rt.block_on(process_text_enrichment_album(&mut conn, "rel_k", &providers, &gate));
+        assert!(changed);
+    }
+
+    assert_eq!(seen_folder_mode.lock().unwrap(), true);
+    assert_eq!(seen_title.lock().as_deref(), Some("Kaththi"));
+    assert_eq!(*seen_track_titles.lock(), vec!["Palam".to_string(), "Selfie Pulla".to_string()]);
+
+    {
+        let conn = db.conn.lock();
+        let detail = get_enrichment_album_detail(&conn, "rel_k").unwrap().unwrap();
+        assert_eq!(detail.enrichment_route, "folder_evidence");
+        assert!(detail.folder_evidence.is_some());
+        let alb_ov = detail.overlays.iter().find(|o| o.entity_type == "release" && o.field_name == "album").unwrap();
+        assert!(alb_ov.value_text.as_deref().unwrap_or("").contains("Kaththi"));
+    }
+
+    // Verify artwork worker refuses to short-circuit on polluted 1000x1000 local folder.jpg and replaces it externally
+    let ext_art: Arc<dyn ExternalArtworkProvider> = Arc::new(MockCoverExtProvider {
+        bytes: make_png_bytes(600, 600, [10, 40, 220]),
+    });
+    {
+        let mut conn = db.conn.lock();
+        let is_idle = || true;
+        let out = rt.block_on(process_album_artwork_item(
+            &mut conn, &store, Some(&ext_art), "rel_k", 0, 0, 500, true, &is_idle, gate.cancel_notify(),
+        ));
+        assert_eq!(out, ArtworkProcessOutcome::Found);
+        let (art_status, art_source): (String, String) = conn
+            .query_row(
+                "SELECT status, source FROM artwork_items WHERE entity_kind='album' AND entity_id='rel_k'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(art_status, "found");
+        assert_eq!(art_source, "external:apple_music");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn indic_phonetic_folding_matches_transliteration_variants() {
+    use super::matcher::flexible_text_dist;
+
+    assert!(flexible_text_dist("Devar Magan", "Thevar Magan") <= 0.05);
+    assert!(flexible_text_dist("Naayagan", "Nayakan") <= 0.05);
+    assert!(flexible_text_dist("Ejaman", "Yejaman") <= 0.05);
+    assert!(flexible_text_dist("Nattupura Pattu", "Naattupura Paattu") <= 0.05);
+    assert!(flexible_text_dist("Alaigal", "Amaran") > 0.5);
+}
+
+struct PartialTrackMatchProvider;
+impl MetadataProvider for PartialTrackMatchProvider {
+    fn name(&self) -> &'static str {
+        "apple_music"
+    }
+    fn lookup_album<'a>(
+        &'a self,
+        _local: &'a LocalAlbum,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        Box::pin(async move {
+            Ok(vec![CandidateAlbum {
+                provider: "apple_music".into(),
+                external_release_id: "am_devar_1".into(),
+                album: "Thevar Magan (Original Motion Picture Soundtrack)".into(),
+                artist: "Ilaiyaraaja".into(),
+                is_va: false,
+                year: Some(1992),
+                original_year: Some(1992),
+                mediums: 1,
+                composer: Some("Ilaiyaraaja".into()),
+                genre: Some("Tamil Film".into()),
+                artwork_url: Some("https://example.invalid/thevar-magan.jpg".into()),
+                tracks: vec![
+                    sample_cand_track(1, "Inji Iduppazhaga", "S. Janaki", 220.0),
+                    sample_cand_track(2, "Potri Paadadi Penne", "Shivaji Ganesan", 280.0),
+                    sample_cand_track(3, "Bonus Theme", "Ilaiyaraaja", 120.0),
+                ],
+            }])
+        })
+    }
+}
+
+struct EmptyProvider;
+impl MetadataProvider for EmptyProvider {
+    fn name(&self) -> &'static str {
+        "musicbrainz"
+    }
+    fn lookup_album<'a>(
+        &'a self,
+        _local: &'a LocalAlbum,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[test]
+fn folder_evidence_applies_release_overlay_on_track_mismatch_and_nomatch_fallback() {
+    let tmp = std::env::temp_dir().join(format!("cadence_fe_fallback_{}", uuid::Uuid::new_v4()));
+    let folder_dm = tmp.join("Master").join("Ilaiyaraaja").join("Devar Magan");
+    let folder_nm = tmp.join("Master").join("Ilaiyaraaja").join("Bhairavi");
+    std::fs::create_dir_all(&folder_dm).unwrap();
+    std::fs::create_dir_all(&folder_nm).unwrap();
+
+    let db = AppDb::new(tmp.join("cadence.db")).unwrap();
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        let watched = tmp.join("Master").to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES('m1', 'Master', ?1, 'local', 'ext4', CURRENT_TIMESTAMP)",
+            params![watched],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO watched_folders(id, mount_id, folder_path, display_name, scan_mode) VALUES('wf1', 'm1', ?1, 'Master', 'manual')",
+            params![watched],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO canonical_artists(id, name, portrait_status, created_at) VALUES('ca_il', 'Ilaiyaraaja', 'pending', CURRENT_TIMESTAMP)",
+            [],
+        ).unwrap();
+
+        let dm_str = folder_dm.to_string_lossy().to_string();
+        let nm_str = folder_nm.to_string_lossy().to_string();
+        for (rid, fstr) in [("rel_dm", &dm_str), ("rel_nm", &nm_str)] {
+            conn.execute(
+                "INSERT INTO releases(id, title, artist_credit, folder_path, folder_name, scan_cover_hash, scan_cover_source, created_at)
+                 VALUES(?1, 'Alaigal Oyivathillai', 'Ilayaraja', ?2, ?1, 'same_bad_hash', 'embedded', CURRENT_TIMESTAMP)",
+                params![rid, fstr],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO enrichment_album_state(release_id, status, enrichment_route) VALUES(?1, 'pending', 'folder_evidence')",
+                params![rid],
+            ).unwrap();
+        }
+        // rel_dm has 2 of 3 tracks (triggers TRACK_COUNT_MISMATCH veto)
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_dm1', 'rel_dm', 'm1', ?2, 'Devar Magan', ?1, '01 Inji Iduppazhaga.wav', 100, 1, 'Wrong1', 'Wrong', 'Alaigal Oyivathillai', 1, 220.0, 'WAV', 1, CURRENT_TIMESTAMP)",
+            params![folder_dm.join("01 Inji Iduppazhaga.wav").to_string_lossy().to_string(), dm_str],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_dm2', 'rel_dm', 'm1', ?2, 'Devar Magan', ?1, '02 Potri Paadadi Penne.wav', 100, 1, 'Wrong2', 'Wrong', 'Alaigal Oyivathillai', 2, 280.0, 'WAV', 1, CURRENT_TIMESTAMP)",
+            params![folder_dm.join("02 Potri Paadadi Penne.wav").to_string_lossy().to_string(), dm_str],
+        ).unwrap();
+        // rel_nm has tracks that receive 0 candidates online
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_nm1', 'rel_nm', 'm1', ?2, 'Bhairavi', ?1, '01 Nandu Ooruthu.wav', 100, 1, 'Wrong3', 'Wrong', 'Alaigal Oyivathillai', 1, 250.0, 'WAV', 1, CURRENT_TIMESTAMP)",
+            params![folder_nm.join("01 Nandu Ooruthu.wav").to_string_lossy().to_string(), nm_str],
+        ).unwrap();
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let partial_provs: Vec<Arc<dyn MetadataProvider>> = vec![Arc::new(PartialTrackMatchProvider)];
+    let empty_provs: Vec<Arc<dyn MetadataProvider>> = vec![Arc::new(EmptyProvider)];
+
+    {
+        let mut conn = db.conn.lock();
+        let changed_dm = rt.block_on(process_text_enrichment_album(&mut conn, "rel_dm", &partial_provs, &gate));
+        assert!(changed_dm);
+        let det_dm = get_enrichment_album_detail(&conn, "rel_dm").unwrap().unwrap();
+        assert_eq!(det_dm.status, "needs_review");
+        let ov_dm = det_dm.overlays.iter().find(|o| o.entity_type == "release" && o.field_name == "album").unwrap();
+        assert_eq!(ov_dm.value_text.as_deref(), Some("Thevar Magan (Original Motion Picture Soundtrack)"));
+        assert_eq!(ov_dm.provider.as_deref(), Some("apple_music"));
+
+        let changed_nm = rt.block_on(process_text_enrichment_album(&mut conn, "rel_nm", &empty_provs, &gate));
+        assert!(changed_nm);
+        let det_nm = get_enrichment_album_detail(&conn, "rel_nm").unwrap().unwrap();
+        assert_eq!(det_nm.status, "no_match");
+        let ov_nm = det_nm.overlays.iter().find(|o| o.entity_type == "release" && o.field_name == "album").unwrap();
+        assert_eq!(ov_nm.value_text.as_deref(), Some("Bhairavi"));
+        assert_eq!(ov_nm.provider.as_deref(), Some("folder_evidence"));
+        let ov_art = det_nm.overlays.iter().find(|o| o.entity_type == "release" && o.field_name == "album_artist").unwrap();
+        assert_eq!(ov_art.value_text.as_deref(), Some("Ilaiyaraaja"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+struct NotFoundCoverProvider;
+impl ExternalArtworkProvider for NotFoundCoverProvider {
+    fn name(&self) -> &'static str {
+        "apple_music"
+    }
+    fn fetch_album_cover<'a>(
+        &'a self,
+        _local: &'a LocalAlbum,
+        _mb_release_id: Option<&'a str>,
+        _artwork_url_hint: Option<&'a str>,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), ProviderError>> {
+        Box::pin(async { Err(ProviderError::NotFound) })
+    }
+    fn fetch_artist_portrait<'a>(
+        &'a self,
+        _artist_name: &'a str,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<(Vec<u8>, String), ProviderError>> {
+        Box::pin(async { Err(ProviderError::NotFound) })
+    }
+}
+
+#[test]
+fn polish_strips_dash_copy_suffix_prefers_canonical_artist_and_suppresses_polluted_cover() {
+    use super::matcher::{clean_folder_album_title, CatalogueFolderVocabulary};
+
+    // 1. Copy suffix cleanup: "Sethu - 2" -> "Sethu"
+    let (cleaned, y, ed) = clean_folder_album_title("Sethu - 2");
+    assert_eq!(cleaned, "Sethu");
+    assert_eq!(y, None);
+    assert_eq!(ed.as_deref(), Some("2"));
+
+    // 2. Canonical artist priority: higher-weight "Ilaiyaraaja" beats polluted lower-weight exact "Ilayaraja"
+    let mut vocab = CatalogueFolderVocabulary::default();
+    vocab.add_artist("Ilayaraja", 131);
+    vocab.add_artist("Ilaiyaraaja", 500);
+    assert_eq!(vocab.match_artist("Ilayaraja").as_deref(), Some("Ilaiyaraaja"));
+
+    // 3. Polluted duplicate local cover is suppressed (status='absent', engine_artwork cleared) when external misses
+    let tmp = std::env::temp_dir().join(format!("cadence_suppress_cover_{}", uuid::Uuid::new_v4()));
+    let folder1 = tmp.join("Master").join("Ilaiyaraaja").join("Senthamil Pattu");
+    let folder2 = tmp.join("Master").join("Ilaiyaraaja").join("Sethu - 2");
+    std::fs::create_dir_all(&folder1).unwrap();
+    std::fs::create_dir_all(&folder2).unwrap();
+    let bad_png = make_png_bytes(600, 600, [220, 40, 20]);
+    std::fs::write(folder1.join("folder.jpg"), &bad_png).unwrap();
+
+    let db = AppDb::new(tmp.join("cadence.db")).unwrap();
+    let store = ImageStore::new(tmp.join("artwork"));
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        let watched = tmp.join("Master").to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES('m1', 'Master', ?1, 'local', 'ext4', CURRENT_TIMESTAMP)",
+            params![watched],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO watched_folders(id, mount_id, folder_path, display_name, scan_mode) VALUES('wf1', 'm1', ?1, 'Master', 'manual')",
+            params![watched],
+        ).unwrap();
+        let f1 = folder1.to_string_lossy().to_string();
+        let f2 = folder2.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO releases(id, title, artist_credit, folder_path, folder_name, front_cover_url, scan_cover_hash, scan_cover_source, created_at)
+             VALUES('rel_sp', 'Alaigal Oyivathillai', 'Ilaiyaraaja', ?1, 'Senthamil Pattu', 'cadence-art://rel_sp', 'dup_alaigal', 'folder', CURRENT_TIMESTAMP)",
+            params![f1],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, artist_credit, folder_path, folder_name, scan_cover_hash, scan_cover_source, created_at)
+             VALUES('rel_s2', 'Alaigal Oyivathillai', 'Ilaiyaraaja', ?1, 'Sethu - 2', 'dup_alaigal', 'folder', CURRENT_TIMESTAMP)",
+            params![f2],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_sp1', 'rel_sp', 'm1', ?2, 'Senthamil Pattu', ?1, '01 Solli Solli.wav', 100, 1, 'Song', 'Ilaiyaraaja', 'Alaigal Oyivathillai', 1, 240.0, 'WAV', 1, CURRENT_TIMESTAMP)",
+            params![folder1.join("01 Solli Solli.wav").to_string_lossy().to_string(), f1],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, is_online, created_at)
+             VALUES('t_s2_1', 'rel_s2', 'm1', ?2, 'Sethu - 2', ?1, '01 Kaana Karunguyile.wav', 100, 1, 'Song2', 'Ilaiyaraaja', 'Alaigal Oyivathillai', 1, 240.0, 'WAV', 1, CURRENT_TIMESTAMP)",
+            params![folder2.join("01 Kaana Karunguyile.wav").to_string_lossy().to_string(), f2],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, enrichment_route, folder_evidence_json)
+             VALUES('rel_sp', 'no_match', 'folder_evidence', '{\"albumTitle\":\"Senthamil Pattu\",\"albumArtist\":\"Ilaiyaraaja\"}')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO engine_artwork(release_id, etag, jpeg) VALUES('rel_sp', 'art_bad', X'FFD8FFE0')",
+            [],
+        ).unwrap();
+    }
+
+    let ext_miss: Arc<dyn ExternalArtworkProvider> = Arc::new(NotFoundCoverProvider);
+    {
+        let mut conn = db.conn.lock();
+        let is_idle = || true;
+        // First pass with allow_external=false defers instead of persisting corrupted local art
+        let pass1 = rt.block_on(process_album_artwork_item(
+            &mut conn, &store, Some(&ext_miss), "rel_sp", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
+        ));
+        assert_eq!(pass1, ArtworkProcessOutcome::RetryLater(5));
+
+        // External miss on polluted cover clears engine_artwork & sets status='absent'
+        let pass2 = rt.block_on(process_album_artwork_item(
+            &mut conn, &store, Some(&ext_miss), "rel_sp", 0, 0, 500, true, &is_idle, gate.cancel_notify(),
+        ));
+        assert_eq!(pass2, ArtworkProcessOutcome::Absent);
+
+        let art_status: String = conn
+            .query_row("SELECT status FROM artwork_items WHERE entity_kind='album' AND entity_id='rel_sp'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(art_status, "absent");
+
+        let engine_art_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM engine_artwork WHERE release_id='rel_sp'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(engine_art_cnt, 0);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn transient_defer_is_bounded_and_backs_off() {
+    use super::worker::compute_transient_defer_secs;
+
+    // When another provider already succeeded (e.g. Apple Music returned NotFound while MusicBrainz returned 503),
+    // cap retries at 2 attempts with exponential backoff so the queue always drains.
+    assert_eq!(
+        compute_transient_defer_secs(0, Some(Duration::from_secs(5)), true),
+        Some(10)
+    );
+    assert_eq!(
+        compute_transient_defer_secs(1, Some(Duration::from_secs(5)), true),
+        Some(20)
+    );
+    assert_eq!(
+        compute_transient_defer_secs(2, Some(Duration::from_secs(5)), true),
+        None
+    );
+
+    // When all providers failed transiently, allow up to 3 retries then finalize.
+    assert_eq!(compute_transient_defer_secs(0, None, false), Some(30));
+    assert_eq!(compute_transient_defer_secs(1, None, false), Some(60));
+    assert_eq!(compute_transient_defer_secs(2, None, false), Some(120));
+    assert_eq!(compute_transient_defer_secs(3, None, false), None);
 }

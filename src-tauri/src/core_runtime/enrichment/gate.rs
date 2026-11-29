@@ -152,7 +152,15 @@ impl GateRegistry {
         map.insert(
             "apple_music".to_string(),
             ProviderGateState {
-                min_interval: Duration::from_millis(1500),
+                min_interval: Duration::from_millis(2500),
+                last_call: None,
+                breaker: Breaker::new(),
+            },
+        );
+        map.insert(
+            "itunes_cdn".to_string(),
+            ProviderGateState {
+                min_interval: Duration::from_millis(350),
                 last_call: None,
                 breaker: Breaker::new(),
             },

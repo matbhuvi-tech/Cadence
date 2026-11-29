@@ -69,6 +69,10 @@ pub struct DbRelease {
     pub master_album_id: Option<String>,
     #[serde(default)]
     pub is_favorite: bool,
+    #[serde(default)]
+    pub scan_cover_hash: Option<String>,
+    #[serde(default)]
+    pub scan_cover_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -717,14 +721,16 @@ impl DbOperations {
         let sql = if only_online.unwrap_or(false) {
             "SELECT DISTINCT r.id, r.title, r.folder_path, r.folder_name, r.artist_credit, r.composer_name,
                     r.release_year, r.genre_tags, r.front_cover_url, r.backdrop_url, r.target_folder_path,
-                    r.is_compilation, r.physical_combo_title, r.created_at, r.master_album_id, r.is_favorite
+                    r.is_compilation, r.physical_combo_title, r.created_at, r.master_album_id, r.is_favorite,
+                    r.scan_cover_hash, r.scan_cover_source
              FROM releases r
              WHERE r.id IN (SELECT DISTINCT release_id FROM tracks WHERE is_online = 1)
              ORDER BY r.title ASC"
         } else {
             "SELECT id, title, folder_path, folder_name, artist_credit, composer_name,
                     release_year, genre_tags, front_cover_url, backdrop_url, target_folder_path,
-                    is_compilation, physical_combo_title, created_at, master_album_id, is_favorite
+                    is_compilation, physical_combo_title, created_at, master_album_id, is_favorite,
+                    scan_cover_hash, scan_cover_source
              FROM releases ORDER BY title ASC"
         };
 
@@ -748,6 +754,8 @@ impl DbOperations {
                 created_at: row.get(13)?,
                 master_album_id: row.get(14)?,
                 is_favorite: row.get::<_, i32>(15).unwrap_or(0) != 0,
+                scan_cover_hash: row.get(16).ok().flatten(),
+                scan_cover_source: row.get(17).ok().flatten(),
             })
         })?;
 
@@ -765,8 +773,9 @@ impl DbOperations {
                 "INSERT INTO releases (
                     id, title, folder_path, folder_name, artist_credit, composer_name,
                     release_year, genre_tags, front_cover_url, backdrop_url, target_folder_path,
-                    is_compilation, physical_combo_title, created_at, master_album_id
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    is_compilation, physical_combo_title, created_at, master_album_id,
+                    scan_cover_hash, scan_cover_source
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     folder_path=excluded.folder_path,
@@ -780,7 +789,9 @@ impl DbOperations {
                     target_folder_path=COALESCE(excluded.target_folder_path, releases.target_folder_path),
                     is_compilation=excluded.is_compilation,
                     physical_combo_title=COALESCE(excluded.physical_combo_title, releases.physical_combo_title),
-                    master_album_id=COALESCE(excluded.master_album_id, releases.master_album_id)",
+                    master_album_id=COALESCE(excluded.master_album_id, releases.master_album_id),
+                    scan_cover_hash=COALESCE(excluded.scan_cover_hash, releases.scan_cover_hash),
+                    scan_cover_source=COALESCE(excluded.scan_cover_source, releases.scan_cover_source)",
             )?;
 
             for rel in releases {
@@ -800,6 +811,8 @@ impl DbOperations {
                     rel.physical_combo_title,
                     rel.created_at,
                     rel.master_album_id,
+                    rel.scan_cover_hash,
+                    rel.scan_cover_source,
                 ])?;
             }
         }
@@ -1952,7 +1965,8 @@ impl DbOperations {
         let mut rel_stmt = conn.prepare(
             "SELECT DISTINCT r.id, r.title, r.folder_path, r.folder_name, r.artist_credit, r.composer_name,
                              r.release_year, r.genre_tags, r.front_cover_url, r.backdrop_url, r.target_folder_path,
-                             r.is_compilation, r.physical_combo_title, r.created_at, r.master_album_id, r.is_favorite
+                             r.is_compilation, r.physical_combo_title, r.created_at, r.master_album_id, r.is_favorite,
+                             r.scan_cover_hash, r.scan_cover_source
              FROM releases r
              JOIN tracks t ON t.release_id = r.id
              JOIN track_artist_credits tac ON tac.track_id = t.id
@@ -1978,6 +1992,8 @@ impl DbOperations {
                 created_at: row.get(13)?,
                 master_album_id: row.get(14)?,
                 is_favorite: row.get::<_, i32>(15).unwrap_or(0) != 0,
+                scan_cover_hash: row.get(16).ok().flatten(),
+                scan_cover_source: row.get(17).ok().flatten(),
             })
         })?;
 
@@ -2350,7 +2366,8 @@ impl DbOperations {
             let mut stmt = conn.prepare(
                 "SELECT id, title, folder_path, folder_name, artist_credit, composer_name,
                         release_year, genre_tags, front_cover_url, backdrop_url, target_folder_path,
-                        is_compilation, physical_combo_title, created_at, master_album_id, is_favorite
+                        is_compilation, physical_combo_title, created_at, master_album_id, is_favorite,
+                        scan_cover_hash, scan_cover_source
                  FROM releases
                  WHERE title LIKE ?1 OR artist_credit LIKE ?1 OR composer_name LIKE ?1 OR folder_name LIKE ?1
                  LIMIT ?2"
@@ -2373,6 +2390,8 @@ impl DbOperations {
                     created_at: row.get(13)?,
                     master_album_id: row.get(14)?,
                     is_favorite: row.get::<_, i32>(15).unwrap_or(0) != 0,
+                    scan_cover_hash: row.get(16).ok().flatten(),
+                    scan_cover_source: row.get(17).ok().flatten(),
                 })
             })?;
             for r in rows.flatten() {
@@ -3656,6 +3675,8 @@ mod tests {
             created_at: "2026-01-01".into(),
             master_album_id: None,
             is_favorite: false,
+            scan_cover_hash: None,
+            scan_cover_source: None,
         };
         let rel_i_tagged = DbRelease {
             id: "rel-new-i".into(),
@@ -3674,6 +3695,8 @@ mod tests {
             created_at: "2026-01-01".into(),
             master_album_id: None,
             is_favorite: false,
+            scan_cover_hash: None,
+            scan_cover_source: None,
         };
         let rel_external_empty = DbRelease {
             id: "rel-ext-empty".into(),
@@ -3692,6 +3715,8 @@ mod tests {
             created_at: "2026-01-01".into(),
             master_album_id: None,
             is_favorite: false,
+            scan_cover_hash: None,
+            scan_cover_source: None,
         };
         DbOperations::upsert_releases_batch(&mut conn, &[rel_i_untagged, rel_i_tagged, rel_external_empty]).unwrap();
 

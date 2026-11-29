@@ -884,10 +884,10 @@ impl Library {
             )
             .unwrap_or(false);
         let art_outcome = self.resolve_and_compress_artwork(&release, tag, dir, release_already_has_art);
-        let (new_jpeg, has_art_for_release) = match art_outcome {
-            Some(Some(jpeg)) => (Some(jpeg), true),
-            Some(None) => (None, true),
-            None => (None, release_already_has_art),
+        let (new_jpeg, has_art_for_release, scan_cover_hash, scan_cover_source) = match art_outcome {
+            Some((Some(jpeg), hash_hex, src)) => (Some(jpeg), true, Some(hash_hex), Some(src)),
+            Some((None, hash_hex, src)) => (None, true, Some(hash_hex), Some(src)),
+            None => (None, release_already_has_art, None, None),
         };
         let cover_sentinel = has_art_for_release.then(|| format!("cadence-art://{release}"));
         let mut conn = self.db.conn.lock();
@@ -899,7 +899,7 @@ impl Library {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,composer_name,release_year,front_cover_url,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET title=excluded.title,composer_name=excluded.composer_name,release_year=excluded.release_year,front_cover_url=COALESCE(excluded.front_cover_url, releases.front_cover_url)",params![release,album,dir.to_string_lossy(),folder_name,parsed.artist,composer,year,cover_sentinel]).map_err(|e|e.to_string())?;
+        tx.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,composer_name,release_year,front_cover_url,scan_cover_hash,scan_cover_source,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET title=excluded.title,composer_name=excluded.composer_name,release_year=excluded.release_year,front_cover_url=COALESCE(excluded.front_cover_url, releases.front_cover_url),scan_cover_hash=COALESCE(excluded.scan_cover_hash, releases.scan_cover_hash),scan_cover_source=COALESCE(excluded.scan_cover_source, releases.scan_cover_source)",params![release,album,dir.to_string_lossy(),folder_name,parsed.artist,composer,year,cover_sentinel,scan_cover_hash,scan_cover_source]).map_err(|e|e.to_string())?;
         tx.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,sample_rate,bit_depth,channels,composer,genre,album_artist,release_year,track_number,disc_number,has_embedded_art,language,lyrics,original_album,original_year,created_at)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,CURRENT_TIMESTAMP)
             ON CONFLICT(file_path) DO UPDATE SET mount_id=excluded.mount_id,title=excluded.title,artist_credit=excluded.artist_credit,album_title=excluded.album_title,duration_secs=excluded.duration_secs,sample_rate=excluded.sample_rate,bit_depth=excluded.bit_depth,channels=excluded.channels,composer=excluded.composer,genre=excluded.genre,album_artist=excluded.album_artist,release_year=excluded.release_year,track_number=excluded.track_number,disc_number=excluded.disc_number,has_embedded_art=excluded.has_embedded_art,language=excluded.language,lyrics=excluded.lyrics,original_album=excluded.original_album,original_year=excluded.original_year,file_size=excluded.file_size,mtime=excluded.mtime,is_online=1",
@@ -1051,28 +1051,29 @@ impl Library {
 
     /// Resolves and compresses artwork for a release, deduplicating work when the raw source bytes
     /// match what was already compressed for this `release_id`.
-    /// Returns:
-    /// - `Some(Some(jpeg))` if newly compressed JPEG bytes should be written to `engine_artwork`
-    /// - `Some(None)` if the identical source bytes were already compressed and stored in `engine_artwork`
-    /// - `None` if no valid embedded or folder cover was found on this track
+    /// Returns `Some((opt_jpeg, scan_cover_hash_hex, source_kind))`:
+    /// - `opt_jpeg` is `Some(jpeg)` if newly compressed JPEG bytes should be written to `engine_artwork`,
+    ///   or `None` if identical source bytes were already compressed and stored in `engine_artwork`.
+    /// - Returns `None` if no valid embedded or folder cover was found on this track.
     fn resolve_and_compress_artwork(
         &mut self,
         release: &str,
         tag: Option<&lofty::tag::Tag>,
         dir: &Path,
         release_already_has_art: bool,
-    ) -> Option<Option<Vec<u8>>> {
+    ) -> Option<(Option<Vec<u8>>, String, &'static str)> {
         // 1. Try best embedded picture (prioritizing CoverFront)
         if let Some(pic) = tag.and_then(media::select_best_picture) {
             let raw = pic.data();
             if !raw.is_empty() && raw.len() <= MAX_ART_BYTES {
                 let raw_hash: [u8; 32] = Sha256::digest(raw).into();
+                let hash_hex = crate::core_runtime::enrichment::image_store::ImageStore::hash_bytes(raw);
                 if release_already_has_art && self.art_source_hashes.get(release) == Some(&raw_hash) {
-                    return Some(None);
+                    return Some((None, hash_hex, "embedded"));
                 }
                 if let Ok(jpeg) = compress_art(raw) {
                     self.art_source_hashes.insert(release.to_string(), raw_hash);
-                    return Some(Some(jpeg));
+                    return Some((Some(jpeg), hash_hex, "embedded"));
                 }
             }
         }
@@ -1083,12 +1084,13 @@ impl Library {
                 continue;
             };
             let raw_hash: [u8; 32] = Sha256::digest(&raw).into();
+            let hash_hex = crate::core_runtime::enrichment::image_store::ImageStore::hash_bytes(&raw);
             if release_already_has_art && self.art_source_hashes.get(release) == Some(&raw_hash) {
-                return Some(None);
+                return Some((None, hash_hex, "folder"));
             }
             if let Ok(jpeg) = compress_art(&raw) {
                 self.art_source_hashes.insert(release.to_string(), raw_hash);
-                return Some(Some(jpeg));
+                return Some((Some(jpeg), hash_hex, "folder"));
             }
         }
 
@@ -1225,6 +1227,19 @@ impl Library {
             .map_err(|e| e.to_string())?;
 
         if let Some((resolved_rel_id, folder_path_str, file_path_str)) = candidate_track {
+            let suppressed_absent: bool = self
+                .db
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artwork_items WHERE entity_kind='album' AND entity_id=?1 AND status='absent')",
+                    params![resolved_rel_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if suppressed_absent {
+                return Err("Artwork suppressed after external miss".into());
+            }
             let file_path = Path::new(&file_path_str);
             let dir_path = Path::new(&folder_path_str);
             let ext = file_path
@@ -1237,7 +1252,7 @@ impl Library {
                 .ok()
                 .and_then(|f| media::inspect(&handle_path(&f, file_path), &ext).ok())
                 .and_then(|m| m.tag);
-            if let Some(Some(jpeg)) = self.resolve_and_compress_artwork(
+            if let Some((Some(jpeg), hash_hex, scan_src)) = self.resolve_and_compress_artwork(
                 &resolved_rel_id,
                 parsed_tag.as_ref(),
                 dir_path,
@@ -1255,8 +1270,8 @@ impl Library {
                         params![resolved_rel_id],
                     );
                     let _ = conn.execute(
-                        "UPDATE releases SET front_cover_url=?2 WHERE id=?1 AND front_cover_url IS NULL",
-                        params![resolved_rel_id, format!("cadence-art://{resolved_rel_id}")],
+                        "UPDATE releases SET front_cover_url=COALESCE(front_cover_url, ?2), scan_cover_hash=COALESCE(scan_cover_hash, ?3), scan_cover_source=COALESCE(scan_cover_source, ?4) WHERE id=?1",
+                        params![resolved_rel_id, format!("cadence-art://{resolved_rel_id}"), hash_hex, scan_src],
                     );
                 }
                 let entry = (etag, jpeg);
@@ -1298,9 +1313,10 @@ impl Library {
                         t.folder_name,
                         t.language,
                         t.dr_score,
-                        (t.has_embedded_art != 0
+                        ((t.has_embedded_art != 0
                             OR EXISTS(SELECT 1 FROM engine_artwork a WHERE a.release_id = t.release_id)
-                            OR EXISTS(SELECT 1 FROM artwork_items ai WHERE ai.entity_kind='album' AND ai.entity_id = t.release_id AND ai.status IN ('found','found_stale','user_override'))),
+                            OR EXISTS(SELECT 1 FROM artwork_items ai WHERE ai.entity_kind='album' AND ai.entity_id = t.release_id AND ai.status IN ('found','found_stale','user_override')))
+                            AND NOT EXISTS(SELECT 1 FROM artwork_items ai_abs WHERE ai_abs.entity_kind='album' AND ai_abs.entity_id = t.release_id AND ai_abs.status = 'absent')),
                         t.lyrics,
                         t.format,
                         t.acoustid_fingerprint,

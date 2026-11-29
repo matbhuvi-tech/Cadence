@@ -51,6 +51,8 @@ fn make_release(id: &str, title: &str, folder_path: &str, year: Option<i32>) -> 
         is_favorite: false,
         created_at: "2026-11-25T00:00:00Z".to_string(),
         master_album_id: None,
+        scan_cover_hash: None,
+        scan_cover_source: None,
     }
 }
 

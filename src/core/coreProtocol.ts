@@ -711,6 +711,8 @@ export interface EngineEnrichmentAlbumSummary {
   artworkWidth: number | null
   artworkHeight: number | null
   updatedAt: string
+  enrichmentRoute?: string
+  scanCoverHash?: string | null
 }
 
 export interface EngineEnrichmentRawTrackSummary {
@@ -756,6 +758,9 @@ export interface EngineEnrichmentAlbumDetail {
   pendingArtworkAttempts?: number | null
   pendingArtworkError?: string | null
   userActions: EngineMetadataUserActionRecord[]
+  enrichmentRoute?: string
+  folderEvidence?: Record<string, unknown> | null
+  scanCoverHash?: string | null
 }
 
 export interface UserTrackOverlayEdit {
@@ -772,6 +777,8 @@ export type EnrichmentControlAction =
   | 'rerun_root'
   | 'rerun_album'
   | 'rerun_missing'
+  | 'rerun_duplicates'
+  | 'rerun_all'
 
 export type EnrichmentAlbumAction =
   | 'save_overlay'

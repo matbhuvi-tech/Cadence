@@ -205,38 +205,86 @@ fn load_album_context_for_artwork(
         track_paths.push(fp);
     }
 
-    let enrich_row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+    let enrich_row: Option<(Option<String>, Option<String>, Option<String>, String, Option<String>)> = conn
         .query_row(
-            "SELECT provider, external_release_id, proposal_json FROM enrichment_album_state WHERE release_id = ?1",
+            "SELECT provider, external_release_id, proposal_json, COALESCE(enrichment_route, 'standard'), folder_evidence_json
+             FROM enrichment_album_state WHERE release_id = ?1",
             params![release_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let (mb_release_id, art_hint) = if let Some((prov, ext_id, prop_s)) = enrich_row {
-        let mbid = if prov.as_deref() == Some("musicbrainz") {
-            ext_id
+    let overlay_title: Option<String> = conn
+        .query_row(
+            "SELECT value_text FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='album'",
+            params![release_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let overlay_artist: Option<String> = conn
+        .query_row(
+            "SELECT value_text FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='album_artist'",
+            params![release_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let (mb_release_id, art_hint, effective_title, effective_artist, is_folder_route) =
+        if let Some((prov, ext_id, prop_s, route, fe_s)) = enrich_row {
+            let mbid = if prov.as_deref() == Some("musicbrainz") {
+                ext_id
+            } else {
+                None
+            };
+            let hint = prop_s
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("artworkUrl").and_then(Value::as_str).map(str::to_string));
+            let fe_json = fe_s.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let fe_title = fe_json
+                .as_ref()
+                .and_then(|v| v.get("albumTitle").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let fe_artist = fe_json
+                .as_ref()
+                .and_then(|v| v.get("albumArtist").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let folder_mode = route == "folder_evidence";
+            let resolved_title = overlay_title
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| if folder_mode { fe_title } else { None })
+                .unwrap_or(title);
+            let resolved_artist = overlay_artist
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| if folder_mode { fe_artist } else { None })
+                .unwrap_or(artist);
+            (mbid, hint, resolved_title, resolved_artist, folder_mode)
         } else {
-            None
+            (
+                None,
+                None,
+                overlay_title.filter(|s| !s.trim().is_empty()).unwrap_or(title),
+                overlay_artist.filter(|s| !s.trim().is_empty()).unwrap_or(artist),
+                false,
+            )
         };
-        let hint = prop_s
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|v| v.get("artworkUrl").and_then(Value::as_str).map(str::to_string));
-        (mbid, hint)
-    } else {
-        (None, None)
-    };
 
     Ok(Some((
         LocalAlbum {
             release_id: release_id.to_string(),
-            title,
-            artist,
+            title: effective_title,
+            artist: effective_artist,
             year: year.map(|y| y as i32),
             is_compilation: is_comp.unwrap_or(0) != 0,
             discs_total: 1,
             locked_release_fields: Default::default(),
             album_locked: false,
             tracks,
+            folder_evidence_mode: is_folder_route,
+            ..Default::default()
         },
         track_paths,
         Some(folder_path),
@@ -875,6 +923,22 @@ pub async fn process_album_artwork_item(
         }
     }
 
+    let raw_db_title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM releases WHERE id = ?1",
+            params![release_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    let title_diverges_from_raw = raw_db_title.as_deref().is_none_or(|rt| {
+        super::matcher::is_placeholder_value(rt)
+            || super::matcher::flexible_text_dist(&local_album.title, rt) > 0.25
+    });
+    let in_dup_cluster = local_album.folder_evidence_mode
+        || super::schema::is_release_in_corrupted_duplicate_cluster(conn, release_id);
+    let polluted_local_cover = in_dup_cluster && title_diverges_from_raw;
+
     let local_short_edge = local_best
         .as_ref()
         .map(|(l, _)| l.meta.width.min(l.meta.height))
@@ -883,7 +947,8 @@ pub async fn process_album_artwork_item(
         .as_ref()
         .map(|(l, _)| u64::from(l.meta.width) * u64::from(l.meta.height))
         .unwrap_or(0);
-    let needs_external = local_best.is_none() || local_short_edge < min_local_px;
+    let needs_external =
+        local_best.is_none() || local_short_edge < min_local_px || polluted_local_cover;
 
     if !needs_external {
         if let Some((ref local, ref bytes)) = local_best {
@@ -910,15 +975,24 @@ pub async fn process_album_artwork_item(
         }
     }
 
-    // If local art exists (low-res) and external fetch isn't allowed on this pass (local-only pool) or unavailable,
-    // persist local art as found_stale immediately so UI shows art without blocking.
+    // If local art exists (low-res or polluted duplicate) and external fetch isn't allowed on this pass (local-only pool) or unavailable,
+    // persist non-polluted low-res art as found_stale immediately so UI shows art while external pass upgrades it;
+    // for polluted duplicate covers, defer until external pass runs without promoting corrupted art.
     if !allow_external || external.is_none() {
+        if polluted_local_cover {
+            return ArtworkProcessOutcome::RetryLater(5);
+        }
         if let Some((local, bytes)) = local_best {
+            let final_status = if allow_external && !polluted_local_cover {
+                "found"
+            } else {
+                "found_stale"
+            };
             let _ = persist_album_artwork(
                 conn,
                 store,
                 release_id,
-                if allow_external { "found" } else { "found_stale" },
+                final_status,
                 &local.meta,
                 &bytes,
                 &local.source,
@@ -926,7 +1000,7 @@ pub async fn process_album_artwork_item(
                 local.ref_mtime,
                 &trace,
             );
-            if allow_external {
+            if allow_external && !polluted_local_cover {
                 let _ = conn.execute(
                     "DELETE FROM artwork_queue WHERE entity_kind='album' AND entity_id=?1",
                     params![release_id],
@@ -956,7 +1030,9 @@ pub async fn process_album_artwork_item(
             if let Ok(ext_meta) = ImageStore::inspect_and_prepare(&ext_bytes) {
                 let ext_short = ext_meta.width.min(ext_meta.height);
                 let ext_area = u64::from(ext_meta.width) * u64::from(ext_meta.height);
-                let accept_upgrade = local_best.is_none() || (ext_short >= 600 && ext_area > local_area);
+                let accept_upgrade = local_best.is_none()
+                    || polluted_local_cover
+                    || (ext_short >= 600 && ext_area > local_area);
                 if accept_upgrade {
                     trace.push(ArtworkTraceStep {
                         candidate: format!("external:{prov_name}"),
@@ -1000,14 +1076,60 @@ pub async fn process_album_artwork_item(
             trace.push(ArtworkTraceStep {
                 candidate: "external".into(),
                 outcome: "miss".into(),
-                detail: "no external artwork match".into(),
+                detail: if polluted_local_cover {
+                    "no external artwork match; suppressed duplicate-hash local cover".into()
+                } else {
+                    "no external artwork match".into()
+                },
             });
+            if polluted_local_cover {
+                let _ = conn.execute(
+                    "DELETE FROM engine_artwork WHERE release_id = ?1",
+                    params![release_id],
+                );
+                let _ = conn.execute(
+                    "UPDATE tracks SET has_embedded_art = 0 WHERE release_id = ?1",
+                    params![release_id],
+                );
+                let _ = conn.execute(
+                    "UPDATE releases SET front_cover_url = NULL WHERE id = ?1",
+                    params![release_id],
+                );
+                let now = epoch_secs();
+                let trace_json = serde_json::to_string(&trace).unwrap_or_else(|_| "[]".to_string());
+                let _ = conn.execute(
+                    "INSERT INTO artwork_items(entity_kind, entity_id, status, image_hash, mime, width, height, size_bytes, source, source_path, trace_json, updated_at)
+                     VALUES('album', ?1, 'absent', NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?2, ?3)
+                     ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+                        status='absent',
+                        image_hash=NULL,
+                        mime=NULL,
+                        width=NULL,
+                        height=NULL,
+                        size_bytes=NULL,
+                        source=NULL,
+                        source_path=NULL,
+                        trace_json=excluded.trace_json,
+                        updated_at=excluded.updated_at",
+                    params![release_id, trace_json, now],
+                );
+                let _ = conn.execute(
+                    "DELETE FROM artwork_queue WHERE entity_kind='album' AND entity_id=?1",
+                    params![release_id],
+                );
+                return ArtworkProcessOutcome::Absent;
+            }
             if let Some((local, bytes)) = local_best {
+                let fallback_status = if polluted_local_cover {
+                    "found_stale"
+                } else {
+                    "found"
+                };
                 let _ = persist_album_artwork(
                     conn,
                     store,
                     release_id,
-                    "found",
+                    fallback_status,
                     &local.meta,
                     &bytes,
                     &local.source,
@@ -1019,7 +1141,11 @@ pub async fn process_album_artwork_item(
                     "DELETE FROM artwork_queue WHERE entity_kind='album' AND entity_id=?1",
                     params![release_id],
                 );
-                return ArtworkProcessOutcome::Found;
+                return if polluted_local_cover {
+                    ArtworkProcessOutcome::FoundStale
+                } else {
+                    ArtworkProcessOutcome::Found
+                };
             }
             let now = epoch_secs();
             let trace_json = serde_json::to_string(&trace).unwrap_or_else(|_| "[]".to_string());
