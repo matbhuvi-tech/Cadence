@@ -506,6 +506,7 @@ export function createEngineArtworkCache(options: {
     { objectUrl: string | null; etag: string | null; revision: number; miss?: boolean }
   >()
   const inFlight = new Map<string, Promise<string | null>>()
+  const latestRequests = new Map<string, { revision: number; count: number }>()
   const waitQueue: Array<() => void> = []
   let active = 0
   let generation = 0
@@ -562,6 +563,7 @@ export function createEngineArtworkCache(options: {
       if (!cleanId) return null
       const key = makeKey(profile.engineId, cleanId)
       const existing = cache.get(key)
+      if (existing && existing.revision > revision) return existing.objectUrl ?? null
       if (existing && existing.revision === revision) {
         if (existing.miss) return null
         if (existing.objectUrl) {
@@ -573,10 +575,18 @@ export function createEngineArtworkCache(options: {
       const inFlightKey = `${key}::${revision}::${requestGeneration}`
       const pending = inFlight.get(inFlightKey)
       if (pending) return pending
+      const groupKey = `${key}::${requestGeneration}`
+      const group = latestRequests.get(groupKey) ?? { revision, count: 0 }
+      if (revision < group.revision) return existing?.objectUrl ?? null
+      group.revision = revision
+      group.count++
+      latestRequests.set(groupKey, group)
+      const isCurrent = () => requestGeneration === generation && group.revision === revision &&
+        (cache.get(key)?.revision ?? revision) <= revision
 
       const promise = withSlot(async (): Promise<string | null> => {
         try {
-          if (requestGeneration !== generation) return null
+          if (!isCurrent()) return null
           const res = await options.fetchArtwork(
             {
               baseUrl: profile.baseUrl,
@@ -587,7 +597,7 @@ export function createEngineArtworkCache(options: {
             cleanId,
             existing?.etag ?? undefined,
           )
-          if (requestGeneration !== generation) return null
+          if (!isCurrent()) return null
           if (res.status === 304 && existing?.objectUrl) {
             const refreshed = { ...existing, revision }
             touchEntry(key, refreshed)
@@ -625,9 +635,11 @@ export function createEngineArtworkCache(options: {
           touchEntry(key, { objectUrl, etag: res.etag, revision })
           return objectUrl
         } catch {
-          return requestGeneration === generation ? existing?.objectUrl ?? null : null
+          return isCurrent() ? existing?.objectUrl ?? null : null
         } finally {
           inFlight.delete(inFlightKey)
+          group.count--
+          if (group.count === 0) latestRequests.delete(groupKey)
         }
       })
 
@@ -671,6 +683,7 @@ export function createEngineArtworkCache(options: {
       }
       cache.clear()
       inFlight.clear()
+      latestRequests.clear()
     },
   }
 }
