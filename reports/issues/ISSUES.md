@@ -5,7 +5,7 @@
 - [Issue #72](https://github.com/matbhuvi-tech/Cadence/issues/72)
 - **Branch:** `fix/72-desktop-artwork-cache`
 - **Reported behavior:** Album covers load gradually when browsing the desktop library.
-- **Status:** Implementation complete on `fix/72-desktop-artwork-cache`; awaiting local user verification. Added persistent SQLite desktop artwork cache in `app_cache_dir` (off music-library drives), configurable memory capacity (default 1,024 entries in Cadence Settings -> Playback Engine), playback-aware concurrency (2 during playback/30s cooldown, 6 when fully idle), transactional engine artwork change log with idle pruning, and event-driven cursor synchronization with stale-cover retention on gaps/offline edits.
+- **Status:** Fixed and merged to main. Added persistent SQLite desktop artwork cache in `app_cache_dir` (off music-library drives), configurable memory capacity (default 1,024 entries in Cadence Settings -> Playback Engine), playback-aware concurrency (2 during playback/30s cooldown, 6 when fully idle), transactional engine artwork change log with idle pruning, and event-driven cursor synchronization with stale-cover retention on gaps/offline edits.
 
 ## GitHub #71 — Missing panoramic backdrop and no-op Format Backdrop in Tracks view
 
