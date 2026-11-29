@@ -54,3 +54,14 @@ it('binds change pages to the engine identity and sends the bounded offset reque
   expect(received.changes[0].id).toBe('r')
   expect(post).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: profile.baseUrl }), expect.objectContaining({ protocolVersion: 2, engineId: 'e', libraryId: 'l', operation: 'artwork.changes', databaseId: 'db', after: 3, limit: 256 }))
 })
+
+it('passes the expected cursor to the store with every page', async () => {
+  let cursor = { databaseId: 'db' as string | null, offset: 3 }
+  const applied: unknown[] = []
+  const store: ArtworkSyncStore = {
+    readCursor: async () => cursor,
+    applyPage: async (_engine, update) => { applied.push(update); cursor = update.cursor },
+  }
+  await synchronizeArtworkChanges({ engineId: 'e', store, fetchPage: async () => page({ highWater: 4, changes: [{ offset: 4, kind: 'release', id: 'r' }] }), canContinue: () => true })
+  expect(applied).toEqual([{ expectedCursor: { databaseId: 'db', offset: 3 }, invalidateAll: false, changes: [{ offset: 4, kind: 'release', id: 'r' }], cursor: { databaseId: 'db', offset: 4 } }])
+})
