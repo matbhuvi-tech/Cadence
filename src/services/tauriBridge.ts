@@ -30,19 +30,14 @@ import type { CurateCommitRow } from '../core/curateCommit'
 import type { CoreHealthMetadata, DiscoveredCoreNode } from './coreControllerTransport'
 import { CoreServiceError, type CoreErrorCode } from '../core/coreProtocol'
 import type { CommitQueueSummary, CommitTelemetryPayload, EnqueueBatchPayload } from '../types/commit'
-import type { ArtworkChange, ArtworkSyncCursor } from './artworkChangeSync'
+import type {
+  ArtworkChange,
+  ArtworkSyncCursor,
+  DesktopArtworkEntry,
+  DesktopArtworkLookup,
+} from './artworkChangeSync'
 
-export interface DesktopArtworkEntry {
-  base64: string
-  contentType: string
-  etag: string | null
-  stale: boolean
-}
-
-export interface DesktopArtworkLookup {
-  entry: DesktopArtworkEntry | null
-  generation: number
-}
+export type { DesktopArtworkEntry, DesktopArtworkLookup } from './artworkChangeSync'
 
 export interface AudioStreamTelemetry {
   filePath: string

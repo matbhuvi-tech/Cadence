@@ -35,8 +35,7 @@ import type {
 import type { CaptureMode, DebugLogState } from '../core/diagnostics'
 import { parseDeliverySnapshot, type DeliverySnapshot } from '../core/upnpDelivery'
 import type { DeliveryCaptureOptions } from './upnpDeliveryCapture'
-import type { ArtworkChangePage } from './artworkChangeSync'
-import type { DesktopArtworkLookup } from './tauriBridge'
+import type { ArtworkChangePage, DesktopArtworkLookup } from './artworkChangeSync'
 
 export interface EngineRpcTarget {
   baseUrl: string

@@ -15,6 +15,18 @@ export interface ArtworkChangePage {
 }
 
 export interface ArtworkSyncCursor { databaseId: string | null; offset: number }
+
+export interface DesktopArtworkEntry {
+  base64: string
+  contentType: string
+  etag: string | null
+  stale: boolean
+}
+
+export interface DesktopArtworkLookup {
+  entry: DesktopArtworkEntry | null
+  generation: number
+}
 export interface ArtworkSyncStore {
   readCursor(engineId: string): Promise<ArtworkSyncCursor>
   applyPage(engineId: string, update: {
