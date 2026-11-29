@@ -1,6 +1,8 @@
 //! Bounded persistent desktop artwork storage. Callers enforce the playback
 //! policy before starting any operation; this module does not start workers.
 use rusqlite::{params, Connection, OptionalExtension};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -14,7 +16,24 @@ pub struct Entry { pub bytes: Vec<u8>, pub etag: Option<String>, pub stale: bool
 #[derive(Debug)]
 pub struct Lookup { pub entry: Option<Entry>, pub generation: u64 }
 
-pub struct DesktopArtworkStore { conn: Connection, limits: CacheLimits }
+#[derive(Default)]
+struct Recency {
+    next: u64,
+    by_key: HashMap<(String, String), u64>,
+    ordered: BTreeMap<u64, (String, String)>,
+}
+impl Recency {
+    fn touch(&mut self, key: (String, String)) {
+        if let Some(old) = self.by_key.remove(&key) { self.ordered.remove(&old); }
+        self.next += 1;
+        self.by_key.insert(key.clone(), self.next);
+        self.ordered.insert(self.next, key);
+    }
+    fn remove(&mut self, key: &(String, String)) {
+        if let Some(old) = self.by_key.remove(key) { self.ordered.remove(&old); }
+    }
+}
+pub struct DesktopArtworkStore { conn: Connection, limits: CacheLimits, recency: RefCell<Recency> }
 
 fn validate_key(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > 256 { return Err("invalid cache key".into()); }
@@ -34,7 +53,13 @@ impl DesktopArtworkStore {
             CREATE INDEX IF NOT EXISTS artwork_eviction ON artwork(serial);
             CREATE TABLE IF NOT EXISTS cache_serial (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
             INSERT OR IGNORE INTO cache_serial VALUES(1,0);").map_err(sql_error)?;
-        Ok(Self { conn, limits })
+        let mut recency = Recency::default();
+        {
+            let mut statement = conn.prepare("SELECT engine,item FROM artwork ORDER BY serial").map_err(sql_error)?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(sql_error)?;
+            for row in rows { recency.touch(row.map_err(sql_error)?); }
+        }
+        Ok(Self { conn, limits, recency: RefCell::new(recency) })
     }
 
     pub fn cursor(&self, engine: &str) -> Result<Cursor, String> {
@@ -51,6 +76,7 @@ impl DesktopArtworkStore {
             let stored_epoch: u64 = r.get(2)?; let dirty: bool = r.get(3)?;
             Ok(Entry { bytes: r.get(0)?, etag: r.get(1)?, stale: dirty || stored_epoch != epoch })
         }).optional().map_err(sql_error)?;
+        if entry.is_some() { self.recency.borrow_mut().touch((engine.to_owned(), item.to_owned())); }
         Ok(Lookup { entry, generation })
     }
 
@@ -64,12 +90,21 @@ impl DesktopArtworkStore {
         if generation != expected_generation { return Ok(false); }
         tx.execute("UPDATE cache_serial SET value=value+1 WHERE id=1", []).map_err(sql_error)?;
         tx.execute("INSERT INTO artwork(engine,item,image,etag,epoch,dirty,serial) VALUES(?1,?2,?3,?4,?5,0,(SELECT value FROM cache_serial WHERE id=1)) ON CONFLICT(engine,item) DO UPDATE SET image=excluded.image,etag=excluded.etag,epoch=excluded.epoch,dirty=0,serial=excluded.serial", params![engine,item,image,etag,epoch]).map_err(sql_error)?;
+        let key = (engine.to_owned(), item.to_owned());
+        let candidates: Vec<_> = self.recency.borrow().ordered.values().filter(|candidate| **candidate != key).cloned().collect();
+        let mut removed = Vec::new();
+        let mut candidates = candidates.into_iter();
         loop {
             let (count,bytes): (u64,u64) = tx.query_row("SELECT COUNT(*),COALESCE(SUM(LENGTH(image)),0) FROM artwork", [], |r| Ok((r.get(0)?,r.get(1)?))).map_err(sql_error)?;
             if count <= self.limits.entries as u64 && bytes <= self.limits.bytes as u64 { break; }
-            tx.execute("DELETE FROM artwork WHERE rowid=(SELECT rowid FROM artwork ORDER BY serial LIMIT 1)", []).map_err(sql_error)?;
+            let candidate = candidates.next().ok_or("artwork eviction state is inconsistent")?;
+            tx.execute("DELETE FROM artwork WHERE engine=?1 AND item=?2", params![candidate.0,candidate.1]).map_err(sql_error)?;
+            removed.push(candidate);
         }
         tx.commit().map_err(sql_error)?;
+        let mut recency = self.recency.borrow_mut();
+        for candidate in removed { recency.remove(&candidate); }
+        recency.touch(key);
         Ok(true)
     }
 
