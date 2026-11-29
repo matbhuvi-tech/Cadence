@@ -2562,7 +2562,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
                 : 'bg-white/[0.04] text-white/60 border-white/[0.08]'
             }`}
-            title={isPlaying ? 'WASAPI/ASIO Playback Active (Zero Disk I/O)' : 'Audio Engine Idle'}
+            title={isPlaying ? 'Audio Playback Active (Zero Disk I/O)' : 'Audio Engine Idle'}
           >
             {isPlaying ? <Volume2 className="w-3.5 h-3.5 animate-pulse text-amber-400" /> : <Pause className="w-3.5 h-3.5" />}
             <span className="text-[11px]">{isPlaying ? 'Playing (Bus Silent)' : 'Engine Idle'}</span>
@@ -3813,4 +3813,3 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   )
 }
 export default UnifiedCurateCockpit
-

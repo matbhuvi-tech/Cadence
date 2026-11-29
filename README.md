@@ -15,7 +15,7 @@
   <a href="#development">Development</a>
 </p>
 
-Cadence runs a Playback Engine beside your music library on **Windows, Linux, or TrueNAS**, controlled by a Windows desktop app or Mobile Remote. Its recommended playback path sends original media bytes from RAM over adaptively paced **UPnP/DLNA** to your network renderer. **WASAPI Exclusive and ASIO** are supported alternatives for a Windows-connected DAC.
+Cadence runs a Playback Engine beside your music library on **Windows, Linux, or TrueNAS**, controlled by a Windows desktop app or Mobile Remote. Its recommended playback path sends original media bytes from RAM over adaptively paced **UPnP/DLNA** to your network renderer. **WASAPI Exclusive** is also supported for local Windows audio output.
 
 **Library → Playback Engine → paced UPnP stream → network renderer → DAC**
 

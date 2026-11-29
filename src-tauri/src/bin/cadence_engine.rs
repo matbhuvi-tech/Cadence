@@ -2,7 +2,7 @@
 
 //! Standalone Cadence Playback Engine (`cadence-engine.exe`).
 //! Tauri-free Windows/cross-platform audio engine hosting `AudioEngine`
-//! (`WASAPI Exclusive`, `ASIO`, `UPnP`) over Cadence Core Protocol v2.
+//! (`WASAPI Exclusive`, `UPnP`) over Cadence Core Protocol v2.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -464,7 +464,7 @@ mod win_service {
     const SERVICE_NAME: &str = WINDOWS_SERVICE_NAME;
     const SERVICE_DISPLAY_NAME: &str = "Cadence Playback Engine";
     const SERVICE_DESC: &str =
-        "Bit-perfect audiophile playback engine hosting WASAPI Exclusive, ASIO, and UPnP endpoints.";
+        "Bit-perfect audiophile playback engine hosting WASAPI Exclusive and UPnP endpoints.";
     const STANDARD_RIGHTS_DELETE: u32 = 0x0001_0000;
     const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
@@ -650,7 +650,7 @@ mod win_service {
                 data_dir.display()
             );
         }
-        println!("Note: Windows Service mode suits headless/UPnP servers; user-tray mode is recommended for session-scoped USB DAC/ASIO setups.");
+        println!("Note: Windows Service mode suits headless/UPnP servers; user-tray mode is recommended for interactive desktop use.");
         Ok(())
     }
 
@@ -987,7 +987,7 @@ fn print_usage() {
          \tcadence-engine --version | --help\n\
          Notes:\n\
          \t--app-data-dir and --control-port are accepted as aliases for --data-dir and --port.\n\
-         \tWindows Service mode is designed for headless/UPnP servers; user-tray mode is recommended for session-scoped USB DAC/ASIO setups."
+         \tWindows Service mode is designed for headless/UPnP servers; user-tray mode is recommended for interactive desktop use."
     );
 }
 

@@ -12,7 +12,7 @@ This applies to local Windows engines and engines on separate Windows, Linux, Do
   <a class="cadence-platform-card" href="./windows">
     <div>
       <h3>Windows 10 / 11</h3>
-      <p>All-in-One <code>Cadence_&lt;ver&gt;_x64-setup.exe</code> suite installer with Desktop controller, WASAPI/ASIO/UPnP engine, Firewall helper, and optional Windows Service mode.</p>
+      <p>All-in-One <code>Cadence_&lt;ver&gt;_x64-setup.exe</code> suite installer with Desktop controller, WASAPI Exclusive/UPnP engine, Firewall helper, and optional Windows Service mode.</p>
     </div>
     <div class="cadence-platform-meta">
       <span class="cadence-platform-badge">Recommended for PCs</span>

@@ -1,6 +1,6 @@
 # Audiophile Engine Principles
 
-**UPnP is the recommended way to use Cadence.** Its defining transport combines RAM-backed playback, unchanged media delivery, and adaptive network pacing to a network renderer. Windows WASAPI Exclusive and ASIO support locally connected DACs as alternative output paths.
+**UPnP is the recommended way to use Cadence.** Its defining transport combines RAM-backed playback, unchanged media delivery, and adaptive network pacing to a network renderer. WASAPI Exclusive is available for local Windows audio output.
 
 Cadence separates the Playback Engine from its Desktop and Mobile Remote controllers. Windows and Linux/TrueNAS engines share RAM-backed UPnP delivery, while local audio output and operating-system scheduling use platform-specific implementations.
 
@@ -12,7 +12,7 @@ Cadence separates the Playback Engine from its Desktop and Mobile Remote control
 | CPU architectures in the release pipeline | x64 | AMD64 and ARM64 |
 | Physical RAM locking | Win32 `VirtualLock` | POSIX `mlock` |
 | Network output | Paced UPnP delivery | Paced UPnP delivery from locked track buffers |
-| Local DAC output | WASAPI Exclusive and ASIO paths | Current headless packages provide UPnP output; equivalent local ALSA-exclusive output is not provided by this path |
+| Local Windows output | WASAPI Exclusive | Current headless packages provide UPnP output; equivalent local ALSA-exclusive output is not provided by this path |
 | Scheduling | Windows thread affinity, MMCSS and timer APIs | Linux CPU affinity and monotonic absolute-deadline pacing |
 
 Desktop, browser/PWA and Android controllers do not perform the engine's RAM locking or audio delivery. A Linux ARM64 VM on an Apple Silicon Mac runs the Linux engine; this does not imply a native macOS playback engine.

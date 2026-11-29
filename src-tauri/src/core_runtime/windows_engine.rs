@@ -1,5 +1,5 @@
 //! Phase 3: Standalone Windows Playback Engine (`cadence-engine`).
-//! Hosts `HeadlessCoreRuntime` with `AudioEngine` (`WASAPI Exclusive`, `ASIO`, `UPnP`)
+//! Hosts `HeadlessCoreRuntime` with `AudioEngine` (`WASAPI Exclusive`, `UPnP`)
 //! in a Tauri-free process with HTTPS/TLS, mDNS `_cadence-core._tcp.local.` discovery,
 //! localhost pairing metadata, and Windows drive/UNC `fs.browse` roots.
 

@@ -178,9 +178,9 @@ Function .onInit
 FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecEngine} "Installs the bit-perfect Cadence Playback Engine (WASAPI Exclusive, ASIO, UPnP), Start Menu shortcuts, and user tray autostart."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecEngine} "Installs the bit-perfect Cadence Playback Engine (WASAPI Exclusive and UPnP), Start Menu shortcuts, and user tray autostart."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Adds Windows Defender Firewall (Private network) allow rules for TCP 4040/18890 and UDP 1900/5353 so LAN remotes and UPnP renderers can connect. Requests Administrator permission once."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecService} "Registers and starts Cadence as an automatic Windows Service sharing your Cadence library and pairing identity in %LOCALAPPDATA%\CadenceEngine (no duplicate engine or lost library when toggling modes; CLI service install still defaults to %ProgramData%\CadenceEngine). User-tray mode is recommended for session-scoped USB DAC/ASIO setups."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecService} "Registers and starts Cadence as an automatic Windows Service sharing your Cadence library and pairing identity in %LOCALAPPDATA%\CadenceEngine (no duplicate engine or lost library when toggling modes; CLI service install still defaults to %ProgramData%\CadenceEngine). User-tray mode is recommended for interactive desktop use."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"

@@ -1,5 +1,5 @@
 //! Tauri-independent headless Cadence Core executable.
-//! Operates without GUI, WebView, WASAPI, ASIO, cpal, or rodio dependencies.
+//! Operates without GUI, WebView, local WASAPI output, cpal, or rodio dependencies.
 //!
 //! Modes:
 //! - Default stdio mode: `--db <path> [--engine-id ...] ...`

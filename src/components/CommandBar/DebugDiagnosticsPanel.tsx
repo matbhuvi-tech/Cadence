@@ -65,7 +65,7 @@ const FALLBACK_SCENARIOS: SupportScenarioInfo[] = [
   {
     id: 'upnp_discovery_failed',
     label: 'Speakers or audio output devices not showing',
-    description: 'UPnP speakers, USB DACs, or audio output devices are missing from your output list.',
+    description: 'UPnP renderers or Windows audio output devices are missing from your output list.',
   },
   {
     id: 'enrichment_stuck',
@@ -99,7 +99,7 @@ const FALLBACK_SCENARIOS: SupportScenarioInfo[] = [
   },
   {
     id: 'wasapi_exclusive_failed',
-    label: 'Bit-perfect playback (WASAPI Exclusive / ASIO) failed',
+    label: 'WASAPI Exclusive playback failed',
     description: 'Bit-perfect audio device initialization or sample-rate switching fails.',
   },
   {
@@ -161,7 +161,7 @@ function inferScenarioIdFromText(rawText: string): string {
   if (hasAny(['smb', 'nas', 'unc', 'network folder', 'network share', 'cifs', 'share'])) {
     return 'smb_mount_failed'
   }
-  if (hasAny(['wasapi', 'asio', 'exclusive', 'bit-perfect', 'bit perfect', 'dac'])) {
+  if (hasAny(['wasapi', 'exclusive', 'bit-perfect', 'bit perfect', 'dac'])) {
     return 'wasapi_exclusive_failed'
   }
   if (hasAny(['virtuallock', 'memlock', 'ram', 'dsd load', 'memory lock', 'not_ready'])) {
@@ -656,7 +656,7 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
                 setScenarioId(CUSTOM_SCENARIO_OPTION)
               }
             }}
-            placeholder="Or type your problem in your own words (e.g. USB DAC stops at 192 kHz)..."
+            placeholder="Or describe your problem (e.g. WASAPI Exclusive stops at 192 kHz)..."
             className="w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-white/35 focus:border-[#D4AF37] focus:outline-none"
           />
           {trimmedCustomProblem.length > 0 && (

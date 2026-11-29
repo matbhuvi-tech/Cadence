@@ -1,7 +1,7 @@
 # Audio Engine Package (`src-tauri/src/audio`)
 
 ## Overview
-Houses the core audiophile playback transport engines for Cadence on Windows. Manages bit-perfect WASAPI Exclusive playback, ASIO streaming, memory pinning via Win32 `VirtualLock`, deterministic UPnP/DLNA network pacing, and DAC clock transition synchronization.
+Houses the Cadence's Windows audio output and UPnP playback code. Manages bit-perfect WASAPI Exclusive playback, memory pinning via Win32 `VirtualLock`, deterministic UPnP/DLNA network pacing, and DAC clock transition synchronization.
 
 ## Interface
 - `AudioEngine`: High-performance playback engine managing audio threads, decoders (FLAC, ALAC, WAV, AIFF, DSF/DSD), device enumeration, and volume bypass.

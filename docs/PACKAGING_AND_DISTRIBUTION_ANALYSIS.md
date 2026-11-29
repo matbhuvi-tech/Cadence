@@ -7,7 +7,7 @@
 - **Navidrome** is a **single-binary, server-first** Go + embedded React web application. One `Dockerfile` + `GoReleaser` pipeline cross-compiles **11 OS/CPU targets** on Linux CI and emits **28 verified release artifacts** (`.tar.gz`, `.zip`, `.deb`, `.rpm`, `.msi`, `checksums.txt`) plus multi-arch container images on **GHCR and Docker Hub**.
 - **Cadence** is an **Engine-First, Zero-DB Frontend audiophile ecosystem** spanning **4 distinct deployable surfaces**:
   1. **Desktop Frontend** (`cadence-core`, Windows Tauri v2 + React + embedded Mobile PWA)
-  2. **Windows Playback Engine** (`cadence-engine`, native Rust tray daemon with `WASAPI Exclusive`, `ASIO`, and `UPnP`)
+  2. **Windows Playback Engine** (`cadence-engine`, native Rust tray daemon with `WASAPI Exclusive` and `UPnP`)
   3. **Linux / TrueNAS Playback Engine** (`cadence-headless`, multi-arch OCI container + guided installer + systemd unit)
   4. **Android Remote** (`com.cadence.remote`, Capacitor APK wrapping `pwa/`)
 

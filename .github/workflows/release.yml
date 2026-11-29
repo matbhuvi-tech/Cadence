@@ -711,7 +711,7 @@ jobs:
 
           | Your Setup | Download |
           | :--- | :--- |
-          | **Single Windows PC** *(USB DAC / WASAPI Exclusive / ASIO / UPnP)* | \`Cadence_${SEMVER}_x64-setup.exe\` *(All-in-One installer; uncheck Local Engine to connect to a NAS instead)* |
+          | **Single Windows PC** *(WASAPI Exclusive / UPnP)* | \`Cadence_${SEMVER}_x64-setup.exe\` *(All-in-One installer; uncheck Local Engine to connect to a NAS instead)* |
           | **Linux / TrueNAS SCALE Audio Server + Windows Remote** | \`install.sh\` *(or \`.deb\` / \`.rpm\` / \`.tar.gz\` / \`Cadence.PlaybackEngine_${SEMVER}_Linux-setup.zip\`)* + \`Cadence.Desktop_${SEMVER}_x64-setup.exe\` |
           | **Standalone Windows Playback Engine** *(headless / tray / Windows Service)* | \`Cadence.PlaybackEngine_${SEMVER}_x64-setup.exe\` |
           | **Phone / Tablet Remote** | Built-in Web PWA via QR code, or \`Cadence.Remote_${SEMVER}*.apk\` *(Android)* |

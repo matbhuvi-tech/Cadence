@@ -437,7 +437,7 @@ Replaces unranked badges with an intuitive visual hierarchy and interactive devi
 2. **Tier 2 (Hardware Signal Path)**: Three distinct pill nodes representing:
    * **Node 1 (Source)**: Verified container format, sample rate, and DSD clock rate in MHz (`FLAC 192kHz/24bit`, `DSF DSD256 11.2MHz`).
    * **Node 2 (Signal Integrity)**: `BIT-PERFECT DIRECT` in Purity Mode; indicates resampling mode if OS mixer is active.
-   * **Node 3 (Output Device)**: Hardware endpoint name and driver mode (`WASAPI Exclusive`, `ASIO`).
+   * **Node 3 (Output Device)**: Output endpoint name and transport (WASAPI Exclusive or UPnP).
 3. **Tier 3 (Track Surface & Controls)**: Track title, artist, album, album-average Dynamic Range score (`DR 14`), and `VolumeGuard` (locked slider displaying unity gain protection).
 4. **Backend Volume Protection**: Enforced at the protocol boundary in `src-tauri/src/audio/player.rs`: `AudioEngine::set_volume` rejects attenuation or clamps to 1.0 whenever `purity_mode == true`.
 

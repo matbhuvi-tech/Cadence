@@ -39,7 +39,7 @@ This project unifies auto-suggesting, manual editing, and batch review into an e
 
 ## Non-Goals
 
-*   **NG1: Modifying Native WASAPI Core**: No modifications to native audio transport, memory pinning (`VirtualLock`), MMCSS thread pacing, or ASIO streaming.
+*   **NG1: Modifying Native WASAPI Core**: No modifications to WASAPI Exclusive or UPnP audio transport, memory pinning (`VirtualLock`), or MMCSS thread pacing.
 *   **NG2: Overhauling TagLib / Lofty Native File Writers**: No modifications to the underlying C++/Rust file-writing binaries; the refactor targets UI staging, state binding, and review coordination.
 *   **NG3: Automatic Mass Web Scraping**: No automated background web-scraping across the entire library at once; all external metadata lookups remain demand-driven and on-demand for the active item.
 

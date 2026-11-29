@@ -7,7 +7,7 @@ Cadence publishes a unified suite installer alongside standalone Desktop and Pla
 1. Download **`Cadence_<ver>_x64-setup.exe`** from GitHub Releases.
 2. Run the installer and select your components:
    - **Cadence Desktop (Browse, Listen & Curate)** *(Required)* — Installs `Cadence Core`.
-   - **Cadence Local Playback Engine (This PC)** *(Checked by default)* — Installs `cadence-engine.exe` for local WASAPI Exclusive, ASIO, and UPnP playback. **Uncheck** this only if you are using Windows solely as a controller for a Linux or TrueNAS engine.
+   - **Cadence Local Playback Engine (This PC)** *(Checked by default)* — Installs `cadence-engine.exe` for WASAPI Exclusive and UPnP playback. **Uncheck** this only if you are using Windows solely as a controller for a Linux or TrueNAS engine.
    - **Configure Windows Firewall for LAN & Mobile Remote** *(Optional)* — Requests Administrator approval once to add Windows Defender Firewall (Private profile) allow rules for TCP `4040`/`18890` and UDP `1900`/`5353`.
    - **Run Local Engine as Windows Service (Headless)** *(Optional)* — Registers and starts `CadencePlaybackEngine` as an automatic Windows Service (`LocalSystem`) instead of a tray app.
 
@@ -21,7 +21,7 @@ When updating a local Windows installation with the suite, select both **Cadence
 
 | Mode | Best For | Tray Icon | Shared Library Directory |
 | :--- | :--- | :--- | :--- |
-| **User Tray *(Default)*** | Desktop PCs, USB DACs (WASAPI Exclusive / ASIO) | Notification area icon (`Restart` / `Quit`) | `%LOCALAPPDATA%\CadenceEngine` |
+| **User Tray *(Default)*** | Interactive desktop use and tray controls | Notification area icon (`Restart` / `Quit`) | `%LOCALAPPDATA%\CadenceEngine` |
 | **Windows Service *(Installer Option)*** | Unattended audio PCs, UPnP servers booting without login | None (runs in Session 0) | `%LOCALAPPDATA%\CadenceEngine` |
 
 ::: info Seamless Mode Switching (Zero Duplicate Engine)

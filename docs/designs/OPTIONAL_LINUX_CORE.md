@@ -54,7 +54,7 @@ must namespace/validate identities rather than trusting user-controlled labels.
 
 Backend extraction should introduce reusable playback/queue, UPnP, platform and
 API boundaries with thin Tauri and headless adapters. Linux must build without
-Tauri, WebView, WASAPI, ASIO or unnecessary local-output dependencies. The pacer
+Tauri, WebView, local WASAPI output or unnecessary local-output dependencies. The pacer
 remains a dedicated synchronous thread; async execution serves the control plane.
 
 ## UX contract

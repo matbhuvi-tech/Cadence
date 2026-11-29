@@ -109,7 +109,7 @@ Tested end-to-end against a 5,540-track / 861-album library containing a 131-alb
 
 ## 5. Audiophile Hygiene Compliance
 - All backfill, duplicate detection, text enrichment, and artwork workers remain gated behind `EnrichmentIdleGate` (strictly suspended during `Playing`, `Paused`, `Loading`, and the 30-second post-playback cooldown).
-- Zero changes to WASAPI/ASIO/UPnP audio delivery, `stream_tuning.rs`, or the `cadence-paced-stream` thread.
+- Zero changes to WASAPI Exclusive/UPnP audio delivery, `stream_tuning.rs`, or the `cadence-paced-stream` thread.
 
 ---
 

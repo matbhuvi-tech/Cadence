@@ -21,7 +21,7 @@ hero:
 
 features:
   - title: UPnP Is the Recommended Path
-    details: Send music directly to your network renderer. Cadence combines RAM-backed playback, unchanged media bytes, and adaptive packet pacing in its UPnP transport. WASAPI Exclusive and ASIO remain alternatives for a Windows-connected DAC.
+    details: Send music directly to your network renderer. Cadence combines RAM-backed playback, unchanged media bytes, and adaptive packet pacing in its UPnP transport. WASAPI Exclusive is also available for local Windows audio output.
   - title: Adaptive Pacing, Measured
     details: TrueNAS to HiFi Rose RS130 over Ethernet, streaming DSD256. The reported 74.73-second capture recorded zero empty 10 ms intervals, zero retransmissions, and approximately ±0.15% variation in 1-second throughput.
     link: /docs/architecture/audio-engine#upnp-measurements
@@ -59,7 +59,7 @@ The graph shows bytes per **10 ms** on a **0–250 kB** vertical scale. The full
 
 [Inspect the full Ethernet results and earlier Wi-Fi captures](/docs/architecture/audio-engine#upnp-measurements) · [Set up your network renderer](/docs/usage/getting-started#_3-select-your-audio-endpoint-purity-mode)
 
-Using a USB or locally connected DAC instead? Windows **WASAPI Exclusive and ASIO** are supported alternatives. See the [platform architecture](/docs/architecture/audio-engine#platform-coverage).
+Using local Windows audio output? **WASAPI Exclusive** is available. See the [platform architecture](/docs/architecture/audio-engine#platform-coverage).
 
 ## Browse, Listen & Curate
 

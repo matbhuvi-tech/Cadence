@@ -37,7 +37,7 @@ pub fn support_scenarios() -> Vec<SupportScenarioInfo> {
         SupportScenarioInfo {
             id: "upnp_discovery_failed".into(),
             label: "Speakers or audio output devices not showing".into(),
-            description: "UPnP speakers, USB DACs, or audio output devices are missing from your output list.".into(),
+            description: "UPnP renderers or Windows audio output devices are missing from your output list.".into(),
         },
         SupportScenarioInfo {
             id: "enrichment_stuck".into(),
@@ -71,7 +71,7 @@ pub fn support_scenarios() -> Vec<SupportScenarioInfo> {
         },
         SupportScenarioInfo {
             id: "wasapi_exclusive_failed".into(),
-            label: "Bit-perfect playback (WASAPI Exclusive / ASIO) failed".into(),
+            label: "WASAPI Exclusive playback failed".into(),
             description: "Bit-perfect audio device initialization or sample-rate switching fails.".into(),
         },
         SupportScenarioInfo {
@@ -147,7 +147,7 @@ pub fn resolve_scenario_from_input(raw_scenario_or_text: &str) -> SupportScenari
         Some("lost_library_after_upgrade")
     } else if contains_any(&["smb", "nas", "unc", "network folder", "network share", "cifs", "share"]) {
         Some("smb_mount_failed")
-    } else if contains_any(&["wasapi", "asio", "exclusive", "bit-perfect", "bit perfect", "dac"]) {
+    } else if contains_any(&["wasapi", "exclusive", "bit-perfect", "bit perfect", "dac"]) {
         Some("wasapi_exclusive_failed")
     } else if contains_any(&["virtuallock", "memlock", "ram", "dsd load", "memory lock", "not_ready"]) {
         Some("ram_lock_admission_failed")
@@ -1869,9 +1869,9 @@ path=C:\Users\TestUser\Music\album.flac"#;
 
     #[test]
     fn custom_problem_text_resolves_keywords_while_preserving_user_label() {
-        let matched = resolve_scenario_from_input("My USB DAC fails bit-perfect playback at 192kHz");
+        let matched = resolve_scenario_from_input("WASAPI Exclusive playback fails at 192kHz");
         assert_eq!(matched.id, "wasapi_exclusive_failed");
-        assert_eq!(matched.label, "My USB DAC fails bit-perfect playback at 192kHz");
+        assert_eq!(matched.label, "WASAPI Exclusive playback fails at 192kHz");
 
         let dropout = resolve_scenario_from_input("Music stutters on my living room speaker");
         assert_eq!(dropout.id, "upnp_dropouts");

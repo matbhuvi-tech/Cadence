@@ -26,7 +26,7 @@ Use a compatible UPnP/DLNA renderer on the same LAN. This is the path used for C
 
 1. Open **Settings → Audio Output** (or the bottom endpoint selector):
    - **Recommended — Network Streamers (e.g. HiFi Rose RS130):** Choose your **UPnP/DLNA** renderer so Cadence's 3-state adaptive pacer streams directly to the transport.
-   - **Alternative — Windows Local DACs:** Choose **WASAPI Exclusive** (or **ASIO**) for hardware-direct delivery to a locally connected DAC.
+   - **Alternative — Windows Local Audio:** Choose **WASAPI Exclusive** for local Windows audio output.
 2. Enable **Bit-Perfect Purity Mode** where available. For UPnP, also check the renderer's volume and DSP settings: unchanged delivery by Cadence does not prevent processing inside the renderer.
 
 ## 4. Curate Metadata safely When Idle

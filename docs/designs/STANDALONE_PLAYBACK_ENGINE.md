@@ -12,7 +12,7 @@ Previously, Cadence Windows Desktop operated as a monolithic desktop app with it
 
 This specification establishes an **Engine-First, Zero-DB Frontend** architecture:
 
-* **Cadence Playback Engine (`cadence-engine`):** The sole owner of `cadence.db`, storage roots (`watched_folders`), filesystem browsing (`Browse`), audio scanning/fingerprinting, cover artwork extraction/serving, metadata tag commits (`Curate`), and bit-perfect audio playback (`WASAPI Exclusive` / `ASIO` on Windows, `Paced UPnP` on Linux & Windows).
+* **Cadence Playback Engine (`cadence-engine`):** The sole owner of `cadence.db`, storage roots (`watched_folders`), filesystem browsing (`Browse`), audio scanning/fingerprinting, cover artwork extraction/serving, metadata tag commits (`Curate`), and bit-perfect audio playback (`WASAPI Exclusive` on Windows, `Paced UPnP` on Linux & Windows).
 * **Cadence Frontend (Desktop App + Browser/Mobile PWA):** A pure remote, browse, and curate client with **no `cadence.db`** and **no startup disk scan**. On launch, its first job is discovering and connecting to the active Playback Engine. Without a connected Playback Engine, Cadence presents the Engine Connection gate — never an empty local mock catalog.
 * **Role Separation across Clients:**
   * **Desktop Frontend:** Browse, Search/Filter, Playlists, Transport/Outputs, Engine Folder Management (**Browse -> Add Folder**), and **Curate Studio**.
@@ -36,7 +36,7 @@ flowchart LR
   Engines --> DB[("Authoritative cadence.db (SQLite WAL)")]
   Engines --> FS["Engine-Visible Storage Roots"]
   Engines --> MEM["Locked RAM Arena (mlock / VirtualLock)"]
-  MEM --> OUT["Audio Output (UPnP / RS130, WASAPI Exclusive, ASIO)"]
+  MEM --> OUT["Audio Output (UPnP / RS130, WASAPI Exclusive)"]
 ```
 
 ---
@@ -50,7 +50,7 @@ flowchart LR
 | **Add Folder / Storage** | Windows Explorer dialog -> writes to Windows SQLite only. | Embedded Engine **Browse** view (`fs.browse` + `folders.*`) operating on the active Engine's filesystem. |
 | **Artwork Delivery** | Desktop `asset://` local cache (`resolveMediaUrl`); missing on Core. | Engine-served concurrency-capped HTTP endpoint (`GET /v1/artwork/:releaseId`), valid on Desktop & Mobile. |
 | **Curate & Tag Writes** | Desktop-only `curation/` + `commands/curation.rs`; Core stub marker in `core_runtime/curate.rs`. | Engine executes real `lofty` tag writes (`ID3v2`, `Vorbis`, `MP4`, `DSF`) via idle/cooldown-gated `curate.*` jobs. |
-| **Local PC USB DAC Audio** | Embedded inside Tauri `desktop` binary (`src-tauri/src/audio/`). | Separate **Windows Playback Engine** installable service (`Phase 3`) exposing the identical Engine API on `127.0.0.1`. |
+| **Local Windows Audio Output** | Embedded inside Tauri `desktop` binary (`src-tauri/src/audio/`). | Separate **Windows Playback Engine** installable service (`Phase 3`) exposing the identical Engine API on `127.0.0.1`. |
 | **Mobile PWA** | Connects to Desktop remote or Core. | Connects directly to active Engine API (`Browse` + `Playback`, Curate excluded). |
 
 ---
@@ -149,11 +149,11 @@ Building cleanly on existing [src-tauri/src/core_session/protocol.rs](../../src-
 ---
 
 ### Phase 3 — Separate Windows Installable Playback Engine (`Cadence Engine for Windows`)
-**Goal:** Restore full standalone Windows USB DAC (`WASAPI Exclusive` / `ASIO`) and Windows UPnP playback via a dedicated installable **Windows Playback Engine** that speaks the exact same Engine API v2 as Linux Core.
+**Goal:** Restore full standalone Windows WASAPI Exclusive and Windows UPnP playback via a dedicated installable **Windows Playback Engine** that speaks the exact same Engine API v2 as Linux Core.
 
 1. **Cross-Platform Playback Backend Extraction:**
    * Move [src-tauri/src/audio/](../../src-tauri/src/audio/) (`AudioEngine`, `wasapi_exclusive.rs`, `upnp.rs`, `upnp_pacer.rs`, `stream_tuning.rs`) into a shared Tauri-free `cadence-engine` binary target alongside `core_runtime`.
-   * Implement a unified `EngineRenderer` adapter over Windows `WASAPI Exclusive` / `ASIO` (`AudioEngine`) and `UPnP` alongside existing Linux `upnp_session.rs`.
+   * Implement a unified `EngineRenderer` adapter over Windows `WASAPI Exclusive` (`AudioEngine`) and `UPnP` alongside existing Linux `upnp_session.rs`.
    * Preserve every Windows audiophile guarantee (`VirtualLock` working-set sizing, `SetProcessWorkingSetSizeEx`, MMCSS `"Pro Audio"`, `timeBeginPeriod(1)`, Core 0/1 CPU exclusion, and background thread `THREAD_MODE_BACKGROUND_BEGIN`).
 2. **Windows Service / Tray Host & Drive Enumeration:**
    * Package `cadence-engine.exe` as an independent lightweight tray / Windows service (NSIS installable, auto-start optional, binds `127.0.0.1:4040` or LAN IP for Mobile PWA remote).
@@ -164,7 +164,7 @@ Building cleanly on existing [src-tauri/src/core_session/protocol.rs](../../src-
 
 **Phase 3 Exit Criteria:**
 * Separate Windows Engine installer (`cadence-engine-setup.exe`) + Thin Desktop Frontend installer (`cadence-desktop-setup.exe`) can be installed independently or together on one PC.
-* Full bit-perfect WASAPI Exclusive / ASIO + UPnP DSD256 playback verified on Windows against Tier 3 benchmarks.
+* Full bit-perfect WASAPI Exclusive + UPnP DSD256 playback verified on Windows against Tier 3 benchmarks.
 
 ---
 
@@ -186,7 +186,7 @@ Because Phases 1–3 restructure disk scanning, artwork serving, background tag 
 ### Validation Tiers by Phase
 * **Phase 1 (Engine Parity):** Tier 2 + Tier 3 on Linux/Docker (`cargo test`, DSD scan parity test, idle-guard scan/curate contention tests, Wireshark/RS130 playback verification).
 * **Phase 2 (Thin Frontend):** Tier 1 + Tier 2 (`tsc -b`, unit tests, live Chrome CDP E2E against Core, WebView2 idle/playback CPU check).
-* **Phase 3 (Windows Engine Installable):** Mandatory **Tier 3 Full Audiophile Validation** (release build WASAPI Exclusive + ASIO + UPnP DSD256 latency/dropout/DPC measurements before merging).
+* **Phase 3 (Windows Engine Installable):** Mandatory **Tier 3 Full Audiophile Validation** (release build WASAPI Exclusive + UPnP DSD256 latency/dropout/DPC measurements before merging).
 
 ---
 

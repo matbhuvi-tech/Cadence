@@ -86,7 +86,7 @@ The updated mobile remote architecture decouples pairing discovery, static asset
 graph TD
     subgraph DesktopHost ["Cadence Desktop Host (Tauri v2 + Rust)"]
         subgraph NativeAudio ["Audio Core & DB"]
-            Engine[AudioEngine\nWASAPI Exclusive / ASIO]
+            Engine[AudioEngine\nWASAPI Exclusive / UPnP]
             DB[(SQLite Library DB\n%APPDATA%/cadence.db)]
         end
 

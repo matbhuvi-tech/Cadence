@@ -99,7 +99,7 @@ FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Cadence Desktop controller for browsing, listening, and catalog curation. Connects to your local or NAS Playback Engine."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecEngine} "Local Windows Playback Engine (WASAPI Exclusive / ASIO / UPnP on this PC). Uncheck if connecting only to a Linux or TrueNAS NAS Engine."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecEngine} "Local Windows Playback Engine (WASAPI Exclusive / UPnP on this PC). Uncheck if connecting only to a Linux or TrueNAS NAS Engine."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Adds Windows Firewall (Private profile) allow rules for TCP 4040/18890 and UDP 1900/5353 so your Mobile Remote and UPnP renderers can reach this PC. Requests Administrator permission once."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecService} "Registers and starts Cadence as an automatic Windows Service (no tray icon), sharing your Cadence library and pairing identity in %LOCALAPPDATA%\CadenceEngine so switching modes keeps your library intact. Recommended for headless audio PCs; uncheck for user-tray mode (recommended for desktop and USB DAC/ASIO setups)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecService} "Registers and starts Cadence as an automatic Windows Service (no tray icon), sharing your Cadence library and pairing identity in %LOCALAPPDATA%\CadenceEngine so switching modes keeps your library intact. Recommended for headless audio PCs; uncheck for user-tray mode (recommended for interactive desktop use)."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
