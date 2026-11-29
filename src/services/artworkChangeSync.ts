@@ -18,6 +18,7 @@ export interface ArtworkSyncCursor { databaseId: string | null; offset: number }
 export interface ArtworkSyncStore {
   readCursor(engineId: string): Promise<ArtworkSyncCursor>
   applyPage(engineId: string, update: {
+    expectedCursor: ArtworkSyncCursor
     invalidateAll: boolean
     changes: ArtworkChange[]
     cursor: ArtworkSyncCursor
@@ -44,7 +45,7 @@ export async function synchronizeArtworkChanges(options: {
     }
     if (result.gap) {
       await options.store.applyPage(options.engineId, {
-        invalidateAll: true, changes: [], cursor: { databaseId: result.databaseId, offset: result.highWater },
+        expectedCursor: cursor, invalidateAll: true, changes: [], cursor: { databaseId: result.databaseId, offset: result.highWater },
       })
       return
     }
@@ -63,7 +64,7 @@ export async function synchronizeArtworkChanges(options: {
     const nextOffset = changes.at(-1)?.offset ?? cursor.offset
     const next = { databaseId: result.databaseId, offset: nextOffset }
     if (changes.length || cursor.databaseId !== next.databaseId) {
-      await options.store.applyPage(options.engineId, { invalidateAll: false, changes, cursor: next })
+      await options.store.applyPage(options.engineId, { expectedCursor: cursor, invalidateAll: false, changes, cursor: next })
     }
     cursor = next
     if (cursor.offset >= target) return

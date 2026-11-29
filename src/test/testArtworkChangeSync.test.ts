@@ -26,7 +26,7 @@ describe('artwork change synchronization', () => {
     const applyPage = vi.fn(async () => {})
     const store: ArtworkSyncStore = { readCursor: async () => ({ databaseId: 'old', offset: 7 }), applyPage }
     await synchronizeArtworkChanges({ engineId: 'e', store, fetchPage: async () => page({ databaseId: 'new', highWater: 13, gap: true }), canContinue: () => true })
-    expect(applyPage).toHaveBeenCalledWith('e', { invalidateAll: true, changes: [], cursor: { databaseId: 'new', offset: 13 } })
+    expect(applyPage).toHaveBeenCalledWith('e', { expectedCursor: { databaseId: 'old', offset: 7 }, invalidateAll: true, changes: [], cursor: { databaseId: 'new', offset: 13 } })
   })
 
   it('does not persist a page when playback begins while the request is in flight', async () => {
