@@ -91,7 +91,11 @@ export class BackdropAnalyzerService {
     }
 
     // 3. Check if backdrop is merely a raw reference to the 1:1 square front cover
-    if (currentBackdrop === frontCover && !currentBackdrop.startsWith('data:image')) {
+    if (
+      currentBackdrop === frontCover &&
+      !currentBackdrop.startsWith('data:image') &&
+      !currentBackdrop.startsWith('blob:')
+    ) {
       return {
         releaseId: release.id,
         albumTitle: title,
@@ -106,7 +110,12 @@ export class BackdropAnalyzerService {
     }
 
     // 4. Check for low resolution
-    if (release.artwork?.width && release.artwork.width < 600 && !currentBackdrop.startsWith('data:image')) {
+    if (
+      release.artwork?.width &&
+      release.artwork.width < 600 &&
+      !currentBackdrop.startsWith('data:image') &&
+      !currentBackdrop.startsWith('blob:')
+    ) {
       return {
         releaseId: release.id,
         albumTitle: title,
@@ -206,6 +215,17 @@ export class BackdropAnalyzerService {
       const panoramicUrl = await generatePanoramicBackdrop(artUrl, 2400, 320)
       if (!panoramicUrl) {
         return { success: false, message: 'Panoramic backdrop generator returned empty output.' }
+      }
+      if (
+        typeof document !== 'undefined' &&
+        panoramicUrl === artUrl &&
+        !panoramicUrl.startsWith('data:image') &&
+        !panoramicUrl.startsWith('blob:')
+      ) {
+        return {
+          success: false,
+          message: `Could not generate panoramic backdrop from artwork for "${rel.title}".`,
+        }
       }
 
       // Update release in graph engine

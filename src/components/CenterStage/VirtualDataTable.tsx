@@ -22,7 +22,8 @@ import { useAudioPlayer } from '../../context/AudioPlayerContext'
 import { ArtworkHoverPreview } from '../common/ArtworkHoverPreview'
 import { PanoramicAtmosphericBackdrop } from '../common/PanoramicAtmosphericBackdrop'
 import { getCuratedAlbumArtwork } from '../../core/taxonomyUtils'
-import { EngineArtworkImg } from '../common/EngineArtworkImg'
+import { EngineArtworkImg, extractEngineArtworkReleaseId } from '../common/EngineArtworkImg'
+import { useOptionalEngineController } from '../../context/EngineControllerContext'
 import { backdropAnalyzer } from '../../services/backdropAnalyzer'
 import { FEATURES } from '../../config/features'
 
@@ -90,6 +91,7 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
   const [sortOrder] = useState<SortOrder>('asc')
 
   const { currentTrack, isPlaying, playTrack, playNext, addToQueue } = useAudioPlayer()
+  const engine = useOptionalEngineController()
 
   const sortedTracks = useMemo(() => {
     const list = [...tracks]
@@ -570,7 +572,22 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
                               onClick={async () => {
                                 setOpenMenuGroupId(null)
                                 if (group.release) {
-                                  const res = await backdropAnalyzer.formatBackdropForRelease(group.release.id)
+                                  const rawArtUrl =
+                                    group.release.artwork?.frontCoverUrl ||
+                                    group.release.coverArtUrl ||
+                                    group.coverArtUrl ||
+                                    ''
+                                  const engineArtKey = extractEngineArtworkReleaseId(rawArtUrl)
+                                  const resolvedArtUrl =
+                                    engineArtKey && engine
+                                      ? engine.getCachedCoreArtworkUrl(engineArtKey) ??
+                                        (await engine.resolveCoreArtworkUrl(engineArtKey)) ??
+                                        undefined
+                                      : undefined
+                                  const res = await backdropAnalyzer.formatBackdropForRelease(
+                                    group.release.id,
+                                    resolvedArtUrl
+                                  )
                                   if (res.success && res.backdropUrl) {
                                     onUpdateReleaseDetails?.(group.release.id, { backdropUrl: res.backdropUrl })
                                     window.dispatchEvent(

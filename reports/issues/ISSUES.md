@@ -1,5 +1,17 @@
 # Issue Log
 
+## GitHub #71 — Missing panoramic backdrop and no-op Format Backdrop in Tracks view
+
+- [Issue #71](https://github.com/matbhuvi-tech/Cadence/issues/71)
+- **Branch:** `fix/71-tracks-view-panoramic-backdrop`
+- **Reported behavior:** Album headers in Tracks view do not display the formatted panoramic backdrop, and manually clicking **Format Backdrop** in the overflow menu produces no visual change.
+- **Root causes:**
+  1. `PanoramicAtmosphericBackdrop.tsx` passes raw `cadence-art://` URLs directly to `usePanoramicBackdrop()` and `resolveMediaUrl()` instead of resolving them through `useResolvedMediaUrl`.
+  2. `panoramicBackdropGenerator.ts` (`generatePanoramicBackdrop`) passes raw local paths without `resolveMediaUrl()` and silently resolves to the original `coverUrl` on `img.onerror`.
+  3. `VirtualDataTable.tsx` calls `backdropAnalyzer.formatBackdropForRelease()` with an unresolved `cadence-art://` URL, and `backdropAnalyzer.ts` treats the fallback return as a success instead of detecting failure or recognizing `blob:` URLs.
+  4. `PanoramicAtmosphericBackdrop.tsx` renders an unquoted `backgroundImage: url(...)` CSS value, which breaks paths containing spaces or parentheses.
+- **Status:** Fixed and merged to main.
+
 ## Folder evidence for duplicate titles and missing covers
 
 - **Branch:** `feat/folder-evidence-grounded-fallback`

@@ -1,7 +1,7 @@
 import React from 'react'
 import { usePanoramicBackdrop } from '../../services/panoramicBackdropGenerator'
 import { INLAY_SCAN_PATTERNS } from '../../services/backdropAnalyzer'
-import { resolveMediaUrl } from '../../services/tauriBridge'
+import { useResolvedMediaUrl } from './EngineArtworkImg'
 
 interface PanoramicAtmosphericBackdropProps {
   coverArtUrl?: string
@@ -42,18 +42,22 @@ export const PanoramicAtmosphericBackdrop: React.FC<PanoramicAtmosphericBackdrop
   overlayVariant = 'banner',
   headerBaseHeight = 140,
 }) => {
+  // Resolve engine-managed (cadence-art://) and local file URLs before generating/rendering
+  const resolvedExplicitBackdrop = useResolvedMediaUrl(explicitBackdropUrl)
+  const resolvedCoverArt = useResolvedMediaUrl(coverArtUrl)
+
   // If no dedicated panoramic backdrop is set, auto-generate on the fly from front cover art
-  const autoPanoramic = usePanoramicBackdrop(explicitBackdropUrl ? undefined : coverArtUrl)
-  const activeBackdrop = explicitBackdropUrl || autoPanoramic || coverArtUrl
+  const autoPanoramic = usePanoramicBackdrop(resolvedExplicitBackdrop ? undefined : resolvedCoverArt)
+  const activeBackdrop = resolvedExplicitBackdrop || autoPanoramic || resolvedCoverArt
   const formattedHeaderHeight =
     typeof headerBaseHeight === 'number' ? `${headerBaseHeight}px` : headerBaseHeight
 
   // Detect whether image is an unformatted raw image or suspected back/inlay scan
   const isSuspectedInlayOrRaw = Boolean(
     activeBackdrop &&
-      (INLAY_SCAN_PATTERNS.test(activeBackdrop) ||
-        (!explicitBackdropUrl && !autoPanoramic) ||
-        activeBackdrop === coverArtUrl)
+      (INLAY_SCAN_PATTERNS.test(explicitBackdropUrl || coverArtUrl || activeBackdrop) ||
+        (!resolvedExplicitBackdrop && !autoPanoramic) ||
+        activeBackdrop === resolvedCoverArt)
   )
 
   if (!activeBackdrop) {
@@ -78,7 +82,7 @@ export const PanoramicAtmosphericBackdrop: React.FC<PanoramicAtmosphericBackdrop
       <div
         className="absolute inset-0 bg-cover bg-top pointer-events-none transition-all duration-700"
         style={{
-          backgroundImage: `url(${resolveMediaUrl(activeBackdrop)})`,
+          backgroundImage: `url("${activeBackdrop.replace(/"/g, '\\"')}")`,
           opacity: isSuspectedInlayOrRaw ? 0.70 : 0.85,
           filter: isSuspectedInlayOrRaw ? 'blur(20px)' : 'blur(8px)',
           transform: 'scale(1.10)', // Scale up slightly to prevent blur edge vignettes

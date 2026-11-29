@@ -10,6 +10,8 @@
  * 4. The result is a continuous 2400x320 cinematic wallpaper rendered via standard background-image: url(backdrop).
  */
 
+import { resolveMediaUrl } from './tauriBridge'
+
 const backdropCache = new Map<string, string>()
 const pendingGenerations = new Map<string, Promise<string>>()
 
@@ -173,7 +175,8 @@ export async function generatePanoramicBackdrop(
       resolve(coverUrl)
     }
 
-    img.src = coverUrl
+    const loadUrl = resolveMediaUrl(coverUrl) || coverUrl
+    img.src = loadUrl
   })
 
   pendingGenerations.set(coverUrl, generationPromise)
