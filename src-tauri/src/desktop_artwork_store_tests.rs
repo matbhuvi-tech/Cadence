@@ -49,3 +49,14 @@ fn storage_bounds_and_cursor_compare_and_swap_are_enforced() {
     assert_eq!(store.cursor("e").unwrap().offset, 1);
     assert!(!store.get("e", "two").unwrap().entry.unwrap().stale);
 }
+
+#[test]
+fn read_access_updates_eviction_order_without_writing_to_disk() {
+    let (_dir, mut store) = setup();
+    assert!(store.put("e", "one", b"111", None, 0).unwrap());
+    assert!(store.put("e", "two", b"222", None, 0).unwrap());
+    store.get("e", "one").unwrap();
+    assert!(store.put("e", "three", b"333", None, 0).unwrap());
+    assert!(store.get("e", "one").unwrap().entry.is_some());
+    assert!(store.get("e", "two").unwrap().entry.is_none());
+}
