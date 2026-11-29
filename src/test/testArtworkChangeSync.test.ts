@@ -44,3 +44,13 @@ describe('artwork change synchronization', () => {
     expect(applyPage).not.toHaveBeenCalled()
   })
 })
+
+it('binds change pages to the engine identity and sends the bounded offset request', async () => {
+  const { createEngineClient } = await import('../services/engineClient')
+  const post = vi.fn(async () => ({ ok: true, data: page({ highWater: 4, changes: [{ offset: 4, kind: 'release', id: 'r' }] }) }))
+  const profile = { engineId: 'e', libraryId: 'l', label: 'Engine', baseUrl: 'http://localhost', pairingToken: 'secret' }
+  const client = createEngineClient(profile, post)
+  const received = await client.fetchArtworkChanges({ databaseId: 'db', after: 3, limit: 256 })
+  expect(received.changes[0].id).toBe('r')
+  expect(post).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: profile.baseUrl }), expect.objectContaining({ protocolVersion: 2, engineId: 'e', libraryId: 'l', operation: 'artwork.changes', databaseId: 'db', after: 3, limit: 256 }))
+})
