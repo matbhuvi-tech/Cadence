@@ -140,6 +140,8 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             let conn = db.conn.lock();
             enrichment::schema::ensure_schema(&conn)
                 .map_err(|e| RuntimeError::Database(e.to_string()))?;
+            artwork_changes::ensure_schema(&conn)
+                .map_err(|e| RuntimeError::Database(e.to_string()))?;
         }
         let (catalog, track_files) = load_catalog_projection(&db)?;
         let shared_renderer = SharedRenderer {
@@ -845,7 +847,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         if operation.starts_with("diagnostics.") {
             return self.handle_diagnostics_request_at(&request, now);
         }
-        if operation.starts_with("fs.") || operation.starts_with("folders.") || operation.starts_with("shares.") || operation.starts_with("playlists.") || operation.starts_with("releases.split.") || operation=="engine.events" || operation=="curate.draft.list" {
+        if operation.starts_with("fs.") || operation.starts_with("folders.") || operation.starts_with("shares.") || operation.starts_with("playlists.") || operation.starts_with("releases.split.") || operation=="engine.events" || operation=="curate.draft.list" || operation=="artwork.changes" {
             let idle=self.ensure_storage_idle_at(now).is_ok();
             if operation=="playlists.setTracks"{if let Some(ids)=request["trackIds"].as_array_mut(){for id in ids{if let Some(raw)=id.as_str().and_then(|id|self.track_db_ids.get(id)){*id=json!(raw);}}}}
             return match self.library.as_mut().ok_or("Library unavailable".to_string()).and_then(|lib|lib.request(&operation,&request,idle)) {
@@ -871,7 +873,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             response["data"]["protocolVersion"]=json!(2);
             response["data"]["protocolRevision"]=json!(crate::build_info::CORE_PROTOCOL_V2_REVISION);
             response["data"]["build"]=serde_json::to_value(crate::build_info::current_build_info()).unwrap_or(Value::Null);
-            if let Some(caps)=response["data"]["capabilities"].as_array_mut(){caps.extend(["fs.browse","folders.manage","playlists.manage","artwork.read","curate.write","enrichment.manage","diagnostics.manage"].iter().map(|s|json!(s)));}
+            if let Some(caps)=response["data"]["capabilities"].as_array_mut(){caps.extend(["fs.browse","folders.manage","playlists.manage","artwork.read","artwork.changes","curate.write","enrichment.manage","diagnostics.manage"].iter().map(|s|json!(s)));}
         }
         let catalog=if operation=="catalog.page" {response.get_mut("data")} else if operation=="session.snapshot"{response.get_mut("data").and_then(|v|v.get_mut("catalog"))} else {None};
         if let Some(catalog)=catalog {

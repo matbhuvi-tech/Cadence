@@ -105,6 +105,8 @@ impl Library {
                 .map_err(|e| e.to_string())?;
             crate::core_runtime::enrichment::schema::ensure_schema(&conn)
                 .map_err(|e| e.to_string())?;
+            crate::core_runtime::artwork_changes::ensure_schema(&conn)
+                .map_err(|e| e.to_string())?;
             conn.query_row(
                 "SELECT revision, scan_json FROM engine_library_state WHERE id=1",
                 [],
@@ -381,6 +383,15 @@ impl Library {
             return Err("deferred_until_idle".into());
         }
         match op {
+            "artwork.changes" => {
+                let after = req.get("after").and_then(Value::as_u64).unwrap_or(0);
+                let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(256).clamp(1, 512) as usize;
+                let database_id = req.get("databaseId").and_then(Value::as_str);
+                let conn = self.db.conn.lock();
+                crate::core_runtime::artwork_changes::prune(&conn, 50_000).map_err(|e| e.to_string())?;
+                let result = crate::core_runtime::artwork_changes::page(&conn, database_id, after, limit).map_err(|e| e.to_string())?;
+                serde_json::to_value(result).map_err(|e| e.to_string())
+            }
             "folders.add" => {
                 let path = PathBuf::from(required(req, "path")?);
                 let file = self.open_path(&path)?;
