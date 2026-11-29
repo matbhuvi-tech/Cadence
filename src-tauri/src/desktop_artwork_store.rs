@@ -261,6 +261,17 @@ impl DesktopArtworkStore {
         Ok(true)
     }
 
+    /// A 304 only validates the exact image and generation used by the request.
+    pub fn mark_fresh(&mut self, engine: &str, item: &str, etag: &str, expected_generation: u64) -> Result<bool, String> {
+        validate_key(engine)?;
+        validate_key(item)?;
+        if etag.is_empty() || etag.len() > 1024 { return Err("invalid artwork etag".into()); }
+        let tx = self.conn.transaction().map_err(sql_error)?;
+        let updated = tx.execute("UPDATE artwork SET dirty=0,epoch=(SELECT epoch FROM engine_state WHERE engine=?1) WHERE engine=?1 AND item=?2 AND etag=?3 AND EXISTS(SELECT 1 FROM engine_state WHERE engine=?1 AND generation=?4)", params![engine,item,etag,expected_generation]).map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(updated != 0)
+    }
+
     /// Mark cached items stale and advance the cursor in one transaction. A
     /// stale expected cursor prevents overlapping syncs from losing changes.
     pub fn apply_page(
