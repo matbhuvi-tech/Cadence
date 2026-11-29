@@ -1,0 +1,46 @@
+import { describe, expect, it, vi } from 'vitest'
+import { synchronizeArtworkChanges, type ArtworkSyncStore, type ArtworkChangePage } from '../services/artworkChangeSync'
+
+const page = (overrides: Partial<ArtworkChangePage> = {}): ArtworkChangePage => ({
+  databaseId: 'db', lowWater: 1, highWater: 0, gap: false, changes: [], ...overrides,
+})
+
+describe('artwork change synchronization', () => {
+  it('applies bounded pages and advances the cursor only with each persisted page', async () => {
+    let cursor = { databaseId: 'db' as string | null, offset: 0 }
+    const applied: number[] = []
+    const store: ArtworkSyncStore = {
+      readCursor: async () => cursor,
+      applyPage: async (_engine, update) => { applied.push(...update.changes.map(c => c.offset)); cursor = update.cursor },
+    }
+    const fetchPage = vi.fn(async (input: { after: number }) => input.after === 0
+      ? page({ highWater: 3, changes: [{ offset: 1, kind: 'release', id: 'r' }, { offset: 2, kind: 'track', id: 't' }] })
+      : page({ highWater: 4, changes: [{ offset: 3, kind: 'artist', id: 'a' }, { offset: 4, kind: 'release', id: 'new' }] }))
+    await synchronizeArtworkChanges({ engineId: 'e', store, fetchPage, canContinue: () => true })
+    expect(applied).toEqual([1, 2, 3])
+    expect(cursor.offset).toBe(3)
+    expect(fetchPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('marks all cached artwork stale on a gap and persists the replacement identity and high water together', async () => {
+    const applyPage = vi.fn(async () => {})
+    const store: ArtworkSyncStore = { readCursor: async () => ({ databaseId: 'old', offset: 7 }), applyPage }
+    await synchronizeArtworkChanges({ engineId: 'e', store, fetchPage: async () => page({ databaseId: 'new', highWater: 13, gap: true }), canContinue: () => true })
+    expect(applyPage).toHaveBeenCalledWith('e', { invalidateAll: true, changes: [], cursor: { databaseId: 'new', offset: 13 } })
+  })
+
+  it('does not persist a page when playback begins while the request is in flight', async () => {
+    let idle = true
+    const applyPage = vi.fn(async () => {})
+    const store: ArtworkSyncStore = { readCursor: async () => ({ databaseId: 'db', offset: 0 }), applyPage }
+    await synchronizeArtworkChanges({ engineId: 'e', store, fetchPage: async () => { idle = false; return page({ highWater: 1, changes: [{ offset: 1, kind: 'release', id: 'r' }] }) }, canContinue: () => idle })
+    expect(applyPage).not.toHaveBeenCalled()
+  })
+
+  it('rejects a malformed or incomplete page without advancing its offset', async () => {
+    const applyPage = vi.fn(async () => {})
+    const store: ArtworkSyncStore = { readCursor: async () => ({ databaseId: 'db', offset: 0 }), applyPage }
+    await expect(synchronizeArtworkChanges({ engineId: 'e', store, fetchPage: async () => page({ highWater: 2 }), canContinue: () => true })).rejects.toThrow()
+    expect(applyPage).not.toHaveBeenCalled()
+  })
+})
