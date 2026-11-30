@@ -1,3 +1,5 @@
+import { GenreFilterTree } from '../common/GenreFilterTree'
+import { genreOptions } from '../../core/genreFacet'
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Layers,
@@ -47,6 +49,7 @@ interface DataCanvasProps {
   releases: Release[]
   tracks: Track[]
   mountAndFolderScopedTracks?: Track[]
+  genreSourceReleases?: Release[]
 
   selectedTrackId?: string
   onSelectTrack: (trackId: string) => void
@@ -115,6 +118,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   releases,
   tracks,
   mountAndFolderScopedTracks,
+  genreSourceReleases = releases,
   selectedTrackId,
   onSelectTrack,
   selectedTrackIds,
@@ -227,18 +231,27 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
       .map(([lang]) => lang)
   }, [mountAndFolderScopedTracks, tracks, releases])
 
+  const availableGenres = useMemo(() => genreOptions(
+    groupAlbumReleases(genreSourceReleases, splitReleaseIds)
+      .map(album => album.constituentReleases.flatMap(release => release.genreTags ?? [])),
+  ), [genreSourceReleases, splitReleaseIds])
+
   const isAllExpanded = releases.length > 0 && releases.every((r) => expandedReleaseIds.has(r.id))
 
   // Keyboard shortcut listener for Filter Shelf / Inline Filter (⌘F / Ctrl+F)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
+      if (!e.defaultPrevented && !e.altKey && (e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
         const tag = (e.target as HTMLElement)?.tagName?.toLowerCase()
         if (tag === 'input' || tag === 'textarea' || (e.target as HTMLElement)?.isContentEditable) {
           return
         }
         e.preventDefault()
-        inlineSearchInputRef.current?.focus()
+        if (e.shiftKey) {
+          if (!e.repeat) setIsFilterShelfOpen(open => !open)
+        } else {
+          inlineSearchInputRef.current?.focus()
+        }
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -536,135 +549,6 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
         )}
       </header>
 
-      {/* 2. Slide-down Horizontal Filter Token Shelf (Finder / Lightroom Style) */}
-      {isFilterShelfOpen && (
-        <div className="px-6 py-3 bg-[#16171D] border-b border-white/[0.06] space-y-2.5 animate-in slide-in-from-top-2 duration-150 z-10 text-xs">
-          {/* Era Row */}
-          <div className="flex items-center gap-2 overflow-x-auto">
-            <span className="w-16 font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Era:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'].map((era) => (
-                <button
-                  key={era}
-                  onClick={() => onFacetChange?.({ ...facets, era: facets.era === era ? undefined : era })}
-                  className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${facets.era === era
-                    ? 'bg-[#D4AF37] text-black font-semibold shadow-sm'
-                    : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                    }`}
-                >
-                  {era}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Format Row */}
-          <div className="flex items-center gap-2 overflow-x-auto">
-            <span className="w-16 font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Format:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              {[
-                { label: '24-bit Hi-Res', val: '24-bit Hi-Res', color: 'text-amber-300' },
-                { label: 'Native DSD', val: 'DSD', color: 'text-[#818CF8]' },
-                { label: 'WAV', val: 'WAV', color: 'text-[#38BDF8]' },
-                { label: 'FLAC', val: 'FLAC', color: 'text-[#F59E0B]' },
-                { label: 'AIFF', val: 'AIFF' },
-                { label: 'ALAC', val: 'ALAC' },
-              ].map((f) => {
-                const isFormatActive =
-                  facets.format === f.val ||
-                  (f.val === 'DSD' && (facets.format === 'DSD256' || facets.format === 'Native DSD')) ||
-                  (f.val === '24-bit Hi-Res' && (facets.format === 'high_res_24bit' || facets.format === '24-bit Hi-Res'))
-                return (
-                  <button
-                    key={f.val}
-                    onClick={() => onFacetChange?.({ ...facets, format: isFormatActive ? undefined : f.val })}
-                    className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isFormatActive
-                      ? 'bg-white text-black font-semibold shadow-sm'
-                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                      }`}
-                  >
-                    <span className={f.color}>{f.label}</span>
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          {/* Dynamic Language Row */}
-          {availableLanguages.length > 0 && (
-            <div className="flex items-center gap-2 overflow-x-auto">
-              <span className="w-16 font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-                Language:
-              </span>
-              <div className="flex items-center gap-1 flex-wrap">
-                {availableLanguages.map((lang) => {
-                  const isLangActive = facets.language?.toLowerCase() === lang.toLowerCase()
-                  return (
-                    <button
-                      key={lang}
-                      onClick={() => onFacetChange?.({ ...facets, language: isLangActive ? undefined : lang })}
-                      className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isLangActive
-                        ? 'bg-[#10B981] text-black font-semibold shadow-sm'
-                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                        }`}
-                    >
-                      {lang}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Review Status Row */}
-          <div className="flex items-center gap-2 overflow-x-auto">
-            <span className="w-16 font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Review:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              <button
-                onClick={() =>
-                  onFacetChange?.({
-                    ...facets,
-                    reviewStatus: facets.reviewStatus === 'staged' ? undefined : 'staged',
-                  })
-                }
-                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${facets.reviewStatus === 'staged'
-                  ? 'bg-amber-400 text-black font-semibold shadow-sm'
-                  : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                  }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${facets.reviewStatus === 'staged' ? 'bg-black' : 'bg-amber-400'
-                    }`}
-                />
-                <span>Staged for Review ({stagedAlbumsCount})</span>
-              </button>
-
-              <button
-                onClick={() =>
-                  onFacetChange?.({
-                    ...facets,
-                    favoritesOnly: facets.favoritesOnly ? undefined : true,
-                  })
-                }
-                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${facets.favoritesOnly
-                  ? 'bg-[#F43F5E] text-white font-semibold shadow-sm'
-                  : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                  }`}
-              >
-                <Heart className={`w-3 h-3 ${facets.favoritesOnly ? 'fill-white' : 'text-[#F43F5E]'}`} />
-                <span>Favorites Only</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* 3. Active Triage Anomaly Banner */}
       {activeTriageIssue && (
         <div
@@ -713,8 +597,136 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
         </div>
       )}
 
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {isFilterShelfOpen && (
+        <aside aria-label="Catalog filters" className="w-[min(18.75rem,42%)] shrink-0 space-y-4 overflow-y-auto border-r border-white/10 bg-[#16171D] p-3 pb-28 text-xs">
+          {/* Era Row */}
+          <div className="space-y-1.5">
+            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+              Era:
+            </span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'].map((era) => (
+                <button
+                  key={era}
+                  onClick={() => onFacetChange?.({ ...facets, era: facets.era === era ? undefined : era })}
+                  className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${facets.era === era
+                    ? 'bg-[#D4AF37] text-black font-semibold shadow-sm'
+                    : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                    }`}
+                >
+                  {era}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Format Row */}
+          <div className="space-y-1.5">
+            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+              Format:
+            </span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {[
+                { label: '24-bit Hi-Res', val: '24-bit Hi-Res' },
+                { label: 'Native DSD', val: 'DSD' },
+                { label: 'WAV', val: 'WAV' },
+                { label: 'FLAC', val: 'FLAC' },
+                { label: 'AIFF', val: 'AIFF' },
+                { label: 'ALAC', val: 'ALAC' },
+              ].map((f) => {
+                const isFormatActive =
+                  facets.format === f.val ||
+                  (f.val === 'DSD' && (facets.format === 'DSD256' || facets.format === 'Native DSD')) ||
+                  (f.val === '24-bit Hi-Res' && (facets.format === 'high_res_24bit' || facets.format === '24-bit Hi-Res'))
+                return (
+                  <button
+                    key={f.val}
+                    onClick={() => onFacetChange?.({ ...facets, format: isFormatActive ? undefined : f.val })}
+                    className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isFormatActive
+                      ? 'bg-white text-black font-semibold shadow-sm'
+                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                      }`}
+                  >
+                    {f.label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Dynamic Language Row */}
+          {availableLanguages.length > 0 && (
+            <div className="space-y-1.5">
+              <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+                Language:
+              </span>
+              <div className="flex items-center gap-1 flex-wrap">
+                {availableLanguages.map((lang) => {
+                  const isLangActive = facets.language?.toLowerCase() === lang.toLowerCase()
+                  return (
+                    <button
+                      key={lang}
+                      onClick={() => onFacetChange?.({ ...facets, language: isLangActive ? undefined : lang })}
+                      className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isLangActive
+                        ? 'bg-[#10B981] text-black font-semibold shadow-sm'
+                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                        }`}
+                    >
+                      {lang}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {availableGenres.length > 0 && (
+            <div>
+              <span className="font-mono text-[10px] uppercase text-zinc-400">Genre</span>
+              <GenreFilterTree
+                options={availableGenres}
+                selected={facets.genre}
+                exact={facets.genreExact}
+                onSelect={genre => onFacetChange?.({ ...facets, genre })}
+                onExactChange={genreExact => onFacetChange?.({ ...facets, genreExact })}
+              />
+            </div>
+          )}
+
+          {/* Review Status Row */}
+          <div className="space-y-1.5">
+            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+              Review:
+            </span>
+            <div className="flex items-center gap-1 flex-wrap">
+              <button
+                onClick={() =>
+                  onFacetChange?.({
+                    ...facets,
+                    reviewStatus: facets.reviewStatus === 'staged' ? undefined : 'staged',
+                  })
+                }
+                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${facets.reviewStatus === 'staged'
+                  ? 'bg-amber-400 text-black font-semibold shadow-sm'
+                  : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                  }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${facets.reviewStatus === 'staged' ? 'bg-black' : 'bg-amber-400'
+                    }`}
+                />
+                <span>Staged for Review ({stagedAlbumsCount})</span>
+              </button>
+
+
+            </div>
+          </div>
+        </aside>
+      )}
+
       {/* 4. Main Canvas Workspace */}
-      <div className="flex-1 min-h-0 overflow-hidden relative pb-28">
+      <div className="flex-1 min-h-0 min-w-0 overflow-hidden relative pb-28">
         {tracks.length === 0 ? (
           <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center select-none overflow-y-auto">
             <div className="max-w-xl w-full flex flex-col items-center bg-[#131418] border border-white/[0.06] rounded-2xl p-10 shadow-2xl relative overflow-hidden">
@@ -900,6 +912,8 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
             )}
           </>
         )}
+      </div>
+
       </div>
 
       {/* Spreadsheet Multi-Edit Modal */}

@@ -1,3 +1,5 @@
+import type { GenreOption } from '../../../../src/core/genreFacet';
+import { GenreFilterTree } from '../../../../src/components/common/GenreFilterTree'
 import React from 'react';
 import { Filter, Heart, ArrowUpDown, X, RotateCcw } from 'lucide-react';
 import {
@@ -14,6 +16,7 @@ interface FacetShelfProps {
   sortBy: SortBy;
   onChangeSortBy: (sort: SortBy) => void;
   availableLanguages: string[];
+  availableGenres: GenreOption[];
   isFilterShelfOpen: boolean;
   onToggleFilterShelf: () => void;
 }
@@ -24,6 +27,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
   sortBy,
   onChangeSortBy,
   availableLanguages,
+  availableGenres,
   isFilterShelfOpen,
   onToggleFilterShelf,
 }) => {
@@ -31,6 +35,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
     facets.era,
     facets.format,
     facets.language,
+    facets.genre,
     facets.compilationsOnly,
   ].filter(Boolean).length;
 
@@ -135,6 +140,16 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
               <X className="w-3 h-3" />
             </button>
           )}
+          {facets.genre && (
+            <button
+              type="button"
+              onClick={() => onChangeFacets({ ...facets, genre: undefined })}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-violet-400/15 border border-violet-300/40 text-violet-200 text-[11px] font-mono whitespace-nowrap"
+            >
+              <span>Genre: {facets.genre}</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
           {facets.compilationsOnly && (
             <button
               type="button"
@@ -212,7 +227,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
                         : 'bg-zinc-900/90 text-zinc-400 border border-zinc-800 hover:text-zinc-200'
                     }`}
                   >
-                    <span className={active ? 'text-zinc-950' : f.colorClass}>{f.label}</span>
+                    {f.label}
                   </button>
                 );
               })}
@@ -249,6 +264,19 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
             </div>
           )}
 
+          {availableGenres.length > 0 && (
+            <div>
+              <span className="font-mono text-[10px] uppercase text-zinc-400">Genre</span>
+              <GenreFilterTree
+                options={availableGenres}
+                selected={facets.genre}
+                exact={facets.genreExact}
+                onSelect={genre => onChangeFacets({ ...facets, genre })}
+                onExactChange={genreExact => onChangeFacets({ ...facets, genreExact })}
+              />
+            </div>
+          )}
+
           {/* Collection / Reset Row */}
           <div className="flex items-center justify-between pt-1 border-t border-zinc-800/60">
             <div className="flex items-center gap-1.5">
@@ -268,23 +296,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
               >
                 Compilations
               </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onChangeFacets({
-                    ...facets,
-                    favoritesOnly: facets.favoritesOnly ? undefined : true,
-                  })
-                }
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-mono transition-all ${
-                  facets.favoritesOnly
-                    ? 'bg-[#F43F5E] text-white font-semibold'
-                    : 'bg-zinc-900/90 text-zinc-400 border border-zinc-800 hover:text-zinc-200'
-                }`}
-              >
-                <Heart className={`w-3 h-3 ${facets.favoritesOnly ? 'fill-white' : 'text-[#F43F5E]'}`} />
-                <span>Favorites Only</span>
-              </button>
+
             </div>
 
             {hasAnyFilter && (

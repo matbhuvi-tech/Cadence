@@ -240,6 +240,7 @@ export type CanvasViewMode =
   | 'playlist_detail'
 
 export interface FacetSelections {
+  genreExact?: boolean
   era?: string
   composer?: string
   language?: string

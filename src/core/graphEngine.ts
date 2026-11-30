@@ -1,3 +1,4 @@
+import { matchesGenre } from './genreFacet'
 import {
   Track,
   Release,
@@ -47,6 +48,7 @@ export interface FacetFilterState {
   composerFilter?: string
   languageFilter?: string
   genreFilter?: string
+  genreExact?: boolean
   ensembleFilter?: string
   masteringFilter?: string
   triageFilter?: string
@@ -1069,12 +1071,8 @@ export class RelationalGraphEngine {
 
     // Genre Filter
     if (filters.genreFilter) {
-      const targetGenre = filters.genreFilter.toLowerCase()
-      result = result.filter((t) => {
-        const rel = releaseMap.get(t.releaseId)
-        const tags = Array.isArray(rel?.genreTags) ? rel.genreTags : []
-        return tags.some((g) => g.toLowerCase().includes(targetGenre)) || (t.movementTitle && t.movementTitle.toLowerCase().includes(targetGenre))
-      })
+      const selection = filters.genreFilter
+      result = result.filter(t => matchesGenre(releaseMap.get(t.releaseId)?.genreTags, selection, filters.genreExact))
     }
 
     // Ensemble / Performer Filter

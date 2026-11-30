@@ -118,7 +118,7 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
                     : 'bg-white/10 text-[#CBD5E1] hover:text-white'
                 }`}
               >
-                {isFilterShelfOpen ? 'Active' : 'Show (⌘F)'}
+                {isFilterShelfOpen ? 'Active' : 'Show (Ctrl+Shift+F)'}
               </button>
             </div>
 
@@ -174,7 +174,8 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
         <button
           type="button"
           onClick={onToggleFilterShelf}
-          title="Toggle Filter Shelf (⌘F)"
+          aria-expanded={isFilterShelfOpen}
+          title="Toggle Filter Shelf (Ctrl+Shift+F)"
           className={`flex items-center justify-center w-7 h-7 rounded-lg text-xs transition-all cursor-pointer ${
             isFilterShelfOpen || activeFiltersCount > 0
               ? 'bg-[#D4AF37]/20 border border-[#D4AF37]/50 text-[#D4AF37]'
@@ -231,11 +232,12 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
   // ==========================================
   return (
     <div className="flex items-center gap-3 shrink-0 select-none">
-      {/* Filter Shelf Toggle (⌘F) */}
+      {/* Filter Shelf Toggle (Ctrl+Shift+F) */}
       <button
         type="button"
         onClick={onToggleFilterShelf}
-        title="Filter by Era, Format, Dynamic Range, Composer (⌘F)"
+          aria-expanded={isFilterShelfOpen}
+        title="Toggle catalog filters (Ctrl+Shift+F)"
         className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono transition-all cursor-pointer ${
           isFilterShelfOpen || activeFiltersCount > 0
             ? 'bg-[#D4AF37]/20 border border-[#D4AF37]/40 text-[#D4AF37] font-semibold'
@@ -249,7 +251,7 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
             {activeFiltersCount}
           </span>
         )}
-        <span className="text-[9px] text-[#636366] font-mono hidden sm:inline">⌘F</span>
+        <span className="text-[9px] text-[#636366] font-mono hidden sm:inline">Ctrl+Shift+F</span>
       </button>
 
       {/* Sort By Dropdown */}

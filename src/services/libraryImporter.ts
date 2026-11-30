@@ -15,7 +15,6 @@ import { auditService } from './auditService'
 import {
   detectLanguage,
   stripRipNoiseAndTags,
-  canonicalizeGenre,
   splitAndCanonicalizePerformers,
   canonicalizeComposer,
   KNOWN_COMPOSERS,
@@ -285,12 +284,8 @@ export class LibraryImporter {
       } else if (typeof rawGenre === 'string' && rawGenre.trim()) {
         rawGenreList = rawGenre.split(/[,;/]+/).map((s: string) => s.trim()).filter(Boolean)
       }
-      if (rawGenreList.length === 0) rawGenreList = ['Library Import']
 
-      const genreTags = Array.from(
-        new Set(rawGenreList.map((g) => canonicalizeGenre(g)).filter((g) => g !== 'Unclassified'))
-      )
-      if (genreTags.length === 0) genreTags.push('Film Score & Soundtrack')
+      const genreTags = Array.from(new Set(rawGenreList))
 
       // Audio technical specs
       const fileNameLower = file.name.toLowerCase()

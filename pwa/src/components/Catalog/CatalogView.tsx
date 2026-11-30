@@ -8,6 +8,7 @@ import {
   CatalogFacets,
   SortBy,
   filterAndSortReleases,
+  getAvailableGenres,
   getAvailableLanguages,
 } from './catalogFilters';
 import { AlbumModal } from './AlbumModal';
@@ -105,6 +106,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   }, [cacheKey, isCoreMode]);
 
   const availableLanguages = useMemo(() => getAvailableLanguages(releases), [releases]);
+  const availableGenres = useMemo(() => getAvailableGenres(releases), [releases]);
 
   // Filter, search, and sort (matching desktop defaults: Year Newest First)
   const filteredReleases = useMemo(
@@ -156,6 +158,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         sortBy={sortBy}
         onChangeSortBy={setSortBy}
         availableLanguages={availableLanguages}
+        availableGenres={availableGenres}
         isFilterShelfOpen={isFilterShelfOpen}
         onToggleFilterShelf={() => setIsFilterShelfOpen((prev) => !prev)}
       />

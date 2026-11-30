@@ -1,5 +1,12 @@
 # Issue Log
 
+## Genre filter for Desktop and Mobile
+
+- **Branch:** `feat/genre-filter`
+- **Reported behavior:** Catalog filters expose era, format, and language but do not expose genre on desktop or the Mobile Remote PWA.
+- **Expected behavior:** Users can select a genre alongside the existing filters on both platforms, see/remove an active mobile genre filter, and clear it with the existing reset actions.
+- **Status:** In progress.
+
 ## GitHub #72 — Slow desktop album artwork loading
 
 - [Issue #72](https://github.com/matbhuvi-tech/Cadence/issues/72)

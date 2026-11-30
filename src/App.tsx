@@ -974,6 +974,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       composerFilter: facets.composer,
       languageFilter: facets.language,
       genreFilter: facets.genre,
+      genreExact: facets.genreExact,
       ensembleFilter: facets.ensemble,
       masteringFilter: facets.mastering,
       storageMountFilter: selectedMountId,
@@ -2198,6 +2199,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                   releases={displayedReleases}
                   tracks={filteredTracks}
                   mountAndFolderScopedTracks={mountAndFolderScopedTracks}
+                  genreSourceReleases={releases}
                   facets={facets}
                   onFacetChange={setFacets}
                   selectedTrackId={selectedTrackId}

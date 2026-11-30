@@ -1,3 +1,4 @@
+import { genreOptions, matchesGenre } from '../../../../src/core/genreFacet';
 import type { DbRelease } from '../../types/remote';
 
 export type SortBy = 'year_desc' | 'year_asc' | 'artist_asc' | 'title_asc';
@@ -24,6 +25,8 @@ export interface CatalogFacets {
   era?: string;
   format?: string;
   language?: string;
+  genre?: string;
+  genreExact?: boolean;
   favoritesOnly?: boolean;
   compilationsOnly?: boolean;
 }
@@ -117,6 +120,10 @@ export function getAvailableLanguages(releases: DbRelease[]): string[] {
     .map(([lang]) => lang);
 }
 
+export function getAvailableGenres(releases: DbRelease[]) {
+  return genreOptions(releases.map(release => release.genreTags));
+}
+
 export function matchesReleaseEra(year: number | null | undefined, era: string): boolean {
   if (!era) return true;
   if (!year || year <= 0) return false;
@@ -185,6 +192,7 @@ export function filterAndSortReleases(
     if (facets.language && detectReleaseLanguage(rel).toLowerCase() !== facets.language.toLowerCase()) {
       return false;
     }
+    if (facets.genre && !matchesGenre(rel.genreTags, facets.genre, facets.genreExact)) return false;
 
     return true;
   });
