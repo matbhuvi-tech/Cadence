@@ -1220,6 +1220,24 @@ mod tests {
         bytes
     }
 
+    /// Returns the emission count once it has not changed for 400ms (bounded to 5s).
+    fn settled_count(counter: &std::sync::atomic::AtomicUsize) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut last = counter.load(Ordering::SeqCst);
+        let mut stable_since = std::time::Instant::now();
+        while std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            let now = counter.load(Ordering::SeqCst);
+            if now != last {
+                last = now;
+                stable_since = std::time::Instant::now();
+            } else if stable_since.elapsed() >= Duration::from_millis(400) {
+                break;
+            }
+        }
+        last
+    }
+
     fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !ready() {
@@ -1486,7 +1504,10 @@ mod tests {
         }
         worker.emit_telemetry(true);
         assert!(wait_until(|| *worker.last_emitted_state.lock() == "paused_playback"));
-        let count_after_pause = emissions.load(Ordering::SeqCst);
+        // The forced emit and the worker loop can each emit the paused state once; wait for the
+        // count to settle before sampling the baseline so a late settling emission is not mistaken
+        // for a duplicate re-emission.
+        let count_after_pause = settled_count(&emissions);
         thread::sleep(Duration::from_millis(900));
         assert_eq!(
             emissions.load(Ordering::SeqCst),
