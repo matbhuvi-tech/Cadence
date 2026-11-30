@@ -4,7 +4,7 @@ Cadence's UPnP stream pacer reads per-renderer tuning from `renderer-profiles.js
 
 This directory provides three stdlib-only tools:
 
-1. **`calibrate-renderer.sh` + `calibrate_wizard.py` (Recommended for TrueNAS SCALE 25.10+ & Linux Docker):** Guided, step-by-step calibration workflow that auto-discovers your renderer, generates deterministic quiet-tone test tracks, runs passive TShark capture inside a throwaway Docker container, drives test playback over `/v1/core`, cross-checks engine telemetry, backs up and merges `renderer-profiles.json` atomically, and prints a one-line rollback command.
+1. **`calibrate-renderer.sh` + `calibrate_wizard.py` (Recommended for TrueNAS SCALE 25.10+ & Linux Docker):** Guided calibration workflow that auto-discovers your renderer, places test tracks in an online configured library, waits for the targeted scan to finish, runs passive TShark capture inside a throwaway Docker container, drives test playback over `/v1/core`, cross-checks engine telemetry, backs up and merges `renderer-profiles.json` atomically, and provides an interactive rollback command. It prefers a writable `/music` bind mount; for SMB libraries mounted only inside the engine container, it stages and streams the tracks into a selected writable configured root and verifies their remote SHA-256.
 2. **`gen_test_tracks.py` + `checksums.txt`:** Generates two deterministic 120-second `-40 dBFS` quiet-tone files (`calibration-redbook-44k1-16.wav` and `calibration-dsd256.dsf`) with exact, header-verified formats.
 3. **`calibrate.py` (Standalone / Windows CLI):** Manual two-capture TShark CLI with `--link wifi|wired` and `--merge-into <renderer-profiles.json>`.
 
@@ -26,6 +26,17 @@ Useful flags:
 - `--seconds 90` — capture duration per track (`45`–`600`, default `90`).
 - `--replace-existing` — update an existing profile for the same renderer UDN.
 - `--keep-tracks` — keep the generated `cadence-calibration/` tracks after completion.
+- `--rollback` — list saved profile backups, validate the selected JSON, then atomically restore it through the currently running engine container. The engine must be idle; the current registry is saved as a safety backup before restore, and restart is optional.
+
+Restore a previous profile on the NAS / Linux host:
+
+```sh
+sh tools/renderer-calibration/calibrate-renderer.sh --rollback
+```
+
+The newest backup is selected by default. Choose another listed backup at the prompt when needed. A dry run also shows the backup directory and timestamped filename pattern used by a real calibration.
+
+For SMB-only library mounts, the dry run reports the selected configured library root and the expected SMB writes and checksum reads (about 720 MB total). Calibration requires idle playback; cleanup removes only track files created by that run and leaves matching files that predated it untouched.
 
 ## Manual CLI Calibration (`calibrate.py`)
 
@@ -37,13 +48,13 @@ python tools/renderer-calibration/calibrate.py \
   --sender 192.168.1.6 \
   --renderer 192.168.1.106 \
   --udn uuid:renderer-id \
-  --link wifi \
+  --link wired \
   --output candidate.json \
   --merge-into "%LOCALAPPDATA%\CadenceEngine\renderer-profiles.json"
 ```
 
-- Use `--link wifi` (default) for wireless renderers (adaptive `1.08x`–`1.12x` overfeed so the buffer recovers after transient Wi-Fi stalls).
-- Use `--link wired` for wired Ethernet renderers (`1.000x` cruise lock with TLP/RWIN dip safety nets).
+- Wired Ethernet is the recommended default (`1.000x` cruise lock with TLP/RWIN dip safety nets).
+- Use `--link wifi` for wireless renderers (adaptive `1.08x`–`1.12x` overfeed so the buffer recovers after transient Wi-Fi stalls).
 - `--merge-into` creates a timestamped `.bak-<UTC>` backup before writing atomically and refuses to overwrite an existing UDN entry unless `--replace-existing` is passed.
 
 ## Verification

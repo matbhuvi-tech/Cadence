@@ -16,8 +16,12 @@ import http.client
 import json
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
+import posixpath
 import re
+import signal
 import shutil
+import shlex
 import socket
 import ssl
 import subprocess
@@ -43,6 +47,12 @@ DEFAULT_MEDIA_PORT = 18890
 DEFAULT_TSHARK_IMAGE = os.environ.get("CADENCE_CALIBRATION_IMAGE") or "nicolaka/netshoot:latest"
 CALIBRATION_SUBDIR = "cadence-calibration"
 COOLDOWN_SECONDS = 32
+SCAN_POLL_INTERVAL_SECONDS = 5
+SCAN_TIMEOUT_SECONDS = 30 * 60
+LINK_OPTIONS = (
+    ("wired", "Wired Ethernet (recommended: 1.000x cruise lock with TLP/RWIN dip safety nets)"),
+    ("wifi", "Wi-Fi (adaptive 1.08x-1.12x overfeed recovers from wireless stalls)"),
+)
 
 
 class WizardError(Exception):
@@ -118,6 +128,7 @@ def inspect_container_mounts(docker, container_id):
     mounts = json.loads(res.stdout or "[]")
     data_mount = None
     music_host_dir = None
+    music_container_dir = None
     music_read_only = False
     for m in mounts:
         dest = m.get("Destination")
@@ -128,8 +139,202 @@ def inspect_container_mounts(docker, container_id):
                 data_mount = ("bind", m["Source"])
         elif dest == "/music" and m.get("Source"):
             music_host_dir = Path(m["Source"])
+            music_container_dir = PurePosixPath(dest)
             music_read_only = not bool(m.get("RW", True))
-    return data_mount, music_host_dir, music_read_only
+    return data_mount, music_host_dir, music_container_dir, music_read_only
+
+
+def map_host_path_to_container(host_path, host_mount, container_mount):
+    """Map a host path below the music bind mount to its in-container path."""
+    try:
+        relative = Path(host_path).relative_to(Path(host_mount))
+    except ValueError:
+        return None
+    if not container_mount or not PurePosixPath(container_mount).is_absolute():
+        return None
+    return PurePosixPath(container_mount).joinpath(*relative.parts)
+
+
+def configured_roots_containing(container_path, folders):
+    """Return configured library roots that contain the given container path."""
+    if not container_path:
+        return []
+    target = PurePosixPath(posixpath.normpath(str(container_path)))
+    matches = []
+    for folder in folders:
+        root_raw = folder.get("path")
+        if not root_raw:
+            continue
+        root = PurePosixPath(posixpath.normpath(str(root_raw)))
+        if folder.get("online", True) and root.is_absolute() and (target == root or root in target.parents):
+            matches.append(folder)
+    return matches
+
+
+def ensure_container_calibration_access(docker, container_id, container_dir, host_dir):
+    """Check readability/traversal as the engine container's configured user."""
+    checks = [
+        ("-r", str(container_dir), "list the calibration directory"),
+        ("-x", str(container_dir), "traverse the calibration directory"),
+        ("-r", str(container_dir / "calibration-redbook-44k1-16.wav"), "read the WAV test track"),
+        ("-r", str(container_dir / "calibration-dsd256.dsf"), "read the DSF test track"),
+    ]
+    for flag, path, description in checks:
+        result = subprocess.run(
+            [*docker, "exec", container_id, "test", flag, path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if result.returncode != 0:
+            raise WizardError(
+                f"The engine container user cannot {description} at {path}. "
+                f"Check UID/GID and ACL permissions for {host_dir}."
+            )
+
+
+def writable_container_library_roots(docker, container_id, folders):
+    """Return online roots that the engine container user can list, traverse, and write."""
+    writable = []
+    for folder in folders:
+        raw_path = folder.get("path")
+        if not folder.get("online", True) or not raw_path:
+            continue
+        root = PurePosixPath(posixpath.normpath(str(raw_path)))
+        if not root.is_absolute():
+            continue
+        checks = ("-r", "-x", "-w")
+        if all(
+            subprocess.run(
+                [*docker, "exec", container_id, "test", flag, str(root)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode == 0
+            for flag in checks
+        ):
+            writable.append(folder)
+    return writable
+
+
+def choose_container_library_root(folders):
+    if not folders:
+        return None
+    if len(folders) == 1:
+        return folders[0]
+    labels = [f"{folder.get('displayName') or folder.get('id')} — {folder['path']}" for folder in folders]
+    idx = prompt_choice("Select a writable library folder for temporary calibration tracks", labels, default_idx=0)
+    return folders[idx]
+
+
+def choose_calibration_target(docker, container_id, folders, music_host_dir, music_container_dir, music_read_only):
+    """Prefer the existing /music target; otherwise select a writable configured container root."""
+    if music_host_dir:
+        host_dir = Path(music_host_dir) / CALIBRATION_SUBDIR
+        container_dir = map_host_path_to_container(host_dir, music_host_dir, music_container_dir)
+        matching = configured_roots_containing(container_dir, folders)
+        root = max(
+            matching,
+            key=lambda folder: len(PurePosixPath(str(folder.get("path", ""))).parts),
+            default=None,
+        )
+        if root and not music_read_only:
+            return "host", host_dir, container_dir, root, []
+
+    candidates = writable_container_library_roots(docker, container_id, folders)
+    root = choose_container_library_root(candidates)
+    if not root:
+        return None, None, None, None, candidates
+    container_dir = PurePosixPath(posixpath.normpath(str(root["path"]))) / CALIBRATION_SUBDIR
+    return "container", None, container_dir, root, candidates
+
+
+def create_container_calibration_dir(docker, container_id, container_dir):
+    result = subprocess.run(
+        [*docker, "exec", container_id, "mkdir", "-p", str(container_dir)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise WizardError(f"Could not create calibration directory {container_dir} in the engine container: {detail}")
+
+
+def container_file_sha256(docker, container_id, path):
+    result = subprocess.run(
+        [*docker, "exec", container_id, "sha256sum", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.split()
+    return fields[0].lower() if fields else None
+
+
+def write_host_file_to_container_atomic(docker, container_id, source_path, target_path, expected_digest):
+    """Stream one generated file into a container-mounted SMB share without buffering it in RAM."""
+    existing_digest = container_file_sha256(docker, container_id, target_path)
+    if existing_digest is not None:
+        if existing_digest != expected_digest.lower():
+            raise WizardError(
+                f"{target_path} already exists with different content; refusing to overwrite it."
+            )
+        print(f"  {target_path.name}: already present in the selected library folder, checksum matches")
+        return False
+
+    temporary_path = PurePosixPath(f"{target_path}.part")
+    quoted_tmp = shlex.quote(str(temporary_path))
+    quoted_target = shlex.quote(str(target_path))
+    source_size = Path(source_path).stat().st_size
+    command = (
+        "set -e; "
+        f"tmp={quoted_tmp}; trap 'rm -f -- \"$tmp\"' EXIT; "
+        "cat > \"$tmp\"; "
+        f"test \"$(stat -c %s -- \"$tmp\")\" = {shlex.quote(str(source_size))}; "
+        f"mv -f -- \"$tmp\" {quoted_target}; "
+        "trap - EXIT"
+    )
+    with open(source_path, "rb") as source:
+        result = subprocess.run(
+            [*docker, "exec", "-i", container_id, "sh", "-c", command],
+            stdin=source,
+            capture_output=True,
+        )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise WizardError(f"Failed streaming {Path(source_path).name} to {target_path}: {detail}")
+    actual_digest = container_file_sha256(docker, container_id, target_path)
+    if actual_digest != expected_digest.lower():
+        subprocess.run(
+            [*docker, "exec", container_id, "rm", "-f", "--", str(target_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        raise WizardError(
+            f"Checksum verification failed after copying {target_path} "
+            f"(expected {expected_digest.lower()}, got {actual_digest or 'unavailable'})."
+        )
+    print(f"  Copied {Path(source_path).name} into {target_path.parent} ({source_size:,} bytes).")
+    return True
+
+
+def remove_container_calibration_tracks(docker, container_id, paths):
+    paths = [str(path) for path in paths]
+    if not paths:
+        return
+    result = subprocess.run(
+        [*docker, "exec", container_id, "rm", "--", *paths],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        parent = PurePosixPath(paths[0]).parent
+        raise WizardError(f"Could not remove calibration tracks from {parent}: {result.stderr.strip()}")
+    for directory in sorted({str(PurePosixPath(path).parent) for path in paths}, key=len, reverse=True):
+        subprocess.run(
+            [*docker, "exec", container_id, "rmdir", "--ignore-fail-on-non-empty", directory],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 def read_container_file(docker, container_id, container_path):
@@ -161,6 +366,93 @@ def restart_engine(docker, install_dir, truenas=False):
         cmd = [*docker, "compose", "-p", APP, "--project-directory", str(install_dir),
                "-f", str(install_dir / "compose.yml")]
         subprocess.run([*cmd, "restart", "playback-engine"], check=True)
+
+
+def load_renderer_registry(raw_bytes, source):
+    """Parse and validate a renderer profile registry before it can replace live data."""
+    try:
+        registry = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WizardError(f"{source} is not valid UTF-8 JSON: {exc}") from exc
+    if (not isinstance(registry, dict)
+            or not isinstance(registry.get("profiles"), list)
+            or not isinstance(registry.get("default_profile", {}), dict)):
+        raise WizardError(f"{source} must be a JSON object with a profiles list and optional default_profile object.")
+    return registry
+
+
+def list_registry_backups(install_dir):
+    backups_dir = Path(install_dir) / "backups"
+    return sorted(backups_dir.glob("renderer-profiles.json.bak-*"), reverse=True)
+
+
+def choose_registry_backup(backups):
+    if not backups:
+        raise WizardError("No renderer-profiles.json backups were found in the installation backups directory.")
+    print("Available renderer profile backups:")
+    for index, backup in enumerate(backups, 1):
+        marker = " (latest; default)" if index == 1 else ""
+        print(f"  {index}. {backup}{marker}")
+    while True:
+        raw = input("Select a backup to restore [1]: ").strip()
+        if not raw:
+            return backups[0]
+        if raw.isdigit() and 1 <= int(raw) <= len(backups):
+            return backups[int(raw) - 1]
+        print(f"Please enter a number between 1 and {len(backups)}.")
+
+
+def run_rollback(args):
+    """Restore a validated profile backup through the currently running engine container."""
+    truenas = is_truenas()
+    docker = docker_prefix()
+    install_dir = find_install_dir(args.install_dir, truenas=truenas)
+    cid = find_engine_container(docker, truenas=truenas)
+    if not cid:
+        raise WizardError("Cadence Playback Engine container is not running. Start it before restoring a profile.")
+
+    backups = list_registry_backups(install_dir)
+    selected = choose_registry_backup(backups)
+    backup_bytes = selected.read_bytes()
+    load_renderer_registry(backup_bytes, f"Backup {selected}")
+
+    identity_bytes = read_container_file(docker, cid, "/var/lib/cadence/node-identity.json")
+    token_bytes = read_container_file(docker, cid, "/var/lib/cadence/pairing-token")
+    if not identity_bytes or not token_bytes:
+        raise WizardError("Could not read node-identity.json or pairing-token from /var/lib/cadence.")
+    identity = json.loads(identity_bytes.decode("utf-8"))
+    client = EngineClient(
+        "127.0.0.1", args.control_port, identity["engineId"], identity["libraryId"],
+        token_bytes.decode("utf-8").strip(), use_tls=not args.http,
+    )
+    client.healthz()
+    snapshot = client.snapshot()
+    activity = ((snapshot or {}).get("playback") or {}).get("activity", "")
+    if activity != "idle":
+        raise WizardError(f"Engine is currently '{activity}'. Stop playback and wait 30 seconds before restoring.")
+
+    print(f"Restoring validated backup: {selected}")
+    existing = read_container_file(docker, cid, "/var/lib/cadence/renderer-profiles.json")
+    if existing:
+        load_renderer_registry(existing, "Current renderer profile registry")
+        backups_dir = install_dir / "backups"
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safety_copy = backups_dir / f"renderer-profiles.json.bak-before-rollback-{stamp}"
+        suffix = 1
+        while safety_copy.exists():
+            safety_copy = backups_dir / f"renderer-profiles.json.bak-before-rollback-{stamp}-{suffix}"
+            suffix += 1
+        safety_copy.write_bytes(existing)
+        print(f"Current registry saved to: {safety_copy}")
+    write_container_file_atomic(docker, cid, "/var/lib/cadence/renderer-profiles.json", backup_bytes)
+    print("  Profile registry restored atomically.")
+
+    if prompt_yes_no("Restart Cadence Playback Engine now to activate the restored profile?", default=True):
+        restart_engine(docker, install_dir, truenas=truenas)
+        print("  Engine restarted. The restored profile is now active.")
+    else:
+        print("  Skipped restart. Restart Cadence Playback Engine while idle to activate the restored profile.")
+    return 0
 
 
 class EngineClient:
@@ -230,8 +522,11 @@ class EngineClient:
         data = self.call("folders.list", protocol_version=2) or {}
         return data.get("folders") or []
 
-    def scan_folders(self):
-        return self.call("folders.scan", protocol_version=2, payload={"forceFull": False})
+    def scan_folders(self, folder_id=None):
+        payload = {"forceFull": False}
+        if folder_id:
+            payload["folderId"] = folder_id
+        return self.call("folders.scan", protocol_version=2, payload=payload)
 
     def scan_status(self):
         return self.call("folders.scan.status", protocol_version=2) or {}
@@ -240,16 +535,20 @@ class EngineClient:
         """Page through catalog.page to locate the two generated calibration tracks."""
         found = {}
         cursor = None
+        dsd_titles = {gen_test_tracks.DSF_NAME.casefold(), Path(gen_test_tracks.DSF_NAME).stem.casefold()}
+        wav_titles = {gen_test_tracks.WAV_NAME.casefold(), Path(gen_test_tracks.WAV_NAME).stem.casefold()}
         for _ in range(200):
-            page = self.call("catalog.page", protocol_version=2, payload={"cursor": cursor, "limit": 500}) or {}
+            page = self.call("catalog.page", protocol_version=1, payload={"cursor": cursor, "limit": 200}) or {}
             for trk in page.get("tracks") or []:
-                path_str = str(trk.get("path") or trk.get("filePath") or trk.get("title") or "")
+                # Core's catalog projection is deliberately path-free. Scanner fallback titles
+                # for these metadata-free test files are their filename stems (no extension).
+                title = Path(str(trk.get("title") or "")).name.casefold()
                 tid = trk.get("id")
                 if not tid:
                     continue
-                if gen_test_tracks.DSF_NAME in path_str:
+                if title in dsd_titles:
                     found["dsd256"] = tid
-                elif gen_test_tracks.WAV_NAME in path_str:
+                elif title in wav_titles:
                     found["redbook"] = tid
             if len(found) == 2:
                 return found
@@ -492,13 +791,75 @@ def run_tshark_capture_and_extract(docker, tshark_image, interface, sender_ip, r
     cmd = [
         *docker, "run", "--rm", "--name", container_name,
         "--net=host", "--cap-add=NET_RAW", "--cap-add=NET_ADMIN",
-        "--cpus=1", "--memory=256m",
+        "--cpus=1", "--memory=1g",
         "-v", f"{work_dir}:/capture:rw",
         tshark_image,
         "tshark", "-n", "-i", interface, "-f", bpf,
         "-a", f"duration:{duration}", "-w", f"/capture/{pcap_name}",
     ]
     return subprocess.Popen(cmd), pcap_path, container_name
+
+
+def stop_capture_process(proc, docker, container_name):
+    """Ask TShark to close its capture file, then force cleanup only if it remains alive."""
+    if proc.poll() is not None:
+        return
+
+    if container_name:
+        subprocess.run(
+            [*docker, "kill", "--signal=INT", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        proc.send_signal(signal.SIGINT)
+
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+
+    if container_name:
+        subprocess.run(
+            [*docker, "stop", "--time", "3", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    else:
+        proc.terminate()
+
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+
+    if container_name:
+        subprocess.run(
+            [*docker, "rm", "-f", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    proc.kill()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        raise WizardError("TShark capture process could not be stopped cleanly.") from exc
+
+
+def combine_capture_streams(flows):
+    """Combine payload and flow-control observations across matching media TCP sessions."""
+    active = [rows for rows in flows.values() if any(row["length"] > 0 for row in rows)]
+    if not active:
+        raise WizardError("Capture has no sender payload for the selected renderer and media port.")
+
+    combined = []
+    for rows in active:
+        rows.sort(key=lambda row: row["time"])
+        start = next(row["time"] for row in rows if row["length"] > 0)
+        combined.extend(row for row in rows if row["time"] >= start)
+    return sorted(combined, key=lambda row: row["time"]), len(active)
 
 
 def extract_rows_via_docker(docker, tshark_image, work_dir, pcap_name, sender_ip, renderer_ip, port):
@@ -512,7 +873,7 @@ def extract_rows_via_docker(docker, tshark_image, work_dir, pcap_name, sender_ip
     for f in fields:
         tshark_args.extend(["-e", f])
     cmd = [
-        *docker, "run", "--rm", "--cpus=1", "--memory=256m",
+        *docker, "run", "--rm", "--cpus=1", "--memory=1g",
         "-v", f"{work_dir}:/capture:ro",
         tshark_image, *tshark_args,
     ]
@@ -536,12 +897,10 @@ def extract_rows_via_docker(docker, tshark_image, work_dir, pcap_name, sender_ip
             "window": int(window or 0) if reverse else 0,
         }
         flows.setdefault(stream, []).append(row)
-    active = [rows for rows in flows.values() if sum(r["length"] for r in rows) > 0]
-    if len(active) != 1:
-        raise WizardError(f"Expected exactly one media TCP stream, found {len(active)}")
-    rows = active[0]
-    start = next((r["time"] for r in rows if r["length"] > 0), None)
-    return [r for r in rows if r["time"] >= start]
+    rows, active_count = combine_capture_streams(flows)
+    if active_count > 1:
+        print(f"  Aggregated sender payload and flow-control data from {active_count} media TCP streams.")
+    return rows
 
 
 def prompt_choice(prompt_text, options, default_idx=0):
@@ -577,6 +936,32 @@ def wait_for_idle_cooldown(client, seconds=COOLDOWN_SECONDS):
     raise WizardError("Engine did not return to idle state after stopping playback.")
 
 
+def wait_for_scan_completion(client, timeout_seconds=SCAN_TIMEOUT_SECONDS):
+    """Wait for the headless engine's queued/running scan to reach a terminal status."""
+    deadline = time.monotonic() + timeout_seconds
+    last_phase = None
+    while True:
+        status = client.scan_status()
+        phase = str(status.get("status") or "").lower()
+        if status.get("deferred"):
+            raise WizardError("Library scan is deferred while playback is active or in cooldown; stop playback and retry.")
+        if phase in ("completed", "failed"):
+            return status
+        if phase not in ("queued", "running"):
+            raise WizardError(f"Unexpected library scan status '{phase or 'missing'}': {status}")
+        if phase != last_phase:
+            print(f"  Library scan status: {phase}.")
+            last_phase = phase
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            processed = status.get("processed", "unknown")
+            raise WizardError(
+                f"Library scan did not finish within {timeout_seconds}s "
+                f"(status={phase}, processed={processed})."
+            )
+        time.sleep(min(SCAN_POLL_INTERVAL_SECONDS, remaining))
+
+
 def run_wizard(args):
     truenas = is_truenas()
     print(f"\n[Step 1/7] Preflight checks ({'TrueNAS SCALE' if truenas else 'Linux Docker'})...")
@@ -586,16 +971,9 @@ def run_wizard(args):
     if not cid:
         raise WizardError("Cadence Playback Engine container is not running. Start it first.")
 
-    data_mount, music_host_dir, music_ro = inspect_container_mounts(docker, cid)
+    data_mount, music_host_dir, music_container_dir, music_ro = inspect_container_mounts(docker, cid)
     if not data_mount:
         raise WizardError("Could not inspect /var/lib/cadence mount on the engine container.")
-    if not music_host_dir:
-        raise WizardError("No /music host directory is mounted on the engine container.")
-    if music_ro:
-        raise WizardError(
-            f"Music mount {music_host_dir} is read-only. Calibration needs write access to "
-            f"create {CALIBRATION_SUBDIR}/ (or place the generated tracks there from another host)."
-        )
 
     id_bytes = read_container_file(docker, cid, "/var/lib/cadence/node-identity.json")
     token_bytes = read_container_file(docker, cid, "/var/lib/cadence/pairing-token")
@@ -620,6 +998,9 @@ def run_wizard(args):
             "Open Cadence Desktop or Mobile Remote, add your music folder, run an initial scan, then re-run this script."
         )
     print(f"  OK: Engine {engine_id} is healthy, idle, and has {len(folders)} library folder(s).")
+    target_mode, cal_dir, container_cal_dir, scan_root, writable_roots = choose_calibration_target(
+        docker, cid, folders, music_host_dir, music_container_dir, music_ro
+    )
 
     print("\n[Step 2/7] Discovering UPnP renderers...")
     candidates = discover_renderers(client, snap)
@@ -647,39 +1028,94 @@ def run_wizard(args):
     print("\n[Step 3/7] Select network link type...")
     link_idx = prompt_choice(
         "How is this renderer connected to the network?",
-        [
-            "Wi-Fi (recommended: adaptive 1.08x-1.12x overfeed recovers from wireless stalls)",
-            "Wired Ethernet (1.000x cruise lock with TLP/RWIN dip safety nets)",
-        ],
+        [label for _, label in LINK_OPTIONS],
         default_idx=0,
     )
-    link = "wifi" if link_idx == 0 else "wired"
+    link = LINK_OPTIONS[link_idx][0]
 
     if args.dry_run:
         print("\n[DRY RUN] Preflight and discovery succeeded. No tracks were generated, played, or merged.")
-        print(f"  Would generate tracks in: {music_host_dir / CALIBRATION_SUBDIR}")
+        if target_mode == "host":
+            print(f"  Would generate tracks in: {cal_dir} (host-mounted /music target)")
+        elif target_mode == "container":
+            print(f"  Would stage tracks locally and stream them into: {container_cal_dir}")
+            print("  SMB I/O: approximately 360 MB written plus 360 MB read for checksum verification during this idle session.")
+        else:
+            roots = ", ".join(str(folder.get("path")) for folder in folders) or "(none)"
+            print(f"  WARNING: no writable configured library folder is available for calibration. Roots: {roots}")
         print(f"  Would capture {args.seconds}s DSD256 + {args.seconds}s Redbook on {interface} ({sender_ip} -> {renderer_ip}:{args.media_port})")
         print(f"  Would merge '{link}' profile for UDN '{udn}' into /var/lib/cadence/renderer-profiles.json")
+        print(f"  Would save the existing registry backup to: {install_dir / 'backups' / 'renderer-profiles.json.bak-<UTC timestamp>'}")
+        if scan_root:
+            print(f"  Would scan configured library folder: {scan_root.get('path')} (id={scan_root.get('id')})")
+            print(f"  Engine container path for tracks: {container_cal_dir}")
         return 0
 
     print("\n[Step 4/7] Generating deterministic quiet-tone calibration tracks & scanning library...")
-    cal_dir = music_host_dir / CALIBRATION_SUBDIR
-    rc = gen_test_tracks.main(["--out-dir", str(cal_dir), "--seconds", "120"])
-    if rc != 0:
-        raise WizardError("Failed to generate or verify calibration test tracks.")
-    print("  Triggering incremental library scan...")
-    client.scan_folders()
-    for _ in range(90):
-        st = client.scan_status()
-        if not st.get("running") and str(st.get("state", "")).lower() not in ("running", "scanning"):
-            break
-        time.sleep(2)
+    if not scan_root or not container_cal_dir or not target_mode:
+        roots = ", ".join(str(folder.get("path")) for folder in folders) or "(none)"
+        raise WizardError(
+            f"No writable online configured library folder is available for calibration. Roots: {roots}. "
+            "Ensure the engine container user can write to one configured library, then retry. No tracks were generated."
+        )
+    print(f"  Calibration tracks will be indexed under configured folder {scan_root.get('path')}.")
+    owned_tracks = []
+    if target_mode == "host":
+        names = (gen_test_tracks.WAV_NAME, gen_test_tracks.DSF_NAME)
+        existing_before = {name for name in names if (cal_dir / name).exists()}
+        rc = gen_test_tracks.main(["--out-dir", str(cal_dir), "--seconds", "120"])
+        if rc != 0:
+            raise WizardError("Failed to generate or verify calibration test tracks.")
+        owned_tracks = [cal_dir / name for name in names if name not in existing_before]
+        ensure_container_calibration_access(docker, cid, container_cal_dir, cal_dir)
+    else:
+        create_container_calibration_dir(docker, cid, container_cal_dir)
+        with tempfile.TemporaryDirectory(prefix="cadence-calibration-stage-", dir=str(install_dir)) as stage:
+            stage_dir = Path(stage)
+            rc = gen_test_tracks.main(["--out-dir", str(stage_dir), "--seconds", "120"])
+            if rc != 0:
+                raise WizardError("Failed to generate or verify calibration test tracks.")
+            checksums = gen_test_tracks.read_checksums(Path(__file__).with_name("checksums.txt"))
+            try:
+                for name in (gen_test_tracks.WAV_NAME, gen_test_tracks.DSF_NAME):
+                    copied = write_host_file_to_container_atomic(
+                        docker, cid, stage_dir / name, container_cal_dir / name, checksums[name]
+                    )
+                    if copied:
+                        owned_tracks.append(container_cal_dir / name)
+            except Exception:
+                if owned_tracks:
+                    try:
+                        remove_container_calibration_tracks(docker, cid, owned_tracks)
+                    except WizardError:
+                        pass
+                raise
+            ensure_container_calibration_access(docker, cid, container_cal_dir, Path(scan_root["path"]))
+
+    print(f"  Triggering incremental scan of configured folder {scan_root.get('path')}...")
+    client.scan_folders(folder_id=scan_root.get("id"))
+    scan_result = wait_for_scan_completion(client)
+    print(
+        f"  Library scan status: {scan_result.get('status')} "
+        f"(processed={scan_result.get('processed', 'unknown')}, errors={scan_result.get('errorCount', 0)})."
+    )
     tracks = client.find_calibration_tracks()
     if "dsd256" not in tracks or "redbook" not in tracks:
-        raise WizardError(
-            f"Calibration tracks not found in library catalog after scan (found: {list(tracks.keys())}). "
-            f"Ensure {cal_dir} is inside a configured Cadence library folder."
+        scan_errors = scan_result.get("errors") or []
+        error_hint = "; ".join(
+            f"{item.get('path', '?')}: {item.get('message', 'scan error')}"
+            for item in scan_errors[:3]
+            if isinstance(item, dict)
         )
+        scan_hint = f" Scan ended with status={scan_result.get('status')}, errorCount={scan_result.get('errorCount', 0)}."
+        if error_hint:
+            scan_hint += f" First scan errors: {error_hint}"
+        raise WizardError(
+            f"Calibration tracks not found in library catalog after scan (found: {list(tracks.keys())})."
+            f"{scan_hint} Confirm the scan completed and the engine container can read {container_cal_dir}."
+        )
+    if scan_result.get("status") == "failed":
+        print(f"  Warning: scan completed with {scan_result.get('errorCount', 0)} error(s), but both calibration tracks were indexed.")
     print(f"  OK: Located calibration tracks in catalog (DSD256={tracks['dsd256']}, Redbook={tracks['redbook']}).")
 
     print("\n[Step 5/7] Running TShark capture + automated test playback (do not use Cadence while running)...")
@@ -699,20 +1135,33 @@ def run_wizard(args):
                 docker, args.tshark_image, interface, sender_ip, renderer_ip,
                 args.media_port, args.seconds, tmp_dir, fmt, local_tshark=local_tshark,
             )
+            capture_timeout = False
             try:
                 time.sleep(2)  # Ensure TShark is listening before first TCP SYN.
                 client.play_track(tracks[fmt])
-                proc.wait(timeout=args.seconds + 30)
+                try:
+                    proc.wait(timeout=args.seconds + 5)
+                except subprocess.TimeoutExpired:
+                    capture_timeout = True
             finally:
                 try:
                     client.stop_playback()
                 except Exception:
                     pass
                 if proc.poll() is None:
-                    proc.terminate()
-                    if cname:
-                        subprocess.run([*docker, "rm", "-f", cname],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    stop_capture_process(proc, docker, cname)
+            if capture_timeout:
+                print("  TShark reached the requested capture window and was stopped gracefully.")
+            elif proc.returncode != 0:
+                if proc.returncode == 137:
+                    raise WizardError(
+                        "TShark was killed with exit status 137 before the capture completed. "
+                        "The capture container now has a 1 GB limit; this status can indicate host or container "
+                        "memory pressure. Check TrueNAS memory availability and retry, or install host TShark."
+                    )
+                raise WizardError(f"TShark capture exited with status {proc.returncode}.")
+            if not pcap_path.is_file() or pcap_path.stat().st_size == 0:
+                raise WizardError("TShark did not produce a non-empty capture file.")
             delivery = client.delivery_snapshot()
             if local_tshark:
                 rows = calibrate.extract_rows(local_tshark, pcap_path, sender_ip, renderer_ip, args.media_port)
@@ -753,13 +1202,28 @@ def run_wizard(args):
         print(f"  Backup saved to: {host_backup}")
 
     print("\n[Step 7/7] Apply & cleanup...")
-    if not args.keep_tracks and prompt_yes_no(f"Remove temporary calibration tracks from {cal_dir}?", default=True):
-        shutil.rmtree(cal_dir, ignore_errors=True)
+    track_location = str(cal_dir) if target_mode == "host" else str(container_cal_dir)
+    cleanup_prompt = (
+        f"Remove {len(owned_tracks)} calibration track(s) created by this run from {track_location}?"
+        if owned_tracks else "No new calibration track files were created; keep the existing matching files?"
+    )
+    if owned_tracks and not args.keep_tracks and prompt_yes_no(cleanup_prompt, default=True):
         try:
-            client.scan_folders()
-        except Exception:
-            pass
-        print("  Removed temporary calibration tracks.")
+            if target_mode == "host":
+                for track_path in owned_tracks:
+                    track_path.unlink(missing_ok=True)
+                try:
+                    cal_dir.rmdir()
+                except OSError:
+                    pass
+            else:
+                remove_container_calibration_tracks(docker, cid, owned_tracks)
+            client.scan_folders(folder_id=scan_root.get("id"))
+            cleanup_scan = wait_for_scan_completion(client)
+            print(f"  Cleanup scan status: {cleanup_scan.get('status')}.")
+            print("  Removed temporary calibration tracks.")
+        except (WizardError, OSError, subprocess.CalledProcessError) as exc:
+            print(f"  Warning: could not fully clean up calibration tracks: {exc}")
     if prompt_yes_no("Restart Cadence Playback Engine now to activate the new profile?", default=True):
         restart_engine(docker, install_dir, truenas=truenas)
         print("  Engine restarted. The new profile is now active.")
@@ -768,7 +1232,7 @@ def run_wizard(args):
 
     if host_backup.exists():
         print("\nRollback command (if needed):")
-        print(f"  docker exec -i {cid} sh -c 'cat > /var/lib/cadence/renderer-profiles.json' < '{host_backup}'")
+        print(f"  sh ./calibrate-renderer.sh --rollback --install-dir '{install_dir}'")
     return 0
 
 
@@ -783,11 +1247,14 @@ def main(argv=None):
     ap.add_argument("--keep-tracks", action="store_true", help="keep generated calibration tracks after completion")
     ap.add_argument("--http", action="store_true", help="use plaintext HTTP instead of HTTPS for local control API")
     ap.add_argument("--dry-run", action="store_true", help="run preflight and discovery without modifying anything")
+    ap.add_argument("--rollback", action="store_true", help="restore a validated renderer profile backup")
     args = ap.parse_args(argv)
-    if not 45 <= args.seconds <= 600:
+    if not args.rollback and not 45 <= args.seconds <= 600:
         print("Error: --seconds must be between 45 and 600.", file=sys.stderr)
         return 2
     try:
+        if args.rollback:
+            return run_rollback(args)
         return run_wizard(args)
     except (WizardError, ValueError, OSError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
         print(f"\nCalibration aborted: {exc}", file=sys.stderr)

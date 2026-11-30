@@ -26,7 +26,7 @@ sh tools/renderer-calibration/calibrate-renderer.sh
 The wizard walks through 7 verified steps:
 1. Preflight check (engine running, idle, library initialized).
 2. Renderer discovery (numbered picker; UDN, IP, and network interface are detected automatically).
-3. Link type (`wifi` adaptive overfeed vs `wired` `1.000x` cruise lock).
+3. Link type (wired `1.000x` cruise lock recommended and selected by default; Wi-Fi adaptive overfeed remains available).
 4. Generates deterministic 120s quiet-tone Redbook WAV + DSD256 tracks (`gen_test_tracks.py`), verifies SHA-256 checksums, and scans them into the library.
 5. Runs passive TShark capture inside a throwaway Docker container while driving test playback via the engine API, then cross-checks against `player.upnp_delivery`.
 6. Backs up your existing `renderer-profiles.json` and merges the new UDN profile atomically.

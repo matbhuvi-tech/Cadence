@@ -48,6 +48,20 @@ def analyze(rows, bitrate, minimum_seconds):
             "zero_windows": zero_windows}
 
 
+def combine_media_streams(flows):
+    """Combine payload and flow-control observations from matching media TCP sessions."""
+    active = [rows for rows in flows.values() if any(row["length"] > 0 for row in rows)]
+    if not active:
+        raise ValueError("capture has no sender payload for the selected renderer and media port")
+
+    combined = []
+    for rows in active:
+        rows.sort(key=lambda row: row["time"])
+        start = next(row["time"] for row in rows if row["length"] > 0)
+        combined.extend(row for row in rows if row["time"] >= start)
+    return sorted(combined, key=lambda row: row["time"])
+
+
 def normalize_udn(udn):
     raw = (udn or "").strip()
     if raw.lower().startswith("uuid:"):
@@ -194,12 +208,7 @@ def extract_rows(tshark, capture, sender, receiver, port):
         except ValueError:
             raise ValueError("invalid TCP field in capture") from None
         flows.setdefault(stream, []).append(row)
-    active = [rows for rows in flows.values() if sum(r["length"] for r in rows) > 0]
-    if len(active) != 1:
-        raise ValueError(f"expected exactly one media TCP stream, found {len(active)}")
-    rows = active[0]
-    start = next((r["time"] for r in rows if r["length"] > 0), None)
-    return [r for r in rows if r["time"] >= start]
+    return combine_media_streams(flows)
 
 
 def capture(tshark, interface, sender, receiver, port, duration, destination):
@@ -217,8 +226,8 @@ def main(argv=None):
     p.add_argument("--udn", required=True, help="exact renderer UPnP UDN")
     p.add_argument("--port", type=int, default=18890)
     p.add_argument("--seconds", type=int, default=90)
-    p.add_argument("--link", choices=("wifi", "wired"), default="wifi",
-                   help="network link to renderer: 'wifi' (adaptive overfeed, default) or 'wired' (1.000x cruise lock)")
+    p.add_argument("--link", choices=("wifi", "wired"), default="wired",
+                   help="network link to renderer: 'wired' (1.000x cruise lock, default) or 'wifi' (adaptive overfeed)")
     p.add_argument("--profile-id", default=None, help="optional custom profile id")
     p.add_argument("--output", type=Path, required=True, help="new candidate JSON path")
     p.add_argument("--merge-into", type=Path, default=None,

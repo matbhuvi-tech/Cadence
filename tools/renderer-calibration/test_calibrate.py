@@ -7,6 +7,23 @@ calibration = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(calibration)
 
 class CalibrationTests(unittest.TestCase):
+    def test_combines_payload_and_flow_events_from_multiple_media_streams(self):
+        flows = {
+            "0": [
+                {"time": 0.0, "length": 500, "retransmission": False, "zero_window": False, "window": 1000},
+                {"time": 1.0, "length": 0, "retransmission": False, "zero_window": True, "window": 0},
+                {"time": 2.0, "length": 500, "retransmission": False, "zero_window": False, "window": 1000},
+            ],
+            "1": [
+                {"time": 0.5, "length": 500, "retransmission": False, "zero_window": False, "window": 1000},
+                {"time": 1.5, "length": 500, "retransmission": False, "zero_window": False, "window": 1000},
+            ],
+        }
+        rows = calibration.combine_media_streams(flows)
+        result = calibration.analyze(rows, 1000, 2)
+        self.assertEqual(result["unique_payload_bytes"], 2000)
+        self.assertEqual(result["zero_windows"], 1)
+
     def test_lead_counts_unique_sender_payload_and_first_flow_event(self):
         rows = [
             {"time": 0.0, "length": 1000, "retransmission": False, "zero_window": False, "window": 1000000},
@@ -73,7 +90,9 @@ class WorkflowTests(unittest.TestCase):
                 status = calibration.main(['--interface', '1', '--sender', '192.168.1.1', '--renderer', '192.168.1.2', '--udn', 'uuid:test', '--output', str(output)])
             self.assertEqual(status, 0)
             self.assertEqual(capture.call_count, 2)
-            self.assertEqual(__import__('json').loads(output.read_text())['profiles'][0]['matcher']['udn'], 'uuid:test')
+            written = __import__('json').loads(output.read_text())
+            self.assertEqual(written['profiles'][0]['matcher']['udn'], 'uuid:test')
+            self.assertEqual(written['calibration_evidence']['link'], 'wired')
 
 
 class LinkAndMergeTests(unittest.TestCase):
