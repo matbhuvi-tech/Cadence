@@ -5,6 +5,10 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   base: './',
+  resolve: {
+    // Shared desktop modules (../src) must resolve React from pwa/node_modules (CI installs only pwa deps).
+    dedupe: ['react', 'react-dom', 'lucide-react'],
+  },
   build: {
     outDir: '../src-tauri/src/remote/dist',
     emptyOutDir: true,
