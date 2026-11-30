@@ -1,3 +1,4 @@
+import { genreIds, genreOptions, genreParents } from '../../core/genreFacet'
 /**
  * src/components/Curate/UnifiedCurateCockpit.tsx
  * Production Unified Curate & Metadata Management Cockpit (⌘2).
@@ -1115,6 +1116,23 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       selectedAlbum.tracks.length > 0 &&
       selectedAlbum.tracks.every((t) => t.format === 'DSD'),
   )
+  const genreFilterPreview = useMemo(() => {
+    if (!selectedAlbum) return null
+    const current = releases.find(release => release.id === selectedAlbum.id)?.genreTags ?? []
+    const selected = selectedAlbum.genre.selected
+    const change = getCurateChange(selectedAlbum.genre.local, selected)
+    function format(tags: string[]) {
+      const labels = new Map(genreOptions([tags]).map(option => [option.id, option.label]))
+      return genreIds(tags).map(id => {
+        const label = labels.get(id) ?? id
+        return id !== 'other' && genreParents(id).includes('other') ? 'Other / ' + label : label
+      }).join(', ') || 'No genre'
+    }
+    return {
+      current: format(current),
+      pending: change && selected ? format([selected, ...current.slice(1)]) : undefined,
+    }
+  }, [releases, selectedAlbum])
   const selectedChanges = useMemo(() => {
     if (!selectedAlbum) return null
     const album = Object.fromEntries(albumReviewFields.map(key => [
@@ -3238,6 +3256,20 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 </span>
               </div>
 
+              {genreFilterPreview && (
+                <dl className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg border border-white/10 px-3 py-2 text-xs">
+                  <div>
+                    <dt className="text-zinc-400">Genre used in filters</dt>
+                    <dd className="mt-0.5 text-zinc-100">{genreFilterPreview.current}</dd>
+                  </div>
+                  {genreFilterPreview.pending && (
+                    <div>
+                      <dt className="text-zinc-400">Genre after applying selected output</dt>
+                      <dd className="mt-0.5 text-amber-200">{genreFilterPreview.pending}</dd>
+                    </div>
+                  )}
+                </dl>
+              )}
               {selectedChanges && (
                 <SelectedOutputCard albumCount={selectedChanges.albumCount} trackCount={selectedChanges.trackCount} />
               )}
