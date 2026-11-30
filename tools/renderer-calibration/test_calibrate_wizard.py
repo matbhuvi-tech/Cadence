@@ -50,6 +50,19 @@ class WizardHelperTests(unittest.TestCase):
     def test_rejects_out_of_range_seconds(self):
         self.assertEqual(wizard.main(["--seconds", "10"]), 2)
 
+    def test_discover_renderers_falls_back_to_ssdp_when_outputs_api_unsupported(self):
+        client = wizard.EngineClient("127.0.0.1", 4040, "eng", "lib", "tok", use_tls=False)
+        ssdp = {"6610f352": {"udn": "uuid:6610f352", "ip": "192.168.1.106", "location": "http://192.168.1.106/desc.xml"}}
+        with patch.object(client, "scan_outputs", side_effect=wizard.WizardError("invalid_payload")), \
+             patch.object(wizard, "discover_ssdp_renderers", return_value=ssdp), \
+             patch.object(wizard, "fetch_upnp_friendly_name", return_value="ROSE-67 (RS130)"):
+            found = wizard.discover_renderers(client, {"output": {"id": "rs130-main", "label": "ROSE-67"}})
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["display_name"], "ROSE-67 (RS130)")
+        self.assertEqual(found[0]["udn"], "uuid:6610f352")
+        self.assertEqual(found[0]["ip"], "192.168.1.106")
+        self.assertFalse(found[0]["supports_select"])
+
 
 if __name__ == "__main__":
     unittest.main()

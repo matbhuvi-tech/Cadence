@@ -25,7 +25,9 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -365,6 +367,81 @@ def discover_ssdp_renderers(timeout=3.0):
     return found
 
 
+def fetch_upnp_friendly_name(location):
+    """Best-effort fetch of <friendlyName> / <modelName> from a UPnP device description URL."""
+    if not location:
+        return None
+    try:
+        with urllib.request.urlopen(location, timeout=3) as resp:
+            raw = resp.read(65536)
+        root = ET.fromstring(raw)
+        friendly = model = None
+        for elem in root.iter():
+            tag = elem.tag.split("}", 1)[-1]
+            text = (elem.text or "").strip()
+            if tag == "friendlyName" and text and not friendly:
+                friendly = text
+            elif tag == "modelName" and text and not model:
+                model = text
+        if friendly and model and model.lower() not in friendly.lower():
+            return f"{friendly} ({model})"
+        return friendly or model
+    except Exception:
+        return None
+
+
+def discover_renderers(client, snapshot):
+    """Discover UPnP renderers via engine outputs API, falling back to direct SSDP + snapshot."""
+    ssdp_map = discover_ssdp_renderers()
+    outputs = []
+    supports_select = False
+    try:
+        api_outputs = [o for o in client.scan_outputs() if o.get("transport") == "upnp"]
+        if api_outputs:
+            outputs = api_outputs
+            supports_select = True
+    except WizardError:
+        pass
+
+    candidates = []
+    if outputs:
+        for o in outputs:
+            oid = o.get("id", "")
+            norm = calibrate.normalize_udn(oid.removeprefix("upnp_"))
+            ssdp = ssdp_map.get(norm)
+            candidates.append({
+                "output_id": oid,
+                "display_name": o.get("displayName", oid),
+                "udn": ssdp["udn"] if ssdp else None,
+                "ip": ssdp["ip"] if ssdp else None,
+                "supports_select": supports_select,
+            })
+        return candidates
+
+    # Fallback for headless Linux/TrueNAS engines that do not expose outputs.list/outputs.scan:
+    # enumerate UPnP MediaRenderers directly via SSDP (and hint the active snapshot output).
+    snap_out = (snapshot or {}).get("output") or {}
+    snap_label = snap_out.get("label") or snap_out.get("id")
+    for norm, item in ssdp_map.items():
+        name = fetch_upnp_friendly_name(item.get("location")) or snap_label or item["udn"]
+        candidates.append({
+            "output_id": snap_out.get("id"),
+            "display_name": name,
+            "udn": item["udn"],
+            "ip": item["ip"],
+            "supports_select": False,
+        })
+    if not candidates and snap_out:
+        candidates.append({
+            "output_id": snap_out.get("id"),
+            "display_name": snap_label or "Active UPnP Renderer",
+            "udn": None,
+            "ip": None,
+            "supports_select": False,
+        })
+    return candidates
+
+
 def parse_ip_route_output(text):
     """Parse `ip route get <dst>` output to extract (interface_name, source_ipv4)."""
     dev_match = re.search(r"\bdev\s+(\S+)", text)
@@ -545,30 +622,27 @@ def run_wizard(args):
     print(f"  OK: Engine {engine_id} is healthy, idle, and has {len(folders)} library folder(s).")
 
     print("\n[Step 2/7] Discovering UPnP renderers...")
-    outputs = [o for o in client.scan_outputs() if o.get("transport") == "upnp"]
-    if not outputs:
+    candidates = discover_renderers(client, snap)
+    if not candidates:
         raise WizardError("No UPnP renderers discovered. Ensure your renderer is powered on and on the same LAN.")
-    ssdp_map = discover_ssdp_renderers()
     labels = []
-    for o in outputs:
-        oid = o.get("id", "")
-        norm = calibrate.normalize_udn(oid.removeprefix("upnp_"))
-        ssdp = ssdp_map.get(norm)
-        ip_hint = f" @ {ssdp['ip']}" if ssdp else ""
-        labels.append(f"{o.get('displayName', oid)} ({oid}){ip_hint}")
+    for c in candidates:
+        ip_hint = f" @ {c['ip']}" if c.get("ip") else ""
+        udn_hint = f" [{c['udn']}]" if c.get("udn") else ""
+        labels.append(f"{c['display_name']}{ip_hint}{udn_hint}")
     idx = prompt_choice("Select the UPnP renderer to calibrate", labels, default_idx=0)
-    chosen = outputs[idx]
-    output_id = chosen["id"]
-    norm = calibrate.normalize_udn(output_id.removeprefix("upnp_"))
-    ssdp = ssdp_map.get(norm)
+    chosen = candidates[idx]
+    output_id = chosen.get("output_id")
+    supports_select = bool(chosen.get("supports_select"))
+    display_name = chosen["display_name"]
 
-    udn = ssdp["udn"] if ssdp else input("Enter exact renderer UDN (e.g. uuid:...): ").strip()
-    renderer_ip = ssdp["ip"] if ssdp else input("Enter renderer IPv4 address: ").strip()
+    udn = chosen["udn"] or input("Enter exact renderer UDN (e.g. uuid:...): ").strip()
+    renderer_ip = chosen["ip"] or input("Enter renderer IPv4 address: ").strip()
     interface, sender_ip = detect_route_to(renderer_ip)
     if not interface or not sender_ip:
         interface = input("Could not auto-detect NIC. Enter network interface (e.g. eth0 / br0): ").strip()
         sender_ip = input("Enter Playback Engine IPv4 address: ").strip()
-    print(f"  Selected: {chosen.get('displayName')} | UDN={udn} | {sender_ip} ({interface}) -> {renderer_ip}")
+    print(f"  Selected: {display_name} | UDN={udn} | {sender_ip} ({interface}) -> {renderer_ip}")
 
     print("\n[Step 3/7] Select network link type...")
     link_idx = prompt_choice(
@@ -612,7 +686,8 @@ def run_wizard(args):
     local_tshark = shutil.which("tshark")
     if not local_tshark:
         print(f"  Local tshark not installed; using throwaway Docker container ({args.tshark_image}).")
-    client.select_output(output_id)
+    if supports_select and output_id:
+        client.select_output(output_id)
     client.set_pacer(True)
 
     results = {}
@@ -651,12 +726,12 @@ def run_wizard(args):
             wait_for_idle_cooldown(client, COOLDOWN_SECONDS)
 
     print("\n[Step 6/7] Generating profile, backing up registry, and merging atomically...")
-    safe_name = re.sub(r"[^a-z0-9-]+", "-", chosen.get("displayName", "renderer").lower()).strip("-") or "renderer"
+    safe_name = re.sub(r"[^a-z0-9-]+", "-", display_name.lower()).strip("-") or "renderer"
     candidate = calibrate.make_profile(
         udn, results["dsd256"], results["redbook"],
         link=link,
         profile_id=f"{safe_name}-{link}",
-        description=f"{chosen.get('displayName', 'UPnP Renderer')} ({link}): calibrated by Cadence wizard",
+        description=f"{display_name} ({link}): calibrated by Cadence wizard",
     )
     backups_dir = install_dir / "backups"
     backups_dir.mkdir(parents=True, exist_ok=True)
