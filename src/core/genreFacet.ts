@@ -32,6 +32,15 @@ function branch(id: string): Set<string> {
   return result
 }
 
+function genreLabel(id: string): string {
+  return id.replace(/(^|\s)\p{L}/gu, letter => letter.toUpperCase())
+}
+
+export const canonicalGenreLabels = Object.keys(parents)
+  .filter(id => id !== 'other')
+  .map(genreLabel)
+  .sort((a, b) => a.localeCompare(b))
+
 export interface GenreOption {
   id: string
   label: string
@@ -46,7 +55,7 @@ export function genreOptions(albums: Iterable<string | string[] | null | undefin
     if (!option) {
       option = {
         id,
-        label: id.replace(/(^|\s)\p{L}/gu, letter => letter.toUpperCase()),
+        label: genreLabel(id),
         directCount: 0,
         branchCount: 0,
       }

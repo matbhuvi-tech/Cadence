@@ -1,4 +1,4 @@
-import { genreIds, genreOptions, genreParents } from '../../core/genreFacet'
+import { canonicalGenreLabels, genreIds, genreOptions, genreParents } from '../../core/genreFacet'
 /**
  * src/components/Curate/UnifiedCurateCockpit.tsx
  * Production Unified Curate & Metadata Management Cockpit (⌘2).
@@ -2272,11 +2272,30 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             <div className="flex items-center gap-2">
               <input
                 type="text"
+                aria-label={fieldKey === 'genre' ? 'Type or choose a genre' : undefined}
+                list={fieldKey === 'genre' ? 'curate-genre-options' : undefined}
+                placeholder={fieldKey === 'genre' ? 'Type or choose a genre' : undefined}
                 value={editInputValue}
                 onChange={(e) => setEditInputValue(e.target.value)}
                 className="flex-1 bg-black/60 border border-emerald-400 rounded px-2 py-1 text-xs text-white focus:outline-none"
+                onKeyDown={(event) => {
+                  if (fieldKey !== 'genre' || event.nativeEvent.isComposing) return
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    handleSaveManualField(fieldKey)
+                  }
+                  if (event.key === 'Escape') {
+                    event.stopPropagation()
+                    setEditingFieldKey(null)
+                  }
+                }}
                 autoFocus
               />
+              {fieldKey === 'genre' && (
+                <datalist id="curate-genre-options">
+                  {canonicalGenreLabels.map(label => <option key={label} value={label} />)}
+                </datalist>
+              )}
               <button
                 onClick={() => handleSaveManualField(fieldKey)}
                 className="p-1 rounded bg-emerald-500 text-black cursor-pointer"
@@ -2304,7 +2323,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   ⚠️ Action Required (No Consensus)
                 </span>
               )}
-              <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+              <div className={`flex items-center gap-1 transition-opacity ${fieldKey === 'genre' ? '' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}`}>
                 <button
                   onClick={() => {
                     setEditingFieldKey(fieldKey)
@@ -2312,7 +2331,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   }}
                   className="p-1 rounded hover:bg-white/[0.08] text-white/60 hover:text-white transition-colors cursor-pointer"
                   data-testid={`btn-edit-master-${fieldKey}`}
-                  title="Edit manually"
+                  title={fieldKey === 'genre' ? 'Type or choose a genre' : 'Edit manually'}
                 >
                   <Edit2 className="w-3 h-3" />
                 </button>
@@ -3256,20 +3275,6 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 </span>
               </div>
 
-              {genreFilterPreview && (
-                <dl className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg border border-white/10 px-3 py-2 text-xs">
-                  <div>
-                    <dt className="text-zinc-400">Genre used in filters</dt>
-                    <dd className="mt-0.5 text-zinc-100">{genreFilterPreview.current}</dd>
-                  </div>
-                  {genreFilterPreview.pending && (
-                    <div>
-                      <dt className="text-zinc-400">Genre after applying selected output</dt>
-                      <dd className="mt-0.5 text-amber-200">{genreFilterPreview.pending}</dd>
-                    </div>
-                  )}
-                </dl>
-              )}
               {selectedChanges && (
                 <SelectedOutputCard albumCount={selectedChanges.albumCount} trackCount={selectedChanges.trackCount} />
               )}
@@ -3309,6 +3314,21 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 </table>
               </div>
             </section>
+
+              {genreFilterPreview && (
+                <dl className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg border border-white/10 px-3 py-2 text-xs">
+                  <div>
+                    <dt className="text-zinc-400">Genre used in filters</dt>
+                    <dd className="mt-0.5 text-zinc-100">{genreFilterPreview.current}</dd>
+                  </div>
+                  {genreFilterPreview.pending && (
+                    <div>
+                      <dt className="text-zinc-400">Genre after applying selected output</dt>
+                      <dd className="mt-0.5 text-amber-200">{genreFilterPreview.pending}</dd>
+                    </div>
+                  )}
+                </dl>
+              )}
 
             {/* TABLE 2: Track-Level 4-Way Metadata Reconciliation Table */}
             <section className="space-y-3 pt-2">
