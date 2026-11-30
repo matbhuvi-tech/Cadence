@@ -1,5 +1,6 @@
 # Issues
 
+- **Self-contained UPnP renderer pacer calibration installer & deterministic track generator (`feat/renderer-calibration-installer`)**: Added `tools/renderer-calibration/calibrate-renderer.sh`, `calibrate_wizard.py`, `gen_test_tracks.py`, `checksums.txt`, `--link wifi|wired` and atomic `--merge-into` in `calibrate.py`, design doc `docs/designs/RENDERER_CALIBRATION_INSTALLER.md`, and user guide `docs/UPNP_PACER_PROFILES.md`.
 - [#70](https://github.com/matbhuvi-tech/Cadence/issues/70): Duplicate cover art & corrupted tag recovery via scan cover-hash detection, universal folder-path/filename evidence route, Support/Re-enrich `/v1/core` APIs, and TrueNAS `install-local.sh`.
 - [#48](https://github.com/matbhuvi-tech/Cadence/issues/48): Album Art Pipeline: Missing covers on import, dev vs release disparity, playback browse lockouts, PWA parity, and V1-to-V2 engine migration.
 - [#43](https://github.com/matbhuvi-tech/Cadence/issues/43): Album artwork missing or stale after import and scans. Initial Windows Engine fixes and remaining cases are tracked in `reports/album-artwork-tdd.md`.
