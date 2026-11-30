@@ -2,10 +2,12 @@
 """On-demand UPnP TCP capture and conservative renderer-profile candidate generator."""
 import argparse
 import csv
+from datetime import datetime, timezone
 import ipaddress
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,19 +48,139 @@ def analyze(rows, bitrate, minimum_seconds):
             "zero_windows": zero_windows}
 
 
-def make_profile(udn, dsd, pcm):
+def combine_media_streams(flows):
+    """Combine payload and flow-control observations from matching media TCP sessions."""
+    active = [rows for rows in flows.values() if any(row["length"] > 0 for row in rows)]
+    if not active:
+        raise ValueError("capture has no sender payload for the selected renderer and media port")
+
+    combined = []
+    for rows in active:
+        rows.sort(key=lambda row: row["time"])
+        start = next(row["time"] for row in rows if row["length"] > 0)
+        combined.extend(row for row in rows if row["time"] >= start)
+    return sorted(combined, key=lambda row: row["time"])
+
+
+def normalize_udn(udn):
+    raw = (udn or "").strip()
+    if raw.lower().startswith("uuid:"):
+        raw = raw[5:]
+    return raw.strip().lower()
+
+
+def make_profile(udn, dsd, pcm, link="wired", profile_id=None, description=None):
     if not udn or not udn.strip() or len(udn) > 512:
         raise ValueError("a renderer UDN is required")
+    if link not in ("wifi", "wired"):
+        raise ValueError("link must be 'wifi' or 'wired'")
     lead = min(1200, max(0, min(dsd["max_lead_ms"], pcm["max_lead_ms"]) // 2))
-    config = {"initial_lead_target_ms": lead, "initial_fill_lead_ms": lead,
-              "initial_overfeed_multiplier": 1.0, "min_steady_multiplier": 1.0,
-              "max_overfeed_multiplier": 1.0, "soft_ceiling_floor": 1.0,
-              "lock_cruise_on_fill_or_backoff": True, "retrans_only_backoff": True,
-              "disable_sleep_for_tests": False}
-    return {"schema_version": 1, "default_profile": {}, "profiles": [{
-        "id": "calibration-candidate", "description": "Unqualified candidate; validate on this renderer before use",
-        "learned_from_stress_test": False, "matcher": {"udn": udn.strip()},
-        "pacer_config": config}], "calibration_evidence": {"dsd256": dsd, "redbook": pcm}}
+    if link == "wifi":
+        # Adaptive overfeed (1.08x-1.12x) so the renderer buffer can refill after transient Wi-Fi stalls.
+        config = {
+            "initial_lead_target_ms": max(lead, 600) if lead > 0 else 1200,
+            "initial_fill_multiplier": 1.18,
+            "initial_fill_lead_ms": max(lead, 600) if lead > 0 else 1000,
+            "initial_overfeed_multiplier": 1.08,
+            "min_steady_multiplier": 1.0,
+            "drain_multiplier": 0.995,
+            "max_overfeed_multiplier": 1.12,
+            "soft_ceiling_floor": 1.01,
+            "lock_cruise_on_fill_or_backoff": False,
+            "retrans_only_backoff": False,
+            "disable_sleep_for_tests": False,
+        }
+        default_desc = "Calibrated Wi-Fi candidate (adaptive 1.08x-1.12x overfeed); validate on this renderer"
+    else:
+        # Deterministic wired Ethernet profile: fill cushion then lock 1.000x cruise with TLP/RWIN safety nets.
+        config = {
+            "initial_lead_target_ms": lead,
+            "initial_fill_lead_ms": lead,
+            "initial_overfeed_multiplier": 1.0,
+            "min_steady_multiplier": 1.0,
+            "max_overfeed_multiplier": 1.0,
+            "soft_ceiling_floor": 1.0,
+            "lock_cruise_on_fill_or_backoff": True,
+            "retrans_only_backoff": True,
+            "relative_wnd_dip_pct": 92,
+            "disable_sleep_for_tests": False,
+        }
+        default_desc = "Calibrated wired candidate (1.000x cruise lock); validate on this renderer before use"
+    entry_id = (profile_id or f"calibrated-{link}").strip()
+    return {
+        "schema_version": 1,
+        "default_profile": {},
+        "profiles": [{
+            "id": entry_id,
+            "description": description or default_desc,
+            "learned_from_stress_test": False,
+            "matcher": {"udn": udn.strip(), "all_keywords": [], "any_keywords": []},
+            "pacer_config": config,
+        }],
+        "calibration_evidence": {"link": link, "dsd256": dsd, "redbook": pcm},
+    }
+
+
+def merge_profile_into_registry(registry_path, candidate_registry, replace_existing=False):
+    """Atomically merge candidate profile(s) into renderer-profiles.json with a timestamped backup.
+
+    Returns (backup_path_or_None, action) where action is 'added' or 'replaced'.
+    """
+    registry_path = Path(registry_path)
+    candidates = candidate_registry.get("profiles") or []
+    if len(candidates) != 1:
+        raise ValueError("candidate registry must contain exactly one profile")
+    entry = candidates[0]
+    target_udn = normalize_udn((entry.get("matcher") or {}).get("udn", ""))
+    if not target_udn:
+        raise ValueError("candidate profile must have a non-empty matcher.udn")
+
+    backup_path = None
+    if registry_path.exists():
+        raw = registry_path.read_text(encoding="utf-8")
+        try:
+            existing = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"existing registry is invalid JSON: {exc}") from exc
+        if not isinstance(existing, dict) or not isinstance(existing.get("profiles", []), list):
+            raise ValueError("existing registry must be a JSON object with a 'profiles' list")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = registry_path.with_name(f"{registry_path.name}.bak-{stamp}")
+        shutil.copy2(registry_path, backup_path)
+    else:
+        existing = {"schema_version": 1, "default_profile": {}, "profiles": []}
+
+    profiles = list(existing.get("profiles") or [])
+    match_idx = None
+    for idx, prof in enumerate(profiles):
+        prof_udn = normalize_udn(((prof or {}).get("matcher") or {}).get("udn", ""))
+        if prof_udn and prof_udn == target_udn:
+            match_idx = idx
+            break
+
+    if match_idx is not None:
+        if not replace_existing:
+            raise ValueError(
+                f"a profile for UDN '{entry['matcher']['udn']}' already exists; pass --replace-existing to update it"
+            )
+        profiles[match_idx] = entry
+        action = "replaced"
+    else:
+        profiles.insert(0, entry)  # Exact UDN override takes precedence.
+        action = "added"
+
+    merged = {
+        "schema_version": existing.get("schema_version", 1),
+        "default_profile": existing.get("default_profile", {}),
+        "profiles": profiles,
+    }
+    encoded = json.dumps(merged, indent=2, allow_nan=False) + "\n"
+    json.loads(encoded)  # Validate serialized output before committing.
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = registry_path.with_name(f"{registry_path.name}.tmp")
+    tmp_path.write_text(encoded, encoding="utf-8")
+    os.replace(tmp_path, registry_path)
+    return backup_path, action
 
 
 def extract_rows(tshark, capture, sender, receiver, port):
@@ -86,12 +208,7 @@ def extract_rows(tshark, capture, sender, receiver, port):
         except ValueError:
             raise ValueError("invalid TCP field in capture") from None
         flows.setdefault(stream, []).append(row)
-    active = [rows for rows in flows.values() if sum(r["length"] for r in rows) > 0]
-    if len(active) != 1:
-        raise ValueError(f"expected exactly one media TCP stream, found {len(active)}")
-    rows = active[0]
-    start = next((r["time"] for r in rows if r["length"] > 0), None)
-    return [r for r in rows if r["time"] >= start]
+    return combine_media_streams(flows)
 
 
 def capture(tshark, interface, sender, receiver, port, duration, destination):
@@ -109,7 +226,14 @@ def main(argv=None):
     p.add_argument("--udn", required=True, help="exact renderer UPnP UDN")
     p.add_argument("--port", type=int, default=18890)
     p.add_argument("--seconds", type=int, default=90)
+    p.add_argument("--link", choices=("wifi", "wired"), default="wired",
+                   help="network link to renderer: 'wired' (1.000x cruise lock, default) or 'wifi' (adaptive overfeed)")
+    p.add_argument("--profile-id", default=None, help="optional custom profile id")
     p.add_argument("--output", type=Path, required=True, help="new candidate JSON path")
+    p.add_argument("--merge-into", type=Path, default=None,
+                   help="optional existing renderer-profiles.json to back up and atomically merge into")
+    p.add_argument("--replace-existing", action="store_true",
+                   help="replace an existing profile matching the same UDN when using --merge-into")
     p.add_argument("--tshark", default="tshark")
     args = p.parse_args(argv)
     try:
@@ -131,11 +255,19 @@ def main(argv=None):
                 print(f"{name}: {json.dumps(results[name])}", flush=True)
                 print("Stop playback and wait for the engine's 30-second cooldown before continuing.", flush=True)
                 input("Press Enter when idle: ")
-        profile = make_profile(args.udn, results["dsd256"], results["redbook"])
+        profile = make_profile(args.udn, results["dsd256"], results["redbook"],
+                               link=args.link, profile_id=args.profile_id)
         with args.output.open("x", encoding="utf-8") as output:
             json.dump(profile, output, indent=2, allow_nan=False)
             output.write("\n")
         print(f"Candidate written to {args.output}. This profile is unqualified; validate it with new PCM and DSD captures.")
+        if args.merge_into is not None:
+            backup_path, action = merge_profile_into_registry(
+                args.merge_into, profile, replace_existing=args.replace_existing
+            )
+            print(f"Merged profile ({action}) into {args.merge_into}.")
+            if backup_path is not None:
+                print(f"Backup saved to {backup_path}. Rollback: cp '{backup_path}' '{args.merge_into}'")
         return 0
     except (ValueError, OSError, subprocess.CalledProcessError, EOFError, KeyboardInterrupt) as exc:
         print(f"Calibration failed: {exc}", file=sys.stderr)
