@@ -406,6 +406,7 @@ pub struct UpnpManager {
     playback_paused: Arc<AtomicBool>,
     pacer_enabled: Arc<AtomicBool>,
     renderer_profiles: crate::core_runtime::upnp_session::RendererPacerProfileFile,
+    renderer_pacing_overrides: std::collections::HashMap<String, crate::core_runtime::upnp_session::RendererPacingValues>,
 }
 
 impl UpnpManager {
@@ -421,6 +422,7 @@ impl UpnpManager {
             }
         };
         let renderer_profiles = Self::load_windows_renderer_profiles(&profiles_dir);
+        let renderer_pacing_overrides = Self::load_renderer_pacing_overrides(&profiles_dir);
         let manager = Self {
             devices: Arc::new(Mutex::new(Vec::new())),
             active_device: Arc::new(Mutex::new(None)),
@@ -434,6 +436,7 @@ impl UpnpManager {
             playback_paused: Arc::new(AtomicBool::new(false)),
             pacer_enabled: Arc::new(AtomicBool::new(true)),
             renderer_profiles,
+            renderer_pacing_overrides,
         };
 
         manager.ensure_http_server();
@@ -462,6 +465,7 @@ impl UpnpManager {
         let defaults = RendererPacerProfileFile {
             schema_version: 1,
             default_profile: CorePacerConfig::default(),
+            recommendations: RendererPacerProfileFile::built_in_defaults().recommendations,
             profiles: vec![RendererPacerProfile {
                 id: "hifi-rose-rs130-wifi".into(),
                 description: "HiFi ROSE RS130 (Windows Wi-Fi): Adaptive overfeed (1.08x-1.12x) to fill renderer buffer, then RWIN-guided 1.000x cruise".into(),
@@ -472,6 +476,7 @@ impl UpnpManager {
                     any_keywords: vec!["rs130".into(), "rose".into(), "citech".into()],
                 },
                 pacer_config: CorePacerConfig::default(),
+                recommendations: Default::default(),
             }],
         };
         if app_data_dir.is_dir() {
@@ -488,6 +493,69 @@ impl UpnpManager {
     pub fn set_pacer_enabled(&self, enabled: bool) -> bool {
         UPNP_PACER_ENABLED.store(enabled, Ordering::Relaxed);
         enabled
+    }
+
+    fn pacing_renderer_key(udn: &str) -> String {
+        format!("upnp:{udn}").chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .take(96)
+            .collect()
+    }
+
+    fn load_renderer_pacing_overrides(
+        app_data_dir: &Path,
+    ) -> std::collections::HashMap<String, crate::core_runtime::upnp_session::RendererPacingValues> {
+        let db_path = app_data_dir.join("cadence.db");
+        if !db_path.is_file() { return std::collections::HashMap::new(); }
+        let Ok(conn) = rusqlite::Connection::open(db_path) else {
+            return std::collections::HashMap::new();
+        };
+        let _ = conn.execute(
+            "CREATE TABLE IF NOT EXISTS renderer_pacing_settings (
+                renderer_id TEXT PRIMARY KEY,
+                config_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )",
+            [],
+        );
+        let Ok(mut statement) = conn.prepare("SELECT renderer_id, config_json FROM renderer_pacing_settings") else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(rows) = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) else {
+            return std::collections::HashMap::new();
+        };
+        rows.filter_map(|row| row.ok())
+            .filter_map(|(id, json)| {
+                let values = serde_json::from_str::<crate::core_runtime::upnp_session::RendererPacingValues>(&json).ok()?;
+                values.is_valid().then_some((id, values))
+            })
+            .collect()
+    }
+
+    pub fn renderer_pacing_settings(
+        &self,
+        renderer_id: &str,
+    ) -> Option<(
+        crate::core_runtime::upnp_session::RendererPacingValues,
+        crate::core_runtime::upnp_session::RendererPacingValues,
+        crate::core_runtime::upnp_session::RendererPacingValues,
+    )> {
+        let device = self.get_devices().into_iter().find(|device| Self::pacing_renderer_key(&device.id) == renderer_id)?;
+        let desc = crate::core_runtime::upnp_session::Rs130DeviceDescriptor {
+            udn: device.id.clone(),
+            friendly_name: device.friendly_name,
+            model_name: device.model_name,
+            model_description: device.model_description,
+            manufacturer: device.manufacturer,
+            description_url: device.location,
+            control_url: device.control_url,
+        };
+        let (wired, wifi, base) = self.renderer_profiles.recommendations_for_device(&desc);
+        let saved = self.renderer_pacing_overrides
+            .get(renderer_id)
+            .copied()
+            .unwrap_or_else(|| crate::core_runtime::upnp_session::RendererPacingValues::from_config(base));
+        Some((saved, wired, wifi))
     }
 
     pub fn get_pacing_stats(&self) -> UpnpPacingSnapshot {
@@ -1363,7 +1431,12 @@ impl UpnpManager {
             description_url: device.location.clone(),
             control_url: device.control_url.clone(),
         };
-        let (profile_id, core_cfg) = self.renderer_profiles.resolve_for_device(&desc);
+        let (profile_id, base_cfg) = self.renderer_profiles.resolve_for_device(&desc);
+        let core_cfg = self.renderer_pacing_overrides
+            .get(&Self::pacing_renderer_key(&device.id))
+            .copied()
+            .map(|values| values.apply_to(base_cfg))
+            .unwrap_or(base_cfg);
         let pacer_config = PacerConfig::from(core_cfg);
         eprintln!(
             "[Cadence UPnP Streamer] Resolved renderer profile '{}' for '{}' (UDN: {}, steady_mult={:.3}x, lock_cruise={})",

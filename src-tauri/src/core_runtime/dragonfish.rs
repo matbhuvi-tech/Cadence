@@ -36,7 +36,7 @@ use super::upnp_session::{
     apply_reconcile_probe_to_runtime, discover_rs130_device, inspect_rs130_description,
     load_or_seed_renderer_profiles, load_track_media_meta, query_renderer_state,
     validate_advertised_lan_ip, ActiveMediaSession, CoreMediaServer, RendererPacerProfileFile,
-    Rs130DeviceDescriptor, TrackMediaMeta, UpnpBridgeRenderer,
+    RendererPacingValues, Rs130DeviceDescriptor, TrackMediaMeta, UpnpBridgeRenderer,
 };
 use super::{
     HeadlessConfig, HeadlessCoreRuntime, MemoryLocker, PlatformProbe, RuntimeError,
@@ -217,6 +217,7 @@ impl DragonfishError {
 struct DragonfishRenderer {
     bridge: Option<UpnpBridgeRenderer>,
     renderer_profiles: RendererPacerProfileFile,
+    renderer_pacing_overrides: HashMap<String, RendererPacingValues>,
     discovered_control_url: Arc<Mutex<Option<String>>>,
     pinned_rs130_udn: Option<String>,
     allow_loopback_for_tests: bool,
@@ -245,7 +246,12 @@ impl DragonfishRenderer {
             if let Ok(mut ctrl) = self.discovered_control_url.lock() {
                 *ctrl = Some(device.control_url.clone());
             }
-            let (_profile_id, pacer_config) = self.renderer_profiles.resolve_for_device(&device);
+            let (_profile_id, base_config) = self.renderer_profiles.resolve_for_device(&device);
+            let pacer_config = self.renderer_pacing_overrides
+                .get(&normalize_renderer_udn(&device.udn))
+                .copied()
+                .map(|values| values.apply_to(base_config))
+                .unwrap_or(base_config);
             self.bridge = Some(UpnpBridgeRenderer {
                 device,
                 established_uri: None,
@@ -274,6 +280,41 @@ impl DragonfishRenderer {
             }
         }
     }
+}
+
+fn normalize_renderer_udn(udn: &str) -> String {
+    udn.trim()
+        .strip_prefix("uuid:")
+        .or_else(|| udn.trim().strip_prefix("UUID:"))
+        .unwrap_or(udn.trim())
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Read saved renderer settings once during startup. The pacer thread never accesses SQLite.
+fn load_renderer_pacing_overrides(db_path: &Path) -> HashMap<String, RendererPacingValues> {
+    if !db_path.is_file() { return HashMap::new(); }
+    let Ok(conn) = rusqlite::Connection::open(db_path) else { return HashMap::new() };
+    let _ = conn.execute(
+        "CREATE TABLE IF NOT EXISTS renderer_pacing_settings (
+            renderer_id TEXT PRIMARY KEY,
+            config_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
+        [],
+    );
+    let Ok(mut statement) = conn.prepare("SELECT renderer_id, config_json FROM renderer_pacing_settings") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else { return HashMap::new() };
+    rows.filter_map(|row| row.ok())
+        .filter_map(|(id, json)| {
+            let values = serde_json::from_str::<RendererPacingValues>(&json).ok()?;
+            values.is_valid().then(|| (normalize_renderer_udn(&id), values))
+        })
+        .collect()
 }
 
 impl Renderer for DragonfishRenderer {
@@ -503,6 +544,12 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
 
         // 9. Open persistent WAL SQLite database at `/var/lib/cadence/cadence.db`
         let db_path = config.app_data_dir.join("cadence.db");
+        let renderer_pacing_overrides = load_renderer_pacing_overrides(&db_path);
+        let (settings_renderer_udn, settings_wired_recommendation, settings_wifi_recommendation, settings_base_config) =
+            initial_device.as_ref().map(|device| {
+                let (wired, wifi, base) = renderer_profiles.recommendations_for_device(device);
+                (Some(device.udn.clone()), wired, wifi, base)
+            }).unwrap_or((None, RendererPacingValues::default(), RendererPacingValues::default(), renderer_profiles.resolve_generic().1));
         let shared_buffers = Arc::new(Mutex::new(HashMap::new()));
         let track_meta = Arc::new(Mutex::new(HashMap::new()));
         let discovered_control_url = Arc::new(Mutex::new(
@@ -511,7 +558,12 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let active_session = media_server.active_session_arc();
         let paused_flag = media_server.paused_flag_arc();
         let bridge = initial_device.map(|device| {
-            let (_profile_id, pacer_config) = renderer_profiles.resolve_for_device(&device);
+            let (_profile_id, base_config) = renderer_profiles.resolve_for_device(&device);
+            let pacer_config = renderer_pacing_overrides
+                .get(&normalize_renderer_udn(&device.udn))
+                .copied()
+                .map(|values| values.apply_to(base_config))
+                .unwrap_or(base_config);
             UpnpBridgeRenderer {
                 device,
                 established_uri: None,
@@ -527,6 +579,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let renderer = DragonfishRenderer {
             bridge,
             renderer_profiles,
+            renderer_pacing_overrides,
             discovered_control_url: Arc::clone(&discovered_control_url),
             pinned_rs130_udn: identity.pinned_rs130_udn.clone(),
             allow_loopback_for_tests: config.allow_loopback_for_tests,
@@ -633,12 +686,62 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let pacing_metrics = media_server.pacing_metrics_arc();
         let expected_engine = identity.engine_id.clone();
         let expected_library = identity.library_id.clone();
-        let delivery_ops: ExtraV1OpHandler<_, _, _> = Arc::new(move |req, _rt| {
+        let settings_renderer_id = settings_renderer_udn.map(|udn| normalize_renderer_udn(&udn));
+        let delivery_ops: ExtraV1OpHandler<_, _, _> = Arc::new(move |req, rt| {
             let op = req["operation"].as_str()?;
-            if !matches!(op, "player.upnp_delivery" | "player.upnp_pacer") { return None; }
+            if !matches!(op, "player.upnp_delivery" | "player.upnp_pacer" | "renderer.pacing.get" | "renderer.pacing.save") { return None; }
             if req["engineId"].as_str() != Some(expected_engine.as_str()) ||
                 req["libraryId"].as_str() != Some(expected_library.as_str()) {
                 return Some(json!({"ok": false, "error": {"code": "identity_mismatch"}}));
+            }
+            if matches!(op, "renderer.pacing.get" | "renderer.pacing.save") {
+                let Some(renderer_id) = settings_renderer_id.as_deref() else {
+                    return Some(json!({"ok": false, "error": {"code": "not_ready", "message": "Renderer identity is unavailable."}}));
+                };
+                if req["rendererId"].as_str() != rt.selected_output().map(|output| output.id.as_str()) {
+                    return Some(json!({"ok": false, "error": {"code": "not_found", "message": "Select the active UPnP renderer first."}}));
+                }
+                if op == "renderer.pacing.save" {
+                    let Some(values) = req.get("config").cloned()
+                        .and_then(|value| serde_json::from_value::<RendererPacingValues>(value).ok())
+                        .filter(|values| values.is_valid()) else {
+                        return Some(json!({"ok": false, "error": {"code": "invalid_payload"}}));
+                    };
+                    let Ok(encoded) = serde_json::to_string(&values) else {
+                        return Some(json!({"ok": false, "error": {"code": "invalid_payload"}}));
+                    };
+                    let Some(db) = rt.db() else {
+                        return Some(json!({"ok": false, "error": {"code": "not_ready"}}));
+                    };
+                    let saved = db.conn.lock().execute(
+                        "INSERT INTO renderer_pacing_settings(renderer_id, config_json, updated_at)
+                         VALUES (?1, ?2, CURRENT_TIMESTAMP)
+                         ON CONFLICT(renderer_id) DO UPDATE SET config_json=excluded.config_json, updated_at=excluded.updated_at",
+                        rusqlite::params![renderer_id, encoded],
+                    ).is_ok();
+                    if !saved {
+                        return Some(json!({"ok": false, "error": {"code": "unavailable", "message": "Could not save renderer settings."}}));
+                    }
+                    return Some(json!({"ok": true, "data": {
+                        "rendererId": renderer_id,
+                        "savedConfig": values,
+                        "applyStatus": "restart_required"
+                    }}));
+                }
+                let stored = rt.db().and_then(|db| {
+                    db.conn.lock().query_row(
+                        "SELECT config_json FROM renderer_pacing_settings WHERE renderer_id=?1",
+                        rusqlite::params![renderer_id],
+                        |row| row.get::<_, String>(0),
+                    ).ok()
+                }).and_then(|raw| serde_json::from_str::<RendererPacingValues>(&raw).ok());
+                let saved_config = stored.unwrap_or_else(|| RendererPacingValues::from_config(settings_base_config));
+                return Some(json!({"ok": true, "data": {
+                    "rendererId": renderer_id,
+                    "savedConfig": saved_config,
+                    "wiredRecommendation": settings_wired_recommendation,
+                    "wifiRecommendation": settings_wifi_recommendation
+                }}));
             }
             if op == "player.upnp_pacer" {
                 if let Some(enabled) = req["enabled"].as_bool() {

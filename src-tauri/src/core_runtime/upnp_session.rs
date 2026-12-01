@@ -248,6 +248,70 @@ pub struct CorePacerConfig {
     pub disable_sleep_for_tests: bool,
 }
 
+/// User-editable renderer pacing values. The initial fill multiplier is deliberately
+/// omitted from this contract and remains fixed at 1.18.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RendererPacingValues {
+    #[serde(alias = "initial_overfeed_multiplier")]
+    pub initial_overfeed_multiplier: f64,
+    #[serde(alias = "max_overfeed_multiplier")]
+    pub max_overfeed_multiplier: f64,
+    #[serde(alias = "lock_cruise_on_fill_or_backoff")]
+    pub lock_cruise_on_fill_or_backoff: bool,
+    #[serde(alias = "retrans_only_backoff")]
+    pub retrans_only_backoff: bool,
+    #[serde(alias = "relative_wnd_dip_pct")]
+    pub relative_wnd_dip_pct: Option<u8>,
+    #[serde(alias = "initial_lead_target_ms")]
+    pub initial_lead_target_ms: u64,
+    #[serde(alias = "initial_fill_lead_ms")]
+    pub initial_fill_lead_ms: i64,
+}
+
+impl Default for RendererPacingValues {
+    fn default() -> Self {
+        Self::from_config(CorePacerConfig::default())
+    }
+}
+
+impl RendererPacingValues {
+    pub fn from_config(config: CorePacerConfig) -> Self {
+        Self {
+            initial_overfeed_multiplier: config.initial_overfeed_multiplier,
+            max_overfeed_multiplier: config.max_overfeed_multiplier,
+            lock_cruise_on_fill_or_backoff: config.lock_cruise_on_fill_or_backoff,
+            retrans_only_backoff: config.retrans_only_backoff,
+            relative_wnd_dip_pct: config.relative_wnd_dip_pct,
+            initial_lead_target_ms: config.initial_lead_target_ms,
+            initial_fill_lead_ms: config.initial_fill_lead_ms,
+        }
+    }
+
+    pub fn apply_to(self, mut config: CorePacerConfig) -> CorePacerConfig {
+        config.initial_fill_multiplier = 1.18;
+        config.initial_overfeed_multiplier = self.initial_overfeed_multiplier;
+        config.max_overfeed_multiplier = self.max_overfeed_multiplier;
+        config.lock_cruise_on_fill_or_backoff = self.lock_cruise_on_fill_or_backoff;
+        config.retrans_only_backoff = self.retrans_only_backoff;
+        config.relative_wnd_dip_pct = self.relative_wnd_dip_pct;
+        config.initial_lead_target_ms = self.initial_lead_target_ms;
+        config.initial_fill_lead_ms = self.initial_fill_lead_ms;
+        config
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.initial_overfeed_multiplier.is_finite()
+            && self.max_overfeed_multiplier.is_finite()
+            && (0.5..=2.0).contains(&self.initial_overfeed_multiplier)
+            && (0.5..=2.0).contains(&self.max_overfeed_multiplier)
+            && self.max_overfeed_multiplier >= self.initial_overfeed_multiplier
+            && self.initial_lead_target_ms <= 30_000
+            && (0..=30_000).contains(&self.initial_fill_lead_ms)
+            && self.relative_wnd_dip_pct.map_or(true, |pct| (1..=99).contains(&pct))
+    }
+}
+
 impl Default for CorePacerConfig {
     fn default() -> Self {
         Self {
@@ -341,6 +405,10 @@ pub struct RendererPacerProfile {
     pub learned_from_stress_test: bool,
     pub matcher: RendererPacerMatch,
     pub pacer_config: CorePacerConfig,
+    /// Link-specific templates updated by calibration. These never select the active
+    /// configuration unless the user explicitly loads and saves one.
+    #[serde(default)]
+    pub recommendations: HashMap<String, RendererPacingValues>,
 }
 
 impl Default for RendererPacerProfile {
@@ -351,6 +419,7 @@ impl Default for RendererPacerProfile {
             learned_from_stress_test: false,
             matcher: RendererPacerMatch::default(),
             pacer_config: CorePacerConfig::default(),
+            recommendations: HashMap::new(),
         }
     }
 }
@@ -363,6 +432,8 @@ pub struct RendererPacerProfileFile {
     pub schema_version: u32,
     pub default_profile: CorePacerConfig,
     pub profiles: Vec<RendererPacerProfile>,
+    #[serde(default)]
+    pub recommendations: HashMap<String, RendererPacingValues>,
 }
 
 impl Default for RendererPacerProfileFile {
@@ -403,6 +474,10 @@ impl RendererPacerProfileFile {
         Self {
             schema_version: RENDERER_PROFILES_SCHEMA_VERSION,
             default_profile: CorePacerConfig::default(),
+            recommendations: HashMap::from([
+                ("wired".into(), wired_recommended_pacing_values()),
+                ("wifi".into(), wifi_recommended_pacing_values()),
+            ]),
             profiles: vec![RendererPacerProfile {
                 id: "hifi-rose-rs130".into(),
                 description: "HiFi ROSE RS130 (CITECH): ~1.2s cushion fill then 1.000x cruise lock with TLP/RWIN dip safety net".into(),
@@ -413,6 +488,7 @@ impl RendererPacerProfileFile {
                     any_keywords: vec!["rs130".into(), "rose".into(), "citech".into()],
                 },
                 pacer_config: rs130_default_pacer_config(),
+                recommendations: HashMap::new(),
             }],
         }
     }
@@ -443,6 +519,49 @@ impl RendererPacerProfileFile {
 
     pub fn resolve_generic(&self) -> (&str, CorePacerConfig) {
         ("generic", self.default_profile)
+    }
+
+    pub fn recommendations_for_device(
+        &self,
+        device: &Rs130DeviceDescriptor,
+    ) -> (RendererPacingValues, RendererPacingValues, CorePacerConfig) {
+        let (profile_id, config) = self.resolve_for_device(device);
+        let profile = self.profiles.iter().find(|profile| profile.id == profile_id);
+        let wired = profile
+            .and_then(|profile| profile.recommendations.get("wired"))
+            .copied()
+            .or_else(|| self.recommendations.get("wired").copied())
+            .unwrap_or_else(wired_recommended_pacing_values);
+        let wifi = profile
+            .and_then(|profile| profile.recommendations.get("wifi"))
+            .copied()
+            .or_else(|| self.recommendations.get("wifi").copied())
+            .unwrap_or_else(wifi_recommended_pacing_values);
+        (wired, wifi, config)
+    }
+}
+
+fn wired_recommended_pacing_values() -> RendererPacingValues {
+    RendererPacingValues {
+        initial_overfeed_multiplier: 1.0,
+        max_overfeed_multiplier: 1.0,
+        lock_cruise_on_fill_or_backoff: true,
+        retrans_only_backoff: true,
+        relative_wnd_dip_pct: Some(92),
+        initial_lead_target_ms: 1_200,
+        initial_fill_lead_ms: 1_200,
+    }
+}
+
+fn wifi_recommended_pacing_values() -> RendererPacingValues {
+    RendererPacingValues {
+        initial_overfeed_multiplier: 1.08,
+        max_overfeed_multiplier: 1.12,
+        lock_cruise_on_fill_or_backoff: false,
+        retrans_only_backoff: false,
+        relative_wnd_dip_pct: None,
+        initial_lead_target_ms: 1_200,
+        initial_fill_lead_ms: 1_000,
     }
 }
 
@@ -3069,6 +3188,7 @@ mod tests {
                 ..RendererPacerMatch::default()
             },
             pacer_config: learned_cfg,
+            recommendations: HashMap::new(),
         });
         std::fs::write(
             dir.join(RENDERER_PROFILES_FILENAME),

@@ -116,6 +116,8 @@ def make_profile(udn, dsd, pcm, link="wired", profile_id=None, description=None)
             "learned_from_stress_test": False,
             "matcher": {"udn": udn.strip(), "all_keywords": [], "any_keywords": []},
             "pacer_config": config,
+            "recommendations": {link: config},
+            "recommendation_evidence": {link: {"dsd256": dsd, "redbook": pcm}},
         }],
         "calibration_evidence": {"link": link, "dsd256": dsd, "redbook": pcm},
     }
@@ -158,20 +160,48 @@ def merge_profile_into_registry(registry_path, candidate_registry, replace_exist
             match_idx = idx
             break
 
+    link = (candidate_registry.get("calibration_evidence") or {}).get("link")
+    if link not in ("wired", "wifi"):
+        link = next(iter(entry.get("recommendations") or {}), None)
+    if link not in ("wired", "wifi"):
+        raise ValueError("candidate registry must identify a wired or wifi recommendation")
+    recommendation = (entry.get("recommendations") or {}).get(link) or entry.get("pacer_config")
+
     if match_idx is not None:
         if not replace_existing:
             raise ValueError(
                 f"a profile for UDN '{entry['matcher']['udn']}' already exists; pass --replace-existing to update it"
             )
-        profiles[match_idx] = entry
+        updated = dict(profiles[match_idx])
+        updated["id"] = entry.get("id", updated.get("id", "custom"))
+        updated["description"] = entry.get("description", updated.get("description", ""))
+        recommendations = dict(updated.get("recommendations") or {})
+        recommendations[link] = recommendation
+        updated["recommendations"] = recommendations
+        evidence = dict(updated.get("recommendation_evidence") or {})
+        calibration_evidence = candidate_registry.get("calibration_evidence") or {}
+        evidence[link] = {
+            "dsd256": calibration_evidence.get("dsd256"),
+            "redbook": calibration_evidence.get("redbook"),
+        }
+        updated["recommendation_evidence"] = evidence
+        profiles[match_idx] = updated
         action = "replaced"
     else:
-        profiles.insert(0, entry)  # Exact UDN override takes precedence.
+        added = dict(entry)
+        added["pacer_config"] = existing.get("default_profile", {})
+        added["recommendations"] = {link: recommendation}
+        evidence = candidate_registry.get("calibration_evidence") or {}
+        added["recommendation_evidence"] = {
+            link: {"dsd256": evidence.get("dsd256"), "redbook": evidence.get("redbook")}
+        }
+        profiles.insert(0, added)  # Exact UDN override takes precedence.
         action = "added"
 
     merged = {
         "schema_version": existing.get("schema_version", 1),
         "default_profile": existing.get("default_profile", {}),
+        "recommendations": existing.get("recommendations", {}),
         "profiles": profiles,
     }
     encoded = json.dumps(merged, indent=2, allow_nan=False) + "\n"

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,6 +18,7 @@ import { CORE_BUILD_INFO, evaluateEngineCompatibility } from '../../core/buildIn
 import { CORE_PROTOCOL_V2_REVISION } from '../../core/coreProtocol'
 import { getEndpointDisplayName } from '../../core/endpointRouting'
 import { isLoopbackEngineUrl, type SavedCoreProfile } from '../../services/coreControllerTransport'
+import type { RendererPacingSettings, RendererPacingValues } from '../../services/engineClient'
 
 interface PlaybackEnginePanelProps {
   onEngineActivated?: () => void
@@ -31,6 +32,12 @@ export const PlaybackEnginePanel: React.FC<PlaybackEnginePanelProps> = ({ onEngi
   const [labelInput, setLabelInput] = useState('')
   const [rootsDraft, setRootsDraft] = useState('')
   const [showConnectForm, setShowConnectForm] = useState(false)
+  const [pacingSettings, setPacingSettings] = useState<RendererPacingSettings | null>(null)
+  const [pacingForm, setPacingForm] = useState<RendererPacingValues | null>(null)
+  const [pacingLoading, setPacingLoading] = useState(false)
+  const [pacingSaving, setPacingSaving] = useState(false)
+  const [pacingMessage, setPacingMessage] = useState('')
+  const [pacingError, setPacingError] = useState('')
 
   const state = engine?.state
   const active = state?.view.session.active ?? {
@@ -83,6 +90,54 @@ export const PlaybackEnginePanel: React.FC<PlaybackEnginePanelProps> = ({ onEngi
     : audio
       ? getEndpointDisplayName(audio.selectedEndpoint)
       : 'Default System Output'
+
+  const upnpOutput = isCoreActive && snapshot?.output?.transport === 'upnp'
+    ? snapshot.output
+    : null
+
+  useEffect(() => {
+    let cancelled = false
+    setPacingLoading(false)
+    setPacingSettings(null)
+    setPacingForm(null)
+    setPacingMessage('')
+    setPacingError('')
+    if (!upnpOutput || !isConnected || !engine?.engineClient) return () => { cancelled = true }
+    setPacingLoading(true)
+    void engine.engineClient.getRendererPacing(upnpOutput.id)
+      .then((settings) => {
+        if (cancelled) return
+        setPacingSettings(settings)
+        setPacingForm(settings.savedConfig)
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setPacingError(error instanceof Error ? error.message : 'Could not load renderer pacing settings.')
+      })
+      .finally(() => { if (!cancelled) setPacingLoading(false) })
+    return () => { cancelled = true }
+  }, [engine?.engineClient, isConnected, upnpOutput?.id, upnpOutput?.transport])
+
+  const handleSavePacing = async () => {
+    if (!engine?.engineClient || !pacingForm || !upnpOutput) return
+    setPacingSaving(true)
+    setPacingError('')
+    setPacingMessage('')
+    try {
+      await engine.engineClient.saveRendererPacing(upnpOutput.id, pacingForm)
+      setPacingSettings((current) => current ? { ...current, savedConfig: pacingForm } : current)
+      setPacingMessage('Saved for this renderer. Restart the playback engine to apply the settings.')
+    } catch (error) {
+      setPacingError(error instanceof Error ? error.message : 'Could not save renderer pacing settings.')
+    } finally {
+      setPacingSaving(false)
+    }
+  }
+
+  const updatePacingNumber = (key: 'initialOverfeedMultiplier' | 'maxOverfeedMultiplier' | 'initialLeadTargetMs' | 'initialFillLeadMs', raw: string) => {
+    if (!pacingForm) return
+    const value = raw === '' ? 0 : Number(raw)
+    if (Number.isFinite(value)) setPacingForm({ ...pacingForm, [key]: value })
+  }
 
   const handleCheckAndPrepare = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -531,6 +586,67 @@ export const PlaybackEnginePanel: React.FC<PlaybackEnginePanelProps> = ({ onEngi
             </button>
           </div>
         </div>
+      )}
+
+      {upnpOutput && isConnected && (
+        <section className="rounded-xl border border-white/[0.08] bg-black/35 p-4 space-y-3" aria-labelledby="renderer-pacing-heading">
+          <div>
+            <h2 id="renderer-pacing-heading" className="text-sm font-semibold text-white">Renderer pacing</h2>
+            <p className="mt-1 text-xs text-white/55">One saved configuration for {upnpOutput.label}. Recommendations only change this form until you save.</p>
+          </div>
+          {pacingLoading && <p className="text-xs text-white/60" role="status">Loading saved settings…</p>}
+          {pacingError && <p className="text-xs text-rose-200" role="alert">{pacingError}</p>}
+          {pacingSettings && pacingForm && (
+            <>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => {
+                  setPacingForm(pacingSettings.wiredRecommendation)
+                  setPacingMessage('Ethernet recommendations loaded. Save to use these values.')
+                }} className="rounded-lg border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs text-white hover:bg-white/[0.12] cursor-pointer">
+                  Ethernet Recommended values
+                </button>
+                <button type="button" onClick={() => {
+                  setPacingForm(pacingSettings.wifiRecommendation)
+                  setPacingMessage('Wi-Fi recommendations loaded. Save to use these values.')
+                }} className="rounded-lg border border-white/15 bg-white/[0.06] px-3 py-1.5 text-xs text-white hover:bg-white/[0.12] cursor-pointer">
+                  Wi-Fi Recommended values
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label className="text-[11px] text-white/70">Initial overfeed multiplier
+                  <input type="number" min="0.5" max="2" step="0.001" value={pacingForm.initialOverfeedMultiplier} onChange={(e) => updatePacingNumber('initialOverfeedMultiplier', e.target.value)} className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-xs text-white" />
+                </label>
+                <label className="text-[11px] text-white/70">Max overfeed multiplier
+                  <input type="number" min="0.5" max="2" step="0.001" value={pacingForm.maxOverfeedMultiplier} onChange={(e) => updatePacingNumber('maxOverfeedMultiplier', e.target.value)} className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-xs text-white" />
+                </label>
+                <label className="flex items-center gap-2 text-[11px] text-white/75">
+                  <input type="checkbox" checked={pacingForm.lockCruiseOnFillOrBackoff} onChange={(e) => setPacingForm({ ...pacingForm, lockCruiseOnFillOrBackoff: e.target.checked })} />
+                  Cruise lock on fill/backoff
+                </label>
+                <label className="flex items-center gap-2 text-[11px] text-white/75">
+                  <input type="checkbox" checked={pacingForm.retransOnlyBackoff} onChange={(e) => setPacingForm({ ...pacingForm, retransOnlyBackoff: e.target.checked })} />
+                  Retransmission only backoff
+                </label>
+                <label className="text-[11px] text-white/70">Window dip threshold (%)
+                  <input type="number" min="1" max="99" step="1" value={pacingForm.relativeWndDipPct ?? ''} onChange={(e) => setPacingForm({ ...pacingForm, relativeWndDipPct: e.target.value === '' ? null : Number(e.target.value) })} className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-xs text-white" />
+                </label>
+                <label className="text-[11px] text-white/70" title="Target cushion used to size the initial lead before steady pacing begins." aria-label="Initial lead target. Target cushion used to size the initial lead before steady pacing begins.">Initial lead target (ms)
+                  <input type="number" min="0" max="30000" step="50" value={pacingForm.initialLeadTargetMs} onChange={(e) => updatePacingNumber('initialLeadTargetMs', e.target.value)} className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-xs text-white" />
+                </label>
+                <label className="text-[11px] text-white/70" title="Lead amount used by the initial buffer fill phase. It controls startup fill separately from the steady-state target." aria-label="Initial fill lead. Lead amount used by the initial buffer fill phase, separate from the steady-state target.">Initial fill lead (ms)
+                  <input type="number" min="0" max="30000" step="50" value={pacingForm.initialFillLeadMs} onChange={(e) => updatePacingNumber('initialFillLeadMs', e.target.value)} className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-xs text-white" />
+                </label>
+              </div>
+              <p className="text-[11px] text-white/55">Initial fill multiplier: <span className="font-mono text-white/80">1.18</span> (fixed)</p>
+              {pacingMessage && <p className="text-xs text-emerald-200" role="status">{pacingMessage}</p>}
+              <div className="flex justify-end">
+                <button type="button" onClick={() => void handleSavePacing()} disabled={pacingSaving || pacingLoading} className="rounded-lg bg-[#D4AF37] px-3.5 py-1.5 text-xs font-semibold text-black hover:bg-[#D4AF37]/90 cursor-pointer disabled:opacity-50">
+                  {pacingSaving ? 'Saving…' : 'Save pacing settings'}
+                </button>
+              </div>
+            </>
+          )}
+        </section>
       )}
 
       {/* Progressive Disclosure: Advanced Core Diagnostics */}

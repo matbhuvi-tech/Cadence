@@ -1,5 +1,12 @@
 # Issue Log
 
+## Renderer pacing presets and saved settings
+
+- **Branch:** `feat/renderer-pacing-presets`
+- **Request:** Provide Ethernet and Wi-Fi recommendations, a seven-field editor, and one saved pacing configuration per renderer and engine.
+- **Constraint:** Keep the pacing algorithm unchanged; configuration saves are loaded when the engine starts and require an engine restart to take effect.
+- **Status:** In progress.
+
 ## Genre filter for Desktop and Mobile
 
 - **Branch:** `feat/genre-filter`

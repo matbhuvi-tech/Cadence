@@ -669,6 +669,10 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         self.db.as_ref()
     }
 
+    pub fn selected_output(&self) -> Option<&crate::core_session::Output> {
+        self.config.output.as_ref()
+    }
+
     pub fn track_file_path(&self, public_id: &str) -> Option<&PathBuf> {
         self.track_files.get(public_id)
     }

@@ -478,6 +478,14 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
     if !has_disc_number {
         conn.execute("ALTER TABLE tracks ADD COLUMN disc_number INTEGER", [])?;
     }
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS renderer_pacing_settings (
+            renderer_id TEXT PRIMARY KEY,
+            config_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )",
+        [],
+    )?;
     super::curate_identity::initialize(conn)?;
     Ok(())
 }

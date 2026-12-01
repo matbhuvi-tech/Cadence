@@ -722,13 +722,65 @@ impl WindowsEngineNode {
             let op = req.get("operation").and_then(Value::as_str)?;
             let req_engine = req.get("engineId").and_then(Value::as_str);
             let req_lib = req.get("libraryId").and_then(Value::as_str);
-            if matches!(op, "outputs.list" | "outputs.scan" | "output.select" | "player.volume" | "player.purity" | "player.upnp_pacer" | "player.upnp_delivery")
+            if matches!(op, "outputs.list" | "outputs.scan" | "output.select" | "player.volume" | "player.purity" | "player.upnp_pacer" | "player.upnp_delivery" | "renderer.pacing.get" | "renderer.pacing.save")
                 && (req_engine != Some(expected_engine_id.as_str())
                     || req_lib != Some(expected_library_id.as_str()))
             {
                 return Some(json!({"ok": false, "error": {"code": "identity_mismatch"}}));
             }
             match op {
+                "renderer.pacing.get" => {
+                    let renderer_id = req.get("rendererId").and_then(Value::as_str).unwrap_or_default();
+                    if rt.selected_output().map(|output| output.id.as_str()) != Some(renderer_id) {
+                        return Some(json!({ "ok": false, "error": { "code": "not_found", "message": "The selected output is not this renderer." } }));
+                    }
+                    let Some((startup_saved, wired, wifi)) = audio_for_ops.get_upnp_manager().renderer_pacing_settings(renderer_id) else {
+                        return Some(json!({ "ok": false, "error": { "code": "not_found", "message": "Select an available UPnP renderer first." } }));
+                    };
+                    let saved = rt.db().and_then(|db| {
+                        db.conn.lock().query_row(
+                            "SELECT config_json FROM renderer_pacing_settings WHERE renderer_id=?1",
+                            rusqlite::params![renderer_id],
+                            |row| row.get::<_, String>(0),
+                        ).ok()
+                    }).and_then(|raw| serde_json::from_str::<crate::core_runtime::upnp_session::RendererPacingValues>(&raw).ok())
+                        .unwrap_or(startup_saved);
+                    Some(json!({ "ok": true, "data": {
+                        "rendererId": renderer_id,
+                        "savedConfig": saved,
+                        "wiredRecommendation": wired,
+                        "wifiRecommendation": wifi
+                    } }))
+                }
+                "renderer.pacing.save" => {
+                    let renderer_id = req.get("rendererId").and_then(Value::as_str).unwrap_or_default();
+                    if rt.selected_output().map(|output| output.id.as_str()) != Some(renderer_id) {
+                        return Some(json!({ "ok": false, "error": { "code": "not_found", "message": "The selected output is not this renderer." } }));
+                    }
+                    if audio_for_ops.get_upnp_manager().renderer_pacing_settings(renderer_id).is_none() {
+                        return Some(json!({ "ok": false, "error": { "code": "not_found", "message": "Select an available UPnP renderer first." } }));
+                    }
+                    let Some(values) = req.get("config").cloned()
+                        .and_then(|value| serde_json::from_value::<crate::core_runtime::upnp_session::RendererPacingValues>(value).ok())
+                        .filter(|values| values.is_valid()) else {
+                        return Some(json!({ "ok": false, "error": { "code": "invalid_payload" } }));
+                    };
+                    let Ok(encoded) = serde_json::to_string(&values) else {
+                        return Some(json!({ "ok": false, "error": { "code": "invalid_payload" } }));
+                    };
+                    let Some(db) = rt.db() else {
+                        return Some(json!({ "ok": false, "error": { "code": "not_ready" } }));
+                    };
+                    if db.conn.lock().execute(
+                        "INSERT INTO renderer_pacing_settings(renderer_id, config_json, updated_at)
+                         VALUES (?1, ?2, CURRENT_TIMESTAMP)
+                         ON CONFLICT(renderer_id) DO UPDATE SET config_json=excluded.config_json, updated_at=excluded.updated_at",
+                        rusqlite::params![renderer_id, encoded],
+                    ).is_err() {
+                        return Some(json!({ "ok": false, "error": { "code": "unavailable", "message": "Could not save renderer settings." } }));
+                    }
+                    Some(json!({ "ok": true, "data": { "applyStatus": "restart_required", "savedConfig": values } }))
+                }
                 "player.upnp_delivery" => {
                     Some(json!({ "ok": true, "data": audio_for_ops.get_upnp_manager().delivery_snapshot(req) }))
                 }

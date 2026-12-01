@@ -9,7 +9,9 @@ Most users never need to edit `renderer-profiles.json` — Cadence ships with sa
 | **Windows (Desktop & Engine)** | `%LOCALAPPDATA%\CadenceEngine\renderer-profiles.json` |
 | **Linux / TrueNAS SCALE** | `/var/lib/cadence/renderer-profiles.json` (inside the `cadence_data` Docker volume) |
 
-The engine reads `renderer-profiles.json` **once at startup** (zero disk I/O during playback). Restart the engine while idle for edits to take effect.
+The engine reads recommendation templates from `renderer-profiles.json` **once at startup**. The active renderer configuration can be edited in Settings → Playback Engine and is stored in the engine's local `cadence.db`, scoped to that renderer. Saved values override the JSON profile after the next engine restart. Saving does not change an active stream or the pacing algorithm.
+
+The settings editor keeps one saved configuration per renderer. Ethernet and Wi-Fi buttons load link-specific templates into the form; only **Save** changes the stored renderer configuration. The initial fill multiplier is fixed at `1.18`.
 
 ## Recommended Way: Guided Calibration Script (TrueNAS / Linux)
 
@@ -29,12 +31,12 @@ The wizard walks through 7 verified steps:
 3. Link type (wired `1.000x` cruise lock recommended and selected by default; Wi-Fi adaptive overfeed remains available).
 4. Generates deterministic 120s quiet-tone Redbook WAV + DSD256 tracks (`gen_test_tracks.py`), verifies SHA-256 checksums, and scans them into the library.
 5. Runs passive TShark capture inside a throwaway Docker container while driving test playback via the engine API, then cross-checks against `player.upnp_delivery`.
-6. Backs up your existing `renderer-profiles.json` and merges the new UDN profile atomically.
+6. Backs up your existing `renderer-profiles.json` and merges the measured link recommendation atomically without replacing the renderer's active configuration.
 7. Optionally restarts the engine, cleans up the test tracks, and prints the exact rollback command.
 
 ## Profile Schema & Resolution Order
 
-Cadence keeps **one `pacer_config` per renderer**. Multipliers (`1.08`, `1.12`, `1.0`) scale automatically with each track's real-time byte rate (Redbook, 192 kHz PCM, DSD256).
+Cadence keeps one saved configuration per renderer. `pacer_config` remains the JSON fallback for deployments without a saved database value. Optional `recommendations.wired` and `recommendations.wifi` entries are templates for the settings editor; calibration updates only the measured link's recommendation and never replaces `pacer_config` or a saved database value. Multipliers (`1.08`, `1.12`, `1.0`) scale automatically with each track's real-time byte rate (Redbook, 192 kHz PCM, DSD256).
 
 Resolution order for a connected renderer:
 1. **Exact normalized `matcher.udn`** (highest precedence; `uuid:` prefix and case are ignored).
@@ -103,7 +105,8 @@ Every field inside `pacer_config` is optional and inherits the engine default if
 
 | Field | Default | Meaning |
 |---|---|---|
-| `initial_lead_target_ms` / `initial_fill_lead_ms` | `1200` / `1000` | Target playback cushion (ms) built during initial fill. |
+| `initial_lead_target_ms` | `1200` | Target playback cushion used to size the initial lead before steady pacing. |
+| `initial_fill_lead_ms` | `1000` | Lead amount used specifically during the initial buffer fill phase. |
 | `initial_fill_multiplier` | `1.18` | Initial burst rate multiplier while filling the cushion. |
 | `initial_overfeed_multiplier` / `max_overfeed_multiplier` | `1.08` / `1.12` | Steady-state refill range. Keep `>= 1.08` on Wi-Fi so the buffer refills after wireless stalls. |
 | `lock_cruise_on_fill_or_backoff` | `false` | When `true`, locks to `1.000x` cruise after initial fill or backoff (wired links only). |

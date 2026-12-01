@@ -60,6 +60,23 @@ export interface EngineArtworkFetchResult {
   bytes?: Uint8Array
 }
 
+export interface RendererPacingValues {
+  initialOverfeedMultiplier: number
+  maxOverfeedMultiplier: number
+  lockCruiseOnFillOrBackoff: boolean
+  retransOnlyBackoff: boolean
+  relativeWndDipPct: number | null
+  initialLeadTargetMs: number
+  initialFillLeadMs: number
+}
+
+export interface RendererPacingSettings {
+  rendererId: string
+  savedConfig: RendererPacingValues
+  wiredRecommendation: RendererPacingValues
+  wifiRecommendation: RendererPacingValues
+}
+
 export type EngineArtworkFetchFn = (
   target: EngineRpcTarget,
   releaseId: string,
@@ -70,6 +87,8 @@ export interface EngineClient {
   readonly profile: EngineClientProfile
   getUpnpDelivery(options?: DeliveryCaptureOptions): Promise<DeliverySnapshot>
   setUpnpPacer(enabled: boolean): Promise<boolean>
+  getRendererPacing(rendererId: string): Promise<RendererPacingSettings>
+  saveRendererPacing(rendererId: string, config: RendererPacingValues): Promise<{ applyStatus: 'restart_required' }>
   hello(): Promise<CoreDescriptor>
   fetchEnrichedCatalog(): Promise<{ revision: number; tracks: CoreCatalogTrack[] }>
   fsBrowse(path?: string): Promise<EngineFsBrowseResult>
@@ -235,6 +254,18 @@ export function createEngineClient(
       const data = await call<{ pacerEnabled: unknown }>('player.upnp_pacer', { enabled })
       if (typeof data?.pacerEnabled !== 'boolean') throw new CoreServiceError('invalid_payload')
       return data.pacerEnabled
+    },
+    async getRendererPacing(rendererId) {
+      const data = await call<RendererPacingSettings>('renderer.pacing.get', { rendererId })
+      if (!data || typeof data.rendererId !== 'string' || !data.savedConfig || !data.wiredRecommendation || !data.wifiRecommendation) {
+        throw new CoreServiceError('invalid_payload')
+      }
+      return data
+    },
+    async saveRendererPacing(rendererId, config) {
+      const data = await call<{ applyStatus: unknown }>('renderer.pacing.save', { rendererId, config })
+      if (data?.applyStatus !== 'restart_required') throw new CoreServiceError('invalid_payload')
+      return { applyStatus: 'restart_required' }
     },
 
     async hello() {

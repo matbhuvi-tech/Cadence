@@ -1,6 +1,6 @@
 # Renderer Pacer Calibration Utilities
 
-Cadence's UPnP stream pacer reads per-renderer tuning from `renderer-profiles.json` once at engine startup (zero disk I/O during playback). Both the Linux/TrueNAS Playback Engine (`/var/lib/cadence/renderer-profiles.json`) and Windows Desktop Engine (`%LOCALAPPDATA%\CadenceEngine\renderer-profiles.json`) consume this registry.
+Cadence reads per-link recommendations from `renderer-profiles.json` once at engine startup. Calibration updates only the measured link's recommendation. The engine's saved renderer settings in `cadence.db` take precedence and are not changed by calibration. Both the Linux/TrueNAS Playback Engine (`/var/lib/cadence/renderer-profiles.json`) and Windows Desktop Engine (`%LOCALAPPDATA%\CadenceEngine\renderer-profiles.json`) consume this registry.
 
 This directory provides three stdlib-only tools:
 
