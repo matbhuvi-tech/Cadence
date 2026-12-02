@@ -659,6 +659,7 @@ export interface ProviderGateSnapshot {
 }
 
 export interface EngineEnrichmentStatus {
+  seedError?: string | null
   state: 'active' | 'cooldown' | 'paused_playback' | 'user_paused' | 'disabled' | 'complete' | string
   enabled: boolean
   userPaused: boolean

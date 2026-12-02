@@ -274,6 +274,9 @@ export const AutoEnrichmentHeaderStrip: React.FC<AutoEnrichmentHeaderStripProps>
   busy,
   onTogglePause,
 }) => {
+  if (status?.seedError) {
+    return <div role="alert">Auto-Enrichment could not queue albums. The engine will retry when idle. {status.seedError}</div>
+  }
   if (
     !status ||
     status.totalAlbums === 0 ||

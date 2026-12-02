@@ -67,6 +67,7 @@ pub struct ProviderGateSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrichmentStatusResponse {
+    pub seed_error: Option<String>,
     pub state: String, // "active" | "cooldown" | "paused_playback" | "user_paused" | "disabled" | "complete"
     pub enabled: bool,
     pub user_paused: bool,
@@ -1081,6 +1082,7 @@ pub fn compute_enrichment_status(
     };
 
     Ok(EnrichmentStatusResponse {
+        seed_error: None,
         state: effective_state,
         enabled,
         user_paused,

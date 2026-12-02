@@ -364,8 +364,14 @@ def migrate_legacy_host_data_to_volume(docker, image_ref, legacy_data_dir, truen
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     if check.returncode == 0:
-        print(f'Docker-managed volume ({target_volume}) already contains cadence.db; keeping volume data and switching off {legacy_data_dir}.')
-        return
+        if os.environ.get('CADENCE_USE_EXISTING_VOLUME') == target_volume:
+            print(f'Using explicitly selected Docker volume {target_volume}. Legacy folder retained at {legacy_path}.')
+            return
+        raise InstallError(f'Both {legacy_path} and Docker volume {target_volume} contain cadence.db. '
+                           f'Upgrade stopped. Back up both catalogues. To use the volume, rerun with '
+                           f'CADENCE_USE_EXISTING_VOLUME={target_volume}.')
+    if check.returncode != 1:
+        raise InstallError(f'Unable to inspect Docker volume {target_volume} (exit {check.returncode}).')
     tag = 'auto-migrate-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     print(f'Migrating existing engine data from {legacy_data_dir} to Docker-managed volume ({target_volume})...')
     if truenas:

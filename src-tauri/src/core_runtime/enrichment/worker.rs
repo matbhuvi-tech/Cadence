@@ -50,6 +50,7 @@ pub struct EnrichmentIdleGate {
     catalog_dirty_version: AtomicU64,
     curate_prep_in_flight: AtomicUsize,
     last_curate_prep_done_ms: AtomicU64,
+    pub(super) seed_error: Mutex<Option<String>>,
     current_album: Mutex<Option<(String, String)>>,
     wake_lock: Mutex<()>,
     wake_cond: Condvar,
@@ -72,6 +73,7 @@ impl EnrichmentIdleGate {
             catalog_dirty_version: AtomicU64::new(0),
             curate_prep_in_flight: AtomicUsize::new(0),
             last_curate_prep_done_ms: AtomicU64::new(0),
+            seed_error: Mutex::new(None),
             current_album: Mutex::new(None),
             wake_lock: Mutex::new(()),
             wake_cond: Condvar::new(),
@@ -507,7 +509,28 @@ fn run_worker_loop(
             if !gate.is_idle_now() {
                 continue;
             }
-            let seeded = seed_pending_albums_and_artwork(&conn).unwrap_or((0, 0));
+            let seeded = match seed_pending_albums_and_artwork(&conn) {
+                Ok(counts) => {
+                    if gate.seed_error.lock().unwrap().take().is_some() {
+                        gate.push_event("enrichment.updated", json!({ "queueRecovered": true }));
+                    }
+                    counts
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    let mut last_seed_error = gate.seed_error.lock().unwrap();
+                    if last_seed_error.as_ref() != Some(&message) {
+                        eprintln!("Auto-Enrichment could not queue catalogue albums: {message}");
+                        *last_seed_error = Some(message);
+                        gate.push_event("enrichment.updated", json!({ "queueFailed": true }));
+                    }
+                    drop(last_seed_error);
+                    if let Ok(guard) = gate.wake_lock.lock() {
+                        let _ = gate.wake_cond.wait_timeout(guard, Duration::from_secs(5));
+                    }
+                    continue;
+                }
+            };
             if gate.is_idle_now() && (!folder_evidence_seeded || seeded.0 > 0) {
                 if let Ok(queued) = enqueue_folder_evidence_candidates(&mut conn) {
                     folder_evidence_seeded = true;

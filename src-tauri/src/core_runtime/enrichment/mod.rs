@@ -59,7 +59,10 @@ pub fn handle_enrichment_request(
                 current.map(|(_, title)| title),
                 gates,
             ) {
-                Ok(status) => (json!({ "ok": true, "data": status }), false),
+                Ok(mut status) => {
+                    status.seed_error = gate.seed_error.lock().unwrap().clone();
+                    (json!({ "ok": true, "data": status }), false)
+                },
                 Err(e) => fail("invalid_payload", e.to_string()),
             }
         }
@@ -142,7 +145,9 @@ pub fn handle_enrichment_request(
                     gate.wake();
                 }
                 "rerun_missing" => {
-                    let _ = seed_pending_albums_and_artwork(&conn);
+                    if let Err(error) = seed_pending_albums_and_artwork(&conn) {
+                        return fail("enrichment_seed_failed", error.to_string());
+                    }
                     let res = match route_opt {
                         Some(route) => enqueue_rerun_with_options(&mut conn, None, None, true, route),
                         None => enqueue_rerun(&mut conn, None, None, true),
@@ -153,7 +158,9 @@ pub fn handle_enrichment_request(
                     gate.wake();
                 }
                 "rerun_duplicates" => {
-                    let _ = seed_pending_albums_and_artwork(&conn);
+                    if let Err(error) = seed_pending_albums_and_artwork(&conn) {
+                        return fail("enrichment_seed_failed", error.to_string());
+                    }
                     let only_missing = req
                         .get("onlyMissing")
                         .and_then(Value::as_bool)
@@ -164,7 +171,9 @@ pub fn handle_enrichment_request(
                     gate.wake();
                 }
                 "rerun_all" => {
-                    let _ = seed_pending_albums_and_artwork(&conn);
+                    if let Err(error) = seed_pending_albums_and_artwork(&conn) {
+                        return fail("enrichment_seed_failed", error.to_string());
+                    }
                     let only_dups = req
                         .get("onlyDuplicates")
                         .and_then(Value::as_bool)

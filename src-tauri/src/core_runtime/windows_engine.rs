@@ -22,10 +22,7 @@ use crate::core_runtime::dragonfish::{
     DRAGONFISH_SCHEMA_VERSION,
 };
 use crate::core_runtime::library::windows_default_browse_roots;
-use crate::core_runtime::migration::{
-    export_consistent_snapshot, import_snapshot_into_core, SnapshotImportOptions,
-    SnapshotImportResult,
-};
+use crate::core_runtime::migration::export_consistent_snapshot;
 use crate::core_runtime::{
     HeadlessConfig, HeadlessCoreRuntime, SharedTrackBuffers, DEFAULT_CONTAINER_HEADROOM_BYTES,
 };
@@ -563,13 +560,7 @@ impl WindowsEngineNode {
         if !config.allow_loopback_for_tests {
             if let Some(legacy_db_path) = detect_legacy_desktop_db() {
                 if legacy_db_path != db_path {
-                    let target_count = Connection::open(&db_path)
-                        .and_then(|c| {
-                            c.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get::<_, i64>(0))
-                        })
-                        .unwrap_or(0);
-                    let target_empty = !db_path.is_file() || target_count == 0;
-                    if target_empty {
+                    if !db_path.try_exists().map_err(|e| DragonfishError::StatePersistence(e.to_string()))? {
                         match migrate_legacy_desktop_db(&legacy_db_path, &config.app_data_dir) {
                             Ok(res) => {
                                 record_migration_history(
@@ -614,20 +605,9 @@ impl WindowsEngineNode {
                                     "err={}",
                                     err
                                 );
+                                return Err(DragonfishError::StatePersistence(err));
                             }
                         }
-                    } else {
-                        let art_res = copy_cached_artwork_from_legacy(&legacy_db_path, &db_path);
-                        record_migration_history(
-                            &config.app_data_dir,
-                            &legacy_db_path,
-                            &db_path,
-                            "skipped_target_non_empty",
-                            Some(target_count.max(0) as usize),
-                            None,
-                            None,
-                            art_res.err().as_deref(),
-                        );
                     }
                 }
             }
@@ -1131,10 +1111,17 @@ pub fn record_migration_history(
     }
 }
 
+#[derive(Debug)]
+pub struct LegacyMigrationResult {
+    pub imported_tracks: usize,
+    pub imported_playlists: usize,
+    pub imported_drafts: usize,
+}
+
 pub fn migrate_legacy_desktop_db(
     legacy_db_path: &Path,
     engine_data_dir: &Path,
-) -> Result<SnapshotImportResult, String> {
+) -> Result<LegacyMigrationResult, String> {
     if !legacy_db_path.is_file() {
         return Err(format!(
             "Legacy database not found at {}",
@@ -1142,29 +1129,37 @@ pub fn migrate_legacy_desktop_db(
         ));
     }
     std::fs::create_dir_all(engine_data_dir).map_err(|e| e.to_string())?;
-    let snapshot_path = engine_data_dir.join("legacy-import-snapshot.db");
-    let rollback_dir = engine_data_dir.join("rollback");
-    let target_db = engine_data_dir.join("cadence.db");
-
-    export_consistent_snapshot(legacy_db_path, &snapshot_path).map_err(|e| format!("{e:?}"))?;
-    let res = import_snapshot_into_core(
-        &snapshot_path,
-        &target_db,
-        &rollback_dir,
-        SnapshotImportOptions {
-            mappings: Vec::new(),
-            enforce_case_sensitive: false,
-            include_unmapped: true,
-            rollback_tag: format!("pre-legacy-migration-{}", chrono::Utc::now().timestamp()),
-        },
-    )
-    .map_err(|e| format!("{e:?}"));
-    let _ = std::fs::remove_file(&snapshot_path);
-    if let Ok(ref _imported) = res {
-        copy_watched_folders_from_legacy(legacy_db_path, &target_db)?;
-        copy_cached_artwork_from_legacy(legacy_db_path, &target_db)?;
+    let target = engine_data_dir.join("cadence.db");
+    if target.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("Engine catalogue already exists at {}", target.display()));
     }
-    res
+    let stage = engine_data_dir.join(format!("legacy-import-{}.db", uuid::Uuid::new_v4()));
+    let result = (|| {
+        export_consistent_snapshot(legacy_db_path, &stage).map_err(|e| e.to_string())?;
+        let db = crate::db::AppDb::new(stage.clone())?;
+        let conn = db.conn.lock();
+        conn.execute_batch(
+            "UPDATE commit_queue_items SET status='cancelled', error_message='imported_suppressed_no_replay'
+             WHERE status IN ('pending','in_flight');
+             UPDATE commit_queue_batches SET status='cancelled'
+             WHERE status IN ('pending','processing','paused_playback','paused_mount_offline');"
+        ).map_err(|e| e.to_string())?;
+        let counts = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM tracks), (SELECT COUNT(*) FROM playlists),
+                    (SELECT COUNT(*) FROM curation_drafts)", [],
+            |row| Ok(LegacyMigrationResult {
+                imported_tracks: row.get(0)?, imported_playlists: row.get(1)?, imported_drafts: row.get(2)?,
+            }),
+        ).map_err(|e| e.to_string())?;
+        drop(conn);
+        drop(db);
+        copy_cached_artwork_from_legacy(&stage, &stage)?;
+        // Publish the closed SQLite snapshot atomically, without replacing a concurrent winner.
+        std::fs::hard_link(&stage, &target).map_err(|e| format!("Publishing {}: {e}", target.display()))?;
+        Ok(counts)
+    })();
+    let _ = std::fs::remove_file(stage);
+    result
 }
 
 fn copy_cached_artwork_from_legacy(legacy_db_path: &Path, target_db: &Path) -> Result<(), String> {
@@ -1247,39 +1242,6 @@ fn copy_cached_artwork_from_legacy(legacy_db_path: &Path, target_db: &Path) -> R
                 }
             }
         }
-    }
-    Ok(())
-}
-
-fn copy_watched_folders_from_legacy(legacy_db_path: &Path, target_db: &Path) -> Result<(), String> {
-    let src = Connection::open(legacy_db_path).map_err(|e| e.to_string())?;
-    let dst = Connection::open(target_db).map_err(|e| e.to_string())?;
-    let mut stmt = src
-        .prepare("SELECT id, mount_id, folder_path, display_name, scan_mode, last_scanned_timestamp FROM watched_folders")
-        .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-
-    for row in rows.flatten() {
-        let (id, mount_id, folder_path, display_name, scan_mode, last_scanned) = row;
-        let _ = dst.execute(
-            "INSERT OR IGNORE INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES(?1, ?2, ?3, 'local_disk', 'native', CURRENT_TIMESTAMP)",
-            rusqlite::params![mount_id, display_name, folder_path],
-        );
-        let _ = dst.execute(
-            "INSERT OR IGNORE INTO watched_folders(id, mount_id, folder_path, display_name, scan_mode, last_scanned_timestamp) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![id, mount_id, folder_path, display_name, scan_mode, last_scanned],
-        );
     }
     Ok(())
 }
@@ -1452,8 +1414,8 @@ mod tests {
         let legacy_db_path = root.join("legacy.db");
         let engine_dir = root.join("engine-data");
         {
-            let db = crate::db::AppDb::new(legacy_db_path.clone()).expect("open legacy db");
-            let conn = db.conn.lock();
+            let conn = Connection::open(&legacy_db_path).unwrap();
+            conn.execute_batch(include_str!("../../tests/fixtures/rc1_catalogue.sql")).unwrap();
             conn.execute(
                 "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES ('m1', 'Music', 'E:\\\\Music', 'local_disk', 'ntfs', CURRENT_TIMESTAMP)",
                 [],
@@ -1478,6 +1440,8 @@ mod tests {
                 "INSERT INTO playlist_tracks(playlist_id, track_id, position, added_at) VALUES ('p1', 't1', 0, CURRENT_TIMESTAMP)",
                 [],
             ).unwrap();
+            conn.execute_batch("INSERT INTO master_albums(id,canonical_title,canonical_artist,created_at) VALUES('group','Album','Artist',1);
+                UPDATE releases SET master_album_id='group', physical_combo_title='My edition', is_favorite=1;").unwrap();
         }
 
         let res = migrate_legacy_desktop_db(&legacy_db_path, &engine_dir).expect("migrate legacy db");
@@ -1490,7 +1454,40 @@ mod tests {
             .unwrap();
         assert_eq!(wf_count, 1);
 
+        let preserved: bool = migrated_conn.query_row("SELECT master_album_id='group' AND physical_combo_title='My edition' AND is_favorite FROM releases WHERE id='r1'", [], |row| row.get(0)).unwrap();
+        assert!(preserved);
+        use crate::core_runtime::enrichment::schema::*;
+        ensure_schema(&migrated_conn).unwrap();
+        assert_eq!(seed_pending_albums_and_artwork(&migrated_conn).unwrap().0, 1);
+        set_enrichment_config(&migrated_conn, Some(false), Some(true)).unwrap();
+        drop(migrated_conn);
+        assert!(migrate_legacy_desktop_db(&legacy_db_path, &engine_dir).is_err());
+        let reopened = Connection::open(engine_dir.join("cadence.db")).unwrap();
+        ensure_schema(&reopened).unwrap();
+        let (enabled, paused, _) = get_enrichment_config(&reopened).unwrap();
+        assert!(!enabled && paused);
+        assert_eq!(seed_pending_albums_and_artwork(&reopened).unwrap().0, 0);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_engine_with_only_a_playlist_is_preserved() {
+        let root = temp_dir("existing-playlist");
+        let source = root.join("legacy.db");
+        let engine_dir = root.join("engine");
+        drop(crate::db::AppDb::new(source.clone()).unwrap());
+        let target = crate::db::AppDb::new(engine_dir.join("cadence.db")).unwrap();
+        target.conn.lock().execute(
+            "INSERT INTO playlists(id,title,created_at,updated_at) VALUES('saved','Keep me',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", [],
+        ).unwrap();
+        assert!(migrate_legacy_desktop_db(&source, &engine_dir).is_err());
+        let count: usize = target.conn.lock().query_row(
+            "SELECT COUNT(*) FROM playlists WHERE id='saved'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, 1);
+        drop(target);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

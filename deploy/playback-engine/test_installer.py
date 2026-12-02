@@ -275,6 +275,24 @@ class InstallerTests(unittest.TestCase):
             commands = [call.args[0] for call in run.call_args_list]
             self.assertTrue(any('test -w /var/lib/cadence && test -r /music' in cmd[-1] for cmd in commands))
 
+    def test_legacy_volume_collision_or_probe_failure_stops_before_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            legacy = pathlib.Path(directory)
+            (legacy / 'cadence.db').touch()
+            for exit_code in (0, 125):
+                with self.subTest(exit_code=exit_code), mock.patch.object(
+                    installer.subprocess, 'run', return_value=types.SimpleNamespace(returncode=exit_code)
+                ) as probe, mock.patch.object(installer, 'run') as copy:
+                    with self.assertRaises(installer.InstallError):
+                        installer.migrate_legacy_host_data_to_volume(['docker'], 'image', legacy)
+                    probe.assert_called_once()
+                    copy.assert_not_called()
+            with mock.patch.dict(os.environ, {'CADENCE_USE_EXISTING_VOLUME': f'{installer.APP}_cadence_data'}), mock.patch.object(
+                installer.subprocess, 'run', return_value=types.SimpleNamespace(returncode=0)
+            ), mock.patch.object(installer, 'run') as copy:
+                installer.migrate_legacy_host_data_to_volume(['docker'], 'image', legacy)
+                copy.assert_not_called()
+
     def test_legacy_bind_mount_redeploy_migrates_to_managed_volume(self):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)

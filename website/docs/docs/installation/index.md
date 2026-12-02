@@ -8,6 +8,17 @@ Install and update **Cadence Core** (the Desktop controller, labelled **Core UI*
 This applies to local Windows engines and engines on separate Windows, Linux, Docker, or TrueNAS hosts. Updating Desktop does not update an engine on another machine. After connecting, compare **Engine** and **Core UI** in the Playback Engine panel. See [version checks and recovery](/docs/usage/troubleshooting#core-ui-and-playback-engine-version-mismatch).
 :::
 
+## Upgrading an existing library
+
+1. Stop playback and close Cadence Desktop. Stop the Playback Engine before backing up its entire data directory, including any files beside `cadence.db`. Keep the backup until you have checked the upgraded library.
+2. Update your existing installation using the platform guide below. Keep the same engine data directory and music paths. On Docker or TrueNAS, reuse the existing persistent volume or dataset and its container mount paths. On Windows, use the same Windows account and engine mode for the upgrade.
+3. Open Desktop, connect to your usual engine, and check a familiar album, playlist, watched folder, and playback output. If the library appears empty, check the selected engine and its data directory before adding folders or starting a scan.
+4. Leave the engine running with playback stopped. Auto-Enrichment picks up online albums already in the catalogue after the playback cooldown. Open **Curate** to check progress. If you previously paused enrichment and want it to continue, select **Resume**. A full rescan is unnecessary for albums already linked to online tracks.
+
+**Upgrading an older Docker or TrueNAS deployment:** The guided installer can move a legacy host data folder into a Docker-managed volume. If it reports that the volume already contains `cadence.db`, the upgrade stops so you can choose which catalogue to keep. Back up both locations and check which contains your current playlists and edits. To use the existing volume, set `CADENCE_USE_EXISTING_VOLUME` to the exact volume name printed by the installer and rerun it. To keep the host catalogue, retain the current deployment until you can migrate to an empty destination.
+
+On mobile, open the Remote at its usual address or install the updated Android APK over the existing app. Keep the existing app and browser data to retain locally stored preferences and pairing information.
+
 <div class="cadence-platform-grid">
   <a class="cadence-platform-card" href="./windows">
     <div>
