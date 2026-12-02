@@ -100,3 +100,12 @@ describe('QueueView', () => {
     expect(onClearQueue).toHaveBeenCalledTimes(1)
   })
 })
+
+it('shows removal progress until the queue confirms it', async () => {
+  const remove = vi.fn().mockResolvedValue(true)
+  const { rerender } = render(<QueueView queue={sampleQueue} status={stoppedStatus} onJumpToIndex={vi.fn()} onRemoveFromQueue={remove} onClearQueue={vi.fn()} />)
+  await userEvent.click(screen.getAllByTitle('Remove from queue')[1])
+  expect(screen.getByText('Removing…')).toBeInTheDocument()
+  rerender(<QueueView queue={{ ...sampleQueue, revision: 2, items: [sampleQueue.items[0]] }} status={stoppedStatus} onJumpToIndex={vi.fn()} onRemoveFromQueue={remove} onClearQueue={vi.fn()} />)
+  expect(screen.queryByText('Removing…')).not.toBeInTheDocument()
+})
