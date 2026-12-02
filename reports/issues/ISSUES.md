@@ -1,5 +1,12 @@
 # Issue Log
 
+## GitHub #77 — Curate reports a playback cooldown after reinstall
+
+- [Issue #77](https://github.com/matbhuvi-tech/Cadence/issues/77)
+- **Branch:** `fix/77-curate-playback-cooldown`
+- **Reported behavior:** Commit Album is blocked after reinstalling Cadence Desktop and reopening it without starting playback.
+- **Fix:** Preserve the engine's recorded cooldown deadline across restarts and distinguish paused playback from a timed cooldown in Curate's response.
+
 ## Renderer pacing presets and saved settings
 
 - **Branch:** `feat/renderer-pacing-presets`
