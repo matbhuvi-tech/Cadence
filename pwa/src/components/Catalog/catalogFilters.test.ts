@@ -18,3 +18,10 @@ it('matches composer, performer and mastering on the same album track', () => {
   expect(filterAndSortReleases(releases, '', { composer: 'Two', performer: 'Singer B', mastering: 'audiophile_dr14' }, 'title_asc')).toHaveLength(1)
   expect(filterAndSortReleases(releases, '', { composer: 'One', performer: 'Singer B' }, 'title_asc')).toHaveLength(0)
 })
+
+it('includes old and undated releases in era filters', async () => {
+  const { matchesReleaseEra } = await import('./catalogFilters')
+  expect(matchesReleaseEra(1942, '1940s')).toBe(true)
+  expect(matchesReleaseEra(null, 'Unknown year')).toBe(true)
+  expect(matchesReleaseEra(1942, 'Unknown year')).toBe(false)
+})
