@@ -101,7 +101,8 @@ describe('NowPlayingView', () => {
       />,
     )
 
-    expect(screen.getByLabelText('Output device')).toBeDisabled()
+    expect(screen.queryByLabelText('Output device')).not.toBeInTheDocument()
     expect(screen.getByText(/Stop playback before switching UPnP renderers/i)).toBeInTheDocument()
   })
 })
+
