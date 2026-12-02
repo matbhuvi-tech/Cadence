@@ -109,3 +109,10 @@ it('shows removal progress until the queue confirms it', async () => {
   rerender(<QueueView queue={{ ...sampleQueue, revision: 2, items: [sampleQueue.items[0]] }} status={stoppedStatus} onJumpToIndex={vi.fn()} onRemoveFromQueue={remove} onClearQueue={vi.fn()} />)
   expect(screen.queryByText('Removing…')).not.toBeInTheDocument()
 })
+
+it('requests removal of an album in one action while retaining the playing track', async () => {
+  const removeAlbum = vi.fn().mockResolvedValue(true)
+  render(<QueueView queue={sampleQueue} status={{ ...stoppedStatus, isPlaying: true, currentFile: 'x', currentQueueEntryId: 'qe-1' }} onJumpToIndex={vi.fn()} onRemoveFromQueue={vi.fn()} onRemoveAlbum={removeAlbum} onClearQueue={vi.fn()} />)
+  await userEvent.click(screen.getByRole('button', { name: 'Remove upcoming Kind of Blue tracks' }))
+  expect(removeAlbum).toHaveBeenCalledWith(['qe-2'])
+})
