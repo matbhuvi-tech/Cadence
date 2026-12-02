@@ -63,6 +63,7 @@ export default defineConfig({
           items: [
             { text: 'First Steps & Pairing', link: '/docs/usage/getting-started' },
             { text: 'Configuration & CLI Reference', link: '/docs/usage/configuration' },
+            { text: 'UPnP Renderer Pacing', link: '/docs/usage/renderer-pacing' },
             { text: 'Backup, Restore & Upgrades', link: '/docs/usage/backup-restore' },
             { text: 'Diagnostics & Troubleshooting', link: '/docs/usage/troubleshooting' },
           ],

@@ -4,6 +4,8 @@
 
 **Library → Cadence engine → paced UPnP → network renderer → DAC**
 
+To choose between Ethernet and Wi-Fi settings, understand the controls, or tune Cadence for your own streamer, see [UPnP renderer pacing and calibration](/docs/usage/renderer-pacing).
+
 The [published UPnP measurements](/docs/architecture/audio-engine#upnp-measurements) feature TrueNAS Ethernet DSD256 delivery to a HiFi Rose RS130, with earlier PCM and DSD256 Wi-Fi captures retained separately. WASAPI Exclusive is also available for local Windows audio output.
 
 ## Engine-First Ecosystem
