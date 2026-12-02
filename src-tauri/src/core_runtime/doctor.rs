@@ -10,7 +10,8 @@ use super::dragonfish::{
 };
 use super::{PlatformProbe, SystemPlatformProbe};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum DoctorStatus {
     Ok,
     Warn,
@@ -27,14 +28,16 @@ impl DoctorStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DoctorCheck {
     pub name: String,
     pub status: DoctorStatus,
     pub detail: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DoctorReport {
     pub app_data_dir: PathBuf,
     pub control_port: u16,
@@ -76,6 +79,20 @@ impl DoctorReport {
 }
 
 pub fn run_engine_doctor(app_data_dir: &Path, control_port: u16) -> DoctorReport {
+    run_engine_doctor_with_options(app_data_dir, control_port, false)
+}
+
+/// Fast read-only health check suitable for 100k+ track libraries during live API snapshots.
+/// Uses `PRAGMA quick_check(1)` and skips full-table foreign-key scans and local port probing.
+pub fn run_engine_doctor_fast(app_data_dir: &Path, control_port: u16) -> DoctorReport {
+    run_engine_doctor_with_options(app_data_dir, control_port, true)
+}
+
+pub fn run_engine_doctor_with_options(
+    app_data_dir: &Path,
+    control_port: u16,
+    fast: bool,
+) -> DoctorReport {
     let mut checks = Vec::new();
     let dir_exists = app_data_dir.is_dir();
 
@@ -90,8 +107,12 @@ pub fn run_engine_doctor(app_data_dir: &Path, control_port: u16) -> DoctorReport
         let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         match Connection::open_with_flags(&db_path, ro_flags) {
             Ok(conn) => {
-                checks.push(check_sqlite_integrity(&conn));
-                checks.push(check_sqlite_foreign_keys(&conn));
+                if fast {
+                    checks.push(check_sqlite_quick(&conn));
+                } else {
+                    checks.push(check_sqlite_integrity(&conn));
+                    checks.push(check_sqlite_foreign_keys(&conn));
+                }
             }
             Err(err) => {
                 checks.push(DoctorCheck {
@@ -103,11 +124,13 @@ pub fn run_engine_doctor(app_data_dir: &Path, control_port: u16) -> DoctorReport
                         err
                     ),
                 });
-                checks.push(DoctorCheck {
-                    name: "sqlite_foreign_keys".into(),
-                    status: DoctorStatus::Warn,
-                    detail: "skipped because cadence.db could not be opened".into(),
-                });
+                if !fast {
+                    checks.push(DoctorCheck {
+                        name: "sqlite_foreign_keys".into(),
+                        status: DoctorStatus::Warn,
+                        detail: "skipped because cadence.db could not be opened".into(),
+                    });
+                }
             }
         }
     } else {
@@ -116,15 +139,19 @@ pub fn run_engine_doctor(app_data_dir: &Path, control_port: u16) -> DoctorReport
             status: DoctorStatus::Warn,
             detail: format!("{} not present yet (uninitialized)", db_path.display()),
         });
-        checks.push(DoctorCheck {
-            name: "sqlite_foreign_keys".into(),
-            status: DoctorStatus::Warn,
-            detail: "skipped (database not initialized yet)".into(),
-        });
+        if !fast {
+            checks.push(DoctorCheck {
+                name: "sqlite_foreign_keys".into(),
+                status: DoctorStatus::Warn,
+                detail: "skipped (database not initialized yet)".into(),
+            });
+        }
     }
 
     checks.push(check_memory_and_lock_limits());
-    checks.push(check_live_readiness(app_data_dir, control_port));
+    if !fast {
+        checks.push(check_live_readiness(app_data_dir, control_port));
+    }
 
     DoctorReport {
         app_data_dir: app_data_dir.to_path_buf(),
@@ -266,6 +293,39 @@ fn check_identity_and_tls(
             "engineId={} schemaVersion={} tls/token files present",
             identity.engine_id, identity.schema_version
         ),
+    }
+}
+
+fn check_sqlite_quick(conn: &Connection) -> DoctorCheck {
+    let mut stmt = match conn.prepare("PRAGMA quick_check(1)") {
+        Ok(s) => s,
+        Err(err) => {
+            return DoctorCheck {
+                name: "sqlite_integrity".into(),
+                status: DoctorStatus::Fail,
+                detail: format!("PRAGMA quick_check failed: {}", err),
+            };
+        }
+    };
+    match stmt.query_row([], |row| row.get::<_, String>(0)) {
+        Ok(val) if val.eq_ignore_ascii_case("ok") => DoctorCheck {
+            name: "sqlite_integrity".into(),
+            status: DoctorStatus::Ok,
+            detail: "PRAGMA quick_check passed (ok)".into(),
+        },
+        Ok(other) => DoctorCheck {
+            name: "sqlite_integrity".into(),
+            status: DoctorStatus::Fail,
+            detail: format!(
+                "quick_check detected issue: {}; run full --doctor or --restore <tag>",
+                other
+            ),
+        },
+        Err(err) => DoctorCheck {
+            name: "sqlite_integrity".into(),
+            status: DoctorStatus::Fail,
+            detail: format!("PRAGMA quick_check query failed: {}", err),
+        },
     }
 }
 

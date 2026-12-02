@@ -2234,6 +2234,14 @@ impl Renderer for UpnpBridgeRenderer {
                     .ok_or(RendererError)?;
 
                 if !self.device.supports_extension(&meta.extension) {
+                    crate::diag_flight!(
+                        crate::diagnostics::DiagCategory::UpnpLifecycle,
+                        0,
+                        "upnp_unsupported_ext",
+                        "ext={} track={}",
+                        meta.extension,
+                        entry.track_id
+                    );
                     return Err(RendererError);
                 }
 
@@ -2325,8 +2333,26 @@ impl Renderer for UpnpBridgeRenderer {
                 }
 
                 self.established_uri = None;
-                send_set_avtransport_uri_and_play(&self.device.control_url, &stream_url, &meta)
-                    .map_err(|_| RendererError)?;
+                if let Err(err) = send_set_avtransport_uri_and_play(&self.device.control_url, &stream_url, &meta) {
+                    crate::diag_flight!(
+                        crate::diagnostics::DiagCategory::UpnpLifecycle,
+                        0,
+                        "upnp_play_soap_failed",
+                        "ext={} dur={:.1} err={}",
+                        meta.extension,
+                        meta.duration_secs,
+                        err
+                    );
+                    return Err(RendererError);
+                }
+                crate::diag_flight!(
+                    crate::diagnostics::DiagCategory::UpnpLifecycle,
+                    0,
+                    "upnp_session_play",
+                    "ext={} dur={:.1}",
+                    meta.extension,
+                    meta.duration_secs
+                );
                 self.established_uri = Some(stream_url);
                 Ok(())
             }
@@ -2605,6 +2631,13 @@ pub(crate) fn apply_reconcile_probe_to_runtime<R: Renderer, P: PlatformProbe, L:
         Err(_) => {
             *consecutive_failures = consecutive_failures.saturating_add(1);
             if *consecutive_failures >= 3 {
+                crate::diag_flight!(
+                    crate::diagnostics::DiagCategory::UpnpLifecycle,
+                    0,
+                    "upnp_renderer_unreachable",
+                    "consecutive_failures={}",
+                    *consecutive_failures
+                );
                 if let Ok(mut guard) = active_session_ref.lock() {
                     if let Some(prev) = guard.take() {
                         prev.cancelled.store(true, Ordering::Release);
@@ -2696,6 +2729,16 @@ pub(crate) fn apply_reconcile_probe_to_runtime<R: Renderer, P: PlatformProbe, L:
             let polls = session.stopped_polls.fetch_add(1, Ordering::AcqRel) + 1;
             let saw_playing = session.saw_playing.load(Ordering::Acquire);
             if (saw_playing && polls >= 2) || polls >= 4 {
+                crate::diag_flight!(
+                    crate::diagnostics::DiagCategory::UpnpLifecycle,
+                    0,
+                    "upnp_premature_stop",
+                    "saw_playing={} streamed={} end_off={} payload_end={}",
+                    saw_playing,
+                    streamed,
+                    end_offset,
+                    session.audio_payload_end
+                );
                 if let Ok(mut guard) = active_session_ref.lock() {
                     if let Some(prev) = guard.take() {
                         prev.cancelled.store(true, Ordering::Release);

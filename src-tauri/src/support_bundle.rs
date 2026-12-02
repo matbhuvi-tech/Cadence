@@ -114,6 +114,16 @@ pub fn support_scenarios() -> Vec<SupportScenarioInfo> {
             label: "Albums share corrupted duplicate cover art or wrong album titles".into(),
             description: "Multiple unrelated albums show the same cover art or identical album name caused by polluted tags and need folder-path evidence enrichment.".into(),
         },
+        SupportScenarioInfo {
+            id: "wrong_album_enrichment".into(),
+            label: "Album matched to the wrong release, artist, or cover art".into(),
+            description: "Inspect raw file tags, folder path evidence, provider scores, and decision traces in cadence.db for mismatched albums.".into(),
+        },
+        SupportScenarioInfo {
+            id: "wrong_genre_classification".into(),
+            label: "Album or tracks placed in the wrong genre".into(),
+            description: "Compare original scanned file genre tags against enrichment overlays and provider decisions in cadence.db.".into(),
+        },
     ]
 }
 
@@ -132,6 +142,21 @@ pub fn resolve_scenario_from_input(raw_scenario_or_text: &str) -> SupportScenari
     let contains_any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
 
     let inferred_id = if contains_any(&[
+        "wrong genre",
+        "bad genre",
+        "genre",
+        "misclassified",
+    ]) {
+        Some("wrong_genre_classification")
+    } else if contains_any(&[
+        "wrong album",
+        "wrong artist",
+        "wrong match",
+        "enriched wrongly",
+        "mismatched album",
+    ]) {
+        Some("wrong_album_enrichment")
+    } else if contains_any(&[
         "duplicate",
         "same album art",
         "same cover",
@@ -239,6 +264,10 @@ pub struct SupportDiagnosticsPreview {
     pub active_engine_url: Option<String>,
     pub active_engine_reachable: bool,
     pub active_engine_probe_error: Option<String>,
+    #[serde(default)]
+    pub is_remote_engine: bool,
+    #[serde(default)]
+    pub remote_engine_summary: Option<Value>,
     pub desktop_debug_state: DebugLogState,
     pub hints: Vec<SelfDiagnosisHint>,
     pub database_lineage: Vec<DatabaseLineageEntry>,
@@ -262,6 +291,8 @@ pub struct SupportBundleRequest {
     pub active_engine_reachable: Option<bool>,
     pub active_engine_probe_error: Option<String>,
     pub engine_snapshot: Option<Value>,
+    #[serde(default)]
+    pub enrichment_forensics: Option<Value>,
     pub frontend_context: Option<Value>,
 }
 
@@ -656,6 +687,127 @@ pub fn inspect_database_lineage_for_dirs(dirs: &[(String, PathBuf)]) -> Vec<Data
     out
 }
 
+pub fn is_remote_engine_url(url: Option<&str>) -> bool {
+    let Some(raw) = url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let without_scheme = raw
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    !lower.is_empty() && !matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+fn remote_crash_log_count(engine_snapshot: Option<&Value>) -> usize {
+    engine_snapshot
+        .and_then(|s| s.get("crashLogs"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.len())
+        .unwrap_or(0)
+}
+
+fn build_remote_engine_summary(
+    active_engine_url: Option<&str>,
+    engine_snapshot: Option<&Value>,
+) -> Option<Value> {
+    let snap = engine_snapshot?;
+    let runtime = snap.get("runtime");
+    let database = snap.get("database");
+    let debug_state = snap.get("debugState");
+    let build = snap.get("build");
+    let os = runtime.and_then(|r| r.get("os")).and_then(Value::as_str);
+    let arch = runtime.and_then(|r| r.get("arch")).and_then(Value::as_str);
+    let is_container = runtime
+        .and_then(|r| r.get("isContainer"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let version = build
+        .and_then(|b| b.get("display").or_else(|| b.get("version")))
+        .and_then(Value::as_str);
+    Some(json!({
+        "url": active_engine_url,
+        "os": os,
+        "arch": arch,
+        "isContainer": is_container,
+        "version": version,
+        "uptimeSecs": runtime.and_then(|r| r.get("uptimeSecs")).and_then(Value::as_u64),
+        "idle": snap.get("idle").and_then(Value::as_bool),
+        "activity": snap.get("activity").and_then(Value::as_str),
+        "tracksCount": database.and_then(|d| d.get("tracksCount")).and_then(Value::as_i64),
+        "releasesCount": database.and_then(|d| d.get("releasesCount")).and_then(Value::as_i64),
+        "playlistsCount": database.and_then(|d| d.get("playlistsCount")).and_then(Value::as_i64),
+        "debugMode": debug_state.and_then(|d| d.get("mode")).and_then(Value::as_str),
+        "crashLogCount": remote_crash_log_count(Some(snap)),
+    }))
+}
+
+fn build_remote_lineage_entry(engine_snapshot: &Value) -> Option<DatabaseLineageEntry> {
+    let db = engine_snapshot.get("database")?;
+    if !db.is_object() {
+        return None;
+    }
+    let os = engine_snapshot
+        .get("runtime")
+        .and_then(|r| r.get("os"))
+        .and_then(Value::as_str)
+        .unwrap_or("remote");
+    let is_container = engine_snapshot
+        .get("runtime")
+        .and_then(|r| r.get("isContainer"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let label = if is_container {
+        format!("Remote Engine ({os} container)")
+    } else {
+        format!("Remote Engine ({os})")
+    };
+    Some(DatabaseLineageEntry {
+        label,
+        path: db
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("/var/lib/cadence/cadence.db")
+            .to_string(),
+        exists: true,
+        db_exists: true,
+        db_size_bytes: db.get("dbSizeBytes").and_then(Value::as_u64),
+        db_modified_utc: db
+            .get("dbModifiedUtc")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        tracks_count: db.get("tracksCount").and_then(Value::as_i64),
+        releases_count: db.get("releasesCount").and_then(Value::as_i64),
+        playlists_count: db.get("playlistsCount").and_then(Value::as_i64),
+        watched_folders_count: db.get("watchedFoldersCount").and_then(Value::as_i64),
+        curation_drafts_count: db.get("curationDraftsCount").and_then(Value::as_i64),
+        engine_id: engine_snapshot
+            .get("runtime")
+            .and_then(|r| r.get("engineId"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        library_id: engine_snapshot
+            .get("runtime")
+            .and_then(|r| r.get("libraryId"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        schema_version: db
+            .get("schemaVersion")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32),
+        has_localhost_pairing: false,
+        crash_log_count: remote_crash_log_count(Some(engine_snapshot)),
+        migration_history: db.get("migrationHistory").cloned().unwrap_or(Value::Null),
+        inspect_error: None,
+    })
+}
+
 pub fn compute_self_diagnosis_hints(
     scenario_id: &str,
     lineage: &[DatabaseLineageEntry],
@@ -666,11 +818,39 @@ pub fn compute_self_diagnosis_hints(
     engine_snapshot: Option<&Value>,
     desktop_debug_state: &DebugLogState,
 ) -> Vec<SelfDiagnosisHint> {
+    compute_self_diagnosis_hints_with_options(
+        scenario_id,
+        lineage,
+        doctor_reports,
+        windows_service_running,
+        active_engine_reachable,
+        active_engine_probe_error,
+        engine_snapshot,
+        None,
+        false,
+        desktop_debug_state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_self_diagnosis_hints_with_options(
+    scenario_id: &str,
+    lineage: &[DatabaseLineageEntry],
+    doctor_reports: &[Value],
+    windows_service_running: bool,
+    active_engine_reachable: bool,
+    active_engine_probe_error: Option<&str>,
+    engine_snapshot: Option<&Value>,
+    enrichment_forensics: Option<&Value>,
+    is_remote_engine: bool,
+    desktop_debug_state: &DebugLogState,
+) -> Vec<SelfDiagnosisHint> {
     let mut hints = Vec::new();
 
-    // 1. Crash log detection (desktop or any engine dir)
-    let total_crashes: usize = desktop_debug_state.crash_log_count
-        + lineage.iter().map(|e| e.crash_log_count).sum::<usize>();
+    // 1. Crash log detection (desktop, local engine dirs, or remote engine crashLogs)
+    let remote_crashes = remote_crash_log_count(engine_snapshot);
+    let lineage_crashes: usize = lineage.iter().map(|e| e.crash_log_count).sum();
+    let total_crashes: usize = desktop_debug_state.crash_log_count + lineage_crashes.max(remote_crashes);
     if total_crashes > 0 {
         hints.push(SelfDiagnosisHint {
             severity: "error".into(),
@@ -694,42 +874,44 @@ pub fn compute_self_diagnosis_hints(
         }
     }
 
-    // 2. Split or unmigrated library detection (Scenario 8 & general health)
-    let primary_engine = lineage.iter().find(|e| {
-        e.db_exists
-            && !e.label.contains("(backups/")
-            && !e.label.contains("(rollback/")
-            && ((windows_service_running && e.label.contains("Service"))
-                || (!windows_service_running && e.label.contains("User Tray"))
-                || e.label.contains("Linux Core")
-                || e.label.contains("CADENCE_DATA_DIR"))
-    });
-    let richest_other = lineage
-        .iter()
-        .filter(|e| e.tracks_count.unwrap_or(0) > 0)
-        .filter(|e| primary_engine.map_or(true, |p| p.path != e.path))
-        .max_by_key(|e| e.tracks_count.unwrap_or(0));
+    // 2. Split or unmigrated library detection (local engine topologies only; remote engines own their own DB)
+    if !is_remote_engine {
+        let primary_engine = lineage.iter().find(|e| {
+            e.db_exists
+                && !e.label.contains("(backups/")
+                && !e.label.contains("(rollback/")
+                && ((windows_service_running && e.label.contains("Service"))
+                    || (!windows_service_running && e.label.contains("User Tray"))
+                    || e.label.contains("Linux Core")
+                    || e.label.contains("CADENCE_DATA_DIR"))
+        });
+        let richest_other = lineage
+            .iter()
+            .filter(|e| e.tracks_count.unwrap_or(0) > 0)
+            .filter(|e| primary_engine.map_or(true, |p| p.path != e.path))
+            .max_by_key(|e| e.tracks_count.unwrap_or(0));
 
-    if let Some(other) = richest_other {
-        let other_tracks = other.tracks_count.unwrap_or(0);
-        let primary_tracks = primary_engine.and_then(|p| p.tracks_count).unwrap_or(0);
-        if primary_tracks == 0 || other_tracks > primary_tracks.saturating_mul(2) {
-            let active_desc = primary_engine
-                .map(|p| format!("{} ({} tracks)", p.path, primary_tracks))
-                .unwrap_or_else(|| "no active engine database".to_string());
-            hints.push(SelfDiagnosisHint {
-                severity: "warn".into(),
-                code: "SPLIT_OR_UNMIGRATED_LIBRARY_DETECTED".into(),
-                title: format!(
-                    "Found a library with {other_tracks} tracks in {}",
-                    other.label
-                ),
-                detail: format!(
-                    "Database at '{}' has {other_tracks} tracks, while the current engine database is {active_desc}. Switching between User Tray mode and Windows Service mode changes the data directory.",
-                    other.path
-                ),
-                recommended_action: "Verify whether Cadence is running in User Tray vs. Windows Service mode, or restore/migrate from the database containing your tracks.".into(),
-            });
+        if let Some(other) = richest_other {
+            let other_tracks = other.tracks_count.unwrap_or(0);
+            let primary_tracks = primary_engine.and_then(|p| p.tracks_count).unwrap_or(0);
+            if primary_tracks == 0 || other_tracks > primary_tracks.saturating_mul(2) {
+                let active_desc = primary_engine
+                    .map(|p| format!("{} ({} tracks)", p.path, primary_tracks))
+                    .unwrap_or_else(|| "no active engine database".to_string());
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "SPLIT_OR_UNMIGRATED_LIBRARY_DETECTED".into(),
+                    title: format!(
+                        "Found a library with {other_tracks} tracks in {}",
+                        other.label
+                    ),
+                    detail: format!(
+                        "Database at '{}' has {other_tracks} tracks, while the current engine database is {active_desc}. Switching between User Tray mode and Windows Service mode changes the data directory.",
+                        other.path
+                    ),
+                    recommended_action: "Verify whether Cadence is running in User Tray vs. Windows Service mode, or restore/migrate from the database containing your tracks.".into(),
+                });
+            }
         }
     }
 
@@ -791,7 +973,16 @@ pub fn compute_self_diagnosis_hints(
             .get("activity")
             .and_then(Value::as_str)
             .unwrap_or("idle");
-        if !idle && matches!(scenario_id, "enrichment_stuck" | "cooldown_deadlock" | "upnp_discovery_failed" | "tag_commit_stuck") {
+        if !idle
+            && matches!(
+                scenario_id,
+                "enrichment_stuck"
+                    | "enrichment_slow"
+                    | "cooldown_deadlock"
+                    | "upnp_discovery_failed"
+                    | "tag_commit_stuck"
+            )
+        {
             hints.push(SelfDiagnosisHint {
                 severity: "info".into(),
                 code: "AUDIO_HYGIENE_GUARD_ACTIVE".into(),
@@ -892,6 +1083,489 @@ pub fn compute_self_diagnosis_hints(
                 }
             }
         }
+
+        // 6a. Scenario-specific engine telemetry hints for remaining troubleshooting cases
+        if scenario_id == "enrichment_slow" {
+            if let Some(enr) = snap.get("enrichment") {
+                let pending = enr
+                    .pointer("/albumStatusCounts/pending")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let needs_review = enr
+                    .pointer("/albumStatusCounts/needs_review")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let curate_prep = enr
+                    .get("curatePrepInFlight")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if pending > 0 || curate_prep {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "info".into(),
+                        code: "ENRICHMENT_BACKLOG_OR_THROTTLED".into(),
+                        title: format!(
+                            "Enrichment backlog ({pending} pending, {needs_review} needs review)"
+                        ),
+                        detail: format!(
+                            "Metadata enrichment has {pending} pending release(s) and {needs_review} release(s) needing review (curatePrepInFlight={curate_prep}). External provider rate limits and playback cooldowns throttle throughput to preserve audio stability."
+                        ),
+                        recommended_action: "Leave Cadence idle (stopped for >30s) so enrichment workers can drain the backlog, or open Curate to review flagged albums.".into(),
+                    });
+                }
+            }
+        }
+
+        if scenario_id == "scanner_skipped_files" {
+            let scan_errors_arr = snap
+                .pointer("/libraryScan/errors")
+                .and_then(Value::as_array);
+            let scan_error_count = snap
+                .pointer("/libraryScan/errorCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| scan_errors_arr.map(|a| a.len() as u64).unwrap_or(0));
+            let db_skipped_arr = snap
+                .pointer("/scanner/recentSkippedFiles")
+                .and_then(Value::as_array);
+            let db_skipped_count = snap
+                .pointer("/scanner/skippedFilesCount")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| db_skipped_arr.map(|a| a.len() as u64).unwrap_or(0));
+
+            if scan_error_count > 0 || db_skipped_count > 0 {
+                let sample = db_skipped_arr
+                    .and_then(|arr| arr.first())
+                    .map(|item| {
+                        let name = item
+                            .get("fileName")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let cat = item
+                            .get("category")
+                            .and_then(Value::as_str)
+                            .unwrap_or("skipped");
+                        let err = item
+                            .get("diagnosticError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("no detail");
+                        format!("{name} [{cat}]: {err}")
+                    })
+                    .or_else(|| {
+                        scan_errors_arr.and_then(|arr| arr.first()).map(|item| {
+                            let path = item
+                                .get("path")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            let msg = item
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("scan error");
+                            format!("{path}: {msg}")
+                        })
+                    })
+                    .unwrap_or_else(|| "See engine snapshot for details".to_string());
+
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "SCANNER_SKIPPED_OR_CORRUPT_FILES".into(),
+                    title: format!(
+                        "Scanner reported {scan_error_count} scan error(s) and {db_skipped_count} skipped file(s)"
+                    ),
+                    detail: format!(
+                        "One or more audio files could not be parsed cleanly or were flagged during library scanning. Sample: {sample}"
+                    ),
+                    recommended_action: "Verify file permissions and container headers for the affected files, then rescan your music folder.".into(),
+                });
+            }
+        }
+
+        if scenario_id == "missing_artwork" {
+            if let Some(enr) = snap.get("enrichment") {
+                let artwork_queue = enr
+                    .get("artworkQueueCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let artwork_errors = enr
+                    .get("recentArtworkErrors")
+                    .and_then(Value::as_array)
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]);
+                if !artwork_errors.is_empty() {
+                    let first = &artwork_errors[0];
+                    let kind = first
+                        .get("entityKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("entity");
+                    let id = first
+                        .get("entityId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?");
+                    let err = first
+                        .get("lastError")
+                        .and_then(Value::as_str)
+                        .unwrap_or("artwork fetch failed");
+                    hints.push(SelfDiagnosisHint {
+                        severity: "warn".into(),
+                        code: "ARTWORK_FETCH_ERRORS_DETECTED".into(),
+                        title: format!(
+                            "{} recent artwork download failure(s) recorded",
+                            artwork_errors.len()
+                        ),
+                        detail: format!(
+                            "Artwork fetching failed for {kind} '{id}': {err} (queued={artwork_queue})."
+                        ),
+                        recommended_action: "Check outbound internet/DNS access to Cover Art Archive/iTunes/Discogs or supply local folder.jpg artwork.".into(),
+                    });
+                } else if artwork_queue > 0 {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "info".into(),
+                        code: "ARTWORK_QUEUE_BACKLOG".into(),
+                        title: format!("{artwork_queue} artwork item(s) waiting in download queue"),
+                        detail: "Cover art downloads are queued and processed while playback is idle to avoid network and disk contention.".into(),
+                        recommended_action: "Pause or stop playback for >30 seconds so the artwork worker can finish draining the queue.".into(),
+                    });
+                }
+            }
+        }
+
+        if scenario_id == "tag_commit_stuck" {
+            if let Some(curate) = snap.get("curate") {
+                let read_only = curate
+                    .get("musicReadOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if read_only {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "error".into(),
+                        code: "MUSIC_MOUNT_READ_ONLY".into(),
+                        title: "Music library mount is read-only".into(),
+                        detail: "The engine detected that the configured music folder/share does not allow file writes, preventing tag commits from modifying audio files.".into(),
+                        recommended_action: "Remount the NAS/SMB/TrueNAS music dataset with read-write permissions (or grant write access to the Cadence engine user).".into(),
+                    });
+                }
+
+                let failed_jobs = curate
+                    .get("failedJobs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let commit_failed = curate
+                    .get("commitQueueFailed")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if failed_jobs > 0 || commit_failed > 0 {
+                    let sample_err = curate
+                        .get("recentFailedJobs")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|j| j.get("errorMessage"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tag commit failed");
+                    hints.push(SelfDiagnosisHint {
+                        severity: "error".into(),
+                        code: "TAG_COMMIT_FAILURES_DETECTED".into(),
+                        title: format!(
+                            "Tag commit failures detected ({failed_jobs} failed job(s), {commit_failed} failed queue item(s))"
+                        ),
+                        detail: format!("Recent commit error: {sample_err}"),
+                        recommended_action: "Ensure audio files are not locked by another application and the engine has write permissions, then retry from Curate.".into(),
+                    });
+                }
+
+                let pending_jobs = curate
+                    .get("pendingJobs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let commit_pending = curate
+                    .get("commitQueuePending")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if pending_jobs > 0 || commit_pending > 0 {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "info".into(),
+                        code: "TAG_COMMITS_QUEUED".into(),
+                        title: format!(
+                            "Tag writes queued ({pending_jobs} pending job(s), {commit_pending} queued item(s))"
+                        ),
+                        detail: "Pending tag commits are deferred while audio playback or the 30-second cooldown is active.".into(),
+                        recommended_action: "Stop playback for >30 seconds to allow queued tag writes to complete safely.".into(),
+                    });
+                }
+            }
+        }
+
+        if scenario_id == "mobile_not_connecting" {
+            if let Some(net) = snap.get("network") {
+                if net.get("hasPairingToken").and_then(Value::as_bool) == Some(false) {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "error".into(),
+                        code: "MOBILE_PAIRING_TOKEN_MISSING".into(),
+                        title: "Mobile Remote pairing token is not configured on engine".into(),
+                        detail: "The Playback Engine has no pairing token initialized, so Mobile Remote pairing/authentication requests cannot be authorized.".into(),
+                        recommended_action: "Open Mobile Remote pairing in Settings to generate a fresh pairing token / QR code.".into(),
+                    });
+                }
+                if let Some(san_ips) = net.get("tlsSanIps").and_then(Value::as_array) {
+                    let ips: Vec<&str> = san_ips.iter().filter_map(Value::as_str).collect();
+                    let has_non_loopback = ips.iter().any(|ip| {
+                        !ip.starts_with("127.")
+                            && *ip != "::1"
+                            && !ip.eq_ignore_ascii_case("localhost")
+                    });
+                    if !has_non_loopback {
+                        hints.push(SelfDiagnosisHint {
+                            severity: "warn".into(),
+                            code: "MOBILE_TLS_CERT_LOCALHOST_ONLY".into(),
+                            title: "Engine TLS certificate only lists loopback addresses".into(),
+                            detail: format!(
+                                "Current engine TLS SAN IPs ({}) do not include a LAN IP, which causes Mobile Remote HTTPS connections from a phone to fail certificate validation.",
+                                if ips.is_empty() { "none".to_string() } else { ips.join(", ") }
+                            ),
+                            recommended_action: "Restart or regenerate the engine TLS certificate while connected to your LAN so the host LAN IP is included in SANs.".into(),
+                        });
+                    } else {
+                        hints.push(SelfDiagnosisHint {
+                            severity: "info".into(),
+                            code: "MOBILE_REMOTE_NETWORK_CHECK".into(),
+                            title: format!("Engine TLS certificate advertises {} SAN address(es)", ips.len()),
+                            detail: format!(
+                                "Engine TLS SAN IPs: {}. Confirm your phone is on the same subnet/VLAN and can reach port 4040.",
+                                ips.join(", ")
+                            ),
+                            recommended_action: "Verify Wi-Fi client isolation is off and firewall rules allow TCP 4040 (HTTPS/WSS) from your phone.".into(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if scenario_id == "upnp_dropouts" {
+            let matching_events: Vec<&str> = snap
+                .get("flightRecorderLogs")
+                .and_then(Value::as_array)
+                .map(|logs| {
+                    logs.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|line| {
+                            line.contains("upnp_premature_stop")
+                                || line.contains("upnp_renderer_unreachable")
+                                || line.contains("upnp_play_soap_failed")
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !matching_events.is_empty() {
+                let latest = matching_events.last().copied().unwrap_or("");
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "UPNP_DROPOUT_EVENTS_RECORDED".into(),
+                    title: format!(
+                        "Detected {} UPnP transport dropout/error event(s) in flight recorder",
+                        matching_events.len()
+                    ),
+                    detail: format!("Latest recorded UPnP transport event: {latest}"),
+                    recommended_action: "Check Ethernet/Wi-Fi stability between the engine and UPnP renderer, disable router IGMP snooping issues if applicable, and attach the diagnostic report if dropouts persist.".into(),
+                });
+            }
+        }
+
+        if scenario_id == "ram_lock_admission_failed" {
+            let avail_bytes = snap
+                .get("playback")
+                .and_then(|p| p.get("memoryArena"))
+                .or_else(|| snap.get("memoryArena"))
+                .and_then(|m| m.get("availableBudgetBytes"))
+                .and_then(Value::as_u64);
+            if let Some(avail) = avail_bytes {
+                if avail < 128 * 1024 * 1024 {
+                    let avail_mib = avail / (1024 * 1024);
+                    hints.push(SelfDiagnosisHint {
+                        severity: "warn".into(),
+                        code: "RAM_LOCK_HEADROOM_LOW".into(),
+                        title: format!("Available RAM lock budget is low ({avail_mib} MiB remaining)"),
+                        detail: format!(
+                            "The engine memory arena has only {avail_mib} MiB of remaining headroom (< 128 MiB), which can block VirtualLock/mlock admission for large DSD or high-res PCM tracks."
+                        ),
+                        recommended_action: "Close memory-heavy background apps or raise container/ulimit memlock limits on Linux/TrueNAS before loading large hi-res tracks.".into(),
+                    });
+                }
+            }
+        }
+
+        if scenario_id == "gemini_provenance_failed" {
+            if snap
+                .pointer("/gemini/apiKeyConfigured")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "GEMINI_API_KEY_NOT_CONFIGURED_ON_ENGINE".into(),
+                    title: "Gemini API key is not configured on the Playback Engine".into(),
+                    detail: "AI-assisted album and soundtrack provenance lookups cannot run until a valid Gemini API key is saved on the engine host.".into(),
+                    recommended_action: "Add your Gemini API key in Settings -> Enrichment & AI, then retry the lookup.".into(),
+                });
+            }
+            if let Some(album_errors) = snap
+                .pointer("/enrichment/recentAlbumErrors")
+                .and_then(Value::as_array)
+            {
+                let gemini_errors: Vec<&str> = album_errors
+                    .iter()
+                    .filter_map(|e| e.get("lastError").and_then(Value::as_str))
+                    .filter(|msg| {
+                        let lower = msg.to_ascii_lowercase();
+                        lower.contains("gemini") || lower.contains("429") || lower.contains("quota")
+                    })
+                    .collect();
+                if !gemini_errors.is_empty() {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "warn".into(),
+                        code: "GEMINI_ENRICHMENT_ERRORS".into(),
+                        title: format!(
+                            "{} Gemini/rate-limit enrichment error(s) recorded",
+                            gemini_errors.len()
+                        ),
+                        detail: format!("Latest matching error: {}", gemini_errors[0]),
+                        recommended_action: "Verify your Gemini API quota/billing status and key validity if 429/quota errors continue.".into(),
+                    });
+                }
+            }
+        }
+
+        if scenario_id == "wasapi_exclusive_failed" {
+            if is_remote_engine {
+                hints.push(SelfDiagnosisHint {
+                    severity: "info".into(),
+                    code: "WASAPI_NOT_APPLICABLE_ON_REMOTE_LINUX".into(),
+                    title: "WASAPI Exclusive is Windows-local only (connected to remote engine)".into(),
+                    detail: "You are connected to a remote Playback Engine (typically Linux/TrueNAS), which streams via UPnP/ALSA rather than local Windows WASAPI.".into(),
+                    recommended_action: "Switch to the Local Desktop Engine in Settings if you want local Windows WASAPI Exclusive DAC output, or select a UPnP network renderer.".into(),
+                });
+            } else {
+                let wasapi_errs: Vec<&str> = snap
+                    .get("flightRecorderLogs")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .chain(
+                        snap.get("recentLogs")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .filter_map(Value::as_str)
+                    .filter(|line| line.to_ascii_lowercase().contains("wasapi"))
+                    .collect();
+                if !wasapi_errs.is_empty() {
+                    let latest = wasapi_errs.last().copied().unwrap_or("");
+                    hints.push(SelfDiagnosisHint {
+                        severity: "warn".into(),
+                        code: "WASAPI_ERRORS_RECORDED".into(),
+                        title: format!("Recorded {} WASAPI event(s) in engine logs", wasapi_errs.len()),
+                        detail: format!("Latest WASAPI log line: {latest}"),
+                        recommended_action: "Enable 'Allow applications to take exclusive control of this device' in Windows Sound Properties and match sample rate/bit depth support.".into(),
+                    });
+                }
+            }
+        }
+
+        if scenario_id == "upnp_discovery_failed" {
+            let no_active_output = snap
+                .get("playback")
+                .and_then(|p| p.get("activeOutput"))
+                .is_none_or(Value::is_null);
+            if no_active_output {
+                hints.push(SelfDiagnosisHint {
+                    severity: "info".into(),
+                    code: "NO_ACTIVE_OUTPUT_SELECTED".into(),
+                    title: "No active audio output / UPnP renderer is currently selected".into(),
+                    detail: "The engine currently reports no active output device. UPnP discovery relies on SSDP multicast (UDP 1900) on the same LAN broadcast domain as the engine.".into(),
+                    recommended_action: "Confirm the speaker/streamer is powered on and on the same subnet as the engine, verify host-network mode (Docker/TrueNAS) and UDP 1900 firewall rules, then refresh outputs.".into(),
+                });
+            }
+        }
+    }
+
+    // 6b. Outdated remote engine & Enrichment/Genre forensics hints
+    if is_remote_engine && active_engine_reachable {
+        if let Some(snap) = engine_snapshot {
+            let has_runtime = snap.get("runtime").is_some_and(|v| v.is_object());
+            let has_doctor = snap.get("doctor").is_some_and(|v| v.is_object());
+            if !has_runtime || !has_doctor {
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "ENGINE_DIAGNOSTICS_API_OUTDATED".into(),
+                    title: "Connected remote Playback Engine is running an older diagnostics API".into(),
+                    detail: "The remote engine did not return runtime, database, doctor, or flight-recorder telemetry. Update the remote cadence-headless / cadence-engine binary to match the Desktop app.".into(),
+                    recommended_action: "Rebuild and redeploy cadence-headless on your NAS/host, then run Diagnose Problem again.".into(),
+                });
+            }
+        }
+    }
+
+    if let Some(forensics) = enrichment_forensics.filter(|v| !v.is_null()) {
+        if let Some(err_msg) = forensics.get("error").and_then(Value::as_str) {
+            let lower = err_msg.to_ascii_lowercase();
+            let recommended = if lower.contains("deferred_until_idle") {
+                "Stop playback and wait 30 seconds for the cooldown to expire, then run Diagnose Problem again."
+            } else if lower.contains("unsupported_capability") {
+                "Update and restart cadence-headless on your remote host so it supports diagnostics.enrichment.forensics."
+            } else {
+                "Verify the Playback Engine connection and try Diagnose Problem again."
+            };
+            hints.push(SelfDiagnosisHint {
+                severity: "warn".into(),
+                code: "FORENSICS_UNAVAILABLE".into(),
+                title: "Could not collect cadence.db enrichment & genre forensics".into(),
+                detail: format!("Remote engine returned: {err_msg}. enrichment-forensics.json was omitted from this bundle."),
+                recommended_action: recommended.into(),
+            });
+        } else {
+            let mismatch_count = forensics
+                .get("genreSummary")
+                .and_then(|g| g.get("genreMismatchCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if mismatch_count > 0 {
+                hints.push(SelfDiagnosisHint {
+                    severity: "warn".into(),
+                    code: "GENRE_OVERWRITTEN_BY_ENRICHMENT".into(),
+                    title: format!(
+                        "{mismatch_count} album(s) have an enriched genre overlay differing from the file tag genre"
+                    ),
+                    detail: "Automatic metadata enrichment stored a genre overlay in cadence.db that differs from the scanned file tag genre.".into(),
+                    recommended_action: "Inspect the affected albums below (Raw Genre vs Enriched Genre) and revert/lock file tags in Curate if the external provider genre is inaccurate.".into(),
+                });
+            }
+            if let Some(releases) = forensics.get("matchedReleases").and_then(Value::as_array) {
+                let suspect_count = releases
+                    .iter()
+                    .filter(|r| {
+                        let st = r
+                            .get("enrichmentState")
+                            .and_then(|e| e.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let dist = r
+                            .get("enrichmentState")
+                            .and_then(|e| e.get("distance"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        st == "needs_review" || dist >= 0.18
+                    })
+                    .count();
+                if suspect_count > 0 {
+                    hints.push(SelfDiagnosisHint {
+                        severity: "info".into(),
+                        code: "LOW_CONFIDENCE_ALBUM_MATCH".into(),
+                        title: format!(
+                            "{suspect_count} inspected album(s) have high match distance or pending review status"
+                        ),
+                        detail: "Enrichment scoring recorded a weak match distance or flagged the release for review; full overlays and decision traces are attached in enrichment-forensics.json.".into(),
+                        recommended_action: "Include enrichment-forensics.json when reporting wrong album matches so support can inspect the provider candidates and scoring trace.".into(),
+                    });
+                }
+            }
+        }
     }
 
     if hints.is_empty() {
@@ -964,19 +1638,69 @@ pub fn build_support_preview(
     active_engine_probe_error: Option<&str>,
     engine_snapshot: Option<&Value>,
 ) -> SupportDiagnosticsPreview {
-    let scenario_info = resolve_scenario_from_input(scenario_id);
+    build_support_preview_with_forensics(
+        scenario_id,
+        active_engine_url,
+        active_engine_reachable,
+        active_engine_probe_error,
+        engine_snapshot,
+        None,
+    )
+}
 
-    let dirs = candidate_database_directories();
-    let lineage = inspect_database_lineage_for_dirs(&dirs);
-    let doctor_reports = collect_doctor_reports(&dirs);
+pub fn build_support_preview_with_forensics(
+    scenario_id: &str,
+    active_engine_url: Option<&str>,
+    active_engine_reachable: bool,
+    active_engine_probe_error: Option<&str>,
+    engine_snapshot: Option<&Value>,
+    enrichment_forensics: Option<&Value>,
+) -> SupportDiagnosticsPreview {
+    let scenario_info = resolve_scenario_from_input(scenario_id);
+    let is_remote_engine = is_remote_engine_url(active_engine_url);
+
+    let dirs = if is_remote_engine {
+        Vec::new()
+    } else {
+        candidate_database_directories()
+    };
+    let mut lineage = if is_remote_engine {
+        Vec::new()
+    } else {
+        inspect_database_lineage_for_dirs(&dirs)
+    };
+    let mut doctor_reports = if is_remote_engine {
+        Vec::new()
+    } else {
+        collect_doctor_reports(&dirs)
+    };
+
+    if let Some(snap) = engine_snapshot {
+        if is_remote_engine {
+            if let Some(remote_entry) = build_remote_lineage_entry(snap) {
+                lineage.insert(0, remote_entry);
+            }
+        }
+        if let Some(remote_doc) = snap.get("doctor").filter(|d| d.is_object() && d.get("checks").is_some()) {
+            if is_remote_engine || doctor_reports.is_empty() {
+                doctor_reports.insert(0, remote_doc.clone());
+            }
+        }
+    }
+
+    let remote_engine_summary = build_remote_engine_summary(active_engine_url, engine_snapshot);
 
     #[cfg(any(feature = "desktop", feature = "engine-audio"))]
-    let windows_service_running = crate::core_runtime::windows_engine::is_windows_service_running();
+    let windows_service_running = if is_remote_engine {
+        false
+    } else {
+        crate::core_runtime::windows_engine::is_windows_service_running()
+    };
     #[cfg(not(any(feature = "desktop", feature = "engine-audio")))]
     let windows_service_running = false;
 
     let desktop_debug_state = diagnostics::get_state();
-    let hints = compute_self_diagnosis_hints(
+    let hints = compute_self_diagnosis_hints_with_options(
         &scenario_info.id,
         &lineage,
         &doctor_reports,
@@ -984,6 +1708,8 @@ pub fn build_support_preview(
         active_engine_reachable,
         active_engine_probe_error,
         engine_snapshot,
+        enrichment_forensics,
+        is_remote_engine,
         &desktop_debug_state,
     );
 
@@ -1001,10 +1727,26 @@ pub fn build_support_preview(
         "logs/engine-debug.log".to_string(),
     ];
     if engine_snapshot
+        .and_then(|s| s.get("doctor"))
+        .is_some_and(|v| !v.is_null())
+    {
+        planned_bundle_files.push("remote-doctor-report.json".to_string());
+    }
+    if engine_snapshot
+        .and_then(|s| s.get("flightRecorderLogs"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        planned_bundle_files.push("logs/engine-flight-recorder.log".to_string());
+    }
+    if engine_snapshot
         .and_then(|s| s.get("enrichmentAudit"))
-        .is_some()
+        .is_some_and(|v| !v.is_null())
     {
         planned_bundle_files.push("enrichment-audit.json".to_string());
+    }
+    if enrichment_forensics.is_some_and(|v| !v.is_null() && v.get("error").is_none()) {
+        planned_bundle_files.push("enrichment-forensics.json".to_string());
     }
     for (_, dir) in &dirs {
         if dir.join("service.log").is_file() {
@@ -1012,7 +1754,10 @@ pub fn build_support_preview(
             break;
         }
     }
-    if desktop_debug_state.crash_log_count > 0 || lineage.iter().any(|l| l.crash_log_count > 0) {
+    if desktop_debug_state.crash_log_count > 0
+        || lineage.iter().any(|l| l.crash_log_count > 0)
+        || remote_crash_log_count(engine_snapshot) > 0
+    {
         planned_bundle_files.push("logs/crash-*.log".to_string());
     }
 
@@ -1026,10 +1771,11 @@ pub fn build_support_preview(
         .map(|h| format!("- [{}] {}: {}", h.severity.to_uppercase(), h.code, h.title))
         .collect();
     let email_body = format!(
-        "Issue Category: {}\nCadence Version: {}\nOS: {}\nWindows Service Running: {}\nEngine Reachable: {}\n\nSelf-Diagnosis Findings:\n{}\n\nPlease attach the generated .zip support bundle highlighted in your folder.",
+        "Issue Category: {}\nCadence Version: {}\nOS: {}\nRemote Engine: {}\nWindows Service Running: {}\nEngine Reachable: {}\n\nSelf-Diagnosis Findings:\n{}\n\nPlease attach the generated .zip support bundle highlighted in your folder.",
         scenario_info.label,
         build_info.display,
         os_info,
+        is_remote_engine,
         windows_service_running,
         active_engine_reachable,
         hint_lines.join("\n")
@@ -1051,6 +1797,8 @@ pub fn build_support_preview(
         active_engine_url: active_engine_url.map(str::to_string),
         active_engine_reachable,
         active_engine_probe_error: active_engine_probe_error.map(str::to_string),
+        is_remote_engine,
+        remote_engine_summary,
         desktop_debug_state,
         hints,
         database_lineage: lineage,
@@ -1070,19 +1818,34 @@ pub fn generate_support_bundle_to_dir(
         return Err("Explicit user consent is required before packaging diagnostic data.".to_string());
     }
     let redact_paths = req.redact_paths.unwrap_or(true);
-    let preview = build_support_preview(
+    let preview = build_support_preview_with_forensics(
         &req.scenario_id,
         req.active_engine_url.as_deref(),
         req.active_engine_reachable.unwrap_or(false),
         req.active_engine_probe_error.as_deref(),
         req.engine_snapshot.as_ref(),
+        req.enrichment_forensics.as_ref(),
     );
 
+    const MAX_ENTRY_BYTES: usize = 256 * 1024;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut push_redacted = |name: String, raw: String| {
-        let cleaned = redact_sensitive_text(&raw, redact_paths);
+        let mut cleaned = redact_sensitive_text(&raw, redact_paths);
+        if cleaned.len() > MAX_ENTRY_BYTES {
+            let mut start = cleaned.len() - MAX_ENTRY_BYTES;
+            while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+                start += 1;
+            }
+            cleaned = format!("...[truncated to tail 256 KiB]\n{}", &cleaned[start..]);
+        }
         entries.push((name, cleaned.into_bytes()));
     };
+
+    let forensics_error = req
+        .enrichment_forensics
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .and_then(Value::as_str);
 
     let manifest = json!({
         "scenarioId": preview.scenario_id,
@@ -1090,10 +1853,13 @@ pub fn generate_support_bundle_to_dir(
         "generatedAtUtc": preview.generated_at_utc,
         "desktopVersion": preview.desktop_version,
         "osInfo": preview.os_info,
+        "isRemoteEngine": preview.is_remote_engine,
+        "remoteEngineSummary": preview.remote_engine_summary,
         "windowsServiceRunning": preview.windows_service_running,
         "activeEngineUrl": preview.active_engine_url,
         "activeEngineReachable": preview.active_engine_reachable,
         "activeEngineProbeError": preview.active_engine_probe_error,
+        "forensicsError": forensics_error,
         "redactPaths": redact_paths,
         "userNotes": req.user_notes.as_deref().unwrap_or(""),
         "frontendContext": req.frontend_context.clone().unwrap_or(Value::Null),
@@ -1119,14 +1885,36 @@ pub fn generate_support_bundle_to_dir(
         serde_json::to_string_pretty(&req.engine_snapshot.clone().unwrap_or(Value::Null))
             .unwrap_or_default(),
     );
+    if let Some(remote_doctor) = req
+        .engine_snapshot
+        .as_ref()
+        .and_then(|s| s.get("doctor"))
+        .filter(|v| !v.is_null())
+    {
+        push_redacted(
+            "remote-doctor-report.json".into(),
+            serde_json::to_string_pretty(remote_doctor).unwrap_or_default(),
+        );
+    }
     if let Some(audit) = req
         .engine_snapshot
         .as_ref()
         .and_then(|s| s.get("enrichmentAudit"))
+        .filter(|v| !v.is_null())
     {
         push_redacted(
             "enrichment-audit.json".into(),
             serde_json::to_string_pretty(audit).unwrap_or_default(),
+        );
+    }
+    if let Some(forensics) = req
+        .enrichment_forensics
+        .as_ref()
+        .filter(|v| !v.is_null() && v.get("error").is_none())
+    {
+        push_redacted(
+            "enrichment-forensics.json".into(),
+            serde_json::to_string_pretty(forensics).unwrap_or_default(),
         );
     }
 
@@ -1139,8 +1927,9 @@ pub fn generate_support_bundle_to_dir(
     }
     push_redacted("logs/desktop-debug.log".into(), desktop_log);
 
-    // Engine logs (prefer live engine snapshot; fallback to local candidate engine directories)
+    // Engine logs & flight recorder (prefer live engine snapshot; fallback to local candidate dirs)
     let mut engine_log = String::new();
+    let mut flight_log = String::new();
     if let Some(snap) = req.engine_snapshot.as_ref() {
         if let Some(tail) = snap.get("persistedLogTail").and_then(Value::as_str) {
             engine_log.push_str(tail);
@@ -1156,9 +1945,21 @@ pub fn generate_support_bundle_to_dir(
                 }
             }
         }
+        if let Some(flight) = snap.get("flightRecorderLogs").and_then(Value::as_array) {
+            for line in flight {
+                if let Some(s) = line.as_str() {
+                    flight_log.push_str(s);
+                    flight_log.push('\n');
+                }
+            }
+        }
     }
-    let dirs = candidate_database_directories();
-    if engine_log.trim().is_empty() {
+    let dirs = if preview.is_remote_engine {
+        Vec::new()
+    } else {
+        candidate_database_directories()
+    };
+    if engine_log.trim().is_empty() && !preview.is_remote_engine {
         for (label, dir) in &dirs {
             let tail = read_log_tail_from_dir(&dir.join("logs"), 64 * 1024);
             if !tail.is_empty() {
@@ -1167,9 +1968,32 @@ pub fn generate_support_bundle_to_dir(
         }
     }
     push_redacted("logs/engine-debug.log".into(), engine_log);
+    if !flight_log.trim().is_empty() {
+        push_redacted("logs/engine-flight-recorder.log".into(), flight_log);
+    }
 
-    // Service logs & crash logs
+    // Remote crash logs from engine snapshot
     let mut seen_crash_names = HashSet::new();
+    if let Some(remote_crashes) = req
+        .engine_snapshot
+        .as_ref()
+        .and_then(|s| s.get("crashLogs"))
+        .and_then(Value::as_array)
+    {
+        for (idx, item) in remote_crashes.iter().take(5).enumerate() {
+            let fname = item
+                .get("fileName")
+                .and_then(Value::as_str)
+                .map(|s| s.replace(['/', '\\'], "_"))
+                .unwrap_or_else(|| format!("remote-crash-{idx}.log"));
+            if let Some(tail) = item.get("tail").and_then(Value::as_str) {
+                let entry_name = format!("logs/remote-{fname}");
+                if seen_crash_names.insert(entry_name.clone()) {
+                    push_redacted(entry_name, tail.to_string());
+                }
+            }
+        }
+    }
     for (idx, (_, dir)) in dirs.iter().enumerate() {
         let svc_log = dir.join("service.log");
         if svc_log.is_file() {
@@ -1204,6 +2028,23 @@ pub fn generate_support_bundle_to_dir(
                 if let Ok(raw) = fs::read_to_string(&crash_path) {
                     push_redacted(format!("logs/{fname}"), raw);
                 }
+            }
+        }
+    }
+
+    const MAX_BUNDLE_PAYLOAD_BYTES: usize = 3_200_000;
+    let mut total_bytes: usize = entries.iter().map(|(_, b)| b.len()).sum();
+    if total_bytes > MAX_BUNDLE_PAYLOAD_BYTES {
+        for (name, data) in entries.iter_mut().rev() {
+            if total_bytes <= MAX_BUNDLE_PAYLOAD_BYTES {
+                break;
+            }
+            if name.starts_with("logs/") && data.len() > 32 * 1024 {
+                let keep = 32 * 1024;
+                let removed = data.len() - keep;
+                let tail = data[data.len() - keep..].to_vec();
+                *data = [b"...[trimmed for bundle size budget]\n".as_slice(), &tail].concat();
+                total_bytes = total_bytes.saturating_sub(removed);
             }
         }
     }
@@ -1685,6 +2526,7 @@ path=C:\Users\TestUser\Music\album.flac"#;
                 active_engine_reachable: Some(false),
                 active_engine_probe_error: Some("unavailable".into()),
                 engine_snapshot: None,
+                enrichment_forensics: None,
                 frontend_context: None,
             },
         )
@@ -1713,6 +2555,7 @@ path=C:\Users\TestUser\Music\album.flac"#;
                         ]
                     }
                 })),
+                enrichment_forensics: None,
                 frontend_context: Some(json!({ "route": "curate" })),
             },
         )
@@ -1841,6 +2684,7 @@ path=C:\Users\TestUser\Music\album.flac"#;
                 active_engine_reachable: Some(false),
                 active_engine_probe_error: Some("unavailable".into()),
                 engine_snapshot: None,
+                enrichment_forensics: None,
                 frontend_context: None,
             },
         )
@@ -1949,11 +2793,260 @@ path=C:\Users\TestUser\Music\album.flac"#;
                 active_engine_reachable: Some(true),
                 active_engine_probe_error: None,
                 engine_snapshot: Some(snap),
+                enrichment_forensics: None,
                 frontend_context: None,
             },
         )
         .expect("generate support bundle");
         assert!(gen.files_included.contains(&"enrichment-audit.json".to_string()));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_truenas_engine_uses_remote_doctor_crashes_and_genre_forensics() {
+        let root = temp_dir("remote_truenas");
+        let snap = json!({
+            "idle": true,
+            "activity": "idle",
+            "runtime": {
+                "os": "linux",
+                "arch": "x86_64",
+                "engineId": "eng_truenas",
+                "libraryId": "lib_truenas",
+                "isContainer": true,
+                "uptimeSecs": 3600
+            },
+            "build": { "display": "0.1.0-truenas" },
+            "database": {
+                "path": "/var/lib/cadence/cadence.db",
+                "tracksCount": 102400,
+                "releasesCount": 8200,
+                "playlistsCount": 24
+            },
+            "doctor": {
+                "label": "Engine (linux)",
+                "dataDir": "/var/lib/cadence",
+                "healthy": true,
+                "checks": [
+                    { "name": "data_directory", "status": "OK", "detail": "/var/lib/cadence exists" },
+                    { "name": "sqlite_integrity", "status": "OK", "detail": "PRAGMA quick_check passed (ok)" },
+                    { "name": "memory_lock_limits", "status": "WARN", "detail": "rlimit_memlock=64 MiB" }
+                ]
+            },
+            "flightRecorderLogs": [
+                "2026-12-02T12:00:00.000Z | #1 | upnp | UPNP_LIFECYCLE | upnp_premature_stop | cid=0 | wait_us=0 | exec_us=0 | saw_playing=true"
+            ],
+            "crashLogs": [
+                { "fileName": "crash-999-cadence-headless.log", "sizeBytes": 120, "tail": "simulated remote panic" }
+            ]
+        });
+        let forensics = json!({
+            "matchedCount": 1,
+            "matchedReleases": [
+                {
+                    "release": { "id": "rel_1", "title": "Blue Train", "genreTags": "Jazz" },
+                    "enrichmentState": { "status": "needs_review", "distance": 0.25 },
+                    "genreAnalysis": { "rawReleaseGenre": "Jazz", "enrichedGenreOverlay": "Pop", "genreOverwrittenByEnrichment": true }
+                }
+            ],
+            "genreSummary": { "genreMismatchCount": 3 }
+        });
+
+        let preview = build_support_preview_with_forensics(
+            "wrong_genre_classification",
+            Some("https://192.168.1.50:4040"),
+            true,
+            None,
+            Some(&snap),
+            Some(&forensics),
+        );
+        assert!(preview.is_remote_engine);
+        assert_eq!(preview.database_lineage.len(), 1);
+        assert_eq!(preview.database_lineage[0].tracks_count, Some(102400));
+        assert!(preview.hints.iter().any(|h| h.code == "CRASH_LOG_DETECTED"));
+        assert!(preview.hints.iter().any(|h| h.code == "LOW_MEMORY_LOCK_BUDGET"));
+        assert!(preview.hints.iter().any(|h| h.code == "GENRE_OVERWRITTEN_BY_ENRICHMENT"));
+        assert!(!preview.hints.iter().any(|h| h.code == "SPLIT_OR_UNMIGRATED_LIBRARY_DETECTED"));
+        assert!(preview.planned_bundle_files.contains(&"remote-doctor-report.json".to_string()));
+        assert!(preview.planned_bundle_files.contains(&"logs/engine-flight-recorder.log".to_string()));
+        assert!(preview.planned_bundle_files.contains(&"enrichment-forensics.json".to_string()));
+
+        let gen = generate_support_bundle_to_dir(
+            &root,
+            SupportBundleRequest {
+                scenario_id: "wrong_genre_classification".into(),
+                user_notes: Some("TrueNAS genre mismatch".into()),
+                contact_email: None,
+                webhook_url: None,
+                redact_paths: Some(true),
+                consent_granted: true,
+                active_engine_url: Some("https://192.168.1.50:4040".into()),
+                active_engine_reachable: Some(true),
+                active_engine_probe_error: None,
+                engine_snapshot: Some(snap),
+                enrichment_forensics: Some(forensics),
+                frontend_context: None,
+            },
+        )
+        .unwrap();
+        assert!(gen.files_included.contains(&"remote-doctor-report.json".to_string()));
+        assert!(gen.files_included.contains(&"logs/engine-flight-recorder.log".to_string()));
+        assert!(gen.files_included.contains(&"logs/remote-crash-999-cadence-headless.log".to_string()));
+        assert!(gen.files_included.contains(&"enrichment-forensics.json".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn outdated_remote_engine_and_forensics_error_surface_actionable_hints() {
+        let root = temp_dir("outdated_remote");
+        let old_snap = json!({
+            "idle": true,
+            "activity": "idle",
+            "build": { "display": "v0.1.0" }
+        });
+        let err_forensics = json!({ "error": "unsupported_capability" });
+
+        let preview = build_support_preview_with_forensics(
+            "wrong_genre_classification",
+            Some("https://192.168.1.6:4040"),
+            true,
+            None,
+            Some(&old_snap),
+            Some(&err_forensics),
+        );
+        assert!(preview.hints.iter().any(|h| h.code == "ENGINE_DIAGNOSTICS_API_OUTDATED"));
+        assert!(preview.hints.iter().any(|h| h.code == "FORENSICS_UNAVAILABLE"));
+        assert!(!preview.planned_bundle_files.contains(&"enrichment-forensics.json".to_string()));
+
+        let gen = generate_support_bundle_to_dir(
+            &root,
+            SupportBundleRequest {
+                scenario_id: "wrong_genre_classification".into(),
+                user_notes: None,
+                contact_email: None,
+                webhook_url: None,
+                redact_paths: Some(true),
+                consent_granted: true,
+                active_engine_url: Some("https://192.168.1.6:4040".into()),
+                active_engine_reachable: Some(true),
+                active_engine_probe_error: None,
+                engine_snapshot: Some(old_snap),
+                enrichment_forensics: Some(err_forensics),
+                frontend_context: None,
+            },
+        )
+        .unwrap();
+        assert!(!gen.files_included.contains(&"enrichment-forensics.json".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scenario_specific_telemetry_hints_cover_remaining_scenarios() {
+        let rich_snap = json!({
+            "idle": false,
+            "activity": "playing",
+            "runtime": { "pid": 42 },
+            "doctor": { "checks": [] },
+            "enrichment": {
+                "runtimeState": "running",
+                "curatePrepInFlight": true,
+                "albumStatusCounts": { "pending": 12, "needs_review": 3 },
+                "artworkQueueCount": 5,
+                "recentArtworkErrors": [
+                    { "entityKind": "release", "entityId": "rel-1", "attempts": 2, "lastError": "404 Not Found" }
+                ],
+                "recentAlbumErrors": [
+                    { "releaseId": "rel-2", "attemptCount": 1, "lastError": "gemini API HTTP 429 quota exceeded" }
+                ]
+            },
+            "libraryScan": {
+                "errorCount": 2,
+                "errors": [{ "path": "/music/bad.wav", "message": "invalid RIFF chunk" }]
+            },
+            "scanner": {
+                "skippedFilesCount": 1,
+                "recentSkippedFiles": [
+                    { "fileName": "bad.wav", "category": "corrupt_header", "diagnosticError": "short chunk" }
+                ]
+            },
+            "curate": {
+                "musicReadOnly": true,
+                "pendingJobs": 2,
+                "failedJobs": 1,
+                "recentFailedJobs": [{ "jobId": 9, "draftId": 3, "errorMessage": "EROFS: read-only file system" }],
+                "commitQueuePending": 4,
+                "commitQueueFailed": 1
+            },
+            "network": {
+                "hasPairingToken": false,
+                "tlsSanIps": ["127.0.0.1", "::1"]
+            },
+            "playback": {
+                "activeOutput": null,
+                "activity": "playing",
+                "memoryArena": {
+                    "retainedLockedBytes": 64 * 1024 * 1024,
+                    "availableBudgetBytes": 32 * 1024 * 1024
+                }
+            },
+            "gemini": {
+                "apiKeyConfigured": false,
+                "provenanceCacheCount": 0
+            },
+            "flightRecorderLogs": [
+                "[flight] upnp_premature_stop renderer=WiiM elapsed=12s",
+                "[flight] wasapi exclusive init failed: AUDCLNT_E_DEVICE_IN_USE"
+            ],
+            "recentLogs": []
+        });
+
+        let has_code = |scenario: &str, remote_url: Option<&str>, snap: &Value, code: &str| {
+            let preview = build_support_preview_with_forensics(
+                scenario,
+                remote_url,
+                true,
+                None,
+                Some(snap),
+                None,
+            );
+            preview.hints.iter().any(|h| h.code == code)
+        };
+
+        assert!(has_code("enrichment_slow", Some("https://192.168.1.6:4040"), &rich_snap, "AUDIO_HYGIENE_GUARD_ACTIVE"));
+        assert!(has_code("enrichment_slow", Some("https://192.168.1.6:4040"), &rich_snap, "ENRICHMENT_BACKLOG_OR_THROTTLED"));
+        assert!(has_code("scanner_skipped_files", Some("https://192.168.1.6:4040"), &rich_snap, "SCANNER_SKIPPED_OR_CORRUPT_FILES"));
+        assert!(has_code("missing_artwork", Some("https://192.168.1.6:4040"), &rich_snap, "ARTWORK_FETCH_ERRORS_DETECTED"));
+        assert!(has_code("tag_commit_stuck", Some("https://192.168.1.6:4040"), &rich_snap, "MUSIC_MOUNT_READ_ONLY"));
+        assert!(has_code("tag_commit_stuck", Some("https://192.168.1.6:4040"), &rich_snap, "TAG_COMMIT_FAILURES_DETECTED"));
+        assert!(has_code("tag_commit_stuck", Some("https://192.168.1.6:4040"), &rich_snap, "TAG_COMMITS_QUEUED"));
+        assert!(has_code("mobile_not_connecting", Some("https://192.168.1.6:4040"), &rich_snap, "MOBILE_PAIRING_TOKEN_MISSING"));
+        assert!(has_code("mobile_not_connecting", Some("https://192.168.1.6:4040"), &rich_snap, "MOBILE_TLS_CERT_LOCALHOST_ONLY"));
+        assert!(has_code("upnp_dropouts", Some("https://192.168.1.6:4040"), &rich_snap, "UPNP_DROPOUT_EVENTS_RECORDED"));
+        assert!(has_code("ram_lock_admission_failed", Some("https://192.168.1.6:4040"), &rich_snap, "RAM_LOCK_HEADROOM_LOW"));
+        assert!(has_code("gemini_provenance_failed", Some("https://192.168.1.6:4040"), &rich_snap, "GEMINI_API_KEY_NOT_CONFIGURED_ON_ENGINE"));
+        assert!(has_code("gemini_provenance_failed", Some("https://192.168.1.6:4040"), &rich_snap, "GEMINI_ENRICHMENT_ERRORS"));
+        assert!(has_code("wasapi_exclusive_failed", Some("https://192.168.1.6:4040"), &rich_snap, "WASAPI_NOT_APPLICABLE_ON_REMOTE_LINUX"));
+        assert!(has_code("wasapi_exclusive_failed", None, &rich_snap, "WASAPI_ERRORS_RECORDED"));
+        assert!(has_code("upnp_discovery_failed", Some("https://192.168.1.6:4040"), &rich_snap, "NO_ACTIVE_OUTPUT_SELECTED"));
+
+        // Verify non-error branches: queued artwork without errors + LAN SAN IPs
+        let queue_and_lan_snap = json!({
+            "idle": true,
+            "activity": "idle",
+            "runtime": { "pid": 42 },
+            "doctor": { "checks": [] },
+            "enrichment": {
+                "artworkQueueCount": 7,
+                "recentArtworkErrors": []
+            },
+            "network": {
+                "hasPairingToken": true,
+                "tlsSanIps": ["127.0.0.1", "192.168.1.6"]
+            }
+        });
+        assert!(has_code("missing_artwork", Some("https://192.168.1.6:4040"), &queue_and_lan_snap, "ARTWORK_QUEUE_BACKLOG"));
+        assert!(has_code("mobile_not_connecting", Some("https://192.168.1.6:4040"), &queue_and_lan_snap, "MOBILE_REMOTE_NETWORK_CHECK"));
     }
 }

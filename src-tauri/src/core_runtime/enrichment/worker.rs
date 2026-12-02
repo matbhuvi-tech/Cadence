@@ -1099,6 +1099,16 @@ pub async fn process_text_enrichment_album(
                     params![release_id, attempts + 1, next_retry, err_msg],
                 );
                 let dur_us = enrich_t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
+                crate::diag_flight!(
+                    crate::diagnostics::DiagCategory::Enrichment,
+                    0,
+                    "enrichment_album_deferred",
+                    "release={} attempts={} retry_s={} err={}",
+                    release_id,
+                    attempts + 1,
+                    delay,
+                    err_msg
+                );
                 crate::diag_log!(
                     crate::diagnostics::DiagCategory::Enrichment,
                     0,

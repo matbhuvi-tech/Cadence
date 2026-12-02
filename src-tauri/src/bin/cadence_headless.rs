@@ -10,6 +10,9 @@
 //! - Recipe validator: `--validate-dragonfish-recipe <yaml> [--validate-dockerfile <dockerfile>]`
 
 use cadence_core_lib::core_runtime::doctor::run_engine_doctor;
+use cadence_core_lib::core_runtime::enrichment::forensics::{
+    analyze_enrichment_and_genres, ForensicsQuery,
+};
 use cadence_core_lib::core_runtime::dragonfish::{
     probe_healthcheck_with_data_dir, resolve_env_data_dir, validate_dragonfish_custom_app_yaml,
     validate_dragonfish_dockerfile, DragonfishConfig, DragonfishNode, DEFAULT_CONTROL_PORT,
@@ -73,6 +76,13 @@ enum CliMode {
     Doctor {
         app_data_dir: PathBuf,
         control_port: u16,
+    },
+    AnalyzeDb {
+        db_path: PathBuf,
+        album_query: Option<String>,
+        genre_query: Option<String>,
+        release_id: Option<String>,
+        limit: usize,
     },
     Backup {
         app_data_dir: PathBuf,
@@ -146,6 +156,7 @@ fn print_usage() {
          \tcadence-headless --dragonfish [--data-dir <path>] [--music-dir <path>] [--tmp-dir <path>] [--advertised-ip <ipv4>] [--port <u16>] [--media-port <u16>] [--label <name>] [--headroom-mb <mb>]\n\
          \tcadence-headless --healthcheck [--data-dir <path>] [--port <u16>]\n\
          \tcadence-headless --doctor [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --analyze-db <cadence.db> [--album <query>] [--genre <query>] [--release-id <id>] [--limit <n>]\n\
          \tcadence-headless --backup <tag> [--data-dir <path>] | --restore <tag> [--data-dir <path>]\n\
          \tcadence-headless --export-snapshot <src.db> <dest.db> | --preview-import ... | --import-snapshot ... | --rollback-import ...\n\
          \tcadence-headless --validate-dragonfish-recipe <yaml> [--validate-dockerfile <dockerfile>]\n\
@@ -168,6 +179,7 @@ fn parse_args() -> Result<CliMode, String> {
     let is_dragonfish = args.iter().any(|a| a == "--dragonfish");
     let is_healthcheck = args.iter().any(|a| a == "--healthcheck");
     let is_doctor = args.iter().any(|a| a == "--doctor");
+    let is_analyze_db = args.iter().any(|a| a == "--analyze-db");
     let has_recipe = args
         .iter()
         .any(|a| a == "--validate-dragonfish-recipe" || a == "--validate-dockerfile");
@@ -267,6 +279,54 @@ fn parse_args() -> Result<CliMode, String> {
         return Ok(CliMode::Doctor {
             app_data_dir,
             control_port,
+        });
+    }
+
+    if is_analyze_db {
+        let mut db_path: Option<PathBuf> = None;
+        let mut album_query: Option<String> = None;
+        let mut genre_query: Option<String> = None;
+        let mut release_id: Option<String> = None;
+        let mut limit: usize = 10;
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--analyze-db" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing path for --analyze-db")?;
+                    db_path = Some(PathBuf::from(val));
+                }
+                "--album" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing value for --album")?;
+                    album_query = Some(val.clone());
+                }
+                "--genre" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing value for --genre")?;
+                    genre_query = Some(val.clone());
+                }
+                "--release-id" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing value for --release-id")?;
+                    release_id = Some(val.clone());
+                }
+                "--limit" => {
+                    i += 1;
+                    let val = args.get(i).ok_or("missing value for --limit")?;
+                    limit = val.parse::<usize>().map_err(|_| "invalid --limit value")?;
+                }
+                other => return Err(format!("unknown argument: {}", other)),
+            }
+            i += 1;
+        }
+        let db_path = db_path.ok_or("missing path for --analyze-db")?;
+        return Ok(CliMode::AnalyzeDb {
+            db_path,
+            album_query,
+            genre_query,
+            release_id,
+            limit,
         });
     }
 
@@ -691,6 +751,48 @@ fn main() {
             println!("{}", report.format_text());
             if !report.is_healthy() {
                 std::process::exit(1);
+            }
+        }
+        CliMode::AnalyzeDb {
+            db_path,
+            album_query,
+            genre_query,
+            release_id,
+            limit,
+        } => {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let conn = match rusqlite::Connection::open_with_flags(&db_path, flags) {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!(
+                        "[cadence-headless] failed to open {} read-only: {}",
+                        db_path.display(),
+                        err
+                    );
+                    std::process::exit(1);
+                }
+            };
+            match analyze_enrichment_and_genres(
+                &conn,
+                &ForensicsQuery {
+                    album_query,
+                    genre_query,
+                    release_id,
+                    limit: Some(limit),
+                },
+            ) {
+                Ok(report) => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{}", json),
+                    Err(err) => {
+                        eprintln!("[cadence-headless] failed to serialize report: {}", err);
+                        std::process::exit(1);
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[cadence-headless] analyze-db failed: {}", err);
+                    std::process::exit(1);
+                }
             }
         }
         CliMode::Backup { app_data_dir, tag } => {

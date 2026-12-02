@@ -419,7 +419,11 @@ impl LockFreeDiagRing {
 /// Stored standalone outside `OnceLock` so `Off` never touches or allocates ring storage.
 static CAPTURE_MODE: AtomicU8 = AtomicU8::new(0);
 static RING_CELL: OnceLock<Arc<LockFreeDiagRing>> = OnceLock::new();
+static FLIGHT_RING_CELL: OnceLock<Arc<LockFreeDiagRing>> = OnceLock::new();
+static FLIGHT_RECENT_CELL: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 static RUNTIME_CONTROLLER: OnceLock<Arc<DiagRuntime>> = OnceLock::new();
+
+const FLIGHT_RING_CAPACITY: usize = 256;
 
 #[inline(always)]
 pub fn capture_mode() -> CaptureMode {
@@ -433,6 +437,14 @@ pub fn is_active() -> bool {
 
 fn global_ring() -> &'static Arc<LockFreeDiagRing> {
     RING_CELL.get_or_init(|| Arc::new(LockFreeDiagRing::with_capacity(DEFAULT_RING_CAPACITY)))
+}
+
+fn flight_ring() -> &'static Arc<LockFreeDiagRing> {
+    FLIGHT_RING_CELL.get_or_init(|| Arc::new(LockFreeDiagRing::with_capacity(FLIGHT_RING_CAPACITY)))
+}
+
+fn flight_recent() -> &'static Mutex<VecDeque<String>> {
+    FLIGHT_RECENT_CELL.get_or_init(|| Mutex::new(VecDeque::with_capacity(FLIGHT_RING_CAPACITY)))
 }
 
 #[inline]
@@ -481,6 +493,81 @@ pub fn submit_fmt(
     };
 
     let _ = ring.try_push(ev);
+}
+
+/// Always-on, RAM-only, non-blocking error/lifecycle flight recorder.
+/// Never touches disk or allocates on the calling thread; also mirrors into the
+/// primary debug ring when debug/capture mode is active.
+#[inline(never)]
+pub fn record_flight_fmt(
+    category: DiagCategory,
+    correlation_id: u64,
+    event_name: &str,
+    args: fmt::Arguments<'_>,
+) {
+    let mut detail_buf = FixedUtf8Buf::<256>::new();
+    let _ = fmt::write(&mut detail_buf, args);
+    let (event_buf, event_len) = FixedUtf8Buf::<32>::from_str_truncated(event_name);
+
+    let current_thread = thread::current();
+    let thread_str = current_thread.name().unwrap_or("worker");
+    let (thread_buf, thread_len) = FixedUtf8Buf::<24>::from_str_truncated(thread_str);
+
+    let ev = DiagEvent {
+        seq: 0,
+        timestamp_ms: now_timestamp_ms(),
+        category,
+        correlation_id,
+        wait_us: 0,
+        exec_us: 0,
+        thread_name: thread_buf,
+        thread_name_len: thread_len as u8,
+        event: event_buf,
+        event_len: event_len as u8,
+        detail: detail_buf.buf,
+        detail_len: detail_buf.len as u16,
+    };
+
+    let _ = flight_ring().try_push(ev);
+    if is_active() {
+        let _ = global_ring().try_push(ev);
+    }
+}
+
+/// Drains newly queued flight-recorder events into the bounded RAM history and returns
+/// all retained lines (newest last). Never performs disk I/O.
+pub fn get_flight_recorder_logs() -> Vec<String> {
+    let mut recent = flight_recent().lock();
+    if let Some(ring) = FLIGHT_RING_CELL.get() {
+        let mut scratch = Vec::with_capacity(64);
+        let mut line_buf = String::with_capacity(512);
+        loop {
+            scratch.clear();
+            let count = ring.drain_batch(64, &mut scratch);
+            if count == 0 {
+                break;
+            }
+            for ev in &scratch {
+                line_buf.clear();
+                ev.format_line(&mut line_buf);
+                let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]).to_string();
+                if recent.len() >= FLIGHT_RING_CAPACITY {
+                    recent.pop_front();
+                }
+                recent.push_back(trimmed);
+            }
+        }
+        let drops = ring.take_unreported_drops();
+        if drops > 0 {
+            if recent.len() >= FLIGHT_RING_CAPACITY {
+                recent.pop_front();
+            }
+            recent.push_back(format!(
+                "flight_recorder_overflow | dropped_events={drops}"
+            ));
+        }
+    }
+    recent.iter().cloned().collect()
 }
 
 pub fn submit_frontend_event(
@@ -1106,6 +1193,16 @@ pub fn install_panic_hook(process_name: &'static str, app_data_dir: PathBuf) {
 }
 
 pub fn clear_logs() -> Result<DebugLogState, String> {
+    if let Some(ring) = FLIGHT_RING_CELL.get() {
+        let mut tmp = Vec::with_capacity(64);
+        while ring.drain_batch(64, &mut tmp) > 0 {
+            tmp.clear();
+        }
+        let _ = ring.take_unreported_drops();
+    }
+    if let Some(recent) = FLIGHT_RECENT_CELL.get() {
+        recent.lock().clear();
+    }
     if let Some(rt) = RUNTIME_CONTROLLER.get() {
         rt.clear_logs()?;
         Ok(rt.status())
@@ -1147,6 +1244,18 @@ macro_rules! diag_log {
                 format_args!($($arg)+),
             );
         }
+    }};
+}
+
+#[macro_export]
+macro_rules! diag_flight {
+    ($cat:expr, $corr:expr, $event:expr, $($arg:tt)+) => {{
+        $crate::diagnostics::record_flight_fmt(
+            $cat,
+            $corr,
+            $event,
+            format_args!($($arg)+),
+        );
     }};
 }
 
@@ -1334,5 +1443,21 @@ mod tests {
         assert!(text.contains("previous line"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flight_recorder_captures_in_ram_even_when_capture_mode_is_off() {
+        CAPTURE_MODE.store(CaptureMode::Off as u8, Ordering::Release);
+        record_flight_fmt(
+            DiagCategory::UpnpLifecycle,
+            42,
+            "upnp_test_dropout",
+            format_args!("reason=eof"),
+        );
+        let lines = get_flight_recorder_logs();
+        assert!(
+            lines.iter().any(|l| l.contains("upnp_test_dropout") && l.contains("reason=eof")),
+            "expected flight recorder line, got: {lines:?}"
+        );
     }
 }

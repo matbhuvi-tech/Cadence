@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DebugDiagnosticsPanel } from './DebugDiagnosticsPanel'
 import { tauriBridge } from '../../services/tauriBridge'
+import * as EngineControllerContext from '../../context/EngineControllerContext'
 
 describe('DebugDiagnosticsPanel support bundle & self-diagnosis', () => {
   beforeEach(() => {
@@ -38,6 +39,8 @@ describe('DebugDiagnosticsPanel support bundle & self-diagnosis', () => {
       webhookUrl: 'https://script.google.com/macros/s/test-webhook/exec',
       source: 'saved',
     })
+    vi.spyOn(tauriBridge, 'getRecentDebugLogs').mockResolvedValue([])
+    vi.spyOn(EngineControllerContext, 'useOptionalEngineController').mockReturnValue(null)
   })
 
   it('supports progressive 3-stage diagnosis, 5-state health checklist, lineage cards, and consent-gated submission', async () => {
@@ -307,5 +310,247 @@ describe('DebugDiagnosticsPanel support bundle & self-diagnosis', () => {
       )
     })
     expect(screen.getByText(/Issue: Music stutters on my dining room speaker/i)).toBeVisible()
+  })
+
+  it('uses sequential step numbering when skipping diagnosis and renders remote engine topology, forensics, and live logs', async () => {
+    const user = userEvent.setup()
+
+    // First verify Skip uses 02 (no 01 -> 03 jump)
+    const { unmount } = render(<DebugDiagnosticsPanel isActive />)
+    await user.click(screen.getByRole('button', { name: /Skip to Contact Support/i }))
+    expect(screen.getByText(/02 · Contact Cadence Support/i)).toBeVisible()
+    expect(screen.queryByText(/03 ·/i)).not.toBeInTheDocument()
+    unmount()
+
+    // Now test connected remote engine (TrueNAS) + genre forensics + live log inspector
+    const getSnapshotSpy = vi.fn().mockResolvedValue({
+      idle: true,
+      activity: 'idle',
+      runtime: { os: 'linux', arch: 'x86_64', isContainer: true },
+      build: { display: '0.1.0-truenas' },
+      database: { tracksCount: 102400, releasesCount: 8200, playlistsCount: 24 },
+      flightRecorderLogs: ['2026-12-02T12:00:00Z | #1 | upnp | UPNP_LIFECYCLE | upnp_session_play'],
+      recentLogs: ['2026-12-02T12:00:01Z | #2 | worker | ENRICHMENT | matched'],
+      crashLogs: [{ fileName: 'crash-1.log', sizeBytes: 120, tail: 'panic' }],
+    })
+    const getForensicsSpy = vi.fn().mockResolvedValue({
+      matchedCount: 1,
+      matchedReleases: [
+        {
+          release: { id: 'rel_42', title: 'Kind of Blue', artistCredit: 'Miles Davis' },
+          enrichmentState: { provider: 'musicbrainz', status: 'needs_review', distance: 0.26 },
+          genreAnalysis: {
+            rawReleaseGenre: 'Jazz',
+            enrichedGenreOverlay: 'Synthpop',
+            genreOverwrittenByEnrichment: true,
+          },
+        },
+      ],
+      genreSummary: { genreMismatchCount: 3 },
+    })
+
+    vi.spyOn(EngineControllerContext, 'useOptionalEngineController').mockReturnValue({
+      isCoreActive: true,
+      state: {
+        activeProfile: {
+          engineId: 'eng_tn',
+          libraryId: 'lib_tn',
+          label: 'TrueNAS Core',
+          baseUrl: 'https://192.168.1.50:4040',
+        },
+        view: { session: { connected: true } },
+        lastError: null,
+        stagingError: null,
+      },
+      engineClient: {
+        getDiagnosticsStatus: vi.fn().mockResolvedValue({
+          mode: 'off',
+          ringCapacity: 2048,
+          bufferedApprox: 0,
+          droppedCount: 0,
+          persistedCount: 0,
+          hygieneState: 'idle',
+        }),
+        getDiagnosticsSnapshot: getSnapshotSpy,
+        getEnrichmentForensics: getForensicsSpy,
+      },
+    } as unknown as ReturnType<typeof EngineControllerContext.useOptionalEngineController>)
+
+    vi.spyOn(tauriBridge, 'getSupportScenarios').mockResolvedValue([
+      {
+        id: 'wrong_genre_classification',
+        label: 'Album or tracks placed in the wrong genre',
+        description: 'Inspect genre overlays',
+      },
+    ])
+
+    const previewSpy = vi.spyOn(tauriBridge, 'previewSupportDiagnostics').mockResolvedValue({
+      scenarioId: 'wrong_genre_classification',
+      scenarioLabel: 'Album or tracks placed in the wrong genre',
+      generatedAtUtc: '2026-12-02T12:00:00Z',
+      supportEmail: 'matbhuvitech@gmail.com',
+      desktopVersion: '0.1.0',
+      osInfo: 'windows (x86_64)',
+      windowsServiceRunning: false,
+      activeEngineUrl: 'https://192.168.1.50:4040',
+      activeEngineReachable: true,
+      isRemoteEngine: true,
+      desktopDebugState: {
+        mode: 'off',
+        ringCapacity: 2048,
+        bufferedApprox: 0,
+        droppedCount: 0,
+        persistedCount: 0,
+        hygieneState: 'idle',
+      },
+      hints: [
+        {
+          severity: 'warn',
+          code: 'GENRE_OVERWRITTEN_BY_ENRICHMENT',
+          title: '3 album(s) have an enriched genre overlay differing from the file tag genre',
+          detail: 'Enrichment changed Jazz to Synthpop.',
+          recommendedAction: 'Inspect raw vs enriched genres below.',
+        },
+      ],
+      databaseLineage: [
+        {
+          label: 'Remote Engine (linux container)',
+          path: '/var/lib/cadence/cadence.db',
+          exists: true,
+          dbExists: true,
+          tracksCount: 102400,
+          releasesCount: 8200,
+          playlistsCount: 24,
+          hasLocalhostPairing: false,
+          crashLogCount: 1,
+          migrationHistory: null,
+        },
+      ],
+      doctorReports: [
+        {
+          label: 'Engine (linux)',
+          checks: [{ name: 'sqlite_integrity', status: 'OK', detail: 'quick_check ok' }],
+        },
+      ],
+      plannedBundleFiles: ['manifest.json', 'remote-doctor-report.json', 'enrichment-forensics.json'],
+      emailSubject: '[Cadence Support] Genre mismatch',
+      emailBody: 'Summary',
+      mailtoUrl: 'mailto:matbhuvitech@gmail.com?subject=Test',
+    })
+
+    render(<DebugDiagnosticsPanel isActive />)
+
+    await waitFor(() => {
+      expect(screen.getByText(/Controller → TrueNAS Core/i)).toBeVisible()
+      expect(screen.getByText(/Remote Engine$/i)).toBeVisible()
+      expect(
+        screen.getByText(new RegExp(`${(102400).toLocaleString()} tracks`, 'i')),
+      ).toBeVisible()
+      expect(screen.getByText(/Remote crashes: 1/i)).toBeVisible()
+    })
+
+    await user.selectOptions(screen.getByLabelText(/Issue scenario/i), 'wrong_genre_classification')
+    const filterInput = screen.getByLabelText(/Album, artist, or genre to inspect/i)
+    await user.type(filterInput, 'Synthpop')
+    await user.click(screen.getByRole('button', { name: /Diagnose Problem/i }))
+
+    await waitFor(() => {
+      expect(getSnapshotSpy).toHaveBeenCalledWith({ includeEnrichmentAudit: false })
+      expect(getForensicsSpy).toHaveBeenCalledWith({ genreQuery: 'Synthpop', limit: 10 })
+      expect(previewSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scenarioId: 'wrong_genre_classification',
+          enrichmentForensics: expect.objectContaining({ matchedCount: 1 }),
+        }),
+      )
+    })
+
+    expect(screen.getByText(/Kind of Blue — Miles Davis/i)).toBeVisible()
+    expect(screen.getByText(/Genre Overwritten/i)).toBeVisible()
+    expect(screen.getByText(/3 Genre Overwrite\(s\)/i)).toBeVisible()
+    expect(screen.getByText(/03 · Still need help\? Contact Cadence Support/i)).toBeVisible()
+    expect(screen.getByText(/Inspect Live Logs & Bundle \(3 files\)/i)).toBeVisible()
+  })
+
+  it('surfaces an explicit warning instead of failing silently when remote engine lacks forensics capability', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(EngineControllerContext, 'useOptionalEngineController').mockReturnValue({
+      isCoreActive: true,
+      state: {
+        activeProfile: {
+          engineId: 'eng_old',
+          libraryId: 'lib_old',
+          label: 'Older TrueNAS Core',
+          baseUrl: 'https://192.168.1.6:4040',
+        },
+        view: { session: { connected: true } },
+        lastError: null,
+        stagingError: null,
+      },
+      engineClient: {
+        getDiagnosticsStatus: vi.fn().mockResolvedValue({
+          mode: 'off',
+          ringCapacity: 2048,
+          bufferedApprox: 0,
+          droppedCount: 0,
+          persistedCount: 0,
+          hygieneState: 'idle',
+        }),
+        getDiagnosticsSnapshot: vi.fn().mockResolvedValue({ idle: true, activity: 'idle' }),
+        getEnrichmentForensics: vi.fn().mockRejectedValue(new Error('unsupported_capability')),
+      },
+    } as unknown as ReturnType<typeof EngineControllerContext.useOptionalEngineController>)
+
+    vi.spyOn(tauriBridge, 'getSupportScenarios').mockResolvedValue([
+      {
+        id: 'wrong_genre_classification',
+        label: 'Album or tracks placed in the wrong genre',
+        description: 'Inspect genre overlays',
+      },
+    ])
+
+    const previewSpy = vi.spyOn(tauriBridge, 'previewSupportDiagnostics').mockResolvedValue({
+      scenarioId: 'wrong_genre_classification',
+      scenarioLabel: 'Album or tracks placed in the wrong genre',
+      generatedAtUtc: '2026-12-02T12:00:00Z',
+      supportEmail: 'matbhuvitech@gmail.com',
+      desktopVersion: '0.1.0',
+      osInfo: 'windows (x86_64)',
+      windowsServiceRunning: false,
+      activeEngineUrl: 'https://192.168.1.6:4040',
+      activeEngineReachable: true,
+      isRemoteEngine: true,
+      desktopDebugState: {
+        mode: 'off',
+        ringCapacity: 2048,
+        bufferedApprox: 0,
+        droppedCount: 0,
+        persistedCount: 0,
+        hygieneState: 'idle',
+      },
+      hints: [],
+      databaseLineage: [],
+      doctorReports: [],
+      plannedBundleFiles: ['manifest.json'],
+      emailSubject: '[Cadence Support] Genre mismatch',
+      emailBody: 'Summary',
+      mailtoUrl: 'mailto:matbhuvitech@gmail.com?subject=Test',
+    })
+
+    render(<DebugDiagnosticsPanel isActive />)
+    await user.selectOptions(screen.getByLabelText(/Issue scenario/i), 'wrong_genre_classification')
+    await user.click(screen.getByRole('button', { name: /Diagnose Problem/i }))
+
+    await waitFor(() => {
+      expect(previewSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          enrichmentForensics: { error: 'unsupported_capability' },
+        }),
+      )
+    })
+    expect(
+      screen.getByText(/Could not collect cadence\.db enrichment & genre forensics/i),
+    ).toBeVisible()
+    expect(screen.getByText(/Update and restart cadence-headless/i)).toBeVisible()
   })
 })

@@ -13,7 +13,9 @@ import {
   MinusCircle,
   RefreshCw,
   Send,
+  Server,
   ShieldCheck,
+  Terminal,
   XCircle,
 } from 'lucide-react'
 import {
@@ -137,7 +139,27 @@ const FALLBACK_SCENARIOS: SupportScenarioInfo[] = [
     label: "Background actions stay paused ('deferred until idle')",
     description: 'Folder scans, speaker discovery, or metadata saving remain blocked after playback stops.',
   },
+  {
+    id: 'catalogue_duplicate_art_or_tags',
+    label: 'Albums share corrupted duplicate cover art or wrong album titles',
+    description: 'Multiple unrelated albums show the same cover art or identical album name caused by polluted tags.',
+  },
+  {
+    id: 'wrong_album_enrichment',
+    label: 'Album matched to the wrong release, artist, or cover art',
+    description: 'Inspect raw file tags, folder path evidence, provider scores, and decision traces in cadence.db.',
+  },
+  {
+    id: 'wrong_genre_classification',
+    label: 'Album or tracks placed in the wrong genre',
+    description: 'Compare original scanned file genre tags against enrichment overlays and provider decisions in cadence.db.',
+  },
 ]
+
+const FORENSICS_SCENARIOS = new Set([
+  'wrong_album_enrichment',
+  'wrong_genre_classification',
+])
 
 type SemanticHealthStatus = 'passed' | 'warning' | 'failed' | 'info' | 'not_checked'
 
@@ -152,6 +174,15 @@ function inferScenarioIdFromText(rawText: string): string {
   const lower = rawText.trim().toLowerCase()
   if (!lower) return 'engine_not_connecting'
   const hasAny = (words: string[]) => words.some((w) => lower.includes(w))
+  if (hasAny(['wrong genre', 'bad genre', 'genre', 'misclassified'])) {
+    return 'wrong_genre_classification'
+  }
+  if (hasAny(['wrong album', 'wrong artist', 'wrong match', 'enriched wrongly', 'mismatched album'])) {
+    return 'wrong_album_enrichment'
+  }
+  if (hasAny(['duplicate', 'same album art', 'same cover', 'wrong cover', 'corrupted', 'folder path', 'curate bug'])) {
+    return 'catalogue_duplicate_art_or_tags'
+  }
   if (hasAny(['stutter', 'dropout', 'drop out', 'skip', 'cut off', 'cuts off', 'glitch'])) {
     return 'upnp_dropouts'
   }
@@ -325,10 +356,22 @@ function isPrimaryActiveDatabase(label: string, windowsServiceRunning: boolean):
   if (label.includes('(backups/') || label.includes('(rollback/')) {
     return false
   }
+  if (label.startsWith('Remote Engine')) return true
   if (windowsServiceRunning && label.includes('Service')) return true
   if (!windowsServiceRunning && label.includes('User Tray')) return true
   if (label.includes('Linux Core') || label.includes('CADENCE_DATA_DIR')) return true
   return false
+}
+
+function isRemoteUrl(url?: string | null): boolean {
+  if (!url) return false
+  try {
+    const parsed = new URL(url)
+    const h = parsed.hostname.toLowerCase()
+    return h !== 'localhost' && h !== '127.0.0.1' && h !== '::1' && h !== '[::1]'
+  } catch {
+    return false
+  }
 }
 
 interface DebugDiagnosticsPanelProps {
@@ -365,6 +408,11 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
   const [generatedBundle, setGeneratedBundle] = useState<GeneratedSupportBundle | null>(null)
   const [submissionResult, setSubmissionResult] = useState<SupportSubmissionResult | null>(null)
   const [bundleStatus, setBundleStatus] = useState<string | null>(null)
+  const [forensicsQuery, setForensicsQuery] = useState<string>('')
+  const [liveEngineSnapshot, setLiveEngineSnapshot] = useState<Record<string, unknown> | null>(null)
+  const [enrichmentForensics, setEnrichmentForensics] = useState<Record<string, unknown> | null>(null)
+  const [forensicsError, setForensicsError] = useState<string | null>(null)
+  const [desktopRecentLogs, setDesktopRecentLogs] = useState<string[]>([])
 
   const trimmedCustomProblem = customProblem.trim()
   const effectiveScenarioInput =
@@ -386,13 +434,19 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
 
   const refreshState = useCallback(() => {
     void tauriBridge.getDebugLogState().then(setDebugState).catch(() => {})
+    void tauriBridge.getRecentDebugLogs().then(setDesktopRecentLogs).catch(() => {})
     if (engine?.isCoreActive && engine.engineClient && engine.state.view.session.connected) {
       void engine.engineClient
         .getDiagnosticsStatus()
         .then(setEngineDebugState)
         .catch(() => setEngineDebugState(null))
+      void engine.engineClient
+        .getDiagnosticsSnapshot({ includeEnrichmentAudit: false })
+        .then((snap) => setLiveEngineSnapshot(snap))
+        .catch(() => {})
     } else {
       setEngineDebugState(null)
+      setLiveEngineSnapshot(null)
     }
   }, [engine])
 
@@ -442,6 +496,8 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
 
   const gatherEngineDiagnosticContext = async () => {
     let engineSnapshot: Record<string, unknown> | null = null
+    let forensics: Record<string, unknown> | null = null
+    let capturedForensicsError: string | null = null
     const activeEngineUrl = engine?.state.activeProfile?.baseUrl ?? null
     const activeEngineReachable = Boolean(
       engine?.isCoreActive && engine.state.view.session.connected,
@@ -451,16 +507,47 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
 
     if (activeEngineReachable && engine?.engineClient) {
       try {
-        engineSnapshot = await engine.engineClient.getDiagnosticsSnapshot()
+        engineSnapshot = await engine.engineClient.getDiagnosticsSnapshot({
+          includeEnrichmentAudit: inferredScenarioId === 'catalogue_duplicate_art_or_tags',
+        })
+        setLiveEngineSnapshot(engineSnapshot)
       } catch {
         engineSnapshot = null
       }
+      if (FORENSICS_SCENARIOS.has(inferredScenarioId)) {
+        try {
+          const trimmedFilter = forensicsQuery.trim()
+          forensics = await engine.engineClient.getEnrichmentForensics({
+            ...(inferredScenarioId === 'wrong_genre_classification' && trimmedFilter
+              ? { genreQuery: trimmedFilter }
+              : trimmedFilter
+                ? { albumQuery: trimmedFilter }
+                : {}),
+            limit: 10,
+          })
+          setEnrichmentForensics(forensics)
+          setForensicsError(null)
+        } catch (err) {
+          capturedForensicsError = err instanceof Error ? err.message : String(err)
+          setEnrichmentForensics(null)
+          setForensicsError(capturedForensicsError)
+          forensics = { error: capturedForensicsError }
+        }
+      } else {
+        setEnrichmentForensics(null)
+        setForensicsError(null)
+      }
+    } else {
+      setEnrichmentForensics(null)
+      setForensicsError(null)
     }
     return {
       activeEngineUrl,
       activeEngineReachable,
       activeEngineProbeError,
       engineSnapshot,
+      enrichmentForensics: forensics,
+      forensicsError: capturedForensicsError,
     }
   }
 
@@ -469,9 +556,10 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
     setBundleStatus(null)
     try {
       const ctx = await gatherEngineDiagnosticContext()
+      const { forensicsError: _fe, ...previewInput } = ctx
       const result = await tauriBridge.previewSupportDiagnostics({
         scenarioId: effectiveScenarioInput,
-        ...ctx,
+        ...previewInput,
       })
       if (result) {
         setPreview(result)
@@ -499,18 +587,20 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
     setSubmissionResult(null)
     try {
       const ctx = await gatherEngineDiagnosticContext()
+      const { forensicsError: ctxForensicsError, ...bundleCtx } = ctx
       const result = await tauriBridge.submitSupportBundle({
         scenarioId: effectiveScenarioInput,
         userNotes: userNotes.trim() || undefined,
         contactEmail: contactEmail.trim() || undefined,
         redactPaths,
         consentGranted: true,
-        ...ctx,
+        ...bundleCtx,
         frontendContext: {
           isCoreActive: Boolean(engine?.isCoreActive),
           coreConnected: Boolean(engine?.state.view.session.connected),
           activeEngineLabel: engine?.state.activeProfile?.label ?? null,
           customProblemText: trimmedCustomProblem || null,
+          forensicsError: ctxForensicsError,
         },
       })
       if (!result) {
@@ -534,17 +624,19 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
     setBundleStatus(null)
     try {
       const ctx = await gatherEngineDiagnosticContext()
+      const { forensicsError: ctxForensicsError, ...bundleCtx } = ctx
       const bundle = await tauriBridge.generateSupportBundle({
         scenarioId: effectiveScenarioInput,
         userNotes: userNotes.trim() || undefined,
         redactPaths,
         consentGranted: true,
-        ...ctx,
+        ...bundleCtx,
         frontendContext: {
           isCoreActive: Boolean(engine?.isCoreActive),
           coreConnected: Boolean(engine?.state.view.session.connected),
           activeEngineLabel: engine?.state.activeProfile?.label ?? null,
           customProblemText: trimmedCustomProblem || null,
+          forensicsError: ctxForensicsError,
         },
       })
       if (!bundle) {
@@ -595,9 +687,120 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
     () => (preview ? preview.databaseLineage.filter((d) => d.dbExists) : []),
     [preview],
   )
+  const activeUrl = engine?.state.activeProfile?.baseUrl ?? preview?.activeEngineUrl ?? null
+  const isRemoteEngine = preview?.isRemoteEngine ?? isRemoteUrl(activeUrl)
+  const isEngineConnected = Boolean(
+    (engine?.isCoreActive && engine.state.view.session.connected) || preview?.activeEngineReachable,
+  )
+  const liveRuntime = (liveEngineSnapshot?.runtime ?? null) as Record<string, unknown> | null
+  const liveDb = (liveEngineSnapshot?.database ?? null) as Record<string, unknown> | null
+  const liveBuild = (liveEngineSnapshot?.build ?? null) as Record<string, unknown> | null
+  const liveFlightLogs = Array.isArray(liveEngineSnapshot?.flightRecorderLogs)
+    ? (liveEngineSnapshot?.flightRecorderLogs as string[])
+    : []
+  const liveEngineRecentLogs = Array.isArray(liveEngineSnapshot?.recentLogs)
+    ? (liveEngineSnapshot?.recentLogs as string[])
+    : []
+  const liveEngineTail =
+    typeof liveEngineSnapshot?.persistedLogTail === 'string'
+      ? liveEngineSnapshot.persistedLogTail
+      : ''
+  const remoteCrashCount = Array.isArray(liveEngineSnapshot?.crashLogs)
+    ? liveEngineSnapshot.crashLogs.length
+    : 0
+  const forensicsReleases = Array.isArray(enrichmentForensics?.matchedReleases)
+    ? (enrichmentForensics.matchedReleases as Array<Record<string, unknown>>)
+    : []
+  const forensicsGenreMismatchCount =
+    typeof (enrichmentForensics?.genreSummary as Record<string, unknown> | undefined)
+      ?.genreMismatchCount === 'number'
+      ? Number((enrichmentForensics?.genreSummary as Record<string, unknown>).genreMismatchCount)
+      : 0
 
   return (
     <div className="flex flex-col gap-3.5 text-[11px]">
+      {/* Controller <-> Engine Live Topology Card */}
+      <section className="rounded-xl border border-white/[0.08] bg-black/35 px-3 py-2.5 flex flex-col gap-1.5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 text-zinc-100 font-semibold text-[11px]">
+            <Server className="w-3.5 h-3.5 text-[#D4AF37]" />
+            <span>
+              Controller &rarr;{' '}
+              {engine?.state.activeProfile?.label ||
+                (isRemoteEngine ? 'Remote Playback Engine' : 'Local Playback Engine')}
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase ${
+                isRemoteEngine
+                  ? 'bg-sky-500/15 border border-sky-500/30 text-sky-300'
+                  : 'bg-white/[0.07] border border-white/10 text-zinc-300'
+              }`}
+            >
+              {isRemoteEngine ? 'Remote Engine' : 'Local Engine'}
+            </span>
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded-full border text-[9px] font-semibold ${
+              isEngineConnected
+                ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300'
+                : 'border-rose-500/30 bg-rose-500/15 text-rose-300'
+            }`}
+          >
+            {isEngineConnected ? 'Connected' : 'Disconnected'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] font-mono text-zinc-300">
+          <div className="truncate" title={activeUrl ?? 'Not paired'}>
+            Target: <span className="text-zinc-100">{activeUrl ?? 'local'}</span>
+          </div>
+          <div>
+            Host:{' '}
+            <span className="text-zinc-100">
+              {typeof liveRuntime?.os === 'string'
+                ? `${liveRuntime.os}${liveRuntime.isContainer ? ' (container)' : ''}`
+                : preview?.osInfo ?? '—'}
+            </span>
+          </div>
+          <div>
+            Engine:{' '}
+            <span className="text-zinc-100">
+              {typeof liveBuild?.display === 'string'
+                ? `v${liveBuild.display}`
+                : preview?.desktopVersion
+                  ? `v${preview.desktopVersion}`
+                  : '—'}
+            </span>
+          </div>
+          <div>
+            Library:{' '}
+            <span className="text-emerald-300">
+              {typeof liveDb?.tracksCount === 'number'
+                ? `${liveDb.tracksCount.toLocaleString()} tracks`
+                : '—'}
+            </span>
+          </div>
+        </div>
+        {(engineDebugState || remoteCrashCount > 0 || liveFlightLogs.length > 0) && (
+          <div className="flex items-center gap-3 flex-wrap text-[10px] font-mono text-white/55 pt-0.5 border-t border-white/[0.05]">
+            {engineDebugState && (
+              <span>
+                Remote log mode: <strong className="text-zinc-200">{engineDebugState.mode}</strong> ·
+                hygiene: <strong className="text-zinc-200">{engineDebugState.hygieneState}</strong>
+              </span>
+            )}
+            <span>
+              Flight recorder: <strong className="text-zinc-200">{liveFlightLogs.length}</strong> event(s)
+            </span>
+            {remoteCrashCount > 0 && (
+              <span className="text-rose-300 font-semibold">
+                Remote crashes: {remoteCrashCount}
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Stage 1: Identify the problem */}
       <section className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 flex flex-col gap-2.5">
         <div className="flex items-start justify-between gap-2">
@@ -665,6 +868,27 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
                 {isCaptureRecommended ? 'Guided capture + health checks' : 'Automated health checks'}
               </span>
               <span>Your exact wording will be included in the report.</span>
+            </div>
+          )}
+
+          {FORENSICS_SCENARIOS.has(inferredScenarioId) && (
+            <div className="flex flex-col gap-1 pt-0.5">
+              <label htmlFor="cadence-support-forensics-query" className="text-[10px] text-zinc-400 font-medium">
+                Album, artist, or genre to inspect in cadence.db (optional)
+              </label>
+              <input
+                id="cadence-support-forensics-query"
+                aria-label="Album, artist, or genre to inspect"
+                type="text"
+                value={forensicsQuery}
+                onChange={(e) => setForensicsQuery(e.target.value)}
+                placeholder={
+                  inferredScenarioId === 'wrong_genre_classification'
+                    ? 'e.g. Jazz, Classical, or album title...'
+                    : 'e.g. Kind of Blue or Miles Davis...'
+                }
+                className="w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-white/35 focus:border-[#D4AF37] focus:outline-none"
+              />
             </div>
           )}
         </div>
@@ -884,12 +1108,95 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
             </div>
           )}
 
-          {/* Collapsible Technical Details */}
+          {/* Enrichment & Genre Forensics Error Banner */}
+          {forensicsError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-2 text-[10px] text-amber-100 flex items-start gap-2"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">
+                  Could not collect cadence.db enrichment &amp; genre forensics
+                </div>
+                <div className="opacity-85 mt-0.5">
+                  Remote engine returned <span className="font-mono">{forensicsError}</span>.{' '}
+                  {forensicsError.toLowerCase().includes('unsupported_capability')
+                    ? 'Update and restart cadence-headless on your remote host so it supports diagnostics.enrichment.forensics.'
+                    : 'enrichment-forensics.json will be omitted until the remote engine returns forensic data.'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Enrichment & Genre Forensics (cadence.db raw-vs-enriched dossier) */}
+          {enrichmentForensics && (
+            <div className="pt-1 border-t border-white/[0.07]">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-white/50">
+                  Enrichment &amp; Genre Forensics ({forensicsReleases.length} release{forensicsReleases.length === 1 ? '' : 's'})
+                </div>
+                {forensicsGenreMismatchCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-semibold">
+                    {forensicsGenreMismatchCount} Genre Overwrite(s)
+                  </span>
+                )}
+              </div>
+              {forensicsReleases.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {forensicsReleases.slice(0, 6).map((item, idx) => {
+                    const rel = (item.release ?? {}) as Record<string, unknown>
+                    const enr = (item.enrichmentState ?? {}) as Record<string, unknown>
+                    const ga = (item.genreAnalysis ?? {}) as Record<string, unknown>
+                    const overwritten = Boolean(ga.genreOverwrittenByEnrichment)
+                    return (
+                      <div
+                        key={String(rel.id ?? idx)}
+                        className="rounded-lg border border-white/[0.07] bg-white/[0.02] px-2.5 py-2 flex flex-col gap-1"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="text-[11px] font-semibold text-zinc-100 truncate">
+                            {String(rel.title ?? 'Unknown')} — {String(rel.artistCredit ?? 'Unknown')}
+                          </div>
+                          {overwritten && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 text-[9px] font-semibold shrink-0">
+                              Genre Overwritten
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] font-mono text-white/65 flex items-center gap-2 flex-wrap">
+                          <span>
+                            Tag genre: <strong className="text-zinc-200">{String(ga.rawReleaseGenre ?? '—')}</strong>
+                          </span>
+                          <span>&rarr;</span>
+                          <span>
+                            Enriched: <strong className="text-[#D4AF37]">{String(ga.enrichedGenreOverlay ?? '—')}</strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Provider: {String(enr.provider ?? 'none')} ({String(enr.status ?? 'untracked')}
+                            {typeof enr.distance === 'number' ? `, d=${enr.distance.toFixed(2)}` : ''})
+                          </span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="text-[10px] text-white/50">
+                  No matching releases found for the specified query.
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Live Logs & Bundle Inspector */}
           <details className="rounded-lg border border-white/[0.06] bg-black/30 px-2.5 py-1.5">
-            <summary className="cursor-pointer text-[10px] font-medium text-zinc-400 hover:text-zinc-200 select-none">
-              View technical details &amp; included files
+            <summary className="cursor-pointer text-[10px] font-medium text-zinc-300 hover:text-white select-none flex items-center gap-1.5">
+              <Terminal className="w-3 h-3 text-[#D4AF37]" />
+              <span>Inspect Live Logs &amp; Bundle ({preview.plannedBundleFiles.length} files)</span>
             </summary>
-            <div className="mt-2 flex flex-col gap-1.5 text-[10px] font-mono text-white/55">
+            <div className="mt-2 flex flex-col gap-2 text-[10px] font-mono text-white/65">
               <div>
                 Codes: {preview.hints.map((h) => h.code).join(', ')}
               </div>
@@ -901,6 +1208,36 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
               <div>
                 Bundle contents: {preview.plannedBundleFiles.join(', ')}
               </div>
+              {liveFlightLogs.length > 0 && (
+                <div>
+                  <div className="text-zinc-300 font-semibold mb-0.5">
+                    Engine Flight Recorder ({liveFlightLogs.length})
+                  </div>
+                  <pre className="max-h-28 overflow-auto rounded bg-black/60 p-1.5 text-[9px] whitespace-pre-wrap">
+                    {liveFlightLogs.slice(-25).join('\n')}
+                  </pre>
+                </div>
+              )}
+              {(liveEngineRecentLogs.length > 0 || liveEngineTail) && (
+                <div>
+                  <div className="text-zinc-300 font-semibold mb-0.5">Engine Debug Tail</div>
+                  <pre className="max-h-28 overflow-auto rounded bg-black/60 p-1.5 text-[9px] whitespace-pre-wrap">
+                    {liveEngineRecentLogs.length > 0
+                      ? liveEngineRecentLogs.slice(-25).join('\n')
+                      : liveEngineTail.slice(-2000)}
+                  </pre>
+                </div>
+              )}
+              {desktopRecentLogs.length > 0 && (
+                <div>
+                  <div className="text-zinc-300 font-semibold mb-0.5">
+                    Desktop Controller Logs ({desktopRecentLogs.length})
+                  </div>
+                  <pre className="max-h-24 overflow-auto rounded bg-black/60 p-1.5 text-[9px] whitespace-pre-wrap">
+                    {desktopRecentLogs.slice(-20).join('\n')}
+                  </pre>
+                </div>
+              )}
             </div>
           </details>
         </section>
@@ -912,7 +1249,11 @@ export const DebugDiagnosticsPanel: React.FC<DebugDiagnosticsPanelProps> = ({
           <div>
             <div className="text-zinc-100 font-semibold text-xs flex items-center gap-1.5">
               <FileArchive className="w-3.5 h-3.5 text-[#D4AF37]" />
-              <span>03 · Still need help? Contact Cadence Support</span>
+              <span>
+                {preview
+                  ? '03 · Still need help? Contact Cadence Support'
+                  : '02 · Contact Cadence Support'}
+              </span>
             </div>
             <p className="text-[10px] text-white/55 mt-0.5">
               Share a privacy-protected diagnostic report so we can investigate the issue.

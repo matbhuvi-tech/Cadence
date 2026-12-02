@@ -700,6 +700,14 @@ impl Library {
         self.scan["folderId"] = json!(&folder_id);
         let result = self.scan_path(&folder_id, &path);
         if let Err(error) = result {
+            crate::diag_flight!(
+                crate::diagnostics::DiagCategory::StorageAndSmb,
+                0,
+                "scan_path_error",
+                "folder={} err={}",
+                folder_id,
+                error
+            );
             self.scan["errorCount"] = json!(self.scan["errorCount"].as_u64().unwrap_or(0) + 1);
             let errors = self.scan["errors"]
                 .as_array_mut()
@@ -732,6 +740,15 @@ impl Library {
         }
         let completed = self.pending.is_empty();
         if completed {
+            crate::diag_flight!(
+                crate::diagnostics::DiagCategory::StorageAndSmb,
+                0,
+                "scan_finished",
+                "status={} processed={} errors={}",
+                self.scan["status"].as_str().unwrap_or("unknown"),
+                self.scan["processed"].as_u64().unwrap_or(0),
+                self.scan["errorCount"].as_u64().unwrap_or(0)
+            );
             self.changed()?;
         } else {
             self.persist()?;

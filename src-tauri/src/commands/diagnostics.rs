@@ -102,13 +102,15 @@ pub fn preview_support_diagnostics(
     active_engine_reachable: Option<bool>,
     active_engine_probe_error: Option<String>,
     engine_snapshot: Option<Value>,
+    enrichment_forensics: Option<Value>,
 ) -> SupportDiagnosticsPreview {
-    support_bundle::build_support_preview(
+    support_bundle::build_support_preview_with_forensics(
         &scenario_id,
         active_engine_url.as_deref(),
         active_engine_reachable.unwrap_or(false),
         active_engine_probe_error.as_deref(),
         engine_snapshot.as_ref(),
+        enrichment_forensics.as_ref(),
     )
 }
 
