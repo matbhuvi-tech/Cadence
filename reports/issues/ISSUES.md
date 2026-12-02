@@ -1,5 +1,13 @@
 # Issue Log
 
+## GitHub #78 — Mobile catalog, playback and queue experience
+
+- [Issue #78](https://github.com/matbhuvi-tech/Cadence/issues/78)
+- **Branch:** `fix/78-mobile-experience`
+- **Reported behavior:** Mobile filters lack desktop facets, selecting a track queues an album, output selection is distracting during UPnP playback, and queue removal is slow and lacks feedback.
+- **Status:** In progress; user verification and remaining parity review required.
+
+
 ## GitHub #77 — Curate reports a playback cooldown after reinstall
 
 - [Issue #77](https://github.com/matbhuvi-tech/Cadence/issues/77)
@@ -513,3 +521,4 @@
 - The Windows HTTP admission, lock lifetime, and targeted Core and desktop tests passed. Both NSIS installers built. Full audio-path resource profiling and user verification are pending. Renderer idle sleep remains open under #46.
 
 - #76 — Preserve the RC1 catalogue on Windows, stop ambiguous container migrations, and report enrichment seeding errors.
+

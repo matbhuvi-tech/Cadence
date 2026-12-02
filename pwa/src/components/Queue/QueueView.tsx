@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Trash2, Disc3, Clock, X, Volume2, Pause, Play, AlertCircle } from 'lucide-react';
 import type { RemoteQueue, PlaybackStatus } from '../../types/remote';
 
@@ -50,6 +50,16 @@ export const QueueView: React.FC<QueueViewProps> = ({
   const isPlaybackActive = (status.isPlaying || status.isPaused || isLoadingTrack) && Boolean(status.currentFile);
   const upcomingCount = isPlaybackActive && queue.items.length > 0 ? queue.items.length - 1 : queue.items.length;
   const totalDurationSecs = queue.items.reduce((acc, t) => acc + (t.durationSecs || 0), 0);
+  const groups = useMemo(() => {
+    const result = new Map<number, typeof queue.items>();
+    for (let start = 0; start < queue.items.length;) {
+      let end = start + 1;
+      while (end < queue.items.length && queue.items[end].album === queue.items[start].album) end++;
+      if (end - start > 1) result.set(start, queue.items.slice(start, end));
+      start = end;
+    }
+    return result;
+  }, [queue.items]);
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden bg-[#0D0E11]">
@@ -145,8 +155,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
             const isPaused = isCurrent && status.isPaused;
             const isPending = pendingEntryId ? item.queueEntryId === pendingEntryId : isCurrent && isLoadingTrack;
             const isRemoving = removing?.keys.includes(item.queueEntryId || item.id);
-            const groupStart = idx === 0 || queue.items[idx - 1].album !== item.album;
-            const group = groupStart ? queue.items.slice(idx, (() => { const next = queue.items.findIndex((entry, i) => i > idx && entry.album !== item.album); return next < 0 ? queue.items.length : next; })()) : [];
+            const group = groups.get(idx) || [];
             const albumIds = group.filter(entry => entry.queueEntryId && entry.queueEntryId !== (status.currentQueueEntryId || queue.currentQueueEntryId || (isPlaybackActive ? queue.items[queue.currentIndex]?.queueEntryId : undefined))).map(entry => entry.queueEntryId!);
 
             return (

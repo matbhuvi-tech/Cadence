@@ -137,6 +137,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const artworkId = stream?.releaseId || status.currentFile || '';
   const artworkUrl = artworkId ? getArtworkUrl(artworkId, token, baseUrl, engineKind) : '';
   const upnpRouteLocked = Boolean(status.isPlaying && status.activeDevice?.startsWith('[UPnP]'));
+  const hideOutputSelector = upnpRouteLocked || Boolean(engineKind === 'core' && (status.isPlaying || status.isPaused));
 
   const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setSliderPos(parseFloat(e.target.value));
@@ -307,11 +308,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       <div className="w-full max-w-sm mx-auto bg-zinc-900/60 border border-zinc-800/80 rounded-2xl p-3 flex flex-col space-y-2 mb-2">
         <div className="flex items-center justify-between text-xs text-zinc-400">
           <span className="flex items-center gap-1.5 font-medium"><Speaker className="w-4 h-4 text-[#D4AF37]" />Output Device</span>
-          {canRefreshOutputs && !upnpRouteLocked && <button type="button" onClick={onRefreshOutputDevices} disabled={isLoadingDevices || isChangingDevice} aria-label="Refresh output devices" className="flex min-h-12 min-w-12 items-center justify-center rounded text-zinc-400 hover:text-white disabled:opacity-50">
+          {canRefreshOutputs && !hideOutputSelector && <button type="button" onClick={onRefreshOutputDevices} disabled={isLoadingDevices || isChangingDevice} aria-label="Refresh output devices" className="flex min-h-12 min-w-12 items-center justify-center rounded text-zinc-400 hover:text-white disabled:opacity-50">
             <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDevices ? 'animate-spin' : ''}`} />
           </button>}
         </div>
-        {!upnpRouteLocked && <select
+        {!hideOutputSelector && <select
           aria-label="Output device"
           value={status.activeDevice || ''}
           onChange={(event) => onChangeOutputDevice(event.target.value)}
