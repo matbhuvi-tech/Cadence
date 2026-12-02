@@ -996,6 +996,14 @@ pub fn status_label(status: CurateJobStatus) -> &'static str {
 }
 
 fn mark_job_failed(db: &AppDb, id: &str, message: &str) -> Result<(), RemoteCurateError> {
+    crate::diag_flight!(
+        crate::diagnostics::DiagCategory::BackgroundWorkers,
+        0,
+        "curate_job_failed",
+        "job={} err={}",
+        id,
+        message
+    );
     let conn = db.conn.lock();
     conn.execute(
         "UPDATE remote_curate_jobs SET status='failed', error_message=?2, updated_at=CURRENT_TIMESTAMP WHERE job_id=?1",

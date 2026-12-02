@@ -91,6 +91,44 @@ impl<R: Renderer> Renderer for SharedRenderer<R> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct DiagnosticsSnapshotOptions {
+    pub include_enrichment_audit: bool,
+    pub include_doctor: bool,
+    pub include_crash_logs: bool,
+    pub log_tail_bytes: usize,
+}
+
+impl Default for DiagnosticsSnapshotOptions {
+    fn default() -> Self {
+        Self {
+            include_enrichment_audit: false,
+            include_doctor: true,
+            include_crash_logs: true,
+            log_tail_bytes: 64 * 1024,
+        }
+    }
+}
+
+impl DiagnosticsSnapshotOptions {
+    fn from_request(parsed: &Value) -> Self {
+        let mut opts = Self::default();
+        if let Some(v) = parsed.get("includeEnrichmentAudit").and_then(Value::as_bool) {
+            opts.include_enrichment_audit = v;
+        }
+        if let Some(v) = parsed.get("includeDoctor").and_then(Value::as_bool) {
+            opts.include_doctor = v;
+        }
+        if let Some(v) = parsed.get("includeCrashLogs").and_then(Value::as_bool) {
+            opts.include_crash_logs = v;
+        }
+        if let Some(v) = parsed.get("logTailBytes").and_then(Value::as_u64) {
+            opts.log_tail_bytes = (v as usize).min(128 * 1024);
+        }
+        opts
+    }
+}
+
 pub struct HeadlessCoreRuntime<
     R: Renderer,
     P: PlatformProbe = SystemPlatformProbe,
@@ -115,6 +153,7 @@ pub struct HeadlessCoreRuntime<
     idle_gate: Arc<enrichment::worker::EnrichmentIdleGate>,
     enrichment_gates: Arc<enrichment::gate::GateRegistry>,
     last_enrichment_dirty_version: u64,
+    started_at: Instant,
 }
 
 impl<R: Renderer> HeadlessCoreRuntime<R, SystemPlatformProbe, SystemMemoryLocker> {
@@ -192,6 +231,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             idle_gate,
             enrichment_gates,
             last_enrichment_dirty_version: 0,
+            started_at: Instant::now(),
         })
     }
 
@@ -1009,11 +1049,20 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         }
     }
 
-    fn build_diagnostics_snapshot_data(&mut self, now: Instant) -> Value {
+    fn build_diagnostics_snapshot_data_with_opts(
+        &mut self,
+        now: Instant,
+        opts: &DiagnosticsSnapshotOptions,
+    ) -> Value {
         let idle = self.ensure_storage_idle_at(now).is_ok();
         let debug_state = crate::diagnostics::get_state();
         let recent_logs = crate::diagnostics::get_recent_logs();
-        let persisted_log_tail = crate::diagnostics::read_persisted_log_tail(64 * 1024);
+        let flight_recorder_logs = crate::diagnostics::get_flight_recorder_logs();
+        let persisted_log_tail = if idle {
+            crate::diagnostics::read_persisted_log_tail(opts.log_tail_bytes)
+        } else {
+            String::new()
+        };
 
         let (rt_state, cooldown_secs) = self.idle_gate.runtime_state();
         let current_album = self.idle_gate.current_album();
@@ -1026,11 +1075,116 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         let mut artwork_errors: Vec<Value> = Vec::new();
         let mut shares: Vec<smb::NetworkShareRecord> = Vec::new();
         let mut enrichment_audit: Value = Value::Null;
+        let mut database_summary: Value = Value::Null;
+        let mut doctor_report_json: Value = Value::Null;
+        let mut crash_logs_json: Vec<Value> = Vec::new();
+        let mut curate_summary: Value = Value::Null;
+        let mut scanner_summary: Value = Value::Null;
+        let mut gemini_summary: Value = Value::Null;
+        let mut network_summary: Value = Value::Null;
+
+        let app_data_dir = self.config.db_path.parent().map(std::path::Path::to_path_buf);
 
         if idle {
             if let Some(db) = self.db.as_ref() {
-                {
+                let (
+                    tracks_count,
+                    releases_count,
+                    playlists_count,
+                    watched_folders_count,
+                    curation_drafts_count,
+                    journal_mode,
+                    curate_pending_jobs,
+                    curate_failed_jobs,
+                    recent_curate_errors,
+                    commit_queue_pending,
+                    commit_queue_failed,
+                    skipped_files_count,
+                    recent_skipped_files,
+                    provenance_cache_count,
+                ) = {
                     let conn = db.conn.lock();
+                    let tracks_count: i64 = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap_or(0);
+                    let releases_count: i64 = conn.query_row("SELECT COUNT(*) FROM releases", [], |r| r.get(0)).unwrap_or(0);
+                    let playlists_count: i64 = conn.query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0)).unwrap_or(0);
+                    let watched_folders_count: i64 = conn.query_row("SELECT COUNT(*) FROM watched_folders", [], |r| r.get(0)).unwrap_or(0);
+                    let curation_drafts_count: i64 = conn.query_row("SELECT COUNT(*) FROM curation_drafts", [], |r| r.get(0)).unwrap_or(0);
+                    let journal_mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0)).unwrap_or_default();
+
+                    let curate_pending_jobs: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM remote_curate_jobs WHERE status IN ('approved_waiting_idle', 'cooling_down', 'applying')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let curate_failed_jobs: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM remote_curate_jobs WHERE status = 'failed'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let mut recent_curate_errors: Vec<Value> = Vec::new();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT job_id, draft_id, error_message, updated_at
+                         FROM remote_curate_jobs
+                         WHERE status = 'failed'
+                         ORDER BY updated_at DESC LIMIT 5",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok(json!({
+                                "jobId": r.get::<_, String>(0)?,
+                                "draftId": r.get::<_, String>(1)?,
+                                "errorMessage": r.get::<_, Option<String>>(2)?,
+                                "updatedAt": r.get::<_, String>(3)?,
+                            }))
+                        }) {
+                            recent_curate_errors.extend(rows.flatten());
+                        }
+                    }
+                    let commit_queue_pending: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM commit_queue_items WHERE status IN ('pending', 'in_flight')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let commit_queue_failed: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM commit_queue_items WHERE status = 'failed'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let skipped_files_count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM skipped_files WHERE is_ignored = 0",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let mut recent_skipped_files: Vec<Value> = Vec::new();
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT file_name, category, diagnostic_error
+                         FROM skipped_files
+                         WHERE is_ignored = 0
+                         ORDER BY timestamp DESC LIMIT 10",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok(json!({
+                                "fileName": r.get::<_, String>(0)?,
+                                "category": r.get::<_, String>(1)?,
+                                "diagnosticError": r.get::<_, String>(2)?,
+                            }))
+                        }) {
+                            recent_skipped_files.extend(rows.flatten());
+                        }
+                    }
+                    let provenance_cache_count: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM compilation_provenance_cache", [], |r| r.get(0))
+                        .unwrap_or(0);
+
                     if let Ok(mut stmt) = conn.prepare(
                         "SELECT status, COUNT(*) FROM enrichment_album_state GROUP BY status",
                     ) {
@@ -1081,11 +1235,141 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                             artwork_errors.extend(rows.flatten());
                         }
                     };
-                    if let Ok(audit) = enrichment::schema::build_enrichment_support_audit(&conn) {
-                        enrichment_audit = audit;
+                    if opts.include_enrichment_audit {
+                        if let Ok(audit) = enrichment::schema::build_enrichment_support_audit(&conn) {
+                            enrichment_audit = audit;
+                        }
+                    }
+                    (
+                        tracks_count,
+                        releases_count,
+                        playlists_count,
+                        watched_folders_count,
+                        curation_drafts_count,
+                        journal_mode,
+                        curate_pending_jobs,
+                        curate_failed_jobs,
+                        recent_curate_errors,
+                        commit_queue_pending,
+                        commit_queue_failed,
+                        skipped_files_count,
+                        recent_skipped_files,
+                        provenance_cache_count,
+                    )
+                };
+                shares = smb::list_shares(db).unwrap_or_default();
+                curate_summary = json!({
+                    "musicReadOnly": self.music_read_only,
+                    "pendingJobs": curate_pending_jobs,
+                    "failedJobs": curate_failed_jobs,
+                    "recentFailedJobs": recent_curate_errors,
+                    "commitQueuePending": commit_queue_pending,
+                    "commitQueueFailed": commit_queue_failed,
+                });
+                scanner_summary = json!({
+                    "skippedFilesCount": skipped_files_count,
+                    "recentSkippedFiles": recent_skipped_files,
+                });
+                let api_key_configured = std::env::var("GEMINI_API_KEY")
+                    .is_ok_and(|v| !v.trim().is_empty())
+                    || app_data_dir
+                        .as_deref()
+                        .is_some_and(|d| d.join("gemini-api-key").is_file());
+                gemini_summary = json!({
+                    "apiKeyConfigured": api_key_configured,
+                    "provenanceCacheCount": provenance_cache_count,
+                });
+                let tls_san_ips = app_data_dir
+                    .as_deref()
+                    .and_then(|d| std::fs::read_to_string(d.join("tls-cert.json")).ok())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("sanIps").cloned())
+                    .unwrap_or_else(|| json!([]));
+                let has_pairing_token = app_data_dir
+                    .as_deref()
+                    .is_some_and(|d| d.join("pairing-token").is_file());
+                network_summary = json!({
+                    "tlsSanIps": tls_san_ips,
+                    "hasPairingToken": has_pairing_token,
+                });
+
+                let db_meta = std::fs::metadata(&self.config.db_path).ok();
+                let db_size_bytes = db_meta.as_ref().map(|m| m.len());
+                let db_modified_utc = db_meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .map(|st| {
+                        let dt: chrono::DateTime<chrono::Utc> = st.into();
+                        dt.to_rfc3339()
+                    });
+                let wal_path = std::path::PathBuf::from(format!("{}-wal", self.config.db_path.display()));
+                let wal_size_bytes = std::fs::metadata(&wal_path).ok().map(|m| m.len());
+                let schema_version = app_data_dir
+                    .as_deref()
+                    .and_then(|d| std::fs::read_to_string(d.join("node-identity.json")).ok())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("schemaVersion").and_then(Value::as_u64));
+                let migration_history = app_data_dir
+                    .as_deref()
+                    .and_then(|d| std::fs::read_to_string(d.join("migration-history.json")).ok())
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .unwrap_or(Value::Null);
+
+                database_summary = json!({
+                    "path": self.config.db_path.to_string_lossy(),
+                    "dbSizeBytes": db_size_bytes,
+                    "walSizeBytes": wal_size_bytes,
+                    "dbModifiedUtc": db_modified_utc,
+                    "journalMode": journal_mode,
+                    "schemaVersion": schema_version,
+                    "tracksCount": tracks_count,
+                    "releasesCount": releases_count,
+                    "playlistsCount": playlists_count,
+                    "watchedFoldersCount": watched_folders_count,
+                    "curationDraftsCount": curation_drafts_count,
+                    "migrationHistory": migration_history,
+                });
+            }
+
+            if opts.include_doctor {
+                if let Some(dir) = app_data_dir.as_deref() {
+                    let rep = doctor::run_engine_doctor_fast(dir, dragonfish::DEFAULT_CONTROL_PORT);
+                    doctor_report_json = json!({
+                        "label": format!("Engine ({})", std::env::consts::OS),
+                        "dataDir": rep.app_data_dir.to_string_lossy(),
+                        "healthy": rep.is_healthy(),
+                        "checks": rep.checks,
+                    });
+                }
+            }
+
+            if opts.include_crash_logs {
+                if let Some(dir) = app_data_dir.as_deref() {
+                    let log_dir = dir.join("logs");
+                    for crash_path in crate::diagnostics::list_crash_logs(&log_dir).into_iter().take(5) {
+                        let fname = crash_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "crash.log".to_string());
+                        let size_bytes = std::fs::metadata(&crash_path).map(|m| m.len()).unwrap_or(0);
+                        if let Ok(raw) = std::fs::read_to_string(&crash_path) {
+                            let tail = if raw.len() > 16 * 1024 {
+                                let mut start = raw.len() - 16 * 1024;
+                                while start < raw.len() && !raw.is_char_boundary(start) {
+                                    start += 1;
+                                }
+                                raw[start..].to_string()
+                            } else {
+                                raw
+                            };
+                            crash_logs_json.push(json!({
+                                "fileName": fname,
+                                "sizeBytes": size_bytes,
+                                "tail": tail,
+                            }));
+                        }
                     }
                 }
-                shares = smb::list_shares(db).unwrap_or_default();
             }
         }
 
@@ -1103,12 +1387,47 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             Value::Null
         };
 
+        let is_container = std::path::Path::new("/.dockerenv").exists()
+            || app_data_dir
+                .as_deref()
+                .is_some_and(|p| p.to_string_lossy().starts_with("/var/lib/cadence"));
+        let cpu_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+
         json!({
             "idle": idle,
             "activity": self.owner.activity(),
+            "runtime": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "engineId": self.config.engine_id,
+                "libraryId": self.config.library_id,
+                "label": self.config.label,
+                "appDataDir": app_data_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                "isContainer": is_container,
+                "uptimeSecs": now.saturating_duration_since(self.started_at).as_secs(),
+                "cpuCount": cpu_count,
+            },
             "debugState": debug_state,
             "recentLogs": recent_logs,
+            "flightRecorderLogs": flight_recorder_logs,
             "persistedLogTail": persisted_log_tail,
+            "database": database_summary,
+            "doctor": doctor_report_json,
+            "crashLogs": crash_logs_json,
+            "curate": curate_summary,
+            "scanner": scanner_summary,
+            "gemini": gemini_summary,
+            "network": network_summary,
+            "playback": {
+                "activeOutput": self.selected_output(),
+                "activity": self.owner.activity(),
+                "memoryArena": {
+                    "retainedLockedBytes": self.arena.retained_locked_bytes(),
+                    "availableBudgetBytes": self.arena.available_budget_bytes(),
+                },
+            },
             "enrichment": {
                 "runtimeState": rt_state,
                 "cooldownRemainingSecs": cooldown_secs,
@@ -1132,7 +1451,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                 "availableBudgetBytes": self.arena.available_budget_bytes(),
             },
             "build": crate::build_info::current_build_info(),
-            "appDataDir": self.config.db_path.parent().map(|p| p.to_string_lossy().to_string()),
+            "appDataDir": app_data_dir.map(|p| p.to_string_lossy().to_string()),
         })
     }
 
@@ -1180,8 +1499,37 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                 }
             }
             "diagnostics.snapshot" => {
-                let snapshot = self.build_diagnostics_snapshot_data(now);
+                let opts = DiagnosticsSnapshotOptions::from_request(parsed);
+                let snapshot = self.build_diagnostics_snapshot_data_with_opts(now, &opts);
                 json!({ "ok": true, "data": snapshot })
+            }
+            "diagnostics.enrichment.forensics" => {
+                if self.ensure_storage_idle_at(now).is_err() {
+                    return json!({
+                        "ok": false,
+                        "error": {
+                            "code": "deferred_until_idle",
+                            "message": "Playback or cooldown is active; stop playback and wait 30s to inspect cadence.db."
+                        }
+                    });
+                }
+                let Some(db) = self.db.as_ref() else {
+                    return json!({
+                        "ok": false,
+                        "error": { "code": "not_ready", "message": "Database is not open." }
+                    });
+                };
+                let query = enrichment::forensics::ForensicsQuery {
+                    album_query: parsed.get("albumQuery").and_then(Value::as_str).map(str::to_string),
+                    genre_query: parsed.get("genreQuery").and_then(Value::as_str).map(str::to_string),
+                    release_id: parsed.get("releaseId").and_then(Value::as_str).map(str::to_string),
+                    limit: parsed.get("limit").and_then(Value::as_u64).map(|n| n as usize),
+                };
+                let conn = db.conn.lock();
+                match enrichment::forensics::analyze_enrichment_and_genres(&conn, &query) {
+                    Ok(report) => json!({ "ok": true, "data": report }),
+                    Err(msg) => json!({ "ok": false, "error": { "code": "invalid_payload", "message": msg } }),
+                }
             }
             "diagnostics.support.scenarios" => {
                 json!({
@@ -1197,7 +1545,9 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                     .and_then(Value::as_str)
                     .unwrap_or("catalogue_duplicate_art_or_tags");
                 let engine_url = parsed.get("activeEngineUrl").and_then(Value::as_str);
-                let snapshot = self.build_diagnostics_snapshot_data(now);
+                let mut opts = DiagnosticsSnapshotOptions::default();
+                opts.include_enrichment_audit = scenario == "catalogue_duplicate_art_or_tags";
+                let snapshot = self.build_diagnostics_snapshot_data_with_opts(now, &opts);
                 let preview = crate::support_bundle::build_support_preview(
                     scenario,
                     engine_url,
@@ -1226,7 +1576,9 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                     .get("userNotes")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let snapshot = self.build_diagnostics_snapshot_data(now);
+                let mut opts = DiagnosticsSnapshotOptions::default();
+                opts.include_enrichment_audit = scenario == "catalogue_duplicate_art_or_tags";
+                let snapshot = self.build_diagnostics_snapshot_data_with_opts(now, &opts);
                 let output_dir = self
                     .config
                     .db_path
@@ -1250,6 +1602,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                     active_engine_reachable: Some(true),
                     active_engine_probe_error: None,
                     engine_snapshot: Some(snapshot),
+                    enrichment_forensics: None,
                     frontend_context: parsed.get("frontendContext").cloned(),
                 };
                 match crate::support_bundle::generate_support_bundle_to_dir(&output_dir, req) {
@@ -1976,9 +2329,35 @@ mod tests {
         assert_eq!(snap_resp["ok"], true, "{snap_resp}");
         assert_eq!(snap_resp["data"]["idle"], true);
         assert!(snap_resp["data"]["enrichment"].is_object());
-        assert!(snap_resp["data"]["enrichmentAudit"].is_object());
+        assert!(snap_resp["data"]["enrichmentAudit"].is_null());
+        assert!(snap_resp["data"]["database"].is_object());
+        assert!(snap_resp["data"]["doctor"].is_object());
+        assert!(snap_resp["data"]["runtime"].is_object());
         assert!(snap_resp["data"]["smb"].is_object());
         assert!(snap_resp["data"]["memoryArena"].is_object());
+
+        let snap_audit_req = serde_json::to_vec(&json!({
+            "protocolVersion": 2,
+            "engineId": "eng_diag",
+            "libraryId": "lib_diag",
+            "operation": "diagnostics.snapshot",
+            "includeEnrichmentAudit": true,
+        }))
+        .unwrap();
+        let snap_audit_resp = rt.request(&snap_audit_req);
+        assert_eq!(snap_audit_resp["ok"], true, "{snap_audit_resp}");
+        assert!(snap_audit_resp["data"]["enrichmentAudit"].is_object());
+
+        let forensics_req = serde_json::to_vec(&json!({
+            "protocolVersion": 2,
+            "engineId": "eng_diag",
+            "libraryId": "lib_diag",
+            "operation": "diagnostics.enrichment.forensics",
+        }))
+        .unwrap();
+        let forensics_resp = rt.request(&forensics_req);
+        assert_eq!(forensics_resp["ok"], true, "{forensics_resp}");
+        assert!(forensics_resp["data"]["genreSummary"].is_object());
 
         let scenarios_req = serde_json::to_vec(&json!({
             "protocolVersion": 2,

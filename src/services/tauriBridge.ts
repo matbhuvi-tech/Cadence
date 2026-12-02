@@ -149,6 +149,8 @@ export interface SupportDiagnosticsPreview {
   activeEngineUrl?: string | null
   activeEngineReachable: boolean
   activeEngineProbeError?: string | null
+  isRemoteEngine?: boolean
+  remoteEngineSummary?: Record<string, unknown> | null
   desktopDebugState: DebugLogState
   hints: SelfDiagnosisHint[]
   databaseLineage: DatabaseLineageEntry[]
@@ -170,6 +172,7 @@ export interface SupportBundleRequest {
   activeEngineReachable?: boolean
   activeEngineProbeError?: string | null
   engineSnapshot?: Record<string, unknown> | null
+  enrichmentForensics?: Record<string, unknown> | null
   frontendContext?: Record<string, unknown> | null
 }
 
@@ -1921,6 +1924,7 @@ class TauriBridgeService {
     activeEngineReachable?: boolean
     activeEngineProbeError?: string | null
     engineSnapshot?: Record<string, unknown> | null
+    enrichmentForensics?: Record<string, unknown> | null
   }): Promise<SupportDiagnosticsPreview | null> {
     if (this.isTauri()) {
       return await invoke<SupportDiagnosticsPreview>('preview_support_diagnostics', {
@@ -1929,6 +1933,7 @@ class TauriBridgeService {
         activeEngineReachable: input.activeEngineReachable ?? false,
         activeEngineProbeError: input.activeEngineProbeError ?? null,
         engineSnapshot: input.engineSnapshot ?? null,
+        enrichmentForensics: input.enrichmentForensics ?? null,
       })
     }
     return null

@@ -162,7 +162,17 @@ export interface EngineClient {
     action: 'set_mode' | 'flush_if_idle' | 'clear_logs'
     mode?: CaptureMode
   }): Promise<DebugLogState>
-  getDiagnosticsSnapshot(): Promise<Record<string, unknown>>
+  getDiagnosticsSnapshot(opts?: {
+    includeEnrichmentAudit?: boolean
+    includeDoctor?: boolean
+    includeCrashLogs?: boolean
+  }): Promise<Record<string, unknown>>
+  getEnrichmentForensics(input: {
+    albumQuery?: string
+    genreQuery?: string
+    releaseId?: string
+    limit?: number
+  }): Promise<Record<string, unknown>>
   readonly curateTransport: RemoteCurateTransport
 }
 
@@ -471,7 +481,16 @@ export function createEngineClient(
         ...(input.mode ? { mode: input.mode } : {}),
       }),
 
-    getDiagnosticsSnapshot: () => call<Record<string, unknown>>('diagnostics.snapshot'),
+    getDiagnosticsSnapshot: (opts) =>
+      call<Record<string, unknown>>('diagnostics.snapshot', opts ? { ...opts } : undefined),
+
+    getEnrichmentForensics: (input) =>
+      call<Record<string, unknown>>('diagnostics.enrichment.forensics', {
+        ...(input.albumQuery ? { albumQuery: input.albumQuery } : {}),
+        ...(input.genreQuery ? { genreQuery: input.genreQuery } : {}),
+        ...(input.releaseId ? { releaseId: input.releaseId } : {}),
+        ...(input.limit ? { limit: input.limit } : {}),
+      }),
 
     curateTransport,
   }

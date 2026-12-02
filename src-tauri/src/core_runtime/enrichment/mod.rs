@@ -1,4 +1,5 @@
 pub mod artwork_worker;
+pub mod forensics;
 pub mod gate;
 mod grounded;
 pub mod image_store;
