@@ -322,3 +322,17 @@ fn test_replace_queue_preserving_upcoming_keeps_future_items() {
 
 
 
+
+#[test]
+fn bulk_removal_keeps_current_and_adjusts_next_up_boundary() {
+    let mut q = RemoteQueue::default();
+    q.items = vec![make_item("a", "A", "/a"), make_item("b", "B", "/b"), make_item("c", "C", "/c")];
+    q.current_index = 0;
+    q.current_queue_entry_id = Some(q.items[0].queue_entry_id.clone());
+    q.next_up_end_index = Some(3);
+    let ids = vec![q.items[0].queue_entry_id.clone(), q.items[1].queue_entry_id.clone()];
+    cadence_core_lib::remote::remove_queue_entries(&mut q, &ids);
+    assert_eq!(q.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), vec!["a", "c"]);
+    assert_eq!(q.current_index, 0);
+    assert_eq!(q.next_up_end_index, Some(2));
+}
