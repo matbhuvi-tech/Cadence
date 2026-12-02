@@ -424,7 +424,14 @@ pub async fn handle_client_command(cmd: ClientCommand, state: &RemoteState) -> R
                 };
 
                 if let Some((rel_id, trk_id)) = release_match {
-                    play_release_track(state, &rel_id, &trk_id).await
+                    let track = query_release_tracks(state, &rel_id)
+                        .into_iter().find(|track| track.id == trk_id)
+                        .ok_or_else(|| "Track is unavailable".to_string())?;
+                    let path = {
+                        let mut queue = state.queue.lock();
+                        replace_queue_preserving_upcoming(&mut queue, vec![track])
+                    }.ok_or_else(|| "Track is unavailable".to_string())?;
+                    play_track_and_broadcast(state, path, true).await
                 } else {
                     play_track_and_broadcast(state, file_path, false).await
                 }
