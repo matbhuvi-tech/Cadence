@@ -12,6 +12,7 @@ interface QueueViewProps {
   onResumePlayback?: () => void;
   onJumpToIndex: (index: number, queueEntryId?: string) => void;
   onRemoveFromQueue: (index: number, trackId?: string, queueEntryId?: string) => Promise<boolean> | boolean | void;
+  onRemoveAlbum?: (ids: string[]) => Promise<boolean> | boolean | void;
   onClearQueue: () => void;
 }
 
@@ -32,13 +33,14 @@ export const QueueView: React.FC<QueueViewProps> = ({
   onResumePlayback,
   onJumpToIndex,
   onRemoveFromQueue,
+  onRemoveAlbum,
   onClearQueue,
 }) => {
-  const [removing, setRemoving] = useState<{ key: string; revision: number } | null>(null);
+  const [removing, setRemoving] = useState<{ keys: string[]; revision: number } | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
   useEffect(() => {
     if (!removing) return;
-    if (conflictMessage || (queue.revision !== removing.revision && !queue.items.some(item => (item.queueEntryId || item.id) === removing.key))) {
+    if (conflictMessage || (queue.revision !== removing.revision && !queue.items.some(item => removing.keys.includes(item.queueEntryId || item.id)))) {
       setRemoving(null);
       return;
     }
@@ -142,9 +144,14 @@ export const QueueView: React.FC<QueueViewProps> = ({
             const isActivelyPlaying = isCurrent && status.isPlaying && !status.isPaused;
             const isPaused = isCurrent && status.isPaused;
             const isPending = pendingEntryId ? item.queueEntryId === pendingEntryId : isCurrent && isLoadingTrack;
-            const isRemoving = removing?.key === (item.queueEntryId || item.id);
+            const isRemoving = removing?.keys.includes(item.queueEntryId || item.id);
+            const groupStart = idx === 0 || queue.items[idx - 1].album !== item.album;
+            const group = groupStart ? queue.items.slice(idx, (() => { const next = queue.items.findIndex((entry, i) => i > idx && entry.album !== item.album); return next < 0 ? queue.items.length : next; })()) : [];
+            const albumIds = group.filter(entry => entry.queueEntryId && entry.queueEntryId !== (status.currentQueueEntryId || queue.currentQueueEntryId || (isPlaybackActive ? queue.items[queue.currentIndex]?.queueEntryId : undefined))).map(entry => entry.queueEntryId!);
 
             return (
+              <React.Fragment key={item.queueEntryId || `${item.id}-${idx}`}>
+              {group.length > 1 && albumIds.length > 0 && onRemoveAlbum && <div className="flex items-center justify-between px-2 pt-2 text-xs text-zinc-400"><span className="truncate">{item.album}</span><button type="button" aria-label={`Remove upcoming ${item.album} tracks`} disabled={Boolean(removing)} className="min-h-12 px-2 text-rose-300 disabled:opacity-50" onClick={() => { setRemoveError(null); setRemoving({ keys: albumIds, revision: queue.revision }); void Promise.resolve(onRemoveAlbum(albumIds)).then(ok => { if (ok === false) { setRemoving(null); setRemoveError('Could not remove album tracks. Try again.'); } }).catch(() => { setRemoving(null); setRemoveError('Could not remove album tracks. Try again.'); }); }}>Remove album</button></div>}
               <div
                 key={item.queueEntryId || `${item.id}-${idx}`}
                 className={`flex items-center justify-between p-3 rounded-2xl border transition-all ${
@@ -200,7 +207,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
                   <button
                     onClick={() => {
                       setRemoveError(null);
-                      setRemoving({ key: item.queueEntryId || item.id, revision: queue.revision });
+                      setRemoving({ keys: [item.queueEntryId || item.id], revision: queue.revision });
                       void Promise.resolve(onRemoveFromQueue(idx, item.id, item.queueEntryId)).then(ok => {
                         if (ok === false) { setRemoving(null); setRemoveError('Could not remove track. Check the connection and try again.'); }
                       }).catch(() => { setRemoving(null); setRemoveError('Could not remove track. Check the connection and try again.'); });
@@ -213,6 +220,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
                   </button>
                 </div>
               </div>
+              </React.Fragment>
             );
           })
         )}

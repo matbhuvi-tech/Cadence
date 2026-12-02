@@ -144,6 +144,7 @@ pub enum ClientCommand {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
+    RemoveQueueEntries { queue_entry_ids: Vec<String>, expected_revision: Option<u64> },
     ReorderQueue {
         queue_entry_id: String,
         target_queue_entry_id: String,
@@ -471,6 +472,26 @@ pub async fn handle_client_command(cmd: ClientCommand, state: &RemoteState) -> R
         }
         ClientCommand::RemoveFromQueue { index, track_id, queue_entry_id, expected_revision } => {
             remove_from_queue(state, index, track_id, queue_entry_id, expected_revision).await
+        }
+        ClientCommand::RemoveQueueEntries { queue_entry_ids, expected_revision } => {
+            let mut q = state.queue.lock();
+            if expected_revision.is_some_and(|revision| revision != q.revision) {
+                drop(q);
+                if let Err(conflict) = check_revision(state, expected_revision) { let _ = state.event_tx.send(conflict); }
+                return Err("Queue revision conflict".to_string());
+            }
+            let current = q.current_queue_entry_id.clone();
+            let ids: std::collections::HashSet<_> = queue_entry_ids.into_iter().collect();
+            let adjusted_next = q.next_up_end_index.map(|end| {
+                end.saturating_sub(q.items.iter().take(end).filter(|item| Some(&item.queue_entry_id) != current.as_ref() && ids.contains(&item.queue_entry_id)).count())
+            });
+            q.items.retain(|item| Some(&item.queue_entry_id) == current.as_ref() || !ids.contains(&item.queue_entry_id));
+            q.current_index = current.as_ref().and_then(|id| q.items.iter().position(|item| &item.queue_entry_id == id)).map(|index| index as isize).unwrap_or(-1);
+            q.next_up_end_index = adjusted_next;
+            q.revision += 1;
+            drop(q);
+            state.broadcast_queue_update();
+            Ok(())
         }
         ClientCommand::ReorderQueue { queue_entry_id, target_queue_entry_id, expected_revision } => {
             reorder_queue(state, &queue_entry_id, &target_queue_entry_id, expected_revision).await

@@ -115,3 +115,12 @@ it('never retries a removed entry at its old index', async () => {
   expect(result.current.conflictEvent).toBe('That track was removed from the queue. Choose another track.')
   expect(result.current.isConnected).toBe(true)
 })
+
+it('removes a group of queue entries in one Core command and retains the current entry', async () => {
+  const { client, result } = setup()
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+  client.execute.mockResolvedValue({ ...snapshot, revision: 2, queue: { ...snapshot.queue, entries: [snapshot.queue.entries[0]] } })
+  await act(async () => { await result.current.removeAlbum(['a', 'b', 'c']) })
+  expect(client.execute).toHaveBeenCalledTimes(1)
+  expect(client.execute.mock.calls[0][0]).toMatchObject({ operation: 'queue.replace', expectedRevision: 1, entries: [snapshot.queue.entries[0]] })
+})
