@@ -22,6 +22,7 @@ export const FORMAT_OPTIONS: { label: string; value: string; colorClass?: string
 ];
 
 export interface CatalogFacets {
+  composer?: string;
   era?: string;
   format?: string;
   language?: string;
@@ -187,6 +188,7 @@ export function filterAndSortReleases(
 
     if (facets.favoritesOnly && !rel.isFavorite) return false;
     if (facets.compilationsOnly && !rel.isCompilation) return false;
+    if (facets.composer && rel.composerName?.trim().toLocaleLowerCase() !== facets.composer.toLocaleLowerCase()) return false;
     if (facets.era && !matchesReleaseEra(rel.releaseYear, facets.era)) return false;
     if (facets.format && !matchesReleaseFormat(rel, facets.format)) return false;
     if (facets.language && detectReleaseLanguage(rel).toLowerCase() !== facets.language.toLowerCase()) {

@@ -17,6 +17,7 @@ interface FacetShelfProps {
   onChangeSortBy: (sort: SortBy) => void;
   availableLanguages: string[];
   availableGenres: GenreOption[];
+  availableComposers: string[];
   isFilterShelfOpen: boolean;
   onToggleFilterShelf: () => void;
 }
@@ -28,6 +29,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
   onChangeSortBy,
   availableLanguages,
   availableGenres,
+  availableComposers,
   isFilterShelfOpen,
   onToggleFilterShelf,
 }) => {
@@ -36,6 +38,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
     facets.format,
     facets.language,
     facets.genre,
+    facets.composer,
     facets.compilationsOnly,
   ].filter(Boolean).length;
 
@@ -150,6 +153,7 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
               <X className="w-3 h-3" />
             </button>
           )}
+          {facets.composer && <button type="button" onClick={() => onChangeFacets({ ...facets, composer: undefined })} className="min-h-12 px-2 text-xs text-amber-300">Composer: {facets.composer} ×</button>}
           {facets.compilationsOnly && (
             <button
               type="button"
@@ -178,8 +182,9 @@ export const FacetShelf: React.FC<FacetShelfProps> = ({
         <div
           role="region"
           aria-label="Album filters"
-          className="px-3 py-3 bg-[#14161C] border-t border-zinc-800/80 space-y-3 text-xs"
+          className="px-3 py-3 bg-[#14161C] border-t border-zinc-800/80 space-y-3 text-xs max-h-[50vh] overflow-y-auto"
         >
+          {availableComposers.length > 0 && <label className="block space-y-1"><span className="block font-mono text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">Composer</span><select aria-label="Composer" value={facets.composer || ''} onChange={event => onChangeFacets({ ...facets, composer: event.target.value || undefined })} className="w-full min-h-12 rounded-xl bg-zinc-900 border border-zinc-800 px-3 text-zinc-200"><option value="">All composers</option>{availableComposers.map(name => <option key={name} value={name}>{name}</option>)}</select></label>}
           {/* Era Row */}
           <div className="space-y-1.5">
             <span className="block font-mono text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">

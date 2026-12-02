@@ -107,6 +107,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   const availableLanguages = useMemo(() => getAvailableLanguages(releases), [releases]);
   const availableGenres = useMemo(() => getAvailableGenres(releases), [releases]);
+  const availableComposers = useMemo(() => [...new Set(releases.map(r => r.composerName?.trim()).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b)), [releases]);
 
   // Filter, search, and sort (matching desktop defaults: Year Newest First)
   const filteredReleases = useMemo(
@@ -159,6 +160,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         onChangeSortBy={setSortBy}
         availableLanguages={availableLanguages}
         availableGenres={availableGenres}
+        availableComposers={availableComposers}
         isFilterShelfOpen={isFilterShelfOpen}
         onToggleFilterShelf={() => setIsFilterShelfOpen((prev) => !prev)}
       />
