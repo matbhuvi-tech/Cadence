@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Trash2, Disc3, Clock, X, Volume2, Pause, Play, AlertCircle } from 'lucide-react';
 import type { RemoteQueue, PlaybackStatus } from '../../types/remote';
 
@@ -11,7 +11,7 @@ interface QueueViewProps {
   onClearConflict?: () => void;
   onResumePlayback?: () => void;
   onJumpToIndex: (index: number, queueEntryId?: string) => void;
-  onRemoveFromQueue: (index: number, trackId?: string, queueEntryId?: string) => void;
+  onRemoveFromQueue: (index: number, trackId?: string, queueEntryId?: string) => Promise<boolean> | boolean | void;
   onClearQueue: () => void;
 }
 
@@ -34,6 +34,17 @@ export const QueueView: React.FC<QueueViewProps> = ({
   onRemoveFromQueue,
   onClearQueue,
 }) => {
+  const [removing, setRemoving] = useState<{ key: string; revision: number } | null>(null);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!removing) return;
+    if (conflictMessage || (queue.revision !== removing.revision && !queue.items.some(item => (item.queueEntryId || item.id) === removing.key))) {
+      setRemoving(null);
+      return;
+    }
+    const timeout = window.setTimeout(() => { setRemoving(null); setRemoveError('Could not confirm removal. Check the queue and try again.'); }, 10000);
+    return () => window.clearTimeout(timeout);
+  }, [removing, queue, conflictMessage]);
   const isPlaybackActive = (status.isPlaying || status.isPaused || isLoadingTrack) && Boolean(status.currentFile);
   const upcomingCount = isPlaybackActive && queue.items.length > 0 ? queue.items.length - 1 : queue.items.length;
   const totalDurationSecs = queue.items.reduce((acc, t) => acc + (t.durationSecs || 0), 0);
@@ -93,6 +104,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
         )}
 
         {/* Conflict Warning Banner */}
+        {removeError && <p role="alert" className="text-xs text-rose-300">{removeError}</p>}
         {conflictMessage && (
           <div className="flex items-center justify-between p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs">
             <div role="status" className="flex items-center space-x-2 min-w-0">
@@ -130,6 +142,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
             const isActivelyPlaying = isCurrent && status.isPlaying && !status.isPaused;
             const isPaused = isCurrent && status.isPaused;
             const isPending = pendingEntryId ? item.queueEntryId === pendingEntryId : isCurrent && isLoadingTrack;
+            const isRemoving = removing?.key === (item.queueEntryId || item.id);
 
             return (
               <div
@@ -166,7 +179,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
                       {item.title}
                     </p>
                     <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                      {isPending ? <span role="status">Starting track…</span> : (
+                      {isRemoving ? <span role="status">Removing…</span> : isPending ? <span role="status">Starting track…</span> : (
                         <>{item.artist} • <span className="text-zinc-500">{item.album}</span></>
                       )}
                     </p>
@@ -185,8 +198,15 @@ export const QueueView: React.FC<QueueViewProps> = ({
                     <span>{formatDuration(item.durationSecs)}</span>
                   </span>
                   <button
-                    onClick={() => onRemoveFromQueue(idx, item.id, item.queueEntryId)}
-                    className="p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 active:scale-95"
+                    onClick={() => {
+                      setRemoveError(null);
+                      setRemoving({ key: item.queueEntryId || item.id, revision: queue.revision });
+                      void Promise.resolve(onRemoveFromQueue(idx, item.id, item.queueEntryId)).then(ok => {
+                        if (ok === false) { setRemoving(null); setRemoveError('Could not remove track. Check the connection and try again.'); }
+                      }).catch(() => { setRemoving(null); setRemoveError('Could not remove track. Check the connection and try again.'); });
+                    }}
+                    disabled={Boolean(removing)}
+                    className="min-h-12 min-w-12 flex items-center justify-center rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-zinc-800 active:scale-95 disabled:opacity-50"
                     title="Remove from queue"
                   >
                     <X className="w-3.5 h-3.5" />
