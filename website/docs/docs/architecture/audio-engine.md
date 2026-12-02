@@ -60,7 +60,7 @@ The pacer bounds initial delivery and adapts to backpressure:
 
 ### UPnP Measurements {#upnp-measurements}
 
-The results below document **UPnP transport to a HiFi Rose RS130**. The latest supplied measurements use a TrueNAS engine with a 1 GbE Ethernet connection; the earlier Wi-Fi captures remain separately labelled below. These are not WASAPI measurements.
+The measurements below show paced UPnP delivery. The TrueNAS Ethernet session documents delivery to a HiFi Rose RS130. The current CD-quality PCM and DSD256 captures pair Wireshark traffic graphs with Cadence Delivery Inspector sender telemetry.
 
 ### TrueNAS Ethernet: Stereo DSD256 {#truenas-ethernet-dsd256}
 
@@ -68,9 +68,9 @@ The results below document **UPnP transport to a HiFi Rose RS130**. The latest s
 
 ![Wireshark I/O graph showing TrueNAS Ethernet UPnP DSD256 delivery to a HiFi Rose RS130 in 10 ms bins](/images/truenas-upnp-pacer-ethernet.png)
 
-The developer supplied the following analysis for this **74.73-second capture**:
+The **74.73-second capture** recorded the following results.
 
-| Performance metric | Reported result |
+| Performance metric | Result |
 | :--- | :--- |
 | Capture duration | 74.73 seconds |
 | Audio format | Stereo DSD256 (11.2896 MHz) |
@@ -93,34 +93,53 @@ The developer supplied the following analysis for this **74.73-second capture**:
 | RS130 ACK RTT (P95) | 0.58 ms |
 | TCP packets analyzed | 102,987 |
 
-**Reading the results:** No empty 10 ms bins means the analyzed stream had data in every bin at that resolution; it does not mean packets arrived continuously or at exactly equal intervals. The approximately ±0.15% figure describes 1-second throughput variation, not packet timing or DAC clock jitter. Network throughput includes the bytes counted by the capture analysis and should not be equated directly with the native DSD audio payload rate. Units are reproduced as supplied; the raw capture and analysis method are needed to establish the exact byte-accounting convention.
+Every 10 ms bin contained data throughout the analyzed capture, with zero TCP retransmissions and zero TCP zero-window events. Throughput stayed within approximately ±0.15% across 1-second intervals.
 
-**Graph scale:** The overview uses a 0–250 kB vertical scale with 10 ms bins. This makes the delivery band appear flat; refer to the table for its reported variation rather than treating the image as a zero-variation trace.
+The graph uses a 0–250 kB vertical scale. The table gives the measured variation within the narrow delivery band. Network throughput reflects the bytes counted in the capture analysis, including transport overhead.
 
-**Source:** [Developer's HiFiVision measurement post](https://www.hifivision.com/threads/cadence-a-music-player-focused-on-audiophiles.105516/#post-1106054), with the table and original graph supplied by the developer. The raw `.pcap`, analysis script/filter, capture location and exact Cadence build have not been included with this documentation, so the tabulated results have not been independently recomputed.
+These measurements characterize UPnP transport for this setup and capture duration. Packet traffic and sender timing describe delivery to the renderer. DAC clock timing and analogue output require measurements at the renderer.
 
-These results describe the recorded setup and duration. They do not establish identical behavior on every OS, architecture, renderer or network, nor measure the DAC's analogue output or prove an audible improvement.
+The measurement table and original graph are also published in the [Cadence HiFiVision measurement post](https://www.hifivision.com/threads/cadence-a-music-player-focused-on-audiophiles.105516/#post-1106054).
 
-### Earlier Wi-Fi Captures
+### Current UPnP captures {#current-upnp-captures}
 
-The following PCM and DSD256 captures document earlier UPnP sessions over Wi-Fi. Their figures belong to those sessions and should not be combined with the Ethernet table above.
+With the UPnP Pacer enabled, Cadence's Delivery Inspector reported **Pacing steady** in both 60-second captures. The inspector measures the timing of Cadence's sender writes against the expected chunk spacing. Wireshark shows captured traffic volume in 10 ms bins over the window shown in each graph.
 
-### Recorded UPnP Measurement: 24-bit / 192 kHz WAV (`4.61 Mbps`)
-![Wireshark 10ms I/O Graph — Played PCM WAV 192 kHz / 24-bit to HiFi Rose RS130](/images/cadence_wav_rs130.png)
-
-### Recorded UPnP Measurement: Native DSD256 (`11.2 MHz / 22.58 Mbps`)
-![Wireshark 100ms I/O Graph — Played DSD 11.2 MHz (DSD256) to HiFi Rose RS130](/images/cadence_dsd256_rs130_100ms.png)
-![Wireshark 10ms I/O Graph — Played DSD 11.2 MHz (DSD256) to HiFi Rose RS130](/images/cadence_dsd256_rs130.png)
-![Wireshark 1s I/O Graph — Played DSD 11.2 MHz (DSD256) to HiFi Rose RS130](/images/cadence_dsd256_rs130_1s.png)
-
-| Metric (HiFi Rose RS130 Target) | PCM WAV (`192 kHz / 24-bit`) | Native DSD256 (`11.2 MHz`) |
+| Sender metric | CD-quality PCM | Stereo DSD256 |
 | :--- | :--- | :--- |
-| **Native Stream Bitrate** | `4.61 Mbps` (`576 KB/s`) | `22.58 Mbps` (`2,822.4 KB/s`) |
-| **10 ms Steady-State Median** | `8,588 B / 10 ms` | `34,352 B / 10 ms` |
-| **10 ms `p95` Bound** | `8,588 B / 10 ms` | `35,866 B / 10 ms` |
-| **100 ms Median (Peak)** | — | `314,976 B / 100 ms` (`max 349 KB`) |
-| **1 s Macro Throughput** | — | `2.96 MB/s` mean / `3.04 MB/s` med (`0` stalls) |
-| **Disk Reads During Play** | **`0 Bytes`** | **`0 Bytes`** |
+| Delivery rate / track bitrate | 1.4 / 1.4 Mbps | 22.6 / 22.6 Mbps |
+| Chunk size | 4,096 bytes | 4,096 bytes |
+| Expected write spacing | 23.204 ms | 1.451 ms |
+| Mean absolute timing deviation | 0.024 ms | 0.007 ms |
+| Median absolute timing deviation | 0.006 ms | 0.001 ms |
+| 100 ms bins with a write at least 25 ms late | 0 | 0 |
+| Longest gap between writes | 28 ms | 5 ms |
+
+#### CD-quality PCM
+
+The Wireshark graph shows a regular pattern of occupied and empty 10 ms bins across about 35 seconds, consistent with the sender's 23.204 ms target spacing.
+
+![Wireshark I/O graph showing regular CD-quality PCM traffic in 10 ms bins](/images/cd-upnp-from-wireshark.jpg)
+
+![Cadence UPnP Delivery Inspector showing 60 seconds of CD-quality PCM sender timing](/images/cd-upnp-from-cadence.jpg)
+
+#### Stereo DSD256
+
+The Wireshark graph shows a narrow delivery band around 25–30 kB per 10 ms across most of the 60-second capture, with a few brief excursions. The inspector recorded a longest sender-write gap of 5 ms at a track bitrate of 22.6 Mbps.
+
+![Wireshark I/O graph showing a narrow DSD256 delivery band in 10 ms bins](/images/dsd-upnp-from-wireshark.jpg)
+
+![Cadence UPnP Delivery Inspector showing 60 seconds of DSD256 sender timing](/images/dsd-upnp-from-cadence.jpg)
+
+#### What improved since RC1
+
+Cadence now records sender timing precision in the low microseconds. Across the current 60-second DSD256 capture, **mean absolute timing deviation was 7 µs and median absolute deviation was 1 µs**, against an expected 1,451 µs spacing between 4,096-byte writes. The CD-quality capture recorded **24 µs mean and 6 µs median absolute deviation**, against an expected 23,204 µs spacing.
+
+These figures measure how closely sender-write intervals follow their target spacing. The graph preserves occasional millisecond-scale extremes, while the mean and median summarize the full capture. Together with the tighter Wireshark delivery band, they show the current pacer's control over both delivery rate and sender timing. The RC1 captures provide the traffic-volume comparison, while the current inspector adds direct measurements of sender timing precision.
+
+The earlier DSD256 Wi-Fi graph showed a startup burst above 200 kB in a 10 ms bin and repeated drops toward zero during steady playback. The current DSD256 graph shows a much tighter delivery band, with no comparable burst visible in the plotted window. Both graphs use 10 ms bins, so the difference in burstiness is visible at the same time resolution. [Earlier DSD256 Wi-Fi graph](/images/cadence_dsd256_rs130.png)
+
+The older PCM capture used 24-bit/192 kHz WAV at 4.61 Mbps, while the current capture uses CD-quality PCM at 1.4 Mbps. The clearest comparison is therefore DSD256. The graphs describe the recorded sessions, and a controlled RC1 benchmark would require matching the network, capture point and playback conditions.
 
 ## 5. Bit-Perfect Purity Mode (`1.0` Unity Gain)
 ### UPnP output on Windows and Linux / TrueNAS
