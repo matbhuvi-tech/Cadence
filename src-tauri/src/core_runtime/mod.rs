@@ -768,7 +768,6 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         if !remaining.is_zero(){
             self.last_stopped_at=Some(Instant::now()-(COOLDOWN_DURATION-remaining.min(COOLDOWN_DURATION)));
             self.idle_gate.apply_recovery_cooldown(remaining.min(COOLDOWN_DURATION).as_millis() as u64);
-            library.record_activity(false).map_err(RuntimeError::Database)?;
         }
         self.library = Some(library);
         self.curate_pending = !curate::list_active_jobs(self.db.as_ref().unwrap()).map_err(|e|RuntimeError::Database(format!("{e:?}")))?.is_empty();
@@ -845,8 +844,9 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             }
         }
         if operation.starts_with("curate.") && operation!="curate.draft.list" {
-            let idle = self.ensure_storage_idle_at(now).is_ok();
-            if !idle {return json!({"ok":false,"error":{"code":"deferred_until_idle"}});}
+            if let Err(error) = self.ensure_storage_idle_at(now) {
+                return self.curate_storage_error(error, "deferred_until_idle");
+            }
             // Authorize the stored path, never trust a frontend-supplied file path.
             let track_id = if operation=="curate.draft.save" {request["draft"]["trackId"].as_str().map(str::to_string)} else {
                 self.db.as_ref().and_then(|db| db.conn.lock().query_row("SELECT track_id FROM remote_curate_drafts WHERE draft_id=?1",rusqlite::params![request["draftId"].as_str().unwrap_or_default()],|r|r.get::<_,String>(0)).ok())
@@ -1686,6 +1686,23 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         }
     }
 
+    fn curate_storage_error(&self, error: RuntimeError, code: &str) -> Value {
+        let message = match error {
+            RuntimeError::TransportNotIdle if self.owner.activity() == "paused" => {
+                "Playback is paused on the engine. Stop playback before committing metadata.".into()
+            }
+            RuntimeError::TransportNotIdle => {
+                "Playback is active on the engine. Stop playback before committing metadata.".into()
+            }
+            RuntimeError::CooldownActive { remaining_ms } => format!(
+                "Playback cooldown is active. Try again in {} s.",
+                remaining_ms.div_ceil(1000)
+            ),
+            _ => "Engine storage is unavailable.".into(),
+        };
+        json!({"ok": false, "error": {"code": code, "message": message}})
+    }
+
     pub(crate) fn try_prepare_async_curate(
         &self,
         body_bytes: &[u8],
@@ -1709,13 +1726,13 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         {
             return Some(Err(json!({ "ok": false, "error": { "code": "identity_mismatch" } })));
         }
-        if self.ensure_storage_idle_at(now).is_err() {
+        if let Err(error) = self.ensure_storage_idle_at(now) {
             let code = if protocol_version == 2 {
                 "deferred_until_idle"
             } else {
                 "not_ready"
             };
-            return Some(Err(json!({ "ok": false, "error": { "code": code } })));
+            return Some(Err(self.curate_storage_error(error, code)));
         }
 
         let Some(draft_id) = parsed.get("draftId").and_then(Value::as_str) else {
@@ -2269,6 +2286,61 @@ mod tests {
         fn apply(&mut self, _action: &RendererAction) -> Result<(), RendererError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn curate_restart_preserves_the_original_cooldown_deadline() {
+        let dir = std::env::temp_dir().join(format!("cadence_guard_{}", uuid::Uuid::new_v4()));
+        let data_dir = dir.join("data");
+        let music_dir = dir.join("music");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let config = HeadlessConfig {
+            db_path: data_dir.join("cadence.db"),
+            engine_id: "eng_guard".into(),
+            library_id: "lib_guard".into(),
+            label: "Guard Test Engine".into(),
+            output: None,
+            headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        };
+        let mut rt = HeadlessCoreRuntime::open(config.clone(), TestRenderer).unwrap();
+        let request = json!({
+            "engineId": "eng_guard",
+            "libraryId": "lib_guard",
+            "operation": "curate.draft.save",
+        });
+        assert_ne!(
+            rt.request_v2_at(request.clone(), Instant::now())["error"]["code"],
+            "deferred_until_idle"
+        );
+
+        rt.configure_library(vec![music_dir.clone()]).unwrap();
+        let stopped_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64 - 15_000;
+        rt.db.as_ref().unwrap().conn.lock().execute(
+            "INSERT INTO engine_transport_guard VALUES (1, 0, ?1)",
+            rusqlite::params![stopped_ms],
+        ).unwrap();
+        drop(rt);
+
+        let mut rt = HeadlessCoreRuntime::open(config, TestRenderer).unwrap();
+        rt.configure_library(vec![music_dir]).unwrap();
+        let persisted_stop: u64 = rt.db.as_ref().unwrap().conn.lock().query_row(
+            "SELECT stopped_ms FROM engine_transport_guard WHERE id=1",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        let blocked = rt.request_v2_at(request.clone(), Instant::now());
+        let after_deadline = rt.request_v2_at(request, Instant::now() + Duration::from_secs(16));
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(persisted_stop, stopped_ms);
+        assert_eq!(blocked["error"]["code"], "deferred_until_idle");
+        assert!(blocked["error"]["message"].as_str().unwrap().contains("cooldown"));
+        assert_ne!(after_deadline["error"]["code"], "deferred_until_idle");
     }
 
     #[test]

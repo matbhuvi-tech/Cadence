@@ -184,10 +184,8 @@ impl Library {
     }
 
     pub fn recovery_cooldown(&self) -> Result<std::time::Duration> {
-        let state: Option<(bool, u64)> = self
-            .db
-            .conn
-            .lock()
+        let conn = self.db.conn.lock();
+        let state: Option<(bool, u64)> = conn
             .query_row(
                 "SELECT active,stopped_ms FROM engine_transport_guard WHERE id=1",
                 [],
@@ -195,15 +193,21 @@ impl Library {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let remaining = state
-            .map(|(active, stopped)| {
-                if active {
-                    30_000
-                } else {
-                    30_000u64.saturating_sub(epoch_ms().saturating_sub(stopped))
-                }
-            })
-            .unwrap_or(0);
+        let now = epoch_ms();
+        let remaining = match state {
+            Some((true, _)) => {
+                // An interrupted session has no recorded stop time. Start its
+                // recovery cooldown once and keep the same deadline on later restarts.
+                conn.execute(
+                    "UPDATE engine_transport_guard SET active=0, stopped_ms=?1 WHERE id=1",
+                    params![now],
+                )
+                .map_err(|e| e.to_string())?;
+                30_000
+            }
+            Some((false, stopped)) => 30_000u64.saturating_sub(now.saturating_sub(stopped)),
+            None => 0,
+        };
         Ok(std::time::Duration::from_millis(remaining))
     }
 
