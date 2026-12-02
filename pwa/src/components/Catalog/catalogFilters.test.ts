@@ -9,3 +9,12 @@ it('filters albums by composer without confusing the album artist', () => {
   ] as DbRelease[]
   expect(filterAndSortReleases(releases, '', { composer: 'Composer A' }, 'title_asc').map(r => r.id)).toEqual(['a'])
 })
+
+it('matches composer, performer and mastering on the same album track', () => {
+  const releases = [{ id: 'a', title: 'A', artistCredit: 'Artists', composerName: 'One', trackFacets: [
+    { composer: 'One', performer: 'Singer A', dr: 8 },
+    { composer: 'Two', performer: 'Singer B', dr: 15 },
+  ] }] as unknown as DbRelease[]
+  expect(filterAndSortReleases(releases, '', { composer: 'Two', performer: 'Singer B', mastering: 'audiophile_dr14' }, 'title_asc')).toHaveLength(1)
+  expect(filterAndSortReleases(releases, '', { composer: 'One', performer: 'Singer B' }, 'title_asc')).toHaveLength(0)
+})
