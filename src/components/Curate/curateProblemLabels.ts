@@ -6,6 +6,7 @@ export const labels: Record<CurateProblemCategoryId, string> = {
   artist_as_album_title: 'Artist used as album title',
   placeholder_track_titles: 'Placeholder track titles',
   missing_artist_and_composer: 'Missing both album artist and composer',
+  missing_track_artist: 'Missing track artist',
   track_artist_copied_from_album: 'Track artist copied from album',
   featured_artist_missing_from_tag: 'Featured artist missing from tag',
   missing_release_year: 'Missing release year',
