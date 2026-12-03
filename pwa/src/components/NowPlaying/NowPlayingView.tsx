@@ -116,15 +116,20 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       );
       setDisplayPosition(next);
     };
-    const interval = window.setInterval(tick, 1000);
+    let interval: number | undefined;
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         tick();
+        if (interval === undefined) interval = window.setInterval(tick, 1000);
+      } else if (interval !== undefined) {
+        window.clearInterval(interval);
+        interval = undefined;
       }
     };
+    onVisibilityChange();
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      window.clearInterval(interval);
+      if (interval !== undefined) window.clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [status.isPlaying, status.isPaused, status.durationSecs, status.currentFile, isScrubbing]);
@@ -137,6 +142,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const artworkId = stream?.releaseId || status.currentFile || '';
   const artworkUrl = artworkId ? getArtworkUrl(artworkId, token, baseUrl, engineKind) : '';
   const upnpRouteLocked = Boolean(status.isPlaying && status.activeDevice?.startsWith('[UPnP]'));
+  const hideOutputSelector = upnpRouteLocked || Boolean(engineKind === 'core' && (status.isPlaying || status.isPaused));
 
   const handleSliderChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setSliderPos(parseFloat(e.target.value));
@@ -214,7 +220,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           {/* Fallback vinyl graphic */}
           {(!artworkUrl || !artworkLoaded) && (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-zinc-900 via-zinc-950 to-black text-zinc-600">
-              <Disc3 className={`w-20 h-20 stroke-[1.2] ${status.isPlaying ? 'animate-spin-slow' : ''}`} style={{ animationDuration: '10s' }} />
+              <Disc3 className="w-20 h-20 stroke-[1.2]" />
               <span className="text-[10px] font-mono tracking-widest text-zinc-500 mt-2">CADENCE ENGINE</span>
             </div>
           )}
@@ -307,11 +313,11 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       <div className="w-full max-w-sm mx-auto bg-zinc-900/60 border border-zinc-800/80 rounded-2xl p-3 flex flex-col space-y-2 mb-2">
         <div className="flex items-center justify-between text-xs text-zinc-400">
           <span className="flex items-center gap-1.5 font-medium"><Speaker className="w-4 h-4 text-[#D4AF37]" />Output Device</span>
-          {canRefreshOutputs && <button type="button" onClick={onRefreshOutputDevices} disabled={isLoadingDevices || isChangingDevice} aria-label="Refresh output devices" className="flex min-h-12 min-w-12 items-center justify-center rounded text-zinc-400 hover:text-white disabled:opacity-50">
+          {canRefreshOutputs && !hideOutputSelector && <button type="button" onClick={onRefreshOutputDevices} disabled={isLoadingDevices || isChangingDevice} aria-label="Refresh output devices" className="flex min-h-12 min-w-12 items-center justify-center rounded text-zinc-400 hover:text-white disabled:opacity-50">
             <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDevices ? 'animate-spin' : ''}`} />
           </button>}
         </div>
-        <select
+        {!hideOutputSelector && <select
           aria-label="Output device"
           value={status.activeDevice || ''}
           onChange={(event) => onChangeOutputDevice(event.target.value)}
@@ -320,7 +326,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         >
           {outputDevices.length === 0 ? <option value="">{isLoadingDevices ? 'Searching outputs…' : 'No output devices found'}</option> : null}
           {outputDevices.map((device) => <option key={device} value={device}>{device}</option>)}
-        </select>
+        </select>}
         {!canRefreshOutputs && <p className="text-[11px] text-zinc-400">Manage this output on the playback engine.</p>}
         {canRefreshOutputs && upnpRouteLocked && <p className="text-[11px] text-zinc-500">Stop playback before switching UPnP renderers to keep the current stream uninterrupted.</p>}
         {deviceError && <p role="alert" className="text-[11px] text-rose-400">{deviceError}</p>}

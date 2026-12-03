@@ -718,25 +718,29 @@ impl DbOperations {
 
     // Releases
     pub fn get_releases(conn: &Connection, only_online: Option<bool>) -> Result<Vec<DbRelease>> {
+        Self::get_releases_page(conn, only_online, i64::MAX, 0)
+    }
+
+    pub fn get_releases_page(conn: &Connection, only_online: Option<bool>, limit: i64, offset: i64) -> Result<Vec<DbRelease>> {
         let sql = if only_online.unwrap_or(false) {
             "SELECT DISTINCT r.id, r.title, r.folder_path, r.folder_name, r.artist_credit, r.composer_name,
                     r.release_year, r.genre_tags, r.front_cover_url, r.backdrop_url, r.target_folder_path,
                     r.is_compilation, r.physical_combo_title, r.created_at, r.master_album_id, r.is_favorite,
                     r.scan_cover_hash, r.scan_cover_source
              FROM releases r
-             WHERE r.id IN (SELECT DISTINCT release_id FROM tracks WHERE is_online = 1)
-             ORDER BY r.title ASC"
+             WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online = 1)
+             ORDER BY r.title ASC, r.id ASC LIMIT ?1 OFFSET ?2"
         } else {
             "SELECT id, title, folder_path, folder_name, artist_credit, composer_name,
                     release_year, genre_tags, front_cover_url, backdrop_url, target_folder_path,
                     is_compilation, physical_combo_title, created_at, master_album_id, is_favorite,
                     scan_cover_hash, scan_cover_source
-             FROM releases ORDER BY title ASC"
+             FROM releases ORDER BY title ASC, id ASC LIMIT ?1 OFFSET ?2"
         };
 
         let mut stmt = conn.prepare(sql)?;
 
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![limit, offset], |row| {
             Ok(DbRelease {
                 id: row.get(0)?,
                 title: row.get(1)?,

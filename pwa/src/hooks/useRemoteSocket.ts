@@ -1554,6 +1554,14 @@ export function useRemoteSocket() {
               expectedRevision: snap.revision,
             };
           }
+        } else if (action === 'remove_queue_entries' && Array.isArray(cmd.queue_entry_ids)) {
+          const ids = new Set(cmd.queue_entry_ids.filter((id): id is string => typeof id === 'string'));
+          coreCmd = {
+            operation: 'queue.replace',
+            entries: snap.queue.entries.filter(e => e.entryId === snap.queue.currentEntryId || !ids.has(e.entryId)),
+            commandId,
+            expectedRevision: snap.revision,
+          };
         } else if (action === 'remove_from_queue') {
           const filtered = snap.queue.entries.filter((e, idx) => {
             if (typeof cmd.queue_entry_id === 'string') return e.entryId !== cmd.queue_entry_id;
@@ -1766,6 +1774,10 @@ export function useRemoteSocket() {
     () => sendCommand({ action: 'clear_queue', expected_revision: queue.revision }),
     [sendCommand, queue.revision]
   );
+  const removeAlbum = useCallback(
+    (ids: string[]) => sendCommand({ action: 'remove_queue_entries', queue_entry_ids: ids, expected_revision: queue.revision }),
+    [sendCommand, queue.revision]
+  );
 
   const retryConnection = useCallback(() => {
     reconnectAttemptRef.current = 0;
@@ -1828,6 +1840,7 @@ export function useRemoteSocket() {
     reorderQueue,
     jumpToQueueIndex,
     removeFromQueue,
+    removeAlbum,
     clearQueue,
   };
 }

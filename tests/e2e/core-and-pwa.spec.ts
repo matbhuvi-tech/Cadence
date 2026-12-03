@@ -248,9 +248,8 @@ test.describe.serial('Cadence Cross-Platform E2E: Desktop + PWA + cadence-headle
 
     await pwaPage.getByRole('button', { name: 'Expand Now Playing' }).click()
     await expect(pwaPage.getByText('Manage this output on the playback engine.')).toBeVisible()
-    const output = pwaPage.getByRole('combobox', { name: 'Output device' })
-    await expect(output).toBeDisabled()
-    await expect(output).toHaveValue(/ROSE/i)
+    await expect(pwaPage.getByRole('combobox', { name: 'Output device' })).toHaveCount(0)
+    await expect(pwaPage.getByText(/ROSE/i).first()).toBeVisible()
 
     await pwaPage.getByRole('button', { name: 'Dismiss Now Playing' }).click()
     const queueTrack = pwaPage.getByRole('button', { name: /Variation 01/ })

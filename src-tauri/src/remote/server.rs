@@ -56,6 +56,7 @@ struct RemoteRelease {
     has_high_res: bool,
     has_flac: bool,
     formats: Vec<String>,
+    track_facets: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     versions: Vec<crate::db::AlbumVersionSummary>,
 }
@@ -427,20 +428,25 @@ async fn get_releases(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let conn = state.db.conn.lock();
-    let releases = DbOperations::get_releases(&conn, Some(true))
+    let limit = q.limit.unwrap_or(100).clamp(1, 2000);
+    let offset = q.offset.unwrap_or(0).min(i64::MAX as usize);
+    let releases = DbOperations::get_releases_page(&conn, Some(true), limit as i64, offset as i64)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if releases.is_empty() { return Ok(Json(Vec::new())); }
+    let placeholders = std::iter::repeat("?").take(releases.len()).collect::<Vec<_>>().join(",");
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT release_id,
                     MAX(CASE WHEN upper(format) IN ('DSF', 'DFF', 'DSDIFF') THEN 1 ELSE 0 END),
                     MAX(CASE WHEN COALESCE(sample_rate, 0) > 48000 OR COALESCE(bit_depth, 0) > 16 THEN 1 ELSE 0 END),
                     MAX(CASE WHEN upper(format) = 'FLAC' THEN 1 ELSE 0 END),
-                    COALESCE(GROUP_CONCAT(DISTINCT upper(format)), '')
-             FROM tracks WHERE is_online = 1 GROUP BY release_id",
-        )
+                    COALESCE(GROUP_CONCAT(DISTINCT upper(format)), ''),
+                    json_group_array(json_object('composer', composer, 'performer', artist_credit, 'dr', dr_score, 'format', format, 'sampleRate', sample_rate, 'bitDepth', bit_depth))
+             FROM tracks WHERE is_online = 1 AND release_id IN ({}) GROUP BY release_id", placeholders
+        ))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let facet_rows = stmt
-        .query_map([], |row| {
+        .query_map(rusqlite::params_from_iter(releases.iter().map(|release| &release.id)), |row| {
             let raw_formats: String = row.get(4)?;
             let formats: Vec<String> = raw_formats
                 .split(',')
@@ -453,23 +459,20 @@ async fn get_releases(
                 row.get::<_, i32>(2)? != 0,
                 row.get::<_, i32>(3)? != 0,
                 formats,
+                serde_json::from_str::<Vec<serde_json::Value>>(&row.get::<_, String>(5)?).unwrap_or_default(),
             ))
         })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut facets = HashMap::new();
     for row in facet_rows {
-        let (release_id, has_dsd, has_high_res, has_flac, formats) =
+        let (release_id, has_dsd, has_high_res, has_flac, formats, track_facets) =
             row.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        facets.insert(release_id, (has_dsd, has_high_res, has_flac, formats));
+        facets.insert(release_id, (has_dsd, has_high_res, has_flac, formats, track_facets));
     }
-    let limit = q.limit.unwrap_or(100);
-    let offset = q.offset.unwrap_or(0);
     let sliced = releases
         .into_iter()
-        .skip(offset)
-        .take(limit)
         .map(|release| {
-            let (has_dsd, has_high_res, has_flac, formats) =
+            let (has_dsd, has_high_res, has_flac, formats, track_facets) =
                 facets.get(&release.id).cloned().unwrap_or_default();
             let versions = if let Some(ref mid) = release.master_album_id {
                 crate::db::DbOperations::get_album_versions(&conn, mid).unwrap_or_default()
@@ -482,6 +485,7 @@ async fn get_releases(
                 has_high_res,
                 has_flac,
                 formats,
+                track_facets,
                 versions,
             }
         })

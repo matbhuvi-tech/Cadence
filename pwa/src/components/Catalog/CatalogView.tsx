@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, Disc3, RefreshCw } from 'lucide-react';
 import type { DbRelease, DbTrack, EngineKind } from '../../types/remote';
 import { fetchReleases, getArtworkUrl } from '../../services/api';
@@ -60,6 +60,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [isFilterShelfOpen, setIsFilterShelfOpen] = useState<boolean>(false);
   const [selectedRelease, setSelectedRelease] = useState<DbRelease | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadedCount, setLoadedCount] = useState(0);
+  const [visibleCount, setVisibleCount] = useState(100);
+  const loadGeneration = useRef(0);
 
   const loadData = (force = false) => {
     if (isCoreMode) {
@@ -77,15 +80,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     }
     setLoading(true);
     setLoadError(null);
-    fetchReleases(token, 2000, 0, baseUrl)
-      .then((data) => {
+    const generation = ++loadGeneration.current;
+    setLoadedCount(0);
+    const loadPages = async () => {
+      const data: DbRelease[] = [];
+      const pageSize = 200;
+      for (;;) {
+        if (generation !== loadGeneration.current) return;
+        if (document.hidden) throw new Error('Catalog loading paused while the app was hidden');
+        const page = await fetchReleases(token, pageSize, data.length, baseUrl);
+        if (generation !== loadGeneration.current) return;
+        data.push(...page);
+        setLoadedCount(data.length);
+        if (page.length < pageSize) break;
+      }
+      if (generation === loadGeneration.current) {
         releaseCache.set(cacheKey, data);
         setReleases(data);
         setLoading(false);
-      })
-      .catch((err) => {
+      }
+    };
+    void loadPages().catch((err) => {
+        if (generation !== loadGeneration.current) return;
         console.error('Failed to load catalog:', err);
-        setLoadError('The catalog could not be loaded. Check the connection and try again.');
+        setLoadError(document.hidden ? 'Catalog loading paused. Refresh to continue.' : 'The catalog could not be loaded. Check the connection and try again.');
         setLoading(false);
       });
   };
@@ -103,16 +121,21 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     if (!isCoreMode) {
       loadData();
     }
+    return () => { loadGeneration.current++; };
   }, [cacheKey, isCoreMode]);
 
   const availableLanguages = useMemo(() => getAvailableLanguages(releases), [releases]);
   const availableGenres = useMemo(() => getAvailableGenres(releases), [releases]);
+  const availableEras = useMemo(() => [...new Set(releases.map(r => r.releaseYear && r.releaseYear > 0 ? `${Math.floor(r.releaseYear / 10) * 10}s` : 'Unknown year'))].sort((a, b) => a.localeCompare(b)), [releases]);
+  const availableComposers = useMemo(() => [...new Set(releases.flatMap(r => [r.composerName, ...(r.trackFacets || []).map(t => t.composer)].map(name => name?.trim()).filter((name): name is string => Boolean(name))) )].sort((a, b) => a.localeCompare(b)), [releases]);
+  const availablePerformers = useMemo(() => [...new Set(releases.flatMap(r => (r.trackFacets || []).flatMap(t => (t.performer || '').split(/\s*(?:;|\s&\s|\s feat\.?\s|\s featuring\s)\s*/i).map(name => name.trim()).filter(Boolean))))].sort((a, b) => a.localeCompare(b)), [releases]);
 
   // Filter, search, and sort (matching desktop defaults: Year Newest First)
   const filteredReleases = useMemo(
     () => filterAndSortReleases(releases, searchQuery, facets, sortBy),
     [releases, searchQuery, facets, sortBy],
   );
+  useEffect(() => { setVisibleCount(100); }, [searchQuery, facets, sortBy, releases]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#0D0E11]">
@@ -159,6 +182,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         onChangeSortBy={setSortBy}
         availableLanguages={availableLanguages}
         availableGenres={availableGenres}
+        availableEras={availableEras}
+        availableComposers={availableComposers}
+        availablePerformers={availablePerformers}
         isFilterShelfOpen={isFilterShelfOpen}
         onToggleFilterShelf={() => setIsFilterShelfOpen((prev) => !prev)}
       />
@@ -168,7 +194,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         {loading ? (
           <div className="flex flex-col items-center justify-center py-24 text-zinc-500">
             <RefreshCw className="w-8 h-8 animate-spin text-[#D4AF37]" />
-            <span className="text-xs mt-3">Loading Audiophile Catalog...</span>
+            <span role="status" className="text-xs mt-3">Loading catalog… {loadedCount > 0 && `${loadedCount} albums loaded`}</span>
           </div>
         ) : loadError ? (
           <div className="flex flex-col items-center justify-center py-20 text-center px-4">
@@ -183,14 +209,15 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            {filteredReleases.map((release) => {
+            {filteredReleases.slice(0, visibleCount).map((release) => {
               const artUrl = getArtworkUrl(release.id, token, baseUrl, engineKind);
               const versionCount = release.versions ? release.versions.length : 0;
               return (
-                <div
+                <button
+                  type="button"
                   key={release.id}
                   onClick={() => setSelectedRelease(release)}
-                  className="group flex flex-col bg-zinc-900/40 border border-zinc-800/60 rounded-2xl overflow-hidden cursor-pointer hover:border-[#D4AF37]/40 active:scale-[0.98] transition-all"
+                  className="group flex flex-col text-left bg-zinc-900/40 border border-zinc-800/60 rounded-2xl overflow-hidden cursor-pointer hover:border-[#D4AF37]/40 active:scale-[0.98] transition-all"
                 >
                   <div className="aspect-square w-full bg-zinc-900 relative overflow-hidden">
                     <img
@@ -228,9 +255,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       )}
                     </div>
                   </div>
-                </div>
+                </button>
               );
             })}
+            {visibleCount < filteredReleases.length && <button type="button" onClick={() => setVisibleCount(count => count + 100)} className="col-span-full min-h-12 rounded-xl border border-zinc-700 text-sm text-zinc-200">Show more albums ({filteredReleases.length - visibleCount} remaining)</button>}
           </div>
         )}
       </div>

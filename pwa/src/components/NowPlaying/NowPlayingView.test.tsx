@@ -101,7 +101,22 @@ describe('NowPlayingView', () => {
       />,
     )
 
-    expect(screen.getByLabelText('Output device')).toBeDisabled()
+    expect(screen.queryByLabelText('Output device')).not.toBeInTheDocument()
     expect(screen.getByText(/Stop playback before switching UPnP renderers/i)).toBeInTheDocument()
   })
+})
+
+
+it('stops its progress timer while the phone is hidden', () => {
+  vi.useFakeTimers()
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  const clear = vi.spyOn(window, 'clearInterval')
+  const view = render(<NowPlayingView status={makeStatus()} token="x" onPlayPause={vi.fn()} onNextTrack={vi.fn()} onPrevTrack={vi.fn()} onSeek={vi.fn()} onVolumeChange={vi.fn()} onTogglePurity={vi.fn()} outputDevices={[]} isLoadingDevices={false} isChangingDevice={false} deviceError={null} onChangeOutputDevice={vi.fn()} onRefreshOutputDevices={vi.fn()} />)
+  visibility.mockReturnValue('hidden')
+  document.dispatchEvent(new Event('visibilitychange'))
+  expect(clear).toHaveBeenCalled()
+  view.unmount()
+  visibility.mockRestore()
+  clear.mockRestore()
+  vi.useRealTimers()
 })

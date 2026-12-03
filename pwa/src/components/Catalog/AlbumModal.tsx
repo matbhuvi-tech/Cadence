@@ -58,7 +58,6 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   onPlayRelease,
   onQueueRelease,
   onPlayTrack,
-  onPlayTrackInRelease,
   onQueueTrack,
   onTriggerToast,
 }) => {
@@ -155,10 +154,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
     }, 750);
 
     void dispatchRemoteAction(
-      () =>
-        onPlayTrackInRelease
-          ? onPlayTrackInRelease(activeReleaseId, track.id)
-          : onPlayTrack(track.filePath),
+      () => onPlayTrack(track.filePath),
       'Unable to reach Cadence to start track playback.'
     ).then((ok) => {
       if (!ok) {

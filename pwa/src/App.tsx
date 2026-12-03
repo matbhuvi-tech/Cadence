@@ -86,6 +86,7 @@ export function App() {
     queueRelease,
     jumpToQueueIndex,
     removeFromQueue,
+    removeAlbum,
     clearQueue,
   } = useRemoteSocket();
   const isLoadingTrack = coreSnapshot?.playback.activity === 'loading';
@@ -268,6 +269,7 @@ export function App() {
             onResumePlayback={playPause}
             onJumpToIndex={jumpToQueueIndex}
             onRemoveFromQueue={removeFromQueue}
+            onRemoveAlbum={removeAlbum}
             onClearQueue={clearQueue}
           />
         )}

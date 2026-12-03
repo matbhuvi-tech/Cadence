@@ -22,6 +22,9 @@ export const FORMAT_OPTIONS: { label: string; value: string; colorClass?: string
 ];
 
 export interface CatalogFacets {
+  composer?: string;
+  performer?: string;
+  mastering?: string;
   era?: string;
   format?: string;
   language?: string;
@@ -126,6 +129,7 @@ export function getAvailableGenres(releases: DbRelease[]) {
 
 export function matchesReleaseEra(year: number | null | undefined, era: string): boolean {
   if (!era) return true;
+  if (era === 'Unknown year') return !year || year <= 0;
   if (!year || year <= 0) return false;
   const decadeMatch = era.match(/^(\d{4})s$/i);
   if (decadeMatch) {
@@ -187,6 +191,20 @@ export function filterAndSortReleases(
 
     if (facets.favoritesOnly && !rel.isFavorite) return false;
     if (facets.compilationsOnly && !rel.isCompilation) return false;
+    if (facets.composer || facets.performer || facets.mastering) {
+      const tracks = rel.trackFacets?.length ? rel.trackFacets : [{ composer: rel.composerName, performer: rel.artistCredit }];
+      const matches = tracks.some(track => {
+        if (facets.composer && (track.composer || '').trim().toLocaleLowerCase() !== facets.composer.toLocaleLowerCase()) return false;
+        if (facets.performer && !(track.performer || '').toLocaleLowerCase().includes(facets.performer.toLocaleLowerCase())) return false;
+        const dr = track.dr ?? 0;
+        if (facets.mastering === 'audiophile_dr14' && dr < 14) return false;
+        if (facets.mastering === 'high_dr10_13' && (dr < 10 || dr >= 14)) return false;
+        if (facets.mastering === 'compressed_dr_low' && (dr <= 0 || dr >= 10)) return false;
+        if (facets.mastering === 'high_res_24bit' && !((track.bitDepth ?? 0) > 16 || (track.sampleRate ?? 0) > 48000 || /^(DSD|DSF|DFF|DSDIFF)$/i.test(track.format || ''))) return false;
+        return true;
+      });
+      if (!matches) return false;
+    }
     if (facets.era && !matchesReleaseEra(rel.releaseYear, facets.era)) return false;
     if (facets.format && !matchesReleaseFormat(rel, facets.format)) return false;
     if (facets.language && detectReleaseLanguage(rel).toLowerCase() !== facets.language.toLowerCase()) {

@@ -239,3 +239,18 @@ fn transaction_rollback_leaves_database_unchanged_and_skipped_files_work() {
     drop(db);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn release_pages_are_stable_for_duplicate_titles() {
+    let (_dir, db) = temp_db("release_pages");
+    let mut conn = db.conn.lock();
+    DbOperations::upsert_releases_batch(&mut conn, &[
+        make_release("b", "Same", "/b", None),
+        make_release("a", "Same", "/a", None),
+        make_release("c", "Zed", "/c", None),
+    ]).unwrap();
+    let first = DbOperations::get_releases_page(&conn, Some(false), 2, 0).unwrap();
+    let second = DbOperations::get_releases_page(&conn, Some(false), 2, 2).unwrap();
+    assert_eq!(first.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+    assert_eq!(second.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["c"]);
+}
