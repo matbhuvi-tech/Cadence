@@ -34,6 +34,22 @@ const cases: [CurateProblemCategoryId, Partial<Release>, Partial<Track>, Release
   ['duplicate_editions_missing_note', {}, {}, { ...release, id: 'duplicate' }],
 ]
 
+test('counts missing track artists as P1 independently of album credits and filters affected albums', () => {
+  const tracks = [
+    { ...track, id: 'blank', artistCredit: '  ' },
+    { ...track, id: 'unknown', artistCredit: 'Unknown Artist' },
+    { ...track, id: 'known', artistCredit: 'Minmini' },
+  ]
+  const summary = evaluateCatalogProblems(tracks, [release], DEFAULT_PRIORITY_SETTINGS)
+  assert.deepEqual(summary.categoryCounts.missing_track_artist, { count: 2, unit: 'tracks' })
+  assert.deepEqual(summary.albumProblems.get('album')?.find(p => p.categoryId === 'missing_track_artist'), {
+    categoryId: 'missing_track_artist', priority: 'P1', affectedTrackIds: ['blank', 'unknown'],
+  })
+  assert.deepEqual(filterAndRankCurateAlbums([release], summary, {
+    priorities: ['P1'], categories: ['missing_track_artist'],
+  }), [release])
+})
+
 for (const [category, releasePatch, trackPatch, duplicate] of cases) {
   test(`detects ${category} only when its predicate is met`, () => {
     const evaluate = (tracks: Track[], releases: Release[]) =>
