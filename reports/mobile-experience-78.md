@@ -1,21 +1,17 @@
 # Mobile experience review and verification — issue #78
 
-## Scope and findings
+## Changes and scope
 
-- Catalog: the mobile shelf offers era, format, language, genre, compilation and favorites; composer was added from release metadata. Desktop performer and mastering facets depend on track-level credit and dynamic range data that the mobile release projection does not yet provide. Mobile composer matching uses the release's single composer value and is not full desktop track-credit parity.
-- Catalog completeness: the local remote fetches up to 2,000 releases. The server currently constructs a full release projection before slicing, so simply requesting multiple pages would repeat expensive database work. Larger libraries remain incomplete; design a bounded paginated projection before expanding this limit.
-- Playback: selecting an album track now uses single-track playback. The local remote preserves the existing upcoming queue when selecting an unqueued catalog track. Core uses its existing single-track command.
-- Now Playing: hide the unavailable UPnP output selector during active streaming; retain signal-chain output information and the existing device-safety rules.
-- Queue: a consecutive album group can be removed in one revision-checked command, excluding the current entry. The queue shows pending and failure feedback. Grouping uses consecutive album titles because local queue entries do not carry release IDs; separate nonconsecutive groups are removed separately.
-- Responsiveness: grouping is linear in queue size. The removal feedback uses one bounded 10-second timeout, active only while a removal awaits confirmation. No new polling or audio delivery changes were introduced.
+- Catalog: mobile offers era, composer, performer, mastering, format, language, genre, compilation and favorites. Track-level composer, performer, dynamic range and format data are projected from each engine; combined track facets require one matching track. Era choices include older and undated releases. Album cards are keyboard-accessible and rendered in batches of 100.
+- The local catalog is requested in pages of 200. The database limits release and facet results to each page and uses a stable title/ID order. Loading shows progress and stops requesting more pages when the app is hidden. Reopening or refreshing after a pause retries the catalog.
+- Selecting an album track uses single-track playback; active UPnP/Core playback does not show a renderer selector.
+- Consecutive album tracks can be removed in one revision-checked queue command while retaining the current entry. Removal shows pending and failure feedback. Since local queue entries lack release IDs, grouping is based on consecutive album titles.
+- Playback UI no longer runs decorative disc/equalizer animations continuously. Its progress timer is suspended while the phone is hidden.
 
-## Evidence and limitations
+## Verification and limitations
 
-- `npm test -- pwa/src/components/Queue/QueueView.test.tsx pwa/src/hooks/useRemoteSocket.test.ts pwa/src/components/Catalog/AlbumModal.test.tsx pwa/src/components/Catalog/catalogFilters.test.ts pwa/src/components/NowPlaying/NowPlayingView.test.tsx`: 13 tests passed. The new interaction tests first failed before implementation.
-- `npm run --prefix pwa build`: passed, with Vite's existing ineffective dynamic import warning.
-- `npm run typecheck:tests`: passed.
-- `npm run lint`: passed with repository warnings.
-- `cargo check --locked --manifest-path src-tauri/Cargo.toml`: passed with existing warnings.
-- Cross-platform Playwright QA was run with bundled Python and a simulated renderer. Physical Android, network latency, playback resource measurements and a real UPnP renderer were not verified. Existing cross-platform QA does not directly cover every new removal or filter behavior.
-- No approved performance baseline was available; no claim is made about actual device latency or audio resource impact. The local backend single-track and bulk-removal paths need dedicated behavioral integration tests.
-- Full desktop filter parity, catalog pagination, mobile accessibility and device performance review remain open. This is not a complete mobile audit.
+- Targeted PWA tests cover selection, track-level filter combinations, a catalog of 2,051 albums, output controls, queue feedback and Core queue commands. Cross-platform QA uses a simulated renderer.
+- Native tests cover stable release page ordering and bulk-removal queue invariants. Local HTTP integration and actual audio hardware remain unverified.
+- A synthetic desktop Node measurement on 20,000 release objects averaged 4.6 ms over ten performer/mastering filter and sort operations; no prior baseline or physical handset measurement was available. This does not measure catalog download, rendering, playback CPU/GPU, audio integrity or network contention.
+- Performer options derive from track artist strings. They do not yet include every separate artist-credit authority, and composer canonicalization is less complete than desktop. Albums with the same consecutive title are treated as one queue group. Offset-based pagination can reflect catalog changes made during a load; the backend does not provide a catalog snapshot revision for this endpoint.
+- Full device accessibility, large-library network/CPU profiling, physical Android and UPnP hardware checks remain user/hardware verification items.

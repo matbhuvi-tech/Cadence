@@ -41,10 +41,7 @@ export const MiniPlayer: React.FC<MiniPlayerProps> = ({
         <div className="flex items-center space-x-3 min-w-0 flex-1 pr-2">
           <div className="w-8 h-8 rounded-lg bg-zinc-800/80 border border-zinc-700/40 flex items-center justify-center shrink-0 overflow-hidden">
             <Disc3
-              className={`w-5 h-5 text-[#D4AF37] ${
-                status.isPlaying && !status.isPaused ? 'animate-spin-slow' : ''
-              }`}
-              style={{ animationDuration: '8s' }}
+              className="w-5 h-5 text-[#D4AF37]"
             />
           </div>
 

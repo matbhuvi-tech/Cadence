@@ -116,15 +116,20 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
       );
       setDisplayPosition(next);
     };
-    const interval = window.setInterval(tick, 1000);
+    let interval: number | undefined;
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         tick();
+        if (interval === undefined) interval = window.setInterval(tick, 1000);
+      } else if (interval !== undefined) {
+        window.clearInterval(interval);
+        interval = undefined;
       }
     };
+    onVisibilityChange();
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      window.clearInterval(interval);
+      if (interval !== undefined) window.clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [status.isPlaying, status.isPaused, status.durationSecs, status.currentFile, isScrubbing]);
@@ -215,7 +220,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           {/* Fallback vinyl graphic */}
           {(!artworkUrl || !artworkLoaded) && (
             <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-zinc-900 via-zinc-950 to-black text-zinc-600">
-              <Disc3 className={`w-20 h-20 stroke-[1.2] ${status.isPlaying ? 'animate-spin-slow' : ''}`} style={{ animationDuration: '10s' }} />
+              <Disc3 className="w-20 h-20 stroke-[1.2]" />
               <span className="text-[10px] font-mono tracking-widest text-zinc-500 mt-2">CADENCE ENGINE</span>
             </div>
           )}

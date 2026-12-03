@@ -380,6 +380,18 @@ fn next_up_insert_index(q: &super::state::RemoteQueue) -> usize {
     q.next_up_end_index.unwrap_or(after_current).min(q.items.len())
 }
 
+pub fn remove_queue_entries(q: &mut super::state::RemoteQueue, queue_entry_ids: &[String]) {
+    let current = q.current_queue_entry_id.clone();
+    let ids: std::collections::HashSet<_> = queue_entry_ids.iter().collect();
+    let adjusted_next = q.next_up_end_index.map(|end| {
+        end.saturating_sub(q.items.iter().take(end).filter(|item| Some(&item.queue_entry_id) != current.as_ref() && ids.contains(&item.queue_entry_id)).count())
+    });
+    q.items.retain(|item| Some(&item.queue_entry_id) == current.as_ref() || !ids.contains(&item.queue_entry_id));
+    q.current_index = current.as_ref().and_then(|id| q.items.iter().position(|item| &item.queue_entry_id == id)).map(|index| index as isize).unwrap_or(-1);
+    q.next_up_end_index = adjusted_next;
+    q.revision += 1;
+}
+
 pub async fn handle_client_command(cmd: ClientCommand, state: &RemoteState) -> Result<(), String> {
     match cmd {
         ClientCommand::SetClientMode { .. } => Ok(()),
@@ -480,15 +492,7 @@ pub async fn handle_client_command(cmd: ClientCommand, state: &RemoteState) -> R
                 if let Err(conflict) = check_revision(state, expected_revision) { let _ = state.event_tx.send(conflict); }
                 return Err("Queue revision conflict".to_string());
             }
-            let current = q.current_queue_entry_id.clone();
-            let ids: std::collections::HashSet<_> = queue_entry_ids.into_iter().collect();
-            let adjusted_next = q.next_up_end_index.map(|end| {
-                end.saturating_sub(q.items.iter().take(end).filter(|item| Some(&item.queue_entry_id) != current.as_ref() && ids.contains(&item.queue_entry_id)).count())
-            });
-            q.items.retain(|item| Some(&item.queue_entry_id) == current.as_ref() || !ids.contains(&item.queue_entry_id));
-            q.current_index = current.as_ref().and_then(|id| q.items.iter().position(|item| &item.queue_entry_id == id)).map(|index| index as isize).unwrap_or(-1);
-            q.next_up_end_index = adjusted_next;
-            q.revision += 1;
+            remove_queue_entries(&mut q, &queue_entry_ids);
             drop(q);
             state.broadcast_queue_update();
             Ok(())

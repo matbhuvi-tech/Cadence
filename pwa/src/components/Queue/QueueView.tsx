@@ -178,7 +178,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
                 >
                   <div className="w-6 flex items-center justify-center shrink-0">
                     {isActivelyPlaying ? (
-                      <Volume2 className="w-4 h-4 text-[#D4AF37] animate-pulse" />
+                      <Volume2 className="w-4 h-4 text-[#D4AF37]" />
                     ) : isPaused ? (
                       <Pause className="w-4 h-4 text-[#D4AF37]" />
                     ) : (

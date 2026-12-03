@@ -474,6 +474,7 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
           folderName: ct.folderName || ct.album || '',
           artistCredit: displayAlbumArtist,
           composerName: ct.composerName ?? null,
+          trackFacets: [],
           releaseYear: ct.releaseYear ?? null,
           genreTags: ct.genreTags?.length ? ct.genreTags.join(', ') : null,
           isCompilation: Boolean(ct.isCompilation),
@@ -499,6 +500,7 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
       }
     }
 
+    bucket.release.trackFacets!.push({ composer: ct.composerName, performer: ct.artist, dr: ct.dynamicRange, format: rawFmt, sampleRate: ct.sampleRate, bitDepth: ct.bitDepth });
     bucket.tracks.push({
       id: ct.id,
       releaseId,

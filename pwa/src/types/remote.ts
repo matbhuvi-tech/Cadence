@@ -129,6 +129,7 @@ export interface DbRelease {
   folderName: string;
   artistCredit: string;
   composerName?: string | null;
+  trackFacets?: Array<{ composer?: string | null; performer?: string | null; dr?: number | null; format?: string | null; sampleRate?: number | null; bitDepth?: number | null }>;
   releaseYear?: number | null;
   genreTags?: string | null;
   frontCoverUrl?: string | null;
