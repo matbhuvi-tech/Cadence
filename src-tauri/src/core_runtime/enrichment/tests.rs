@@ -5,18 +5,28 @@ use super::artwork_worker::{
 use super::gate::{GateOutcome, GateRegistry, BREAKER_PROBE_AFTER, BREAKER_RECOVERIES, BREAKER_THRESHOLD};
 use super::image_store::ImageStore;
 use super::matcher::{
-    assign_tracks, evaluate_album_candidates, string_dist, CandidateAlbum, CandidateTrack,
-    LocalAlbum, LocalTrack, MatchOutcome, VetoCode,
+    assign_tracks, evaluate_album_candidates, evaluate_recording_candidates_for_track,
+    is_missing_track_artist, string_dist, CandidateAlbum, CandidateTrack, CreditProvenance,
+    LocalAlbum, LocalTrack, MatchOutcome, StructuredArtistCredit, TrackResolutionOutcome, VetoCode,
 };
-use super::providers::{BoxFuture, ExternalArtworkProvider, MetadataProvider, ProviderError};
+use super::providers::{
+    parse_acoustid_response, parse_mb_recording_search, AcoustIdClient, BoxFuture,
+    ExternalArtworkProvider, MetadataProvider, ProviderError, RecordingCandidate,
+};
 use super::schema::{
-    accept_album_proposal, apply_user_overlay, compute_enrichment_status, enqueue_rerun,
-    ensure_schema, get_enrichment_album_detail, list_enrichment_artist_portraits,
-    record_file_commit_for_tracks, revert_album_to_file_tags, seed_pending_albums_and_artwork,
-    unlock_album_for_enrichment,
+    accept_album_proposal, apply_user_overlay, build_enrichment_support_audit,
+    compute_enrichment_status, enqueue_rerun, ensure_schema, epoch_secs,
+    get_enrichment_album_detail, list_enrichment_artist_portraits,
+    reconcile_release_effective_credits, reconcile_track_effective_credits,
+    record_file_commit_for_tracks, revert_album_to_file_tags,
+    run_incremental_track_artist_requeue_step, seed_pending_albums_and_artwork,
+    set_acoustid_api_key, unlock_album_for_enrichment, EnrichmentSupportAudit,
+    UserTrackOverlayEdit, TRACK_ARTIST_MIGRATION_KEY,
 };
 use super::worker::{
-    next_user_override_artwork_item, process_text_enrichment_album, EnrichmentIdleGate,
+    next_pending_track, next_user_override_artwork_item, process_text_enrichment_album,
+    process_track_artist_resolution, process_track_artist_resolution_with_acoustid,
+    EnrichmentIdleGate,
     EnrichmentWorker, EnrichmentWorkerConfig,
 };
 use crate::core_runtime::{derive_clean_edition, HeadlessConfig, HeadlessCoreRuntime};
@@ -80,6 +90,13 @@ fn sample_cand_track(idx: u32, title: &str, artist: &str, dur: f64) -> Candidate
         medium_index: idx,
         medium: 1,
         duration_secs: Some(dur),
+        artist_provenance: if is_missing_track_artist(artist) {
+            CreditProvenance::Missing
+        } else {
+            CreditProvenance::ExplicitTrack
+        },
+        inferred_release_artist: None,
+        structured_credits: Vec::new(),
     }
 }
 
@@ -2067,4 +2084,2933 @@ fn audit_and_batch_rerun_guard_transport_before_database_access() {
         let (response, _) = super::handle_enrichment_request(&db, &gate, op, &request, &std::collections::HashMap::new());
         assert_eq!(response["error"]["code"], "transport_busy");
     }
+}
+
+#[test]
+fn is_missing_track_artist_detects_placeholders_and_preserves_real_artists() {
+    use super::matcher::is_missing_track_artist;
+
+    for missing in [
+        "",
+        "   ",
+        "Unknown",
+        "Unknown Artist",
+        "unknown album",
+        "unknown title",
+        "Unknown Performer",
+        "Untitled",
+        "[Untitled]",
+        "Untitled Album",
+        "none",
+        "N/A",
+        "na",
+        "null",
+        "undefined",
+        "blank",
+        "Artist",
+        "Album",
+        "Various",
+        "Various Artists",
+        "VA",
+        "V.A.",
+        "v/a",
+        "Untagged",
+        "0000",
+        "1234",
+        "---",
+        "12-34",
+        "?",
+        "???",
+        "Track 01",
+        "Track01",
+        "audiotrack 04",
+        "track_12",
+        "CD 1",
+        "Disc 2",
+    ] {
+        assert!(is_missing_track_artist(missing), "expected missing for {missing:?}");
+    }
+
+    for valid in [
+        "S. P. Balasubrahmanyam",
+        "A. R. Rahman",
+        "Track",
+        "The Trackers",
+        "10cc",
+        "2Pac",
+        "U2",
+    ] {
+        assert!(!is_missing_track_artist(valid), "expected valid artist for {valid:?}");
+    }
+}
+
+#[test]
+fn track_artist_coverage_multi_root_bucketing_overlays_and_complete_gate() {
+    let dir = temp_dir("cadence-track-artist-coverage");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    let conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+
+    // Two mounts so single-mount fallback does not cross-assign m_nas vs m_local,
+    // plus /music/ost vs /music/ost2 on the same mount to verify prefix boundaries.
+    conn.execute(
+        "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+         VALUES('m_nas', 'NAS', '//nas/music', 'network_smb', 'cifs', CURRENT_TIMESTAMP),
+               ('m_local', 'Local', '/music', 'local', 'ext4', CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO watched_folders(id, mount_id, folder_path, display_name, scan_mode, is_enabled)
+         VALUES('wf_unc', 'm_nas', '//?/UNC/nas/music/ost', 'NAS OST', 'manual', 1),
+               ('wf_ost', 'm_local', '/music/ost', 'OST', 'manual', 1),
+               ('wf_ost2', 'm_local', '/music/ost2', 'OST2', 'manual', 1)",
+        [],
+    )
+    .unwrap();
+
+    conn.execute(
+        "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, composer_name, created_at)
+         VALUES('rel_unc', 'Roja', '//?/UNC/nas/music/ost/Roja', 'Roja', 'A. R. Rahman', 'A. R. Rahman', CURRENT_TIMESTAMP),
+               ('rel_ost', 'Mouna Ragam', '/music/ost/Mouna Ragam', 'Mouna Ragam', 'Ilaiyaraaja', 'Ilaiyaraaja', CURRENT_TIMESTAMP),
+               ('rel_ost2', 'Thalapathi', '/music/ost2/Thalapathi', 'Thalapathi', 'Ilaiyaraaja', 'Ilaiyaraaja', CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+
+    // Every album starts auto_applied / covered for artwork so album/artwork queues are empty.
+    for rid in ["rel_unc", "rel_ost", "rel_ost2"] {
+        conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, raw_signature) VALUES(?1, 'auto_applied', 'sig')",
+            params![rid],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO artwork_items(entity_kind, entity_id, status) VALUES('album', ?1, 'found')",
+            params![rid],
+        )
+        .unwrap();
+    }
+
+    // Track 1 (wf_unc): raw missing "Unknown Artist", composer-only "Ilaiyaraaja", album_artist "A. R. Rahman",
+    // PLUS an auto overlay "S. P. Balasubrahmanyam" -> known!
+    conn.execute(
+        "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, album_artist, composer, track_number, disc_number, duration_secs, format, is_online, created_at)
+         VALUES('t_unc_known', 'rel_unc', 'm_nas', '//?/UNC/nas/music/ost/Roja', 'Roja', '//nas/music/ost/Roja/01.flac', '01.flac', 100, 1, 'Kadhal Rojave', 'Unknown Artist', 'Roja', 'A. R. Rahman', 'A. R. Rahman', 1, 1, 240.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO metadata_overlays(entity_type, entity_id, field_name, value_text, origin, provider, locked)
+         VALUES('track', 't_unc_known', 'track_artist', 'S. P. Balasubrahmanyam', 'auto', 'musicbrainz', 0)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO enrichment_track_state(track_id, release_id, status)
+         VALUES('t_unc_known', 'rel_unc', 'resolved_auto')",
+        [],
+    )
+    .unwrap();
+
+    // Track 2 (wf_unc): raw "Unknown Artist" with composer + album_artist set, NO overlay -> STILL missing!
+    conn.execute(
+        "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, album_artist, composer, track_number, disc_number, duration_secs, format, is_online, created_at)
+         VALUES('t_unc_missing', 'rel_unc', 'm_nas', '//?/UNC/nas/music/ost/Roja', 'Roja', '//nas/music/ost/Roja/02.flac', '02.flac', 100, 1, 'Chinna Chinna', 'Unknown Artist', 'Roja', 'A. R. Rahman', 'A. R. Rahman', 2, 1, 240.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO enrichment_track_state(track_id, release_id, status)
+         VALUES('t_unc_missing', 'rel_unc', 'pending')",
+        [],
+    )
+    .unwrap();
+
+    // Track 3 (wf_ost): missing "Track 01" with needs_review, and empty release_id!
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute(
+        "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, album_artist, composer, track_number, disc_number, duration_secs, format, is_online, created_at)
+         VALUES('t_ost_norel', '', 'm_local', '/music/ost/Loose', 'Loose', '/music/ost/Loose/01.flac', '01.flac', 100, 1, 'Mandram', 'Track 01', 'Mouna Ragam', 'Ilaiyaraaja', 'Ilaiyaraaja', 1, 1, 240.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute(
+        "INSERT INTO enrichment_track_state(track_id, release_id, status)
+         VALUES('t_ost_norel', '', 'needs_review')",
+        [],
+    )
+    .unwrap();
+
+    // Track 4 (wf_ost2): known performer "K. J. Yesudas" under /music/ost2 (must NOT bleed into /music/ost)
+    conn.execute(
+        "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, album_artist, composer, track_number, disc_number, duration_secs, format, is_online, created_at)
+         VALUES('t_ost2_known', 'rel_ost2', 'm_local', '/music/ost2/Thalapathi', 'Thalapathi', '/music/ost2/Thalapathi/01.flac', '01.flac', 100, 1, 'Kaattu Kuyilu', 'K. J. Yesudas', 'Thalapathi', 'Ilaiyaraaja', 'Ilaiyaraaja', 1, 1, 240.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+
+    // Seed canonical artists + track_artist_credits:
+    // - A. R. Rahman (Composer only, on rel_unc)
+    // - S. P. Balasubrahmanyam (Primary, on t_unc_known)
+    // - Ilaiyaraaja (Composer only, on t_ost_norel + t_ost2_known)
+    // - K. J. Yesudas (Primary, on t_ost2_known)
+    // - V.A. (placeholder, must be ignored)
+    conn.execute(
+        "INSERT INTO canonical_artists(id, name, primary_role, created_at)
+         VALUES('art_ar', 'A. R. Rahman', 'Composer', CURRENT_TIMESTAMP),
+               ('art_spb', 'S. P. Balasubrahmanyam', 'Primary', CURRENT_TIMESTAMP),
+               ('art_il', 'Ilaiyaraaja', 'Composer', CURRENT_TIMESTAMP),
+               ('art_kjy', 'K. J. Yesudas', 'Primary', CURRENT_TIMESTAMP),
+               ('art_va', 'V.A.', 'Primary', CURRENT_TIMESTAMP)",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO track_artist_credits(track_id, canonical_artist_id, role, credit_order)
+         VALUES('t_unc_known', 'art_spb', 'Primary', 0),
+               ('t_unc_known', 'art_ar', 'Composer', 1),
+               ('t_unc_missing', 'art_ar', 'Composer', 0),
+               ('t_unc_missing', 'art_va', 'Primary', 1),
+               ('t_ost_norel', 'art_il', 'Composer', 0),
+               ('t_ost2_known', 'art_kjy', 'Primary', 0),
+               ('t_ost2_known', 'art_il', 'Composer', 1)",
+        [],
+    )
+    .unwrap();
+
+    let status = compute_enrichment_status(&conn, "active", None, None, None, vec![]).unwrap();
+    // Global track_artists_pending == 1 -> must NOT be "complete" even though albums & artwork are idle!
+    assert_eq!(status.state, "active");
+    assert_eq!(status.total_tracks, 4);
+    assert_eq!(status.known_track_artists, 2);
+    assert_eq!(status.missing_track_artists, 2);
+    assert_eq!(status.track_artist_coverage_percent, 50);
+    assert_eq!(status.track_artists_pending, 1);
+    assert_eq!(status.track_artists_needs_review, 1);
+    assert_eq!(status.track_artists_auto_applied, 1);
+    // Portrait artists: art_ar, art_spb, art_il, art_kjy (art_va ignored; art_il included even with empty release_id)
+    assert_eq!(status.total_artists, 4);
+    // Performer artists: only art_spb and art_kjy (Primary/Featured/Performer)
+    assert_eq!(status.performer_artists_count, 2);
+
+    let r_unc = status.roots.iter().find(|r| r.folder_id == "wf_unc").unwrap();
+    assert_eq!(r_unc.total_tracks, 2);
+    assert_eq!(r_unc.known_track_artists, 1);
+    assert_eq!(r_unc.missing_track_artists, 1);
+    assert_eq!(r_unc.track_artist_coverage_percent, 50);
+    assert_eq!(r_unc.track_artists_pending, 1);
+    assert_eq!(r_unc.track_artists_auto_applied, 1);
+    assert_eq!(r_unc.total_artists, 2);
+    assert_eq!(r_unc.performer_artists_count, 1);
+
+    let r_ost = status.roots.iter().find(|r| r.folder_id == "wf_ost").unwrap();
+    assert_eq!(r_ost.total_tracks, 1);
+    assert_eq!(r_ost.known_track_artists, 0);
+    assert_eq!(r_ost.missing_track_artists, 1);
+    assert_eq!(r_ost.track_artists_needs_review, 1);
+    assert_eq!(r_ost.total_artists, 1);
+    assert_eq!(r_ost.performer_artists_count, 0);
+
+    let r_ost2 = status.roots.iter().find(|r| r.folder_id == "wf_ost2").unwrap();
+    assert_eq!(r_ost2.total_tracks, 1);
+    assert_eq!(r_ost2.known_track_artists, 1);
+    assert_eq!(r_ost2.missing_track_artists, 0);
+    assert_eq!(r_ost2.track_artist_coverage_percent, 100);
+    assert_eq!(r_ost2.total_artists, 2);
+    assert_eq!(r_ost2.performer_artists_count, 1);
+
+    // Once the pending track resolves, status transitions to "complete".
+    conn.execute(
+        "UPDATE enrichment_track_state SET status = 'no_match' WHERE track_id = 't_unc_missing'",
+        [],
+    )
+    .unwrap();
+    let status_done = compute_enrichment_status(&conn, "active", None, None, None, vec![]).unwrap();
+    assert_eq!(status_done.track_artists_pending, 0);
+    assert_eq!(status_done.state, "complete");
+}
+
+#[test]
+fn provenance_gates_route_soundtrack_composer_repeats_to_review_while_solo_studio_auto_applies() {
+    use super::providers::parse_apple_collection_response;
+
+    let apple_json = json!({
+        "results": [
+            {
+                "wrapperType": "collection",
+                "collectionId": 777,
+                "collectionName": "Osthi (Original Motion Picture Soundtrack)",
+                "artistName": "S. Thaman",
+                "releaseDate": "2011-11-01T00:00:00Z"
+            },
+            { "wrapperType": "track", "trackId": 1, "trackNumber": 1, "trackName": "Kalasala Kalasala", "artistName": "L. R. Eswari", "artistId": 101, "trackTimeMillis": 240000 },
+            { "wrapperType": "track", "trackId": 2, "trackNumber": 2, "trackName": "Pondaati", "artistName": "Ranjith", "artistId": 102, "trackTimeMillis": 250000 },
+            { "wrapperType": "track", "trackId": 3, "trackNumber": 3, "trackName": "Neduvaali", "artistName": "Rahul Nambiar", "artistId": 103, "trackTimeMillis": 230000 },
+            { "wrapperType": "track", "trackId": 4, "trackNumber": 4, "trackName": "Unnale Unnale", "artistName": "Rita", "artistId": 104, "trackTimeMillis": 260000 },
+            { "wrapperType": "track", "trackId": 5, "trackNumber": 5, "trackName": "Vaada Vaada", "artistName": "Shankar Mahadevan", "artistId": 105, "trackTimeMillis": 220000 },
+            { "wrapperType": "track", "trackId": 6, "trackNumber": 6, "trackName": "Thaman Theme", "artistName": "Vijay Yesudas", "artistId": 106, "trackTimeMillis": 210000 },
+            { "wrapperType": "track", "trackId": 7, "trackNumber": 7, "trackName": "Osthi Theme 1", "artistName": "S. Thaman", "artistId": 100, "trackTimeMillis": 180000 },
+            { "wrapperType": "track", "trackId": 8, "trackNumber": 8, "trackName": "Osthi Theme 2", "artistName": "S. Thaman", "artistId": 100, "trackTimeMillis": 190000 }
+        ]
+    });
+    let cand_ost = parse_apple_collection_response(777, &apple_json).unwrap();
+    assert_eq!(cand_ost.tracks[6].artist_provenance, CreditProvenance::ExplicitSameAsRelease);
+    assert_eq!(cand_ost.tracks[0].artist_provenance, CreditProvenance::ExplicitTrack);
+
+    let local_ost = LocalAlbum {
+        release_id: "rel_ost".into(),
+        title: "Osthi (Original Motion Picture Soundtrack)".into(),
+        artist: "S. Thaman".into(),
+        year: Some(2011),
+        discs_total: 1,
+        tracks: vec![
+            sample_local_track("t1", 1, "Kalasala Kalasala", "Unknown Artist", 240.0),
+            sample_local_track("t2", 2, "Pondaati", "Unknown Artist", 250.0),
+            sample_local_track("t3", 3, "Neduvaali", "Unknown Artist", 230.0),
+            sample_local_track("t4", 4, "Unnale Unnale", "Unknown Artist", 260.0),
+            sample_local_track("t5", 5, "Vaada Vaada", "Unknown Artist", 220.0),
+            sample_local_track("t6", 6, "Thaman Theme", "Unknown Artist", 210.0),
+            sample_local_track("t7", 7, "Osthi Theme 1", "Unknown Artist", 180.0),
+            sample_local_track("t8", 8, "Osthi Theme 2", "Unknown Artist", 190.0),
+        ],
+        ..Default::default()
+    };
+    let eval_ost = evaluate_album_candidates(&local_ost, &[cand_ost]);
+    assert_eq!(eval_ost.outcome, MatchOutcome::NeedsReview);
+    let prop_ost = eval_ost.proposal.unwrap();
+    for i in 0..6 {
+        assert!(prop_ost.tracks[i].auto_apply_fields.contains(&"track_artist".to_string()));
+    }
+    for i in 6..8 {
+        assert!(!prop_ost.tracks[i].auto_apply_fields.contains(&"track_artist".to_string()));
+        assert!(prop_ost.tracks[i].review_fields.contains(&"track_artist".to_string()));
+        assert_eq!(
+            prop_ost.tracks[i].review_reason.as_deref(),
+            Some("soundtrack_composer_as_track_artist_suspect")
+        );
+    }
+
+    // Solo studio album: ExplicitSameAsRelease auto-applies when no soundtrack/VA/distinct-vocalist cues exist.
+    let solo_json = json!({
+        "results": [
+            {
+                "wrapperType": "collection",
+                "collectionId": 888,
+                "collectionName": "Blue",
+                "artistName": "Joni Mitchell",
+                "releaseDate": "1971-06-22T00:00:00Z"
+            },
+            { "wrapperType": "track", "trackId": 1, "trackNumber": 1, "trackName": "All I Want", "artistName": "Joni Mitchell", "artistId": 200, "trackTimeMillis": 212000 },
+            { "wrapperType": "track", "trackId": 2, "trackNumber": 2, "trackName": "My Old Man", "artistName": "Joni Mitchell", "artistId": 200, "trackTimeMillis": 214000 }
+        ]
+    });
+    let cand_solo = parse_apple_collection_response(888, &solo_json).unwrap();
+    let local_solo = LocalAlbum {
+        release_id: "rel_solo".into(),
+        title: "Blue".into(),
+        artist: "Joni Mitchell".into(),
+        year: Some(1971),
+        discs_total: 1,
+        tracks: vec![
+            sample_local_track("s1", 1, "All I Want", "Unknown Artist", 212.0),
+            sample_local_track("s2", 2, "My Old Man", "Unknown Artist", 214.0),
+        ],
+        ..Default::default()
+    };
+    let eval_solo = evaluate_album_candidates(&local_solo, &[cand_solo]);
+    assert_eq!(eval_solo.outcome, MatchOutcome::AutoApply);
+    let prop_solo = eval_solo.proposal.unwrap();
+    assert!(prop_solo.tracks.iter().all(|t| t.auto_apply_fields.contains(&"track_artist".to_string())));
+}
+
+#[test]
+fn release_inferred_credit_never_auto_applies_and_persists_structured_credits_on_explicit_tracks() {
+    let dir = temp_dir("cadence-release-inferred-gate");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+             VALUES('m1', 'Local', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, created_at)
+             VALUES('rel_inf', 'Unknown Album', ?1, 'Roja', 'Unknown Artist', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, disc_number, duration_secs, format, is_online, created_at)
+             VALUES('ti_1', 'rel_inf', 'm1', ?1, 'Roja', ?2, '01.flac', 100, 1, 'Theme', 'Unknown Artist', 'Unknown Album', 1, 1, 180.0, 'FLAC', 1, CURRENT_TIMESTAMP),
+                   ('ti_2', 'rel_inf', 'm1', ?1, 'Roja', ?3, '02.flac', 100, 1, 'Chinna Chinna Aasai', 'Unknown Artist', 'Unknown Album', 2, 1, 295.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+            params![
+                dir.to_string_lossy(),
+                dir.join("01.flac").to_string_lossy(),
+                dir.join("02.flac").to_string_lossy(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status) VALUES('rel_inf', 'pending')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let cand = CandidateAlbum {
+        provider: "musicbrainz".into(),
+        external_release_id: "mb-inf".into(),
+        album: "Roja".into(),
+        artist: "A. R. Rahman".into(),
+        is_va: false,
+        year: Some(1992),
+        original_year: Some(1992),
+        mediums: 1,
+        composer: None,
+        genre: None,
+        artwork_url: None,
+        tracks: vec![
+            CandidateTrack {
+                track_id: Some("rec-1".into()),
+                title: "Theme".into(),
+                artist: String::new(),
+                index: 1,
+                medium_index: 1,
+                medium: 1,
+                duration_secs: Some(180.0),
+                artist_provenance: CreditProvenance::ReleaseInferred,
+                inferred_release_artist: Some("A. R. Rahman".into()),
+                structured_credits: Vec::new(),
+            },
+            CandidateTrack {
+                track_id: Some("rec-2".into()),
+                title: "Chinna Chinna Aasai".into(),
+                artist: "Minmini".into(),
+                index: 2,
+                medium_index: 2,
+                medium: 1,
+                duration_secs: Some(295.0),
+                artist_provenance: CreditProvenance::ExplicitRecording,
+                inferred_release_artist: None,
+                structured_credits: vec![StructuredArtistCredit {
+                    name: "Minmini".into(),
+                    sort_name: Some("Minmini".into()),
+                    mbid: Some("mb-minmini".into()),
+                    apple_artist_id: None,
+                    role: "Primary".into(),
+                    join_phrase: String::new(),
+                    order: 0,
+                }],
+            },
+        ],
+    };
+
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+    let provider: Arc<dyn MetadataProvider> = Arc::new(MockMetadataProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        delay: Duration::ZERO,
+        cands: vec![cand],
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let changed = {
+        let mut conn = db.conn.lock();
+        rt.block_on(process_text_enrichment_album(&mut conn, "rel_inf", &[provider], &gate, None))
+    };
+    assert!(changed);
+
+    let conn = db.conn.lock();
+    let status: String = conn
+        .query_row("SELECT status FROM enrichment_album_state WHERE release_id='rel_inf'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status, "auto_applied");
+
+    // Track 1 (ReleaseInferred) must NOT receive any track_artist overlay
+    let t1_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM metadata_overlays WHERE entity_type='track' AND entity_id='ti_1' AND field_name='track_artist'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(t1_count, 0);
+
+    // Track 2 (ExplicitRecording) must persist value, credit_provenance, and structured_credits_json
+    let (val, prov, credits_json): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT value_text, credit_provenance, structured_credits_json
+             FROM metadata_overlays WHERE entity_type='track' AND entity_id='ti_2' AND field_name='track_artist'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(val, "Minmini");
+    assert_eq!(prov.as_deref(), Some("explicit_recording"));
+    assert!(credits_json.as_deref().unwrap_or("").contains("mb-minmini"));
+}
+
+#[test]
+fn granular_user_locks_preserve_sibling_tracks_and_accept_proposal_respects_locks() {
+    use super::schema::is_entity_or_field_user_locked;
+
+    let dir = temp_dir("cadence-granular-locks");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+         VALUES('m1', 'Local', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+        params![dir.to_string_lossy()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, created_at)
+         VALUES('rel_g', 'Roja', ?1, 'Roja', 'A. R. Rahman', CURRENT_TIMESTAMP)",
+        params![dir.to_string_lossy()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, disc_number, duration_secs, format, is_online, created_at)
+         VALUES('tg_1', 'rel_g', 'm1', ?1, 'Roja', ?2, '01.flac', 100, 1, 'Song 1', 'Unknown Artist', 'Roja', 1, 1, 200.0, 'FLAC', 1, CURRENT_TIMESTAMP),
+               ('tg_2', 'rel_g', 'm1', ?1, 'Roja', ?3, '02.flac', 100, 1, 'Song 2', 'Unknown Artist', 'Roja', 2, 1, 210.0, 'FLAC', 1, CURRENT_TIMESTAMP),
+               ('tg_3', 'rel_g', 'm1', ?1, 'Roja', ?4, '03.flac', 100, 1, 'Theme', 'Unknown Artist', 'Roja', 3, 1, 150.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+        params![
+            dir.to_string_lossy(),
+            dir.join("01.flac").to_string_lossy(),
+            dir.join("02.flac").to_string_lossy(),
+            dir.join("03.flac").to_string_lossy(),
+        ],
+    )
+    .unwrap();
+
+    let proposal_json = json!({
+        "provider": "musicbrainz",
+        "externalReleaseId": "mb-roja",
+        "album": "Roja (Remastered)",
+        "albumArtist": "A. R. Rahman",
+        "tracks": [
+            {
+                "localTrackId": "tg_1",
+                "proposedArtist": "Wrong Proposed Singer",
+                "artistProvenance": "explicit_track"
+            },
+            {
+                "localTrackId": "tg_2",
+                "proposedArtist": "Sujatha",
+                "artistProvenance": "explicit_recording",
+                "structuredCredits": [{ "name": "Sujatha", "mbid": "mb-sujatha", "role": "Primary", "joinPhrase": "", "order": 0 }]
+            },
+            {
+                "localTrackId": "tg_3",
+                "proposedArtist": "A. R. Rahman",
+                "artistProvenance": "release_inferred"
+            }
+        ]
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO enrichment_album_state(release_id, status, provider, external_release_id, distance, proposal_json)
+         VALUES('rel_g', 'needs_review', 'musicbrainz', 'mb-roja', 0.10, ?1)",
+        params![proposal_json],
+    )
+    .unwrap();
+
+    // Editing only tg_1 leaves sibling tg_2 unlocked and does NOT force album status to user_locked
+    apply_user_overlay(
+        &mut conn,
+        "rel_g",
+        &Map::new(),
+        &[UserTrackOverlayEdit {
+            track_id: "tg_1".into(),
+            title: None,
+            artist: Some("Minmini".into()),
+            year: None,
+        }],
+        "manual_edit",
+        None,
+    )
+    .unwrap();
+
+    let status_after_single: String = conn
+        .query_row("SELECT status FROM enrichment_album_state WHERE release_id='rel_g'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status_after_single, "needs_review");
+    assert!(is_entity_or_field_user_locked(&conn, "track", "tg_1", "track_artist").unwrap());
+    assert!(!is_entity_or_field_user_locked(&conn, "track", "tg_2", "track_artist").unwrap());
+
+    // Accepting the proposal preserves tg_1's user lock, writes tg_2 with provenance/credits, and skips release_inferred tg_3
+    accept_album_proposal(&mut conn, "rel_g").unwrap();
+
+    let tg1_val: String = conn
+        .query_row(
+            "SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id='tg_1' AND field_name='track_artist'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tg1_val, "Minmini");
+
+    let (tg2_val, tg2_prov, tg2_credits): (String, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT value_text, credit_provenance, structured_credits_json
+             FROM metadata_overlays WHERE entity_type='track' AND entity_id='tg_2' AND field_name='track_artist'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(tg2_val, "Sujatha");
+    assert_eq!(tg2_prov.as_deref(), Some("explicit_recording"));
+    assert!(tg2_credits.as_deref().unwrap_or("").contains("mb-sujatha"));
+
+    let tg3_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM metadata_overlays WHERE entity_type='track' AND entity_id='tg_3' AND field_name='track_artist'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tg3_count, 0);
+
+    // Locking release album + album_artist + all online tracks' track_artist transitions album status to user_locked
+    let mut rel_fields = Map::new();
+    rel_fields.insert("album".into(), json!("Roja (User Cut)"));
+    rel_fields.insert("album_artist".into(), json!("A. R. Rahman (User)"));
+    apply_user_overlay(
+        &mut conn,
+        "rel_g",
+        &rel_fields,
+        &[UserTrackOverlayEdit {
+            track_id: "tg_3".into(),
+            title: None,
+            artist: Some("Instrumental".into()),
+            year: None,
+        }],
+        "manual_edit",
+        None,
+    )
+    .unwrap();
+    let status_after_all: String = conn
+        .query_row("SELECT status FROM enrichment_album_state WHERE release_id='rel_g'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(status_after_all, "user_locked");
+}
+
+#[test]
+fn track_count_mismatch_auto_applies_unambiguous_tracks_while_parking_duplicates_and_drift() {
+    let local = LocalAlbum {
+        release_id: "rel_2cd".into(),
+        title: "Mouna Ragam".into(),
+        artist: "Ilaiyaraaja".into(),
+        year: Some(1986),
+        discs_total: 1,
+        tracks: vec![
+            sample_local_track("t1", 1, "Mandram Vandha", "Unknown Artist", 280.0),
+            sample_local_track("t2", 2, "Nilave Vaa", "Unknown Artist", 260.0),
+            sample_local_track("t3", 3, "Nilaave Vaa Duet", "Unknown Artist", 250.0),
+            sample_local_track("t4", 4, "Theme Music", "Unknown Artist", 180.0),
+        ],
+        ..Default::default()
+    };
+
+    // 2CD candidate: 6 tracks (triggers TrackCountMismatch), including:
+    // - t1: exact match, unique title, duration within 4s -> AUTO APPLY
+    // - t2: exact match, unique title, duration drifts by 7s (> 4.0s) -> NEEDS REVIEW ("duration_drift")
+    // - t3: exact match, unique title, duration within 4s -> AUTO APPLY on best, but runner-up disagrees -> NEEDS REVIEW ("ambiguous_runner_up_track_artist")
+    // - t4: duplicate sibling "Theme Music (Reprise)" on candidate -> NEEDS REVIEW ("duplicate_title_on_release")
+    let cand_best = CandidateAlbum {
+        provider: "musicbrainz".into(),
+        external_release_id: "mb-2cd-best".into(),
+        album: "Mouna Ragam".into(),
+        artist: "Ilaiyaraaja".into(),
+        is_va: false,
+        year: Some(1986),
+        original_year: Some(1986),
+        mediums: 2,
+        composer: None,
+        genre: None,
+        artwork_url: None,
+        tracks: vec![
+            CandidateTrack {
+                track_id: Some("11111111-1111-1111-1111-111111111111".into()),
+                title: "Mandram Vandha".into(),
+                artist: "S. P. Balasubrahmanyam".into(),
+                index: 1,
+                medium_index: 1,
+                medium: 1,
+                duration_secs: Some(281.5),
+                artist_provenance: CreditProvenance::ExplicitRecording,
+                inferred_release_artist: None,
+                structured_credits: vec![StructuredArtistCredit {
+                    name: "S. P. Balasubrahmanyam".into(),
+                    sort_name: None,
+                    mbid: Some("mb-spb".into()),
+                    apple_artist_id: None,
+                    role: "Primary".into(),
+                    join_phrase: String::new(),
+                    order: 0,
+                }],
+            },
+            CandidateTrack {
+                track_id: Some("22222222-2222-2222-2222-222222222222".into()),
+                title: "Nilave Vaa".into(),
+                artist: "S. P. Balasubrahmanyam".into(),
+                index: 2,
+                medium_index: 2,
+                medium: 1,
+                duration_secs: Some(267.0), // 7.0s drift > 4.0s
+                artist_provenance: CreditProvenance::ExplicitRecording,
+                inferred_release_artist: None,
+                structured_credits: Vec::new(),
+            },
+            CandidateTrack {
+                track_id: Some("33333333-3333-3333-3333-333333333333".into()),
+                title: "Nilaave Vaa Duet".into(),
+                artist: "S. Janaki".into(),
+                index: 3,
+                medium_index: 3,
+                medium: 1,
+                duration_secs: Some(251.0),
+                artist_provenance: CreditProvenance::ExplicitRecording,
+                inferred_release_artist: None,
+                structured_credits: Vec::new(),
+            },
+            CandidateTrack {
+                track_id: Some("44444444-4444-4444-4444-444444444444".into()),
+                title: "Theme Music".into(),
+                artist: "K. S. Chithra".into(),
+                index: 4,
+                medium_index: 4,
+                medium: 1,
+                duration_secs: Some(180.0),
+                artist_provenance: CreditProvenance::ExplicitRecording,
+                inferred_release_artist: None,
+                structured_credits: Vec::new(),
+            },
+            CandidateTrack {
+                track_id: Some("55555555-5555-5555-5555-555555555555".into()),
+                title: "Theme Music (Reprise)".into(),
+                artist: "Ilaiyaraaja".into(),
+                index: 5,
+                medium_index: 1,
+                medium: 2,
+                duration_secs: Some(181.0),
+                artist_provenance: CreditProvenance::ExplicitSameAsRelease,
+                inferred_release_artist: None,
+                structured_credits: Vec::new(),
+            },
+            CandidateTrack {
+                track_id: Some("66666666-6666-6666-6666-666666666666".into()),
+                title: "Oho Megam Vandhadho".into(),
+                artist: "S. Janaki".into(),
+                index: 6,
+                medium_index: 2,
+                medium: 2,
+                duration_secs: Some(275.0),
+                artist_provenance: CreditProvenance::ExplicitRecording,
+                inferred_release_artist: None,
+                structured_credits: Vec::new(),
+            },
+        ],
+    };
+
+    let mut cand_runner_up = cand_best.clone();
+    cand_runner_up.external_release_id = "mb-2cd-ru".into();
+    cand_runner_up.album = "Mouna Ragam (Special Edition)".into();
+    cand_runner_up.tracks[2].artist = "K. J. Yesudas".into(); // disagrees on t3
+
+    let eval = evaluate_album_candidates(&local, &[cand_best, cand_runner_up]);
+    assert_eq!(eval.outcome, MatchOutcome::NeedsReview);
+    assert!(eval.vetoes.iter().any(|v| v.code == VetoCode::TrackCountMismatch));
+
+    let prop = eval.proposal.expect("proposal must be preserved for per-track auto-apply");
+    let t1 = prop.tracks.iter().find(|t| t.local_track_id == "t1").unwrap();
+    assert!(t1.auto_apply_fields.contains(&"track_artist".to_string()));
+    assert!(t1.review_fields.is_empty());
+
+    let t2 = prop.tracks.iter().find(|t| t.local_track_id == "t2").unwrap();
+    assert!(!t2.auto_apply_fields.contains(&"track_artist".to_string()));
+    assert!(t2.review_fields.contains(&"track_artist".to_string()));
+    assert_eq!(t2.review_reason.as_deref(), Some("duration_drift"));
+
+    let t3 = prop.tracks.iter().find(|t| t.local_track_id == "t3").unwrap();
+    assert!(!t3.auto_apply_fields.contains(&"track_artist".to_string()));
+    assert!(t3.review_fields.contains(&"track_artist".to_string()));
+    assert_eq!(t3.review_reason.as_deref(), Some("ambiguous_runner_up_track_artist"));
+
+    let t4 = prop.tracks.iter().find(|t| t.local_track_id == "t4").unwrap();
+    assert!(!t4.auto_apply_fields.contains(&"track_artist".to_string()));
+    assert!(t4.review_fields.contains(&"track_artist".to_string()));
+    assert_eq!(t4.review_reason.as_deref(), Some("duplicate_title_on_release"));
+}
+
+#[test]
+fn recording_lookup_mbid_validation_and_scoped_evidence_consensus() {
+    let mb_json = json!({
+        "recordings": [
+            {
+                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "title": "Chinna Chinna Aasai",
+                "length": 295000,
+                "score": 98,
+                "artist-credit": [
+                    {"name": "Minmini", "joinphrase": "", "artist": {"id": "mb-min", "name": "Minmini", "sort-name": "Minmini"}}
+                ],
+                "releases": [
+                    {"id": "r1", "title": "Roja"},
+                    {"id": "r2", "title": "Roja (OST)"}
+                ]
+            }
+        ]
+    });
+    let parsed = parse_mb_recording_search(&mb_json);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].artist, "Minmini");
+    assert_eq!(parsed[0].artist_provenance, CreditProvenance::ExplicitRecording);
+    assert_eq!(parsed[0].duration_secs, Some(295.0));
+    assert_eq!(parsed[0].release_titles, vec!["Roja", "Roja (OST)"]);
+
+    let local_album = LocalAlbum {
+        release_id: "rel_roja".into(),
+        title: "Roja (Original Motion Picture Soundtrack)".into(),
+        artist: "A. R. Rahman".into(),
+        year: Some(1992),
+        discs_total: 1,
+        tracks: vec![
+            sample_local_track("t_roja_1", 1, "Chinna Chinna Aasai", "Unknown Artist", 295.0),
+            sample_local_track("t_roja_2", 2, "Kadhal Rojave", "S. P. Balasubrahmanyam", 300.0),
+        ],
+        ..Default::default()
+    };
+    let mut trk = local_album.tracks[0].clone();
+    trk.mb_recording_id = Some("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa".into());
+
+    // 1. Direct MBID happy path -> ResolvedAuto at 0.96
+    let by_id_ok = parsed[0].clone();
+    let d_ok = evaluate_recording_candidates_for_track(&local_album, &trk, Some(&by_id_ok), &[], true);
+    assert_eq!(d_ok.outcome, TrackResolutionOutcome::ResolvedAuto);
+    assert_eq!(d_ok.resolution_route, "mb_recording_id");
+    assert!((d_ok.confidence - 0.96).abs() < 1e-6);
+
+    // 2. Direct MBID title divergence -> NeedsReview("mbid_title_divergence")
+    let mut by_id_bad_title = by_id_ok.clone();
+    by_id_bad_title.title = "Completely Different Song".into();
+    let d_title = evaluate_recording_candidates_for_track(&local_album, &trk, Some(&by_id_bad_title), &[], true);
+    assert_eq!(d_title.outcome, TrackResolutionOutcome::NeedsReview);
+    assert_eq!(d_title.reason_code.as_deref(), Some("mbid_title_divergence"));
+
+    // 3. Direct MBID duration divergence -> NeedsReview("mbid_duration_divergence")
+    let mut by_id_bad_dur = by_id_ok.clone();
+    by_id_bad_dur.duration_secs = Some(210.0);
+    let d_dur = evaluate_recording_candidates_for_track(&local_album, &trk, Some(&by_id_bad_dur), &[], true);
+    assert_eq!(d_dur.outcome, TrackResolutionOutcome::NeedsReview);
+    assert_eq!(d_dur.reason_code.as_deref(), Some("mbid_duration_divergence"));
+
+    // 4. Scoped evidence on OST: composer/ExplicitSameAsRelease rejected, 2 real performer recordings -> 0.94 ResolvedAuto
+    let composer_cand = RecordingCandidate {
+        provider: "musicbrainz".into(),
+        recording_id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb".into(),
+        title: "Chinna Chinna Aasai".into(),
+        artist: "A. R. Rahman".into(), // matches album artist/composer on OST -> rejected!
+        artist_provenance: CreditProvenance::ExplicitSameAsRelease,
+        structured_credits: Vec::new(),
+        duration_secs: Some(295.0),
+        release_titles: vec!["Roja (Original Motion Picture Soundtrack)".into()],
+        score: 95,
+    };
+    let rec_a = RecordingCandidate {
+        provider: "musicbrainz".into(),
+        recording_id: "cccccccc-cccc-cccc-cccc-cccccccccccc".into(),
+        title: "Chinna Chinna Aasai".into(),
+        artist: "Minmini".into(),
+        artist_provenance: CreditProvenance::ExplicitRecording,
+        structured_credits: parsed[0].structured_credits.clone(),
+        duration_secs: Some(294.0),
+        release_titles: vec!["Roja (Original Motion Picture Soundtrack)".into()],
+        score: 99,
+    };
+    let rec_b = RecordingCandidate {
+        provider: "musicbrainz".into(),
+        recording_id: "dddddddd-dddd-dddd-dddd-dddddddddddd".into(),
+        title: "Chinna Chinna Aasai".into(),
+        artist: "Minmini".into(),
+        artist_provenance: CreditProvenance::ExplicitRecording,
+        structured_credits: parsed[0].structured_credits.clone(),
+        duration_secs: Some(296.0),
+        release_titles: vec!["Roja".into()],
+        score: 92,
+    };
+
+    // Single surviving match -> 0.89, held under strict_holdout=true, auto-applied under strict_holdout=false
+    let d_single_strict = evaluate_recording_candidates_for_track(
+        &local_album,
+        &trk,
+        None,
+        &[composer_cand.clone(), rec_a.clone()],
+        true,
+    );
+    assert_eq!(d_single_strict.outcome, TrackResolutionOutcome::NeedsReview);
+    assert!((d_single_strict.confidence - 0.89).abs() < 1e-6);
+
+    let d_single_relaxed = evaluate_recording_candidates_for_track(
+        &local_album,
+        &trk,
+        None,
+        &[composer_cand.clone(), rec_a.clone()],
+        false,
+    );
+    assert_eq!(d_single_relaxed.outcome, TrackResolutionOutcome::ResolvedAuto);
+
+    // Two corroborating recordings -> 0.94, ResolvedAuto even under strict_holdout=true
+    let d_consensus = evaluate_recording_candidates_for_track(
+        &local_album,
+        &trk,
+        None,
+        &[composer_cand, rec_a.clone(), rec_b],
+        true,
+    );
+    assert_eq!(d_consensus.outcome, TrackResolutionOutcome::ResolvedAuto);
+    assert!((d_consensus.confidence - 0.94).abs() < 1e-6);
+    assert_eq!(d_consensus.proposed_artist.as_deref(), Some("Minmini"));
+
+    // Conflicting performer artists -> NeedsReview("ambiguous_recording_credits")
+    let mut rec_conflict = rec_a.clone();
+    rec_conflict.recording_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee".into();
+    rec_conflict.artist = "K. S. Chithra".into();
+    let d_conflict = evaluate_recording_candidates_for_track(
+        &local_album,
+        &trk,
+        None,
+        &[rec_a, rec_conflict],
+        true,
+    );
+    assert_eq!(d_conflict.outcome, TrackResolutionOutcome::NeedsReview);
+    assert_eq!(d_conflict.reason_code.as_deref(), Some("ambiguous_recording_credits"));
+}
+
+struct StepB2MockProvider {
+    transient_left: AtomicUsize,
+}
+
+impl MetadataProvider for StepB2MockProvider {
+    fn name(&self) -> &'static str {
+        "musicbrainz"
+    }
+
+    fn lookup_album<'a>(
+        &'a self,
+        _local: &'a LocalAlbum,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        // Return a 2CD album that causes TrackCountMismatch and does NOT pair t_unmatched
+        Box::pin(async {
+            Ok(vec![CandidateAlbum {
+                provider: "musicbrainz".into(),
+                external_release_id: "mb-album-partial".into(),
+                album: "Roja".into(),
+                artist: "A. R. Rahman".into(),
+                is_va: false,
+                year: Some(1992),
+                original_year: Some(1992),
+                mediums: 2,
+                composer: None,
+                genre: None,
+                artwork_url: None,
+                tracks: vec![
+                    CandidateTrack {
+                        track_id: Some("11111111-aaaa-bbbb-cccc-111111111111".into()),
+                        title: "Rukkumani Rukkumani".into(),
+                        artist: "S. P. Balasubrahmanyam".into(),
+                        index: 1,
+                        medium_index: 1,
+                        medium: 1,
+                        duration_secs: Some(360.0),
+                        artist_provenance: CreditProvenance::ExplicitRecording,
+                        inferred_release_artist: None,
+                        structured_credits: Vec::new(),
+                    },
+                    CandidateTrack {
+                        track_id: Some("22222222-aaaa-bbbb-cccc-222222222222".into()),
+                        title: "Bonus Instrumental".into(),
+                        artist: String::new(),
+                        index: 2,
+                        medium_index: 2,
+                        medium: 1,
+                        duration_secs: Some(120.0),
+                        artist_provenance: CreditProvenance::ReleaseInferred,
+                        inferred_release_artist: Some("A. R. Rahman".into()),
+                        structured_credits: Vec::new(),
+                    },
+                ],
+            }])
+        })
+    }
+
+    fn lookup_recording_by_id<'a>(
+        &'a self,
+        mbid: &'a str,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Option<RecordingCandidate>, ProviderError>> {
+        let mbid = mbid.to_string();
+        Box::pin(async move {
+            if mbid == "99999999-1111-2222-3333-444444444444" {
+                Ok(Some(RecordingCandidate {
+                    provider: "musicbrainz".into(),
+                    recording_id: mbid,
+                    title: "Pudhu Vellai Mazhai".into(),
+                    artist: "Sujatha & Unni Menon".into(),
+                    artist_provenance: CreditProvenance::ExplicitRecording,
+                    structured_credits: vec![StructuredArtistCredit {
+                        name: "Sujatha".into(),
+                        sort_name: None,
+                        mbid: Some("mb-sujatha".into()),
+                        apple_artist_id: None,
+                        role: "Primary".into(),
+                        join_phrase: " & ".into(),
+                        order: 0,
+                    }],
+                    duration_secs: Some(315.0),
+                    release_titles: vec!["Roja".into()],
+                    score: 100,
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    fn search_recordings_by_evidence<'a>(
+        &'a self,
+        track_title: &'a str,
+        _album_hint: Option<&'a str>,
+        _artist_or_composer_hint: Option<&'a str>,
+        _duration_secs: f64,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<RecordingCandidate>, ProviderError>> {
+        let title = track_title.to_string();
+        let rem = self.transient_left.load(Ordering::Acquire);
+        Box::pin(async move {
+            if title == "Transient Track" && rem > 0 {
+                self.transient_left.fetch_sub(1, Ordering::AcqRel);
+                return Err(ProviderError::RetryLater(Duration::from_secs(10)));
+            }
+            if title == "Chinna Chinna Aasai" {
+                Ok(vec![
+                    RecordingCandidate {
+                        provider: "musicbrainz".into(),
+                        recording_id: "aaaaaaaa-2222-3333-4444-555555555555".into(),
+                        title: "Chinna Chinna Aasai".into(),
+                        artist: "Minmini".into(),
+                        artist_provenance: CreditProvenance::ExplicitRecording,
+                        structured_credits: vec![StructuredArtistCredit {
+                            name: "Minmini".into(),
+                            sort_name: None,
+                            mbid: Some("mb-minmini".into()),
+                            apple_artist_id: None,
+                            role: "Primary".into(),
+                            join_phrase: String::new(),
+                            order: 0,
+                        }],
+                        duration_secs: Some(295.0),
+                        release_titles: vec!["Roja".into()],
+                        score: 99,
+                    },
+                    RecordingCandidate {
+                        provider: "musicbrainz".into(),
+                        recording_id: "bbbbbbbb-2222-3333-4444-555555555555".into(),
+                        title: "Chinna Chinna Aasai".into(),
+                        artist: "Minmini".into(),
+                        artist_provenance: CreditProvenance::ExplicitRecording,
+                        structured_credits: Vec::new(),
+                        duration_secs: Some(296.0),
+                        release_titles: vec!["Roja (Original Motion Picture Soundtrack)".into()],
+                        score: 94,
+                    },
+                ])
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    }
+}
+
+#[test]
+fn step_b2_worker_resolves_pending_track_on_track_count_mismatch_album() {
+    let dir = temp_dir("cadence-step-b2");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+             VALUES('m1', 'Local', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, created_at)
+             VALUES('rel_b2', 'Roja', ?1, 'Roja', 'A. R. Rahman', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        // t_b2_1 pairs cleanly with album track 1 and auto-applies despite TrackCountMismatch
+        // t_b2_2 pairs with ReleaseInferred track 2 -> stays missing -> queued as 'pending' for Step B2
+        // t_b2_3 has embedded musicbrainz_recording_id -> prioritized first by next_pending_track
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, disc_number, duration_secs, format, musicbrainz_recording_id, is_online, created_at)
+             VALUES('t_b2_1', 'rel_b2', 'm1', ?1, 'Roja', ?2, '01.flac', 100, 1, 'Rukkumani Rukkumani', 'Unknown Artist', 'Roja', 1, 1, 360.0, 'FLAC', NULL, 1, CURRENT_TIMESTAMP),
+                   ('t_b2_2', 'rel_b2', 'm1', ?1, 'Roja', ?3, '02.flac', 100, 1, 'Chinna Chinna Aasai', 'Unknown Artist', 'Roja', 2, 1, 295.0, 'FLAC', NULL, 1, CURRENT_TIMESTAMP),
+                   ('t_b2_3', 'rel_b2', 'm1', ?1, 'Roja', ?4, '03.flac', 100, 1, 'Pudhu Vellai Mazhai', 'Unknown Artist', 'Roja', 3, 1, 315.0, 'FLAC', '99999999-1111-2222-3333-444444444444', 1, CURRENT_TIMESTAMP)",
+            params![
+                dir.to_string_lossy(),
+                dir.join("01.flac").to_string_lossy(),
+                dir.join("02.flac").to_string_lossy(),
+                dir.join("03.flac").to_string_lossy(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status) VALUES('rel_b2', 'pending')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+    let provider: Arc<dyn MetadataProvider> = Arc::new(StepB2MockProvider {
+        transient_left: AtomicUsize::new(0),
+    });
+    let providers = vec![provider];
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    // Step B: album evaluation applies t_b2_1 and leaves album in needs_review (TrackCountMismatch),
+    // while queueing t_b2_2 and t_b2_3 as pending in enrichment_track_state.
+    {
+        let mut conn = db.conn.lock();
+        let changed = rt.block_on(process_text_enrichment_album(
+            &mut conn,
+            "rel_b2",
+            &providers,
+            &gate,
+            None,
+        ));
+        assert!(changed);
+
+        let st_1: String = conn
+            .query_row("SELECT status FROM enrichment_track_state WHERE track_id='t_b2_1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st_1, "resolved_auto");
+
+        // next_pending_track prioritizes t_b2_3 because it carries an embedded MBID
+        let first_pending = next_pending_track(&conn).unwrap();
+        assert_eq!(first_pending, ("t_b2_3".to_string(), "rel_b2".to_string()));
+
+        // Resolve t_b2_3 via MBID lookup
+        let applied_3 = rt.block_on(process_track_artist_resolution(
+            &mut conn,
+            "t_b2_3",
+            "rel_b2",
+            &providers,
+            &gate,
+            true,
+        ));
+        assert!(applied_3);
+        let ov_3: String = conn
+            .query_row(
+                "SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id='t_b2_3' AND field_name='track_artist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ov_3, "Sujatha & Unni Menon");
+
+        // Now next_pending_track picks t_b2_2 (Chinna Chinna Aasai, no MBID)
+        let second_pending = next_pending_track(&conn).unwrap();
+        assert_eq!(second_pending, ("t_b2_2".to_string(), "rel_b2".to_string()));
+
+        let applied_2 = rt.block_on(process_track_artist_resolution(
+            &mut conn,
+            "t_b2_2",
+            "rel_b2",
+            &providers,
+            &gate,
+            true,
+        ));
+        assert!(applied_2);
+
+        let (ov_2, prov_2, credits_2): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT value_text, credit_provenance, structured_credits_json
+                 FROM metadata_overlays WHERE entity_type='track' AND entity_id='t_b2_2' AND field_name='track_artist'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ov_2, "Minmini");
+        assert_eq!(prov_2.as_deref(), Some("explicit_recording"));
+        assert!(credits_2.as_deref().unwrap_or("").contains("mb-minmini"));
+
+        // Verify tracks.musicbrainz_recording_id was backfilled on t_b2_2
+        let mbid_2: Option<String> = conn
+            .query_row(
+                "SELECT musicbrainz_recording_id FROM tracks WHERE id='t_b2_2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mbid_2.as_deref(), Some("aaaaaaaa-2222-3333-4444-555555555555"));
+        assert!(next_pending_track(&conn).is_none());
+    }
+
+    // Verify transient deferral caps at 3 attempts before finalizing as 'no_match'
+    {
+        let mut conn = db.conn.lock();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, disc_number, duration_secs, format, is_online, created_at)
+             VALUES('t_b2_tr', 'rel_b2', 'm1', ?1, 'Roja', ?2, '04.flac', 100, 1, 'Transient Track', 'Unknown Artist', 'Roja', 4, 1, 200.0, 'FLAC', 1, CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy(), dir.join("04.flac").to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_track_state(track_id, release_id, status) VALUES('t_b2_tr', 'rel_b2', 'pending')",
+            [],
+        )
+        .unwrap();
+
+        let transient_prov: Arc<dyn MetadataProvider> = Arc::new(StepB2MockProvider {
+            transient_left: AtomicUsize::new(10),
+        });
+        let transient_provs = vec![transient_prov];
+
+        for expected_attempt in 1..=3 {
+            let applied = rt.block_on(process_track_artist_resolution(
+                &mut conn,
+                "t_b2_tr",
+                "rel_b2",
+                &transient_provs,
+                &gate,
+                true,
+            ));
+            assert!(!applied);
+            let (st, cnt): (String, i64) = conn
+                .query_row(
+                    "SELECT status, attempt_count FROM enrichment_track_state WHERE track_id='t_b2_tr'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "pending");
+            assert_eq!(cnt, expected_attempt);
+        }
+
+        // 4th try exhausts the 3-attempt budget and finalizes as 'no_match'
+        let applied_final = rt.block_on(process_track_artist_resolution(
+            &mut conn,
+            "t_b2_tr",
+            "rel_b2",
+            &transient_provs,
+            &gate,
+            true,
+        ));
+        assert!(!applied_final);
+        let (st, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reason_code FROM enrichment_track_state WHERE track_id='t_b2_tr'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "no_match");
+        assert_eq!(reason.as_deref(), Some("transient_exhausted"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn write_test_wav_file(
+    path: &std::path::Path,
+    sample_rate: u32,
+    channels: u16,
+    duration_secs: u32,
+    base_freq_hz: f32,
+) {
+    use std::io::Write;
+    let total_frames = sample_rate * duration_secs;
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * (channels as u32) * (bits_per_sample as u32 / 8);
+    let block_align = channels * (bits_per_sample / 8);
+    let data_bytes = total_frames * (block_align as u32);
+    let riff_size = 36 + data_bytes;
+
+    let mut f = std::fs::File::create(path).unwrap();
+    f.write_all(b"RIFF").unwrap();
+    f.write_all(&riff_size.to_le_bytes()).unwrap();
+    f.write_all(b"WAVE").unwrap();
+    f.write_all(b"fmt ").unwrap();
+    f.write_all(&16u32.to_le_bytes()).unwrap();
+    f.write_all(&1u16.to_le_bytes()).unwrap();
+    f.write_all(&channels.to_le_bytes()).unwrap();
+    f.write_all(&sample_rate.to_le_bytes()).unwrap();
+    f.write_all(&byte_rate.to_le_bytes()).unwrap();
+    f.write_all(&block_align.to_le_bytes()).unwrap();
+    f.write_all(&bits_per_sample.to_le_bytes()).unwrap();
+    f.write_all(b"data").unwrap();
+    f.write_all(&data_bytes.to_le_bytes()).unwrap();
+
+    let mut pcm = Vec::with_capacity(data_bytes as usize);
+    for n in 0..total_frames {
+        let t = (n as f32) / (sample_rate as f32);
+        let freq = base_freq_hz + (t * 200.0);
+        let sample = ((2.0 * std::f32::consts::PI * freq * t).sin() * 12000.0) as i16;
+        for _ in 0..channels {
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    f.write_all(&pcm).unwrap();
+}
+
+#[derive(Clone)]
+enum MockAcoustIdBehavior {
+    RetryOnceThenScore(f64, String),
+    NoMatch,
+    ScoreWithRecording(f64, String, Option<String>),
+    Ambiguous,
+}
+
+struct MockAcoustIdClient {
+    calls: AtomicUsize,
+    behavior: MockAcoustIdBehavior,
+}
+
+impl AcoustIdClient for MockAcoustIdClient {
+    fn lookup_fingerprint<'a>(
+        &'a self,
+        _api_key: &'a str,
+        _duration_secs: i32,
+        _fingerprint: &'a str,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<(f64, Vec<RecordingCandidate>)>, ProviderError>> {
+        let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let behavior = self.behavior.clone();
+        Box::pin(async move {
+            match behavior {
+                MockAcoustIdBehavior::RetryOnceThenScore(score, rec_id) => {
+                    if call_idx == 0 {
+                        Err(ProviderError::RetryLater(Duration::from_secs(15)))
+                    } else {
+                        Ok(vec![(
+                            score,
+                            vec![RecordingCandidate {
+                                provider: "acoustid".into(),
+                                recording_id: rec_id,
+                                title: "Unknown Title".into(),
+                                artist: String::new(),
+                                artist_provenance: CreditProvenance::Missing,
+                                structured_credits: Vec::new(),
+                                duration_secs: Some(5.0),
+                                release_titles: vec!["Roja".into()],
+                                score: (score * 100.0).round() as u8,
+                            }],
+                        )])
+                    }
+                }
+                MockAcoustIdBehavior::NoMatch => Ok(Vec::new()),
+                MockAcoustIdBehavior::ScoreWithRecording(score, rec_id, artist_opt) => {
+                    let (artist, prov, sc) = match artist_opt {
+                        Some(name) => (
+                            name.clone(),
+                            CreditProvenance::ExplicitRecording,
+                            vec![StructuredArtistCredit {
+                                name,
+                                sort_name: None,
+                                mbid: Some("mb-art-1".into()),
+                                apple_artist_id: None,
+                                role: "Primary".into(),
+                                join_phrase: String::new(),
+                                order: 0,
+                            }],
+                        ),
+                        None => (String::new(), CreditProvenance::Missing, Vec::new()),
+                    };
+                    Ok(vec![(
+                        score,
+                        vec![RecordingCandidate {
+                            provider: "acoustid".into(),
+                            recording_id: rec_id,
+                            title: "Recovered Song".into(),
+                            artist,
+                            artist_provenance: prov,
+                            structured_credits: sc,
+                            duration_secs: Some(5.0),
+                            release_titles: vec!["Roja".into()],
+                            score: (score * 100.0).round() as u8,
+                        }],
+                    )])
+                }
+                MockAcoustIdBehavior::Ambiguous => Ok(vec![(
+                    0.96,
+                    vec![
+                        RecordingCandidate {
+                            provider: "acoustid".into(),
+                            recording_id: "11111111-1111-1111-1111-111111111111".into(),
+                            title: "Recovered Song".into(),
+                            artist: "Minmini".into(),
+                            artist_provenance: CreditProvenance::ExplicitRecording,
+                            structured_credits: Vec::new(),
+                            duration_secs: Some(5.0),
+                            release_titles: vec!["Roja".into()],
+                            score: 96,
+                        },
+                        RecordingCandidate {
+                            provider: "acoustid".into(),
+                            recording_id: "22222222-2222-2222-2222-222222222222".into(),
+                            title: "Recovered Song".into(),
+                            artist: "K. S. Chithra".into(),
+                            artist_provenance: CreditProvenance::ExplicitRecording,
+                            structured_credits: Vec::new(),
+                            duration_secs: Some(5.0),
+                            release_titles: vec!["Roja".into()],
+                            score: 96,
+                        },
+                    ],
+                )]),
+            }
+        })
+    }
+}
+
+struct MockHydrationMbProvider {
+    mbid_to_artist: (String, String),
+}
+
+impl MetadataProvider for MockHydrationMbProvider {
+    fn name(&self) -> &'static str {
+        "musicbrainz"
+    }
+
+    fn lookup_album<'a>(
+        &'a self,
+        _local: &'a LocalAlbum,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn lookup_recording_by_id<'a>(
+        &'a self,
+        mbid: &'a str,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Option<RecordingCandidate>, ProviderError>> {
+        let (target_mbid, artist) = self.mbid_to_artist.clone();
+        let requested = mbid.to_string();
+        Box::pin(async move {
+            if requested == target_mbid {
+                Ok(Some(RecordingCandidate {
+                    provider: "musicbrainz".into(),
+                    recording_id: requested,
+                    title: "Hydrated Song".into(),
+                    artist: artist.clone(),
+                    artist_provenance: CreditProvenance::ExplicitRecording,
+                    structured_credits: vec![StructuredArtistCredit {
+                        name: artist,
+                        sort_name: None,
+                        mbid: Some("mb-hydrated-artist".into()),
+                        apple_artist_id: None,
+                        role: "Primary".into(),
+                        join_phrase: String::new(),
+                        order: 0,
+                    }],
+                    duration_secs: Some(5.0),
+                    release_titles: vec!["Roja".into()],
+                    score: 100,
+                }))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn maintenance_get_track_fingerprint_enforces_playback_idle_guard() {
+    let dir = temp_dir("cadence-cmd-fp-guard");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    let wav_path = dir.join("song.wav");
+    write_test_wav_file(&wav_path, 44100, 2, 3, 440.0);
+    {
+        let conn = db.conn.lock();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+             VALUES('m1', 'Local', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, created_at)
+             VALUES('rel_g', 'Test Album', ?1, 'Test Album', 'Composer', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, duration_secs, format, acoustid_fingerprint, created_at)
+             VALUES('t_uncached', 'rel_g', 'm1', ?1, 'Test Album', ?2, 'song.wav', 100, 1, 'Song', 'Composer', 'Test Album', 3.0, 'WAV', NULL, CURRENT_TIMESTAMP),
+                   ('t_cached', 'rel_g', 'm1', ?1, 'Test Album', ?3, 'missing.wav', 100, 1, 'Cached', 'Composer', 'Test Album', 120.0, 'WAV', 'CACHED_FP_123', CURRENT_TIMESTAMP),
+                   ('t_dsd_sentinel', 'rel_g', 'm1', ?1, 'Test Album', ?4, 'dsd.dsf', 100, 1, 'DSD', 'Composer', 'Test Album', 120.0, 'DSF', 'UNSUPPORTED_DSD', CURRENT_TIMESTAMP)",
+            params![
+                dir.to_string_lossy(),
+                wav_path.to_string_lossy(),
+                dir.join("missing.wav").to_string_lossy(),
+                dir.join("dsd.dsf").to_string_lossy(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Active playback/cooldown: uncached track returns deferral error without touching disk
+    let err = crate::commands::maintenance::get_track_fingerprint_with_idle(&db, "t_uncached", || false)
+        .expect_err("must defer while playback or cooldown is active");
+    assert!(err.contains("Playback active or cooling down"));
+
+    // Active playback/cooldown: valid cached SQLite fingerprint is returned with zero disk reads
+    let (cached_fp, cached_dur) =
+        crate::commands::maintenance::get_track_fingerprint_with_idle(&db, "t_cached", || false)
+            .expect("cached fingerprint must be served from SQLite");
+    assert_eq!(cached_fp, "CACHED_FP_123");
+    assert_eq!(cached_dur, 120);
+
+    // Active playback/cooldown: UNSUPPORTED_DSD sentinel is NOT returned as a valid fingerprint
+    let dsd_err =
+        crate::commands::maintenance::get_track_fingerprint_with_idle(&db, "t_dsd_sentinel", || false)
+            .expect_err("UNSUPPORTED_DSD sentinel must not be treated as a valid fingerprint");
+    assert!(dsd_err.contains("Playback active or cooling down"));
+
+    // When idle, uncached WAV file is fingerprinted and stored in SQLite
+    let (fp, dur) =
+        crate::commands::maintenance::get_track_fingerprint_with_idle(&db, "t_uncached", || true)
+            .expect("idle fingerprinting should succeed");
+    assert!(!fp.is_empty());
+    assert_eq!(dur, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn enrichment_library_fingerprint_status_and_acoustid_key_control_redaction() {
+    let dir = temp_dir("cadence-fp-status");
+    let rt = HeadlessCoreRuntime::open(
+        HeadlessConfig {
+            db_path: dir.join("cadence.db"),
+            engine_id: "eng-fp".into(),
+            library_id: "lib-fp".into(),
+            label: "FP".into(),
+            output: None,
+            headroom_bytes: 0,
+        },
+        DummyRenderer,
+    )
+    .unwrap();
+    {
+        let db = rt.db().unwrap();
+        let conn = db.conn.lock();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+             VALUES('m1', 'Local', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, created_at)
+             VALUES('rel_fp', 'Formats', ?1, 'Formats', 'Artist', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, duration_secs, format, acoustid_fingerprint, is_online, created_at)
+             VALUES('t_dsd', 'rel_fp', 'm1', ?1, 'Formats', ?2, 'a.dsf', 100, 1, 'A', 'Artist', 'Formats', 100.0, 'DSF', NULL, 1, CURRENT_TIMESTAMP),
+                   ('t_dsd_sent', 'rel_fp', 'm1', ?1, 'Formats', ?3, 'b.flac', 100, 1, 'B', 'Artist', 'Formats', 100.0, 'FLAC', 'UNSUPPORTED_DSD', 1, CURRENT_TIMESTAMP),
+                   ('t_fail', 'rel_fp', 'm1', ?1, 'Formats', ?4, 'c.flac', 100, 1, 'C', 'Artist', 'Formats', 100.0, 'FLAC', 'ERROR_UNREADABLE', 1, CURRENT_TIMESTAMP),
+                   ('t_ok', 'rel_fp', 'm1', ?1, 'Formats', ?5, 'd.flac', 100, 1, 'D', 'Artist', 'Formats', 100.0, 'FLAC', 'AQAA123', 1, CURRENT_TIMESTAMP),
+                   ('t_pend', 'rel_fp', 'm1', ?1, 'Formats', ?6, 'e.flac', 100, 1, 'E', 'Artist', 'Formats', 100.0, 'FLAC', NULL, 1, CURRENT_TIMESTAMP)",
+            params![
+                dir.to_string_lossy(),
+                dir.join("a.dsf").to_string_lossy(),
+                dir.join("b.flac").to_string_lossy(),
+                dir.join("c.flac").to_string_lossy(),
+                dir.join("d.flac").to_string_lossy(),
+                dir.join("e.flac").to_string_lossy(),
+            ],
+        )
+        .unwrap();
+    }
+    let lib = crate::core_runtime::library::Library::open(
+        rt.db().unwrap().clone(),
+        vec![dir.clone()],
+    )
+    .unwrap();
+    let enriched = lib.enriched_tracks().unwrap();
+    assert_eq!(enriched["t_dsd"]["fingerprintStatus"], "UNSUPPORTED_DSD");
+    assert_eq!(enriched["t_dsd_sent"]["fingerprintStatus"], "UNSUPPORTED_DSD");
+    assert_eq!(enriched["t_fail"]["fingerprintStatus"], "FAILED");
+    assert_eq!(enriched["t_ok"]["fingerprintStatus"], "INDEXED");
+    assert_eq!(enriched["t_pend"]["fingerprintStatus"], "PENDING");
+
+    // enrichment.control set_acoustid_key stores key without echoing raw key
+    let db = rt.db().unwrap();
+    let gate = rt.enrichment_idle_gate();
+    let (resp, _) = super::handle_enrichment_request(
+        db,
+        &gate,
+        "enrichment.control",
+        &json!({ "action": "set_acoustid_key", "acoustidApiKey": "  SECRET_ACOUSTID_KEY_42  " }),
+        &Default::default(),
+    );
+    assert_eq!(resp["ok"], true);
+    assert_eq!(resp["data"]["acoustidConfigured"], true);
+    assert!(!resp.to_string().contains("SECRET_ACOUSTID_KEY_42"));
+
+    let (resp_clear, _) = super::handle_enrichment_request(
+        db,
+        &gate,
+        "enrichment.control",
+        &json!({ "action": "set_acoustid_key", "acoustidApiKey": null }),
+        &Default::default(),
+    );
+    assert_eq!(resp_clear["ok"], true);
+    assert_eq!(resp_clear["data"]["acoustidConfigured"], false);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acoustid_phase4_unconfigured_retry_cache_and_strict_holdout() {
+    let dir = temp_dir("cadence-acoustid-phase4");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    let wav_a = dir.join("track_a.wav");
+    let wav_b = dir.join("track_b.wav");
+    let wav_c = dir.join("track_c.wav");
+    let wav_d = dir.join("track_d.wav");
+    let bad_wav = dir.join("corrupt.wav");
+    write_test_wav_file(&wav_a, 44100, 2, 5, 300.0);
+    write_test_wav_file(&wav_b, 44100, 2, 5, 750.0);
+    write_test_wav_file(&wav_c, 44100, 2, 5, 1350.0);
+    write_test_wav_file(&wav_d, 44100, 2, 5, 2200.0);
+    std::fs::write(&bad_wav, b"NOT_A_VALID_WAV").unwrap();
+
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+             VALUES('m1', 'Local', ?1, 'local', 'ntfs', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, created_at)
+             VALUES('rel_p4', 'Unknown Album', ?1, 'Unknown Album', 'Unknown Artist', CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, duration_secs, format, is_online, created_at)
+             VALUES('t_unconf', 'rel_p4', 'm1', ?1, 'Unknown Album', ?2, 'nonexistent.wav', 100, 1, 'Track 01', 'Unknown Artist', 'Unknown Album', 5.0, 'WAV', 1, CURRENT_TIMESTAMP),
+                   ('t_dsd', 'rel_p4', 'm1', ?1, 'Unknown Album', ?3, 'track.dsf', 100, 1, 'Track 02', 'Unknown Artist', 'Unknown Album', 5.0, 'DSF', 1, CURRENT_TIMESTAMP),
+                   ('t_retry', 'rel_p4', 'm1', ?1, 'Unknown Album', ?4, 'track_a.wav', 100, 1, 'Track 03', 'Unknown Artist', 'Unknown Album', 5.0, 'WAV', 1, CURRENT_TIMESTAMP),
+                   ('t_nomatch', 'rel_p4', 'm1', ?1, 'Unknown Album', ?5, 'track_b.wav', 100, 1, 'Track 04', 'Unknown Artist', 'Unknown Album', 5.0, 'WAV', 1, CURRENT_TIMESTAMP),
+                   ('t_holdout', 'rel_p4', 'm1', ?1, 'Unknown Album', ?6, 'track_c.wav', 100, 1, 'Track 05', 'Unknown Artist', 'Unknown Album', 5.0, 'WAV', 1, CURRENT_TIMESTAMP),
+                   ('t_ambig', 'rel_p4', 'm1', ?1, 'Unknown Album', ?7, 'track_d.wav', 100, 1, 'Track 06', 'Unknown Artist', 'Unknown Album', 5.0, 'WAV', 1, CURRENT_TIMESTAMP),
+                   ('t_corrupt', 'rel_p4', 'm1', ?1, 'Unknown Album', ?8, 'corrupt.wav', 100, 1, 'Track 07', 'Unknown Artist', 'Unknown Album', 5.0, 'WAV', 1, CURRENT_TIMESTAMP)",
+            params![
+                dir.to_string_lossy(),
+                dir.join("nonexistent.wav").to_string_lossy(),
+                dir.join("track.dsf").to_string_lossy(),
+                wav_a.to_string_lossy(),
+                wav_b.to_string_lossy(),
+                wav_c.to_string_lossy(),
+                wav_d.to_string_lossy(),
+                bad_wav.to_string_lossy(),
+            ],
+        )
+        .unwrap();
+        for tid in ["t_unconf", "t_dsd", "t_retry", "t_nomatch", "t_holdout", "t_ambig", "t_corrupt"] {
+            conn.execute(
+                "INSERT INTO enrichment_track_state(track_id, release_id, status) VALUES(?1, 'rel_p4', 'pending')",
+                params![tid],
+            )
+            .unwrap();
+        }
+    }
+
+    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mb_mbid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb".to_string();
+    let providers: Vec<Arc<dyn MetadataProvider>> = vec![Arc::new(MockHydrationMbProvider {
+        mbid_to_artist: (mb_mbid.clone(), "Minmini".into()),
+    })];
+
+    // 1. DSD track -> unsupported_format without opening disk
+    {
+        let mut conn = db.conn.lock();
+        let applied = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_dsd", "rel_p4", &providers, None, &gate, true, None,
+        ));
+        assert!(!applied);
+        let (st, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reason_code FROM enrichment_track_state WHERE track_id='t_dsd'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "unsupported_format");
+        assert_eq!(reason.as_deref(), Some("unsupported_dsd_fingerprint"));
+    }
+
+    // 2. Unconfigured AcoustID skips file reads entirely -> reason_code = "acoustid_unconfigured"
+    {
+        let mut conn = db.conn.lock();
+        let applied = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_unconf", "rel_p4", &providers, None, &gate, true, Some(&dir),
+        ));
+        assert!(!applied);
+        let (st, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reason_code FROM enrichment_track_state WHERE track_id='t_unconf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "no_match");
+        assert_eq!(reason.as_deref(), Some("acoustid_unconfigured"));
+    }
+
+    // Configure AcoustID key in SQLite for remaining tests
+    {
+        let conn = db.conn.lock();
+        set_acoustid_api_key(&conn, Some("test-acoustid-key")).unwrap();
+    }
+
+    // 3. 429 RetryLater deferral -> deferred once, then hydrated via MBID & auto-applied on >= 0.95
+    {
+        let mut conn = db.conn.lock();
+        let mock_client = Arc::new(MockAcoustIdClient {
+            calls: AtomicUsize::new(0),
+            behavior: MockAcoustIdBehavior::RetryOnceThenScore(0.96, mb_mbid.clone()),
+        });
+        let client_dyn: Arc<dyn AcoustIdClient> = mock_client.clone();
+
+        let applied_1 = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_retry", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(!applied_1);
+        let (st_1, attempts_1, retry_at_1): (String, i64, i64) = conn
+            .query_row(
+                "SELECT status, attempt_count, next_retry_at FROM enrichment_track_state WHERE track_id='t_retry'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(st_1, "pending");
+        assert_eq!(attempts_1, 1);
+        assert!(retry_at_1 > epoch_secs());
+
+        let applied_2 = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_retry", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(applied_2);
+        assert_eq!(mock_client.calls.load(Ordering::SeqCst), 2);
+        let (st_2, route_2): (String, String) = conn
+            .query_row(
+                "SELECT status, resolution_route FROM enrichment_track_state WHERE track_id='t_retry'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st_2, "resolved_auto");
+        assert_eq!(route_2, "acoustid");
+        let ov_artist: String = conn
+            .query_row(
+                "SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id='t_retry' AND field_name='track_artist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ov_artist, "Minmini");
+        let saved_mbid: Option<String> = conn
+            .query_row(
+                "SELECT musicbrainz_recording_id FROM tracks WHERE id='t_retry'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_mbid.as_deref(), Some(mb_mbid.as_str()));
+    }
+
+    // 4. no_match 7-day cache hit: mock called ONCE across 2 runs
+    {
+        let mut conn = db.conn.lock();
+        let mock_client = Arc::new(MockAcoustIdClient {
+            calls: AtomicUsize::new(0),
+            behavior: MockAcoustIdBehavior::NoMatch,
+        });
+        let client_dyn: Arc<dyn AcoustIdClient> = mock_client.clone();
+
+        let applied_1 = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_nomatch", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(!applied_1);
+        assert_eq!(mock_client.calls.load(Ordering::SeqCst), 1);
+
+        // Re-set to pending and re-run: must hit acoustid_cache without calling mock again
+        conn.execute(
+            "UPDATE enrichment_track_state SET status='pending' WHERE track_id='t_nomatch'",
+            [],
+        )
+        .unwrap();
+        let applied_2 = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_nomatch", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(!applied_2);
+        assert_eq!(mock_client.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // 5. 0.88 under strict holdout -> needs_review ("acoustid_review_required")
+    {
+        let mut conn = db.conn.lock();
+        let mock_client = Arc::new(MockAcoustIdClient {
+            calls: AtomicUsize::new(0),
+            behavior: MockAcoustIdBehavior::ScoreWithRecording(
+                0.88,
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                Some("Sujatha".into()),
+            ),
+        });
+        let client_dyn: Arc<dyn AcoustIdClient> = mock_client;
+        let applied = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_holdout", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(!applied);
+        let (st, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reason_code FROM enrichment_track_state WHERE track_id='t_holdout'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "needs_review");
+        assert_eq!(reason.as_deref(), Some("acoustid_review_required"));
+    }
+
+    // 6. Conflicting artists -> needs_review ("acoustid_ambiguous")
+    {
+        let mut conn = db.conn.lock();
+        let mock_client = Arc::new(MockAcoustIdClient {
+            calls: AtomicUsize::new(0),
+            behavior: MockAcoustIdBehavior::Ambiguous,
+        });
+        let client_dyn: Arc<dyn AcoustIdClient> = mock_client;
+        let applied = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_ambig", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(!applied);
+        let (st, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reason_code FROM enrichment_track_state WHERE track_id='t_ambig'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "needs_review");
+        assert_eq!(reason.as_deref(), Some("acoustid_ambiguous"));
+    }
+
+    // 7. Corrupt non-DSD file stores ERROR_UNREADABLE and marks failed (fingerprint_decode_error)
+    {
+        let mut conn = db.conn.lock();
+        let mock_client = Arc::new(MockAcoustIdClient {
+            calls: AtomicUsize::new(0),
+            behavior: MockAcoustIdBehavior::NoMatch,
+        });
+        let client_dyn: Arc<dyn AcoustIdClient> = mock_client.clone();
+        let applied = rt.block_on(process_track_artist_resolution_with_acoustid(
+            &mut conn, "t_corrupt", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
+        ));
+        assert!(!applied);
+        assert_eq!(mock_client.calls.load(Ordering::SeqCst), 0);
+        let (st, reason): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, reason_code FROM enrichment_track_state WHERE track_id='t_corrupt'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, "failed");
+        assert_eq!(reason.as_deref(), Some("fingerprint_decode_error"));
+        let fp_sentinel: Option<String> = conn
+            .query_row(
+                "SELECT acoustid_fingerprint FROM tracks WHERE id='t_corrupt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fp_sentinel.as_deref(), Some("ERROR_UNREADABLE"));
+    }
+
+    // 8. parse_acoustid_response sanity
+    let parsed = parse_acoustid_response(&json!({
+        "status": "ok",
+        "results": [{
+            "score": 0.97,
+            "recordings": [{
+                "id": "12345678-1234-1234-1234-1234567890ab",
+                "title": "Roja",
+                "duration": 295.0,
+                "artists": [{ "id": "a1", "name": "S. P. Balasubrahmanyam", "joinphrase": "" }],
+                "releasegroups": [{ "title": "Roja OST" }]
+            }]
+        }]
+    }));
+    assert_eq!(parsed.len(), 1);
+    assert!((parsed[0].0 - 0.97).abs() < 1e-6);
+    assert_eq!(parsed[0].1[0].artist, "S. P. Balasubrahmanyam");
+    assert_eq!(parsed[0].1[0].release_titles, vec!["Roja OST"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase5_legacy_migration_deduplicates_canonical_artists_and_upgrades_credits_schema() {
+    let dir = temp_dir("cadence-p5-dedup");
+    let db_path = dir.join("cadence.db");
+
+    // Create a legacy DB lacking track_artist_credits provenance columns and partial unique indexes,
+    // and seed colliding mbid and apple_artist_id rows in canonical_artists.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE storage_mounts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                mount_path TEXT NOT NULL,
+                mount_type TEXT NOT NULL,
+                file_system TEXT NOT NULL,
+                last_seen_timestamp TEXT NOT NULL
+            );
+            CREATE TABLE releases (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                folder_name TEXT NOT NULL,
+                artist_credit TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                release_id TEXT NOT NULL,
+                mount_id TEXT NOT NULL,
+                folder_path TEXT NOT NULL,
+                folder_name TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                artist_credit TEXT NOT NULL,
+                album_title TEXT NOT NULL,
+                duration_secs REAL NOT NULL,
+                format TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE canonical_artists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                sort_name TEXT,
+                mbid TEXT,
+                apple_artist_id TEXT,
+                portrait_url TEXT,
+                portrait_status TEXT NOT NULL DEFAULT 'pending',
+                portrait_checked_at INTEGER,
+                bio_summary TEXT,
+                era_active TEXT,
+                primary_role TEXT NOT NULL DEFAULT 'Performer',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE artist_aliases (
+                alias_norm TEXT PRIMARY KEY,
+                canonical_artist_id TEXT NOT NULL REFERENCES canonical_artists(id) ON DELETE CASCADE
+            );
+            CREATE TABLE track_artist_credits (
+                track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                canonical_artist_id TEXT NOT NULL REFERENCES canonical_artists(id) ON DELETE CASCADE,
+                role TEXT NOT NULL DEFAULT 'Performer',
+                join_phrase TEXT,
+                credit_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (track_id, canonical_artist_id, role)
+            );
+            INSERT INTO storage_mounts VALUES ('m1', 'Root', '/music', 'local', 'ntfs', '2026-01-01T00:00:00Z');
+            INSERT INTO releases VALUES ('r1', 'Album', '/music/Album', 'Album', 'Artist', '2026-01-01T00:00:00Z');
+            INSERT INTO tracks VALUES ('t1', 'r1', 'm1', '/music/Album', 'Album', '/music/Album/01.flac', '01.flac', 100, 1, 'Song', 'Artist', 'Album', 180.0, 'FLAC', '2026-01-01T00:00:00Z');
+
+            -- MBID collision: art-mb-early is pending & earlier, art-mb-enriched is enriched & later -> keeper must be art-mb-enriched!
+            INSERT INTO canonical_artists(id, name, mbid, portrait_status, created_at)
+                VALUES ('art-mb-early', 'A. R. Rahman (Dup)', 'mbid-dup-1', 'pending', '2025-01-01T00:00:00Z');
+            INSERT INTO canonical_artists(id, name, mbid, apple_artist_id, portrait_url, portrait_status, created_at)
+                VALUES ('art-mb-enriched', 'A. R. Rahman', 'mbid-dup-1', 'apple-arr', 'https://img/arr.jpg', 'enriched', '2026-01-01T00:00:00Z');
+            INSERT INTO artist_aliases VALUES ('arrahman_dup', 'art-mb-early');
+            INSERT INTO artist_aliases VALUES ('arrahman', 'art-mb-enriched');
+            INSERT INTO track_artist_credits VALUES ('t1', 'art-mb-early', 'Primary', '', 0);
+
+            -- Apple ID collision: both pending -> earliest (art-ap-1) must survive!
+            INSERT INTO canonical_artists(id, name, apple_artist_id, portrait_status, created_at)
+                VALUES ('art-ap-1', 'Ilaiyaraaja', 'apple-dup-2', 'pending', '2025-02-01T00:00:00Z');
+            INSERT INTO canonical_artists(id, name, apple_artist_id, sort_name, portrait_status, created_at)
+                VALUES ('art-ap-2', 'Ilayaraaja (Dup)', 'apple-dup-2', 'Ilaiyaraaja, Maestro', 'pending', '2026-02-01T00:00:00Z');
+            INSERT INTO artist_aliases VALUES ('ilayaraja_dup', 'art-ap-2');
+            INSERT INTO track_artist_credits VALUES ('t1', 'art-ap-2', 'Composer', '', 1);
+            ",
+        )
+        .unwrap();
+    }
+
+    let db = AppDb::new(db_path.clone()).unwrap();
+    let conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+
+    // Verify new columns on track_artist_credits
+    for col in ["origin", "provider", "locked", "updated_at"] {
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('track_artist_credits') WHERE name = ?1)",
+                params![col],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "track_artist_credits missing column {col}");
+    }
+
+    // Verify enriched MBID keeper survived and earlier pending duplicate was deleted
+    let mb_ids: Vec<String> = conn
+        .prepare("SELECT id FROM canonical_artists WHERE mbid = 'mbid-dup-1'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(mb_ids, vec!["art-mb-enriched"]);
+
+    // Verify earliest Apple ID keeper survived and sort_name was backfilled
+    let ap_rows: Vec<(String, Option<String>)> = conn
+        .prepare("SELECT id, sort_name FROM canonical_artists WHERE apple_artist_id = 'apple-dup-2'")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(ap_rows.len(), 1);
+    assert_eq!(ap_rows[0].0, "art-ap-1");
+    assert_eq!(ap_rows[0].1.as_deref(), Some("Ilaiyaraaja, Maestro"));
+
+    // Verify artist_aliases and track_artist_credits repointed to keepers
+    let dup_alias_target: String = conn
+        .query_row(
+            "SELECT canonical_artist_id FROM artist_aliases WHERE alias_norm = 'arrahman_dup'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(dup_alias_target, "art-mb-enriched");
+
+    let t1_credits: Vec<(String, String)> = conn
+        .prepare("SELECT canonical_artist_id, role FROM track_artist_credits WHERE track_id = 't1' ORDER BY role")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        t1_credits,
+        vec![
+            ("art-ap-1".to_string(), "Composer".to_string()),
+            ("art-mb-enriched".to_string(), "Primary".to_string()),
+        ]
+    );
+
+    // Verify partial unique indexes reject non-empty duplicates while permitting NULL / empty
+    assert!(conn
+        .execute(
+            "INSERT INTO canonical_artists(id, name, mbid, created_at) VALUES('art-bad-mb', 'Bad MB', 'mbid-dup-1', '2026-01-01')",
+            [],
+        )
+        .is_err());
+    assert!(conn
+        .execute(
+            "INSERT INTO canonical_artists(id, name, apple_artist_id, created_at) VALUES('art-bad-ap', 'Bad AP', 'apple-dup-2', '2026-01-01')",
+            [],
+        )
+        .is_err());
+    conn.execute(
+        "INSERT INTO canonical_artists(id, name, mbid, apple_artist_id, created_at) VALUES('art-null-1', 'Null One', NULL, '', '2026-01-01')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO canonical_artists(id, name, mbid, apple_artist_id, created_at) VALUES('art-null-2', 'Null Two', NULL, '', '2026-01-01')",
+        [],
+    )
+    .unwrap();
+
+    drop(conn);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase5_reconciler_cleans_stale_credits_preserves_structured_compound_and_composer_across_lifecycle() {
+    let dir = temp_dir("cadence-p5-reconcile");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path.clone()).unwrap();
+
+    {
+        let mut conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp)
+             VALUES('m1','Root',?1,'local','ntfs',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,composer_name,created_at)
+             VALUES('rel_p5','Bridge Album',?1,'Bridge Album','Various Artists','Ennio Morricone',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,album_artist,composer,track_number,disc_number,duration_secs,format,is_online,created_at)
+             VALUES('t_p5','rel_p5','m1',?1,'Bridge Album',?2,'01.flac',100,1,'Bridge Over Troubled Water','Wrong Artist','Bridge Album','Various Artists','Ennio Morricone',1,1,295.0,'FLAC',1,CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy(), dir.join("01.flac").to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at)
+             VALUES('t_locked','rel_p5','m1',?1,'Bridge Album',?2,'02.flac',100,1,'Cecilia','Tag Artist','Bridge Album',2,1,175.0,'FLAC',1,CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy(), dir.join("02.flac").to_string_lossy()],
+        )
+        .unwrap();
+
+        // 1. Initial reconciliation from file tags: Wrong Artist + Composer Ennio Morricone (Various Artists skipped)
+        let linked = reconcile_release_effective_credits(&conn, "rel_p5").unwrap();
+        assert!(!linked.is_empty());
+
+        let fetch_credits = |conn: &rusqlite::Connection, tid: &str| -> Vec<(String, String, String, Option<String>, i64, Option<String>)> {
+            conn.prepare(
+                "SELECT ca.name, tac.role, tac.origin, tac.provider, tac.locked, ca.mbid
+                 FROM track_artist_credits tac
+                 JOIN canonical_artists ca ON ca.id = tac.canonical_artist_id
+                 WHERE tac.track_id = ?1
+                 ORDER BY tac.credit_order ASC",
+            )
+            .unwrap()
+            .query_map(params![tid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+        };
+
+        let c_init = fetch_credits(&conn, "t_p5");
+        assert_eq!(
+            c_init,
+            vec![
+                ("Wrong Artist".into(), "Primary".into(), "file_tag".into(), None, 0, None),
+                ("Ennio Morricone".into(), "Composer".into(), "file_tag".into(), None, 0, None),
+            ]
+        );
+
+        // 2. Auto overlay with structured_credits_json ("Simon & Garfunkel" + MBID) -> removes Wrong Artist, keeps Composer, does NOT split '&'
+        let structured = vec![StructuredArtistCredit {
+            name: "Simon & Garfunkel".into(),
+            sort_name: Some("Simon & Garfunkel".into()),
+            mbid: Some("mbid-sg-001".into()),
+            apple_artist_id: Some("apple-sg-001".into()),
+            role: "Primary".into(),
+            join_phrase: String::new(),
+            order: 0,
+        }];
+        let sig = super::schema::compute_release_raw_signature(&conn, "rel_p5")
+            .unwrap()
+            .unwrap();
+        conn.execute(
+            "INSERT INTO metadata_overlays
+                (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, credit_provenance, structured_credits_json)
+             VALUES ('track', 't_p5', 'track_artist', 'Simon & Garfunkel', 'auto', 'musicbrainz', 0.99, 0.01, 0, ?1, 'explicit_recording', ?2)",
+            params![sig, serde_json::to_string(&structured).unwrap()],
+        )
+        .unwrap();
+        let newly_linked = reconcile_track_effective_credits(&conn, "t_p5").unwrap();
+        assert_eq!(newly_linked.len(), 1);
+
+        let c_auto = fetch_credits(&conn, "t_p5");
+        assert_eq!(
+            c_auto,
+            vec![
+                (
+                    "Simon & Garfunkel".into(),
+                    "Primary".into(),
+                    "auto_overlay".into(),
+                    Some("musicbrainz".into()),
+                    0,
+                    Some("mbid-sg-001".into()),
+                ),
+                ("Ennio Morricone".into(), "Composer".into(), "file_tag".into(), None, 0, None),
+            ]
+        );
+
+        // Enqueued into artwork_queue with priority 30
+        let aq_prio: i64 = conn
+            .query_row(
+                "SELECT priority FROM artwork_queue WHERE entity_kind='artist' AND entity_id=?1",
+                params![newly_linked[0]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(aq_prio, 30);
+
+        // 3. Manual edit via apply_user_overlay -> removes Simon & Garfunkel, sets user_overlay + locked=1, keeps Composer
+        let edits = vec![
+            UserTrackOverlayEdit {
+                track_id: "t_p5".into(),
+                title: None,
+                artist: Some("Paul Simon".into()),
+                year: None,
+            },
+            UserTrackOverlayEdit {
+                track_id: "t_locked".into(),
+                title: None,
+                artist: Some("User Locked Artist".into()),
+                year: None,
+            },
+        ];
+        apply_user_overlay(&mut conn, "rel_p5", &Map::new(), &edits, "manual_edit", None).unwrap();
+        let c_manual = fetch_credits(&conn, "t_p5");
+        assert_eq!(
+            c_manual,
+            vec![
+                (
+                    "Paul Simon".into(),
+                    "Primary".into(),
+                    "user_overlay".into(),
+                    Some("user_manual".into()),
+                    1,
+                    None,
+                ),
+                ("Ennio Morricone".into(), "Composer".into(), "file_tag".into(), None, 0, None),
+            ]
+        );
+
+        // 4. Revert to file tags -> removes Paul Simon, restores Wrong Artist, keeps Composer
+        revert_album_to_file_tags(&mut conn, "rel_p5").unwrap();
+        let c_revert = fetch_credits(&conn, "t_p5");
+        assert_eq!(
+            c_revert,
+            vec![
+                ("Wrong Artist".into(), "Primary".into(), "file_tag".into(), None, 0, None),
+                ("Ennio Morricone".into(), "Composer".into(), "file_tag".into(), None, 0, None),
+            ]
+        );
+
+        // 5. Rescan tag change invalidates stale auto overlay while preserving user-locked overlay on t_locked
+        unlock_album_for_enrichment(&mut conn, "rel_p5").unwrap();
+        apply_user_overlay(
+            &mut conn,
+            "rel_p5",
+            &Map::new(),
+            &[UserTrackOverlayEdit {
+                track_id: "t_locked".into(),
+                title: None,
+                artist: Some("Pinned User Artist".into()),
+                year: None,
+            }],
+            "manual_edit",
+            None,
+        )
+        .unwrap();
+        // Put an auto overlay with stale signature on t_p5 and mark album auto_applied with old signature
+        conn.execute(
+            "INSERT INTO metadata_overlays
+                (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature)
+             VALUES ('track', 't_p5', 'track_artist', 'Stale Auto Artist', 'auto', 'musicbrainz', 0.9, 0.1, 0, 'old-sig')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE enrichment_album_state SET status='auto_applied', raw_signature='old-sig' WHERE release_id='rel_p5'",
+            [],
+        )
+        .unwrap();
+        reconcile_release_effective_credits(&conn, "rel_p5").unwrap();
+        assert_eq!(fetch_credits(&conn, "t_p5")[0].0, "Stale Auto Artist");
+
+        // Simulate disk rescan changing raw artist_credit on t_p5
+        conn.execute(
+            "UPDATE tracks SET artist_credit='New Disk Artist' WHERE id='t_p5'",
+            [],
+        )
+        .unwrap();
+        seed_pending_albums_and_artwork(&conn).unwrap();
+
+        let c_rescan = fetch_credits(&conn, "t_p5");
+        assert_eq!(
+            c_rescan,
+            vec![
+                ("New Disk Artist".into(), "Primary".into(), "file_tag".into(), None, 0, None),
+                ("Ennio Morricone".into(), "Composer".into(), "file_tag".into(), None, 0, None),
+            ]
+        );
+        // User overlay on sibling t_locked survived rescan!
+        let c_sibling = fetch_credits(&conn, "t_locked");
+        assert_eq!(c_sibling[0].0, "Pinned User Artist");
+        assert_eq!(c_sibling[0].2, "user_overlay");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase5_mid_transaction_rollback_restores_overlay_mbid_and_artist_credits_atomically() {
+    let dir = temp_dir("cadence-p5-rollback");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path.clone()).unwrap();
+
+    {
+        let mut conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp)
+             VALUES('m1','Root',?1,'local','ntfs',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at)
+             VALUES('rel_rb','Album',?1,'Album','Initial Artist',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at)
+             VALUES('t_rb','rel_rb','m1',?1,'Album',?2,'01.flac',100,1,'Song','Initial Artist','Album',180.0,'FLAC',1,CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy(), dir.join("01.flac").to_string_lossy()],
+        )
+        .unwrap();
+        reconcile_track_effective_credits(&conn, "t_rb").unwrap();
+
+        // Simulate mid-transaction update + reconcile followed by error/rollback
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO metadata_overlays
+                    (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature)
+                 VALUES ('track', 't_rb', 'track_artist', 'Rolled Back Artist', 'auto', 'musicbrainz', 0.99, 0.01, 0, 'sig')",
+                [],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE tracks SET musicbrainz_recording_id = '11111111-2222-3333-4444-555555555555' WHERE id = 't_rb'",
+                [],
+            )
+            .unwrap();
+            reconcile_track_effective_credits(&tx, "t_rb").unwrap();
+
+            // Verify inside tx the new credit is visible before rollback
+            let in_tx_name: String = tx
+                .query_row(
+                    "SELECT ca.name FROM track_artist_credits tac JOIN canonical_artists ca ON ca.id=tac.canonical_artist_id WHERE tac.track_id='t_rb' AND tac.role='Primary'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(in_tx_name, "Rolled Back Artist");
+            // Drop tx without committing -> simulated mid-transaction error rollback
+        }
+
+        // Everything must be rolled back atomically
+        let overlay_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM metadata_overlays WHERE entity_id = 't_rb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(overlay_count, 0);
+
+        let mbid: Option<String> = conn
+            .query_row(
+                "SELECT musicbrainz_recording_id FROM tracks WHERE id = 't_rb'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(mbid.is_none());
+
+        let persisted_names: Vec<String> = conn
+            .prepare(
+                "SELECT ca.name FROM track_artist_credits tac JOIN canonical_artists ca ON ca.id=tac.canonical_artist_id WHERE tac.track_id='t_rb'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(persisted_names, vec!["Initial Artist"]);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase5_core_projection_emits_bounded_credits_and_provenance_without_forbidden_keys() {
+    let dir = temp_dir("cadence-p5-core-proj");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path.clone()).unwrap();
+
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp)
+             VALUES('m1','Root',?1,'local','ntfs',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at)
+             VALUES('rel_proj','Ensemble',?1,'Ensemble','Ensemble',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at)
+             VALUES('t_proj','rel_proj','m1',?1,'Ensemble',?2,'01.flac',100,1,'Track One','Ensemble','Ensemble',200.0,'FLAC',1,CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy(), dir.join("01.flac").to_string_lossy()],
+        )
+        .unwrap();
+
+        // Build 15 structured credits so we verify <= 12 bounding and MBID / role fidelity
+        let mut structured = Vec::new();
+        for idx in 0..15u32 {
+            structured.push(StructuredArtistCredit {
+                name: format!("Artist {idx:02}"),
+                sort_name: None,
+                mbid: (idx == 0).then(|| "mbid-art-00".to_string()),
+                apple_artist_id: None,
+                role: if idx == 0 {
+                    "Primary".into()
+                } else {
+                    "Featured".into()
+                },
+                join_phrase: ", ".into(),
+                order: idx,
+            });
+        }
+        conn.execute(
+            "INSERT INTO metadata_overlays
+                (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, credit_provenance, structured_credits_json)
+             VALUES ('track', 't_proj', 'track_artist', 'Artist 00', 'auto', 'musicbrainz', 0.99, 0.01, 0, 'explicit_recording', ?1)",
+            params![serde_json::to_string(&structured).unwrap()],
+        )
+        .unwrap();
+        reconcile_track_effective_credits(&conn, "t_proj").unwrap();
+    }
+
+    let mut rt = HeadlessCoreRuntime::open(
+        HeadlessConfig {
+            db_path: db_path.clone(),
+            engine_id: "eng_p5".into(),
+            library_id: "lib_p5".into(),
+            label: "P5 Test".into(),
+            output: None,
+            headroom_bytes: 0,
+        },
+        DummyRenderer,
+    )
+    .unwrap();
+
+    let resp = rt.request(
+        json!({
+            "protocolVersion": 1,
+            "engineId": "eng_p5",
+            "libraryId": "lib_p5",
+            "operation": "catalog.page",
+            "cursor": null,
+            "limit": 50
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    let track = &resp["data"]["tracks"][0];
+    assert!(track.get("filePath").is_none());
+    assert_eq!(track["artistProvenance"].as_str(), Some("explicit_recording"));
+    let credits = track["credits"].as_array().expect("credits array present");
+    assert_eq!(credits.len(), 12, "credits must be bounded to <= 12");
+    assert_eq!(credits[0]["name"].as_str(), Some("Artist 00"));
+    assert_eq!(credits[0]["role"].as_str(), Some("Primary"));
+    assert_eq!(credits[0]["mbid"].as_str(), Some("mbid-art-00"));
+    assert!(credits[0]["artistId"].as_str().is_some_and(|s| s.starts_with("art-")));
+    for c in credits {
+        let obj = c.as_object().unwrap();
+        assert!(!obj.contains_key("filePath"));
+        assert!(!obj.contains_key("folderPath"));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn assert_no_forbidden_wire_keys(value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                assert!(
+                    !matches!(k.as_str(), "filePath" | "sql" | "password" | "token"),
+                    "forbidden wire key detected: {k}"
+                );
+                assert_no_forbidden_wire_keys(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                assert_no_forbidden_wire_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn phase6_checkpointed_incremental_requeue_resumes_cursor_across_restarts() {
+    let dir = temp_dir("cadence-p6-resume");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path.clone()).unwrap();
+
+    {
+        let mut conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp)
+             VALUES('m1','Root',?1,'local','ntfs',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at)
+             VALUES('rel_p6','Resume Album',?1,'Resume Album','Album Composer',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+
+        let track_specs = [
+            ("t_01", "Unknown Artist"),
+            ("t_02", "Real Singer"),
+            ("t_03", ""),
+            ("t_04", "Various Artists"),
+            ("t_05", "Track 05"),
+        ];
+        for (idx, (tid, artist)) in track_specs.iter().enumerate() {
+            let fpath = dir.join(format!("{tid}.flac"));
+            conn.execute(
+                "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,duration_secs,format,is_online,created_at)
+                 VALUES(?1,'rel_p6','m1',?2,'Resume Album',?3,?4,100,1,?5,?6,'Resume Album',?7,200.0,'FLAC',1,CURRENT_TIMESTAMP)",
+                params![
+                    tid,
+                    dir.to_string_lossy(),
+                    fpath.to_string_lossy(),
+                    format!("{tid}.flac"),
+                    format!("Song {idx}"),
+                    artist,
+                    (idx + 1) as i64
+                ],
+            )
+            .unwrap();
+        }
+
+        // Batch 1: processes t_01, t_02 (batch_limit = 2) -> more remain
+        assert!(run_incremental_track_artist_requeue_step(&mut conn, 2).unwrap());
+        let (cursor1, proc1, req1, base1, comp1): (String, i64, i64, Option<i64>, Option<String>) =
+            conn.query_row(
+                "SELECT cursor_track_id, processed_tracks, requeued_tracks, baseline_missing_tracks, completed_at
+                 FROM enrichment_migration_checkpoints WHERE migration_key = ?1",
+                params![TRACK_ARTIST_MIGRATION_KEY],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor1, "t_02");
+        assert_eq!(proc1, 2);
+        assert_eq!(req1, 1);
+        assert_eq!(base1, Some(4));
+        assert!(comp1.is_none());
+    }
+
+    // Simulate restart by reopening DB handle
+    drop(db);
+    let db_reopened = AppDb::new(db_path).unwrap();
+    {
+        let mut conn = db_reopened.conn.lock();
+        // Batch 2: processes t_03, t_04 -> more remain
+        assert!(run_incremental_track_artist_requeue_step(&mut conn, 2).unwrap());
+        let (cursor2, proc2, req2, base2, comp2): (String, i64, i64, Option<i64>, Option<String>) =
+            conn.query_row(
+                "SELECT cursor_track_id, processed_tracks, requeued_tracks, baseline_missing_tracks, completed_at
+                 FROM enrichment_migration_checkpoints WHERE migration_key = ?1",
+                params![TRACK_ARTIST_MIGRATION_KEY],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor2, "t_04");
+        assert_eq!(proc2, 4);
+        assert_eq!(req2, 3);
+        assert_eq!(base2, Some(4));
+        assert!(comp2.is_none());
+
+        // Batch 3: processes t_05 (< batch_limit) -> completed
+        assert!(!run_incremental_track_artist_requeue_step(&mut conn, 2).unwrap());
+        let (cursor3, proc3, req3, base3, comp3): (String, i64, i64, Option<i64>, Option<String>) =
+            conn.query_row(
+                "SELECT cursor_track_id, processed_tracks, requeued_tracks, baseline_missing_tracks, completed_at
+                 FROM enrichment_migration_checkpoints WHERE migration_key = ?1",
+                params![TRACK_ARTIST_MIGRATION_KEY],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor3, "t_05");
+        assert_eq!(proc3, 5);
+        assert_eq!(req3, 4);
+        assert_eq!(base3, Some(4));
+        assert!(comp3.is_some());
+
+        // Subsequent calls are no-op and return false
+        assert!(!run_incremental_track_artist_requeue_step(&mut conn, 2).unwrap());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6_cleans_legacy_inferred_overlays_preserves_user_locks_and_rerun_missing_requeues_tracks_without_touching_audio() {
+    let dir = temp_dir("cadence-p6-clean-rerun");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path).unwrap();
+
+    // Create real synthetic audio files on disk to verify zero bytes/mtime modifications
+    let audio_files = [
+        ("t_legacy.flac", b"FLAC-LEGACY".as_slice()),
+        ("t_user_lock.flac", b"FLAC-USER".as_slice()),
+        ("t_needs_review.flac", b"FLAC-REVIEW".as_slice()),
+        ("t_no_match.flac", b"FLAC-NOMATCH".as_slice()),
+        ("t_failed.flac", b"FLAC-FAILED".as_slice()),
+    ];
+    let mut initial_mtimes = Vec::new();
+    for (name, bytes) in &audio_files {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        initial_mtimes.push((p.clone(), std::fs::metadata(&p).unwrap().modified().unwrap(), bytes.to_vec()));
+    }
+
+    {
+        let mut conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp)
+             VALUES('m1','Root',?1,'local','ntfs',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+
+        for (rid, title, alb_status) in [
+            ("rel_auto", "Auto Applied OST", "auto_applied"),
+            ("rel_rev", "Needs Review OST", "needs_review"),
+            ("rel_nm", "No Match OST", "no_match"),
+        ] {
+            conn.execute(
+                "INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,composer_name,is_compilation,created_at)
+                 VALUES(?1,?2,?3,'OST','Composer X','Composer X',1,CURRENT_TIMESTAMP)",
+                params![rid, title, dir.to_string_lossy()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO enrichment_album_state(release_id,status,raw_signature) VALUES(?1,?2,'sig')",
+                params![rid, alb_status],
+            )
+            .unwrap();
+        }
+
+        for (tid, rid, fname, artist) in [
+            ("t_legacy", "rel_auto", "t_legacy.flac", "Unknown Artist"),
+            ("t_user_lock", "rel_auto", "t_user_lock.flac", "Unknown Artist"),
+            ("t_needs_review", "rel_rev", "t_needs_review.flac", ""),
+            ("t_no_match", "rel_nm", "t_no_match.flac", "Unknown"),
+            ("t_failed", "rel_nm", "t_failed.flac", "Various Artists"),
+        ] {
+            conn.execute(
+                "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at)
+                 VALUES(?1,?2,'m1',?3,'OST',?4,?5,11,1,?1,?6,'OST',210.0,'FLAC',1,CURRENT_TIMESTAMP)",
+                params![
+                    tid,
+                    rid,
+                    dir.to_string_lossy(),
+                    dir.join(fname).to_string_lossy(),
+                    fname,
+                    artist
+                ],
+            )
+            .unwrap();
+        }
+
+        // Legacy unverified auto overlay copying release artist/composer (credit_provenance IS NULL)
+        conn.execute(
+            "INSERT INTO metadata_overlays
+                (entity_type,entity_id,field_name,value_text,origin,provider,confidence,distance,locked,credit_provenance)
+             VALUES('track','t_legacy','track_artist','Composer X','auto','musicbrainz',0.85,0.12,0,NULL)",
+            [],
+        )
+        .unwrap();
+
+        // User-locked overlay (must NEVER be deleted or overwritten)
+        conn.execute(
+            "INSERT INTO metadata_overlays
+                (entity_type,entity_id,field_name,value_text,origin,provider,confidence,distance,locked,credit_provenance)
+             VALUES('track','t_user_lock','track_artist','Composer X','user','user_manual',1.0,0.0,1,NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_track_state(track_id,release_id,status,resolution_route)
+             VALUES('t_user_lock','rel_auto','user_locked','album_pair')",
+            [],
+        )
+        .unwrap();
+
+        // Run incremental migration (limit 100 finishes all 5 tracks)
+        assert!(!run_incremental_track_artist_requeue_step(&mut conn, 100).unwrap());
+
+        // Legacy overlay deleted; user overlay preserved
+        let legacy_ov_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM metadata_overlays WHERE entity_type='track' AND entity_id='t_legacy' AND field_name='track_artist')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!legacy_ov_exists);
+
+        let user_ov_val: String = conn
+            .query_row(
+                "SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id='t_user_lock' AND field_name='track_artist'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(user_ov_val, "Composer X");
+
+        let user_ets_status: String = conn
+            .query_row(
+                "SELECT status FROM enrichment_track_state WHERE track_id='t_user_lock'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(user_ets_status, "user_locked");
+
+        // All 4 unresolved tracks were requeued regardless of parent album status ('auto_applied', 'needs_review', 'no_match')
+        for tid in ["t_legacy", "t_needs_review", "t_no_match", "t_failed"] {
+            let st: String = conn
+                .query_row(
+                    "SELECT status FROM enrichment_track_state WHERE track_id=?1",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(st, "pending", "expected {tid} to be pending");
+        }
+
+        let cleaned_count: i64 = conn
+            .query_row(
+                "SELECT cleaned_inferred_overlays FROM enrichment_migration_checkpoints WHERE migration_key=?1",
+                params![TRACK_ARTIST_MIGRATION_KEY],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleaned_count, 1);
+
+        // Now simulate unresolved outcomes + an untracked missing-artist track and verify rerun_missing requeues them
+        conn.execute(
+            "UPDATE enrichment_track_state SET status='no_match', attempt_count=2, next_retry_at=9999999999, last_error='err' WHERE track_id='t_no_match'",
+            [],
+        ).unwrap();
+        conn.execute(
+            "UPDATE enrichment_track_state SET status='failed', attempt_count=3, next_retry_at=9999999999, last_error='net' WHERE track_id='t_failed'",
+            [],
+        ).unwrap();
+        conn.execute(
+            "UPDATE enrichment_track_state SET status='needs_review', reason_code='ambiguous_recording_match' WHERE track_id='t_needs_review'",
+            [],
+        ).unwrap();
+        conn.execute(
+            "DELETE FROM enrichment_track_state WHERE track_id='t_legacy'",
+            [],
+        )
+        .unwrap();
+
+        let requeued = enqueue_rerun(&mut conn, None, None, true).unwrap();
+        assert!(requeued >= 4);
+
+        for tid in ["t_legacy", "t_needs_review", "t_no_match", "t_failed"] {
+            let (st, retry_at, last_err): (String, i64, Option<String>) = conn
+                .query_row(
+                    "SELECT status, next_retry_at, last_error FROM enrichment_track_state WHERE track_id=?1",
+                    params![tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "pending");
+            assert_eq!(retry_at, 0);
+            assert!(last_err.is_none());
+        }
+        let user_ets_after: String = conn
+            .query_row(
+                "SELECT status FROM enrichment_track_state WHERE track_id='t_user_lock'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(user_ets_after, "user_locked");
+    }
+
+    // Verify zero audio-file mtime or byte changes
+    for (p, old_mtime, old_bytes) in initial_mtimes {
+        let meta = std::fs::metadata(&p).unwrap();
+        assert_eq!(meta.modified().unwrap(), old_mtime);
+        assert_eq!(std::fs::read(&p).unwrap(), old_bytes);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase6_audit_returns_track_artist_metrics_and_bounded_samples_without_forbidden_keys() {
+    let dir = temp_dir("cadence-p6-audit");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path).unwrap();
+
+    {
+        let mut conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp)
+             VALUES('m1','Root',?1,'local','ntfs',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at)
+             VALUES('rel_aud','Audit Album',?1,'Audit Album','Album Artist',CURRENT_TIMESTAMP)",
+            params![dir.to_string_lossy()],
+        )
+        .unwrap();
+
+        // Create 30 tracks across resolved_auto, needs_review, and unsupported_format to test <= 25 bounding
+        for idx in 0..30usize {
+            let tid = format!("t_aud_{idx:02}");
+            let fpath = dir.join(format!("{tid}.flac"));
+            let raw_artist = if idx < 20 { "Known Artist" } else { "Unknown Artist" };
+            conn.execute(
+                "INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,duration_secs,format,is_online,created_at)
+                 VALUES(?1,'rel_aud','m1',?2,'Audit Album',?3,?4,100,1,?5,?6,'Audit Album',?7,200.0,'FLAC',1,CURRENT_TIMESTAMP)",
+                params![
+                    tid,
+                    dir.to_string_lossy(),
+                    fpath.to_string_lossy(),
+                    format!("{tid}.flac"),
+                    format!("Track {idx}"),
+                    raw_artist,
+                    (idx + 1) as i64
+                ],
+            )
+            .unwrap();
+        }
+
+        // Complete migration checkpoint first, then record track resolution outcomes for audit tallies
+        assert!(!run_incremental_track_artist_requeue_step(&mut conn, 100).unwrap());
+
+        for idx in 0..30usize {
+            let tid = format!("t_aud_{idx:02}");
+            let (status, route, reason, provider, conf) = if idx < 15 {
+                ("resolved_auto", "acoustid", None, Some("acoustid"), Some(0.97))
+            } else if idx < 22 {
+                ("resolved_auto", "album_pair", None, Some("musicbrainz"), Some(0.92))
+            } else if idx < 27 {
+                (
+                    "needs_review",
+                    "track_search",
+                    Some("strict_track_holdout"),
+                    Some("musicbrainz"),
+                    Some(0.84),
+                )
+            } else {
+                ("unsupported_format", "acoustid", Some("dsd_unsupported"), None, None)
+            };
+
+            conn.execute(
+                "INSERT INTO enrichment_track_state(track_id,release_id,status,resolution_route,reason_code,provider,confidence)
+                 VALUES(?1,'rel_aud',?2,?3,?4,?5,?6)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                    status = excluded.status,
+                    resolution_route = excluded.resolution_route,
+                    reason_code = excluded.reason_code,
+                    provider = excluded.provider,
+                    confidence = excluded.confidence",
+                params![tid, status, route, reason, provider, conf],
+            )
+            .unwrap();
+
+            if status == "resolved_auto" {
+                conn.execute(
+                    "INSERT INTO metadata_overlays
+                        (entity_type,entity_id,field_name,value_text,origin,provider,confidence,distance,locked,credit_provenance)
+                     VALUES('track',?1,'track_artist','Resolved Artist','auto',?2,?3,0.05,0,'explicit_recording')",
+                    params![tid, provider, conf],
+                )
+                .unwrap();
+            }
+        }
+
+        let audit_val = build_enrichment_support_audit(&conn).unwrap();
+        assert_no_forbidden_wire_keys(&audit_val);
+
+        let parsed: EnrichmentSupportAudit = serde_json::from_value(audit_val).unwrap();
+        let taa = parsed.track_artist_audit;
+        assert!(taa.migration_completed);
+        assert_eq!(taa.processed_tracks, 30);
+        assert!(taa.strict_holdout_enabled);
+        assert_eq!(taa.resolved_by_route.get("acoustid"), Some(&15));
+        assert_eq!(taa.resolved_by_route.get("album_pair"), Some(&7));
+        assert_eq!(taa.needs_review_by_reason.get("strict_track_holdout"), Some(&5));
+        assert_eq!(taa.unsupported_format_tracks, 3);
+        assert_eq!(taa.known_track_artists, 22);
+        assert_eq!(taa.current_missing_tracks, 8);
+        assert!(taa.sample_resolutions.len() <= 25);
+        assert_eq!(taa.sample_resolutions.len(), 25);
+        assert!(taa
+            .sample_resolutions
+            .iter()
+            .any(|s| s.provenance.as_deref() == Some("explicit_recording")));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

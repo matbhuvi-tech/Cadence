@@ -68,7 +68,7 @@ describe('CadenceSettingsModal', () => {
     )
 
     const selects = screen.getAllByRole('combobox')
-    expect(selects).toHaveLength(14)
+    expect(selects).toHaveLength(Object.keys(DEFAULT_PRIORITY_SETTINGS).length)
 
     const firstSelect = selects[0] as HTMLSelectElement
     const nextValue = firstSelect.value === 'P0' ? 'P1' : 'P0'

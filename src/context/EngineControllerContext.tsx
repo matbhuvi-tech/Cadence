@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import type { Track, Release } from '../core/types'
+import type { Credit, CreditRole, Track, Release } from '../core/types'
 import { useAudioPlayer } from './AudioPlayerContext'
 import { tauriBridge } from '../services/tauriBridge'
 import {
@@ -228,6 +228,24 @@ export function selectCatalogTracksForUi(
     : snapshotTracks
 }
 
+function mapCoreCreditRole(role: string): CreditRole {
+  const trimmed = role.trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === 'primary' || lower === 'primary_artist' || lower === 'performer') {
+    return 'Performer' as CreditRole
+  }
+  if (lower === 'featured' || lower === 'featured_artist' || lower === 'featured performer') {
+    return 'Featured' as CreditRole
+  }
+  if (lower === 'composer') {
+    return 'Composer' as CreditRole
+  }
+  if (lower === 'albumartist' || lower === 'album_artist' || lower === 'album artist') {
+    return 'AlbumArtist' as CreditRole
+  }
+  return trimmed as CreditRole
+}
+
 export function mapCoreCatalogToUi(tracks: readonly CoreCatalogTrack[]): {
   tracks: Track[]
   releases: Release[]
@@ -253,6 +271,17 @@ export function mapCoreCatalogToUi(tracks: readonly CoreCatalogTrack[]): {
     const displayAlbumArtist = ct.isCompilation
       ? 'Various Artists'
       : ct.albumArtist?.trim() || ct.artist
+
+    const credits: Credit[] =
+      Array.isArray(ct.credits) && ct.credits.length > 0
+        ? ct.credits
+            .filter((c) => Boolean(c.name?.trim()))
+            .map((c) => ({
+              personId: c.artistId,
+              personName: c.name.trim(),
+              role: mapCoreCreditRole(c.role),
+            }))
+        : []
 
     const uiTrack: Track = {
       id: ct.id,
@@ -289,7 +318,7 @@ export function mapCoreCatalogToUi(tracks: readonly CoreCatalogTrack[]): {
       sampleRate: ct.sampleRate,
       bitDepth: ct.bitDepth,
       isHighRes,
-      credits: [],
+      credits,
       masterReleaseId: releaseId,
       isOnline: true,
       albumTitle: displayAlbumTitle,

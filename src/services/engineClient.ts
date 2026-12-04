@@ -4,6 +4,7 @@ import {
   CoreServiceError,
   parseCoreV2CatalogPage,
   parseCoreV2Descriptor,
+  rejectForbiddenKeys,
   type AddEngineSmbShareInput,
   type CoreCatalogTrack,
   type CoreDescriptor,
@@ -23,6 +24,7 @@ import {
   type EngineSmbSupportStatus,
   type EnrichmentAlbumAction,
   type EnrichmentControlAction,
+  type EnrichmentSupportAudit,
   type UserTrackOverlayEdit,
 } from '../core/coreProtocol'
 import type {
@@ -134,11 +136,16 @@ export interface EngineClient {
     errorMessage?: string | null
   }>
   getEnrichmentStatus(): Promise<EngineEnrichmentStatus>
+  getEnrichmentAudit(): Promise<EnrichmentSupportAudit>
   controlEnrichment(input: {
     action: EnrichmentControlAction
     enabled?: boolean
     folderId?: string
     releaseId?: string
+    route?: string
+    onlyMissing?: boolean
+    onlyDuplicates?: boolean
+    acoustidApiKey?: string
   }): Promise<EngineEnrichmentStatus>
   listEnrichmentAlbums(input?: {
     status?: string
@@ -194,6 +201,8 @@ const KNOWN_ERROR_CODES = new Set<string>([
   'external_file_changed',
   'duplicate_approval',
   'root_leased',
+  'transport_busy',
+  'enrichment_seed_failed',
 ])
 
 export function stripCoreReleasePrefix(releaseId: string): string {
@@ -206,6 +215,7 @@ function unwrapV2Envelope<T>(raw: unknown): T {
   }
   const obj = raw as { ok?: unknown; data?: unknown; error?: { code?: unknown; message?: unknown } }
   if (obj.ok === true) {
+    rejectForbiddenKeys(obj.data)
     return obj.data as T
   }
   const code = typeof obj.error?.code === 'string' && KNOWN_ERROR_CODES.has(obj.error.code)
@@ -431,12 +441,18 @@ export function createEngineClient(
 
     getEnrichmentStatus: () => call<EngineEnrichmentStatus>('enrichment.status'),
 
+    getEnrichmentAudit: () => call<EnrichmentSupportAudit>('enrichment.audit'),
+
     controlEnrichment: (input) =>
       call<EngineEnrichmentStatus>('enrichment.control', {
         action: input.action,
         ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
         ...(input.folderId ? { folderId: input.folderId } : {}),
         ...(input.releaseId ? { releaseId: stripCoreReleasePrefix(input.releaseId) } : {}),
+        ...(input.route !== undefined ? { route: input.route } : {}),
+        ...(input.onlyMissing !== undefined ? { onlyMissing: input.onlyMissing } : {}),
+        ...(input.onlyDuplicates !== undefined ? { onlyDuplicates: input.onlyDuplicates } : {}),
+        ...(input.acoustidApiKey !== undefined ? { acoustidApiKey: input.acoustidApiKey } : {}),
       }),
 
     listEnrichmentAlbums: async (input) => {

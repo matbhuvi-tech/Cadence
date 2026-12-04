@@ -48,14 +48,54 @@ class AcoustIdService {
   }
 
   /**
+   * Returns true when AudioEngine is playing, paused, loading, or in post-playback cooldown.
+   */
+  private async isTransportBusy(): Promise<boolean> {
+    const ambientState = ambientCurationService.getState().state
+    if (ambientState === 'paused_playback' || ambientState === 'cooldown') {
+      return true
+    }
+    const playbackStatus = await tauriBridge.getPlaybackStatus().catch(() => null)
+    return Boolean(
+      playbackStatus?.isPlaying ||
+        playbackStatus?.isPaused ||
+        playbackStatus?.playbackState === 'Loading'
+    )
+  }
+
+  private async shouldDeferNetwork(signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return true
+    return this.isTransportBusy()
+  }
+
+  private async waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+    if (ms <= 0) return
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        reject(new DOMException('Aborted', 'AbortError'))
+      }
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort)
+        resolve()
+      }, ms)
+      signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  /**
    * Throttles MusicBrainz API calls to comply with the 1 req/sec rate limit
    */
-  private async throttleMusicBrainz(): Promise<void> {
+  private async throttleMusicBrainz(signal?: AbortSignal): Promise<void> {
     const now = Date.now()
     const elapsed = now - this.lastMusicBrainzCall
     const minDelay = 1100
     if (elapsed < minDelay) {
-      await new Promise((resolve) => setTimeout(resolve, minDelay - elapsed))
+      await this.waitAbortable(minDelay - elapsed, signal)
     }
     this.lastMusicBrainzCall = Date.now()
   }
@@ -82,8 +122,13 @@ class AcoustIdService {
    * Resolves canonical origin via MusicBrainz Web Service API
    */
   public async resolveViaMusicBrainz(
-    track: Track
+    track: Track,
+    signal?: AbortSignal
   ): Promise<{ mbid?: string; canonicalTitle?: string; canonicalYear?: number; isCurrentAlbumMaster?: boolean } | null> {
+    if (await this.shouldDeferNetwork(signal)) {
+      return null
+    }
+
     const cleanTitle = this.cleanSongTitle(track.title)
     const targetRelease =
       track.releaseTitle ||
@@ -92,25 +137,41 @@ class AcoustIdService {
       track.folderName ||
       ''
     const artist = track.composerName || track.artistCredit || ''
+    let abortedOrDeferred = false
 
     const queryMusicBrainz = async (q: string) => {
-      await this.throttleMusicBrainz()
+      if (abortedOrDeferred || (await this.shouldDeferNetwork(signal))) {
+        abortedOrDeferred = true
+        return []
+      }
       const url = `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(q)}&fmt=json`
       const headers = {
         'User-Agent': 'CadenceAudiophilePlayer/1.0.0 ( contact@cadence.audio )',
         'Accept': 'application/json',
       }
       try {
-        let res = await fetch(url, { headers })
+        await this.throttleMusicBrainz(signal)
+        if (await this.shouldDeferNetwork(signal)) {
+          abortedOrDeferred = true
+          return []
+        }
+        let res = await fetch(url, { headers, signal })
         if (res.status === 503) {
-          await new Promise((r) => setTimeout(r, 2000))
-          await this.throttleMusicBrainz()
-          res = await fetch(url, { headers })
+          await this.waitAbortable(2000, signal)
+          await this.throttleMusicBrainz(signal)
+          if (await this.shouldDeferNetwork(signal)) {
+            abortedOrDeferred = true
+            return []
+          }
+          res = await fetch(url, { headers, signal })
         }
         if (!res.ok) return []
         const data = await res.json()
         return data.recordings || []
-      } catch {
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || signal?.aborted) {
+          abortedOrDeferred = true
+        }
         return []
       }
     }
@@ -125,7 +186,7 @@ class AcoustIdService {
       }
 
       // Strategy 2: If targeted release query returned nothing, query clean title + artist
-      if (recordings.length === 0) {
+      if (!abortedOrDeferred && recordings.length === 0) {
         let query = `recording:"${cleanTitle}"`
         if (artist) {
           query += ` AND (artist:"${artist}" OR artist:"Rahman")`
@@ -134,11 +195,11 @@ class AcoustIdService {
       }
 
       // Strategy 3: Pure title fallback (for edge cases where artist credit is completely different)
-      if (recordings.length === 0) {
+      if (!abortedOrDeferred && recordings.length === 0) {
         recordings = await queryMusicBrainz(`recording:"${cleanTitle}"`)
       }
 
-      if (recordings.length === 0) {
+      if (abortedOrDeferred || recordings.length === 0) {
         return null
       }
 
@@ -221,8 +282,11 @@ class AcoustIdService {
 
       // If bestTitle is still a compilation or if no match on current album was found,
       // run a broad title-only check to see if an exact match on targetRelease exists
-      if (!isCurrentAlbumMaster && targetRelease) {
+      if (!isCurrentAlbumMaster && targetRelease && !abortedOrDeferred) {
         const broadRecordings = await queryMusicBrainz(`recording:"${cleanTitle}"`)
+        if (abortedOrDeferred) {
+          return null
+        }
         for (const bRec of broadRecordings.slice(0, 10)) {
           for (const bRel of bRec.releases || []) {
             const bMatches =
@@ -255,24 +319,35 @@ class AcoustIdService {
         canonicalYear: earliestYear < 9999 ? earliestYear : undefined,
         isCurrentAlbumMaster,
       }
-    } catch (err) {
-      console.warn(`[MusicBrainz] Lookup failed for "${track.title}":`, err)
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.warn(`[MusicBrainz] Lookup failed for "${track.title}":`, err)
+      }
       return null
     }
   }
 
   /**
    * Resolves authoritative song provenance for a track via Chromaprint & AcoustID/MusicBrainz.
-   * On-demand user invocations bypass background queue but respect active playback guards.
+   * Respects AudioEngine playback/cooldown transport purity guards for both background and on-demand calls.
    */
   public async resolveTrackProvenance(
     track: Track,
-    forceOnDemand = false
+    forceOnDemand = false,
+    signal?: AbortSignal
   ): Promise<AcoustIdResolution | null> {
+    if (signal?.aborted) {
+      return null
+    }
+
     const currentState = ambientCurationService.getState().state
+    const transportBusy = await this.isTransportBusy()
+    if (signal?.aborted) {
+      return null
+    }
 
     // Audiophile Invariant: Never perform network lookups during active playback or post-playback cooldown
-    if (!forceOnDemand && currentState !== 'active') {
+    if (!forceOnDemand && (transportBusy || currentState === 'user_paused')) {
       console.log(`[AcoustID] Background resolution deferred: AudioEngine state is '${currentState}'`)
       return null
     }
@@ -285,12 +360,19 @@ class AcoustIdService {
         track.folderName ||
         ''
 
-      // 1. Get or compute Chromaprint audio fingerprint
-      let fingerprint = track.acoustidFingerprint
+      // 1. Get or compute Chromaprint audio fingerprint (never touch disk if transport is playing/paused/cooling down)
+      let fingerprint = track.acoustidFingerprint || track.acousticFingerprint
       let duration = Math.round(track.durationSeconds || 0)
 
       if (!fingerprint) {
+        if (transportBusy || (await this.shouldDeferNetwork(signal))) {
+          console.log(`[AcoustID] Disk fingerprinting deferred while transport is active or cooling down: "${track.title}"`)
+          return null
+        }
         const fpResult = await tauriBridge.getTrackFingerprint(track.id)
+        if (signal?.aborted) {
+          return null
+        }
         if (fpResult) {
           fingerprint = fpResult[0]
           duration = fpResult[1] || duration
@@ -305,6 +387,9 @@ class AcoustIdService {
       // When forceOnDemand is true (user clicked Re-verify), bypass cache to force fresh resolution
       if (!forceOnDemand && fingerprint && !fingerprint.startsWith('ERROR')) {
         const cached = await tauriBridge.dbGetCachedAcoustid(fingerprint)
+        if (signal?.aborted) {
+          return null
+        }
         if (cached) {
           const [mbid, canonicalTitle, canonicalYear, score] = cached
           if (canonicalTitle) {
@@ -332,7 +417,11 @@ class AcoustIdService {
       let source: 'acoustid_api' | 'musicbrainz_api' | 'none' = 'none'
       let isCurrentAlbumMaster = false
 
-      // 3. Strategy A: Query AcoustID API if client key is configured
+      // 3. Strategy A: Query AcoustID API if client key is configured (guarded by idle check & AbortSignal)
+      if (await this.shouldDeferNetwork(signal)) {
+        return null
+      }
+
       const acoustIdKey = this.getAcoustIdApiKey()
       if (acoustIdKey && fingerprint && !fingerprint.startsWith('ERROR')) {
         try {
@@ -349,6 +438,7 @@ class AcoustIdService {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: body.toString(),
+            signal,
           })
 
           if (res.ok) {
@@ -388,14 +478,23 @@ class AcoustIdService {
               }
             }
           }
-        } catch (acoustIdErr) {
+        } catch (acoustIdErr: any) {
+          if (signal?.aborted || acoustIdErr?.name === 'AbortError') {
+            return null
+          }
           console.warn('[AcoustID] Query failed, falling back to MusicBrainz:', acoustIdErr)
         }
       }
 
       // 4. Strategy B: Fall back to MusicBrainz Web Service API
       if (!canonicalTitle) {
-        const mbRes = await this.resolveViaMusicBrainz(track)
+        if (await this.shouldDeferNetwork(signal)) {
+          return null
+        }
+        const mbRes = await this.resolveViaMusicBrainz(track, signal)
+        if (signal?.aborted) {
+          return null
+        }
         if (mbRes) {
           mbid = mbRes.mbid
           canonicalTitle = mbRes.canonicalTitle
@@ -404,6 +503,10 @@ class AcoustIdService {
           score = 1.0
           source = 'musicbrainz_api'
         }
+      }
+
+      if (await this.shouldDeferNetwork(signal)) {
+        return null
       }
 
       // 5. Cache result permanently in SQLite
@@ -448,8 +551,10 @@ class AcoustIdService {
         source: canonicalTitle ? source : 'none',
         isCurrentAlbumMaster,
       }
-    } catch (err) {
-      console.warn(`[AcoustID/MusicBrainz] Failed to resolve provenance for track ${track.title}:`, err)
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.warn(`[AcoustID/MusicBrainz] Failed to resolve provenance for track ${track.title}:`, err)
+      }
       return null
     }
   }

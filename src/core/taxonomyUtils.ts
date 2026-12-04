@@ -23,7 +23,6 @@ export const COMPOUND_ARTIST_WHITELIST: Record<string, string> = {
   slyandthefamilystone: 'Sly & The Family Stone',
   rageagainstthemachine: 'Rage Against the Machine',
   charlieparkeranddizzygillespie: 'Charlie Parker & Dizzy Gillespie',
-  bbthedilse: 'A. R. Rahman',
 }
 
 /**
@@ -592,15 +591,15 @@ export function splitMultiArtistCredits(
   rawCredit: string,
   defaultRole: string = 'Performer'
 ): SplitArtistCredit[] {
-  if (!rawCredit || !rawCredit.trim()) return []
+  if (!rawCredit || !rawCredit.trim() || isMissingTrackArtist(rawCredit)) return []
 
   const cleanRaw = stripRipNoiseAndTags(rawCredit).trim()
-  if (!cleanRaw) return []
+  if (!cleanRaw || isMissingTrackArtist(cleanRaw)) return []
 
   // Check if entire string is a compound exception (e.g. "Shankar - Ehsaan - Loy" or "Salim-Sulaiman")
   const wholeCompound = isCompoundArtistException(cleanRaw)
   if (wholeCompound) {
-    return [{ name: wholeCompound, role: defaultRole }]
+    return isMissingTrackArtist(wholeCompound) ? [] : [{ name: wholeCompound, role: defaultRole }]
   }
 
   // Handle "feat." / "ft." / "featuring" clauses first
@@ -618,10 +617,12 @@ export function splitMultiArtistCredits(
   const seen = new Set<string>()
 
   const processTokens = (text: string, role: string, isFeat: boolean = false) => {
+    if (!text || !text.trim() || isMissingTrackArtist(text)) return
+
     // Check if the current chunk as a whole is a compound
     const chunkCompound = isCompoundArtistException(text)
     if (chunkCompound) {
-      if (!seen.has(chunkCompound.toLowerCase())) {
+      if (!isMissingTrackArtist(chunkCompound) && !seen.has(chunkCompound.toLowerCase())) {
         seen.add(chunkCompound.toLowerCase())
         results.push({ name: chunkCompound, role, joinPhrase: isFeat ? 'feat.' : undefined })
       }
@@ -637,11 +638,12 @@ export function splitMultiArtistCredits(
 
     for (let i = 0; i < rawTokens.length; i++) {
       const token = rawTokens[i].trim()
-      if (!token) continue
+      if (!token || isMissingTrackArtist(token)) continue
 
       // Verify if token is a compound artist
       const tokenCompound = isCompoundArtistException(token)
       const canonicalName = tokenCompound || token
+      if (isMissingTrackArtist(canonicalName)) continue
 
       const key = canonicalName.toLowerCase()
       if (!seen.has(key)) {
@@ -1372,6 +1374,48 @@ export function cleanConsensusTitle(rawTitle: string): string {
   return cleaned.replace(/\s+/g, ' ').trim()
 }
 
+const MISSING_TRACK_ARTIST_EXACT_TOKENS = new Set([
+  'unknown',
+  'unknown artist',
+  'unknown album',
+  'unknown title',
+  'unknown performer',
+  'untitled',
+  '[untitled]',
+  'untitled album',
+  'none',
+  'n/a',
+  'na',
+  'null',
+  'undefined',
+  'blank',
+  'artist',
+  'album',
+  'various',
+  'various artists',
+  'va',
+  'v.a.',
+  'v/a',
+  'untagged',
+  '0000',
+])
+
+/**
+ * Canonical missing/placeholder track-artist predicate matching Rust
+ * `enrichment::matcher::is_missing_track_artist`.
+ */
+export function isMissingTrackArtist(value: string | null | undefined): boolean {
+  if (!value) return true
+  const trimmed = value.trim()
+  if (trimmed.length === 0) return true
+  const lower = trimmed.toLowerCase()
+  if (MISSING_TRACK_ARTIST_EXACT_TOKENS.has(lower)) return true
+  if (/^\?+$/.test(lower)) return true
+  if (/^[\d\-\s]+$/.test(lower)) return true
+  if (/^(?:track\s+|track|audiotrack\s+|track_|cd\s+|disc\s+)\d+$/.test(lower)) return true
+  return false
+}
+
 /**
  * Evaluates whether a metadata tag value is an uninformative placeholder
  * that should be disqualified from voting pools (e.g. "Unknown Artist", "Track 01").
@@ -1381,7 +1425,7 @@ export function isPlaceholderTag(val?: string | null): boolean {
   const trimmed = val.trim()
   if (trimmed.length === 0) return true
 
-  const placeholderRegex = /^(unknown(?:\s+artist|\s+album)?|various(?:\s+artists)?|track\s*\d+|untitled|none|0000|\?+|null|undefined|blank)$/i
+  const placeholderRegex = /^(unknown(?:\s+(?:artist|album|title))?|various(?:\s+artists)?|va|v\.a\.|v\/a|n\/a|na|artist|untagged|track\s*\d+|untitled|\[untitled\]|none|0000|\?+|null|undefined|blank)$/i
   if (placeholderRegex.test(trimmed)) return true
 
   // Bare number-only values under 4 digits (e.g. "01")

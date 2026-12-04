@@ -9,7 +9,7 @@ use protocol::{
     ensure, seconds, text, token, Action, Mutation, Operation, Repeat, MAX_PAGE_TRACKS,
     MAX_QUEUE_ENTRIES, MAX_REVISION,
 };
-pub use protocol::{CatalogTrack, ErrorCode, Output, QueueEntry, MAX_MESSAGE_BYTES};
+pub use protocol::{CatalogTrack, CatalogTrackCredit, ErrorCode, Output, QueueEntry, MAX_MESSAGE_BYTES};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};

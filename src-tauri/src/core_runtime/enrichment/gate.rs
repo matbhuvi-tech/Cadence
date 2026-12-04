@@ -181,6 +181,14 @@ impl GateRegistry {
                 breaker: Breaker::new(),
             },
         );
+        map.insert(
+            "acoustid".to_string(),
+            ProviderGateState {
+                min_interval: Duration::from_millis(350),
+                last_call: None,
+                breaker: Breaker::new(),
+            },
+        );
         Self {
             providers: Mutex::new(map),
         }

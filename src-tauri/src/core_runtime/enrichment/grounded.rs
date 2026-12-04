@@ -173,6 +173,7 @@ fn evaluate_gemini_response(
             medium_index: index as u32 + 1,
             medium: 1,
             duration_secs: Some(track.duration),
+            ..Default::default()
         })
         .collect();
     let mut corroborated = local.clone();

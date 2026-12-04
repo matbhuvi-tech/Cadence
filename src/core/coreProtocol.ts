@@ -24,6 +24,13 @@ export interface CoreDescriptor {
   ready: boolean
 }
 
+export interface CoreTrackArtistCredit {
+  artistId: string
+  name: string
+  role: string
+  mbid?: string | null
+}
+
 export interface CoreCatalogTrack {
   id: string
   title: string
@@ -51,6 +58,8 @@ export interface CoreCatalogTrack {
   provenanceStatus?: string | null
   lyrics?: string | null
   fingerprintStatus?: string | null
+  credits?: CoreTrackArtistCredit[]
+  artistProvenance?: string | null
 }
 
 export interface EngineFsEntry {
@@ -188,6 +197,8 @@ const errorMessages = {
   external_file_changed: 'Target audio file changed on disk since the dry-run inspection.',
   duplicate_approval: 'This Curate approval command was already submitted.',
   root_leased: 'Target root is currently leased by another writer.',
+  transport_busy: 'Playback transport is active or in cooldown; nonessential Engine operations are deferred.',
+  enrichment_seed_failed: 'Auto-Enrichment could not queue albums from the local library.',
 } as const
 export type CoreErrorCode = keyof typeof errorMessages
 
@@ -301,12 +312,19 @@ const OPTIONAL_TRACK_KEYS = [
   'releaseId', 'albumArtist', 'isCompilation', 'edition', 'format', 'sampleRate', 'bitDepth',
   'trackNumber', 'discNumber', 'releaseYear', 'composerName', 'genreTags', 'folderName',
   'folderPath', 'fileName', 'language', 'dynamicRange', 'hasCoverArt', 'provenanceStatus',
-  'lyrics', 'fingerprintStatus',
+  'lyrics', 'fingerprintStatus', 'credits', 'artistProvenance',
 ] as const
 
-function rejectForbiddenKeys(obj: Record<string, unknown>): void {
+export function rejectForbiddenKeys(value: unknown): void {
+  if (!value || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const item of value) rejectForbiddenKeys(item)
+    return
+  }
+  const obj = value as Record<string, unknown>
   for (const key of Object.keys(obj)) {
     requireValue(!FORBIDDEN_WIRE_KEYS.has(key))
+    rejectForbiddenKeys(obj[key])
   }
 }
 
@@ -428,9 +446,43 @@ function validateCatalogTrack(value: unknown, allowUnknownKeys: boolean): CoreCa
   optionalNullableText(track.provenanceStatus, 64)
   optionalNullableText(track.lyrics, 262_144, true)
   optionalNullableText(track.fingerprintStatus, 64)
+  optionalNullableText(track.artistProvenance, 64)
   if (track.genreTags !== undefined) {
     requireValue(Array.isArray(track.genreTags) && track.genreTags.length <= 32)
     for (const tag of track.genreTags) text(tag, 128, allowTagWhitespace)
+  }
+  let sanitizedCredits: CoreTrackArtistCredit[] | undefined
+  if (track.credits !== undefined) {
+    requireValue(Array.isArray(track.credits) && track.credits.length <= 12)
+    sanitizedCredits = []
+    for (const item of track.credits) {
+      const credit = allowUnknownKeys
+        ? record(item)
+        : fields(item, ['artistId', 'name', 'role'], ['mbid'])
+      if (allowUnknownKeys) {
+        rejectForbiddenKeys(credit)
+        requireValue(['artistId', 'name', 'role'].every((k) => Object.hasOwn(credit, k)))
+      }
+      token(credit.artistId)
+      text(credit.name, 256, allowTagWhitespace)
+      requireValue((credit.name as string).trim().length > 0)
+      text(credit.role, 64)
+      requireValue((credit.role as string).trim().length > 0)
+      if (credit.mbid !== undefined && credit.mbid !== null) {
+        text(credit.mbid, 128)
+        requireValue(
+          !credit.mbid.includes('/') &&
+            !credit.mbid.includes('\\') &&
+            !credit.mbid.includes('..'),
+        )
+      }
+      sanitizedCredits.push({
+        artistId: credit.artistId as string,
+        name: credit.name as string,
+        role: credit.role as string,
+        ...(credit.mbid !== undefined ? { mbid: credit.mbid as string | null } : {}),
+      })
+    }
   }
 
   const sanitized: Record<string, unknown> = {
@@ -444,6 +496,9 @@ function validateCatalogTrack(value: unknown, allowUnknownKeys: boolean): CoreCa
     if (Object.hasOwn(track, key) && track[key] !== undefined) {
       sanitized[key] = track[key]
     }
+  }
+  if (sanitizedCredits !== undefined) {
+    sanitized.credits = sanitizedCredits
   }
   return sanitized as unknown as CoreCatalogTrack
 }
@@ -649,6 +704,14 @@ export interface RootEnrichmentProgress {
   artistArtworkCovered?: number
   artistArtworkCoveragePercent?: number
   artistArtworkPending?: number
+  totalTracks?: number
+  knownTrackArtists?: number
+  missingTrackArtists?: number
+  trackArtistCoveragePercent?: number
+  trackArtistsPending?: number
+  trackArtistsNeedsReview?: number
+  trackArtistsAutoApplied?: number
+  performerArtistsCount?: number
 }
 
 export interface ProviderGateSnapshot {
@@ -656,6 +719,46 @@ export interface ProviderGateSnapshot {
   circuit: string
   consecutiveFailures: number
   retryAfterSecs: number | null
+}
+
+export interface SampleTrackResolution {
+  releaseId: string
+  trackId: string
+  route: string
+  provider: string | null
+  provenance: string | null
+  confidence: number | null
+  status: string
+  reasonCode: string | null
+  filePath?: never
+  [key: string]: unknown
+}
+
+export interface TrackArtistAudit {
+  migrationCompleted: boolean
+  processedTracks: number
+  requeuedTracks: number
+  cleanedInferredOverlays: number
+  baselineMissingTracks: number | null
+  currentMissingTracks: number
+  knownTrackArtists: number
+  resolvedByRoute: Record<string, number>
+  needsReviewByReason: Record<string, number>
+  unsupportedFormatTracks: number
+  strictHoldoutEnabled: boolean
+  sampleResolutions: SampleTrackResolution[]
+  [key: string]: unknown
+}
+
+export interface EnrichmentSupportAudit {
+  summary?: Record<string, unknown>
+  duplicateCoverClusters?: Array<Record<string, unknown>>
+  duplicateTitleClusters?: Array<Record<string, unknown>>
+  flaggedSamples?: Array<Record<string, unknown>>
+  flaggedReleases?: Array<Record<string, unknown>>
+  routeBreakdown?: Record<string, number>
+  trackArtistAudit?: TrackArtistAudit
+  [key: string]: unknown
 }
 
 export interface EngineEnrichmentStatus {
@@ -682,6 +785,15 @@ export interface EngineEnrichmentStatus {
   artistArtworkCovered?: number
   artistArtworkCoveragePercent?: number
   artistArtworkPending?: number
+  totalTracks?: number
+  knownTrackArtists?: number
+  missingTrackArtists?: number
+  trackArtistCoveragePercent?: number
+  trackArtistsPending?: number
+  trackArtistsNeedsReview?: number
+  trackArtistsAutoApplied?: number
+  performerArtistsCount?: number
+  acoustidConfigured?: boolean
   providerGates: ProviderGateSnapshot[]
   roots: RootEnrichmentProgress[]
 }

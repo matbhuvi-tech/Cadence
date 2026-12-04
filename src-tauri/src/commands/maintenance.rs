@@ -43,30 +43,56 @@ pub fn force_enrich_now(
     Ok(())
 }
 
+fn is_valid_cached_fingerprint(fp: &str) -> bool {
+    let trimmed = fp.trim();
+    !trimmed.is_empty() && trimmed != "ERROR_UNREADABLE" && trimmed != "UNSUPPORTED_DSD"
+}
+
+pub(crate) fn get_track_fingerprint_with_idle(
+    db: &crate::db::AppDb,
+    track_id: &str,
+    is_idle: impl Fn() -> bool,
+) -> Result<(String, i32), String> {
+    let (cached_fp, file_path, dur) = {
+        let conn = db.conn.lock();
+        let row: Option<(Option<String>, String, f64)> = conn
+            .query_row(
+                "SELECT acoustid_fingerprint, file_path, duration_secs FROM tracks WHERE id = ?1 LIMIT 1",
+                rusqlite::params![track_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        row.ok_or_else(|| format!("Track not found: {}", track_id))?
+    };
+
+    if let Some(fp) = cached_fp.filter(|s| is_valid_cached_fingerprint(s)) {
+        return Ok((fp, dur.round() as i32));
+    }
+
+    if !is_idle() {
+        return Err("Playback active or cooling down: fingerprinting deferred".into());
+    }
+
+    let (fingerprint, actual_dur) = crate::fingerprint::generate_fingerprint_cancellable(
+        &file_path,
+        120,
+        || !is_idle(),
+    )
+    .map_err(|e| e.to_string())?;
+    let conn = db.conn.lock();
+    let _ = crate::db::DbOperations::update_track_fingerprint(&conn, track_id, &fingerprint);
+    Ok((fingerprint, actual_dur))
+}
+
 #[tauri::command]
 pub fn get_track_fingerprint(
     db: State<crate::db::AppDb>,
+    engine: State<crate::audio::AudioEngine>,
     track_id: String,
 ) -> Result<(String, i32), String> {
-    let conn = db.conn.lock();
-    let row: Option<(Option<String>, String, f64)> = conn.query_row(
-        "SELECT acoustid_fingerprint, file_path, duration_secs FROM tracks WHERE id = ?1 LIMIT 1",
-        rusqlite::params![track_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ).ok();
-
-    let (cached_fp, file_path, dur) = row.ok_or_else(|| format!("Track not found: {}", track_id))?;
-    if let Some(fp) = cached_fp {
-        if !fp.is_empty() && fp != "ERROR_UNREADABLE" {
-            return Ok((fp, dur.round() as i32));
-        }
-    }
-
-    drop(conn);
-    let (fingerprint, actual_dur) = crate::maintenance::fingerprint::generate_fingerprint_for_file(&file_path, 120)?;
-    let conn = db.conn.lock();
-    let _ = crate::db::DbOperations::update_track_fingerprint(&conn, &track_id, &fingerprint);
-    Ok((fingerprint, actual_dur))
+    get_track_fingerprint_with_idle(db.inner(), &track_id, || {
+        engine.hygiene_state() == crate::diagnostics::HygieneState::Idle
+    })
 }
 
 #[tauri::command]

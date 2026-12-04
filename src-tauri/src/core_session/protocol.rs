@@ -22,6 +22,16 @@ pub enum ErrorCode {
 
 type Result<T> = std::result::Result<T, ErrorCode>;
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogTrackCredit {
+    pub artist_id: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mbid: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CatalogTrack {
@@ -50,6 +60,10 @@ pub struct CatalogTrack {
     pub disc_number: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<CatalogTrackCredit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_provenance: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

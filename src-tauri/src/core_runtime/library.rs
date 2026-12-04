@@ -910,6 +910,7 @@ impl Library {
         let disc = tag.and_then(|t| t.disk());
         let original_album = tag.and_then(crate::scanner::dsd::extract_original_album);
         let original_year = tag.and_then(crate::scanner::dsd::extract_original_year);
+        let mb_recording_id = media::extract_musicbrainz_recording_id(tag);
         let release_already_has_art: bool = self
             .db
             .conn
@@ -937,10 +938,10 @@ impl Library {
             )
             .map_err(|e| e.to_string())?;
         tx.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,composer_name,release_year,front_cover_url,scan_cover_hash,scan_cover_source,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET title=excluded.title,composer_name=excluded.composer_name,release_year=excluded.release_year,front_cover_url=COALESCE(excluded.front_cover_url, releases.front_cover_url),scan_cover_hash=COALESCE(excluded.scan_cover_hash, releases.scan_cover_hash),scan_cover_source=COALESCE(excluded.scan_cover_source, releases.scan_cover_source)",params![release,album,dir.to_string_lossy(),folder_name,parsed.artist,composer,year,cover_sentinel,scan_cover_hash,scan_cover_source]).map_err(|e|e.to_string())?;
-        tx.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,sample_rate,bit_depth,channels,composer,genre,album_artist,release_year,track_number,disc_number,has_embedded_art,language,lyrics,original_album,original_year,created_at)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,CURRENT_TIMESTAMP)
-            ON CONFLICT(file_path) DO UPDATE SET mount_id=excluded.mount_id,title=excluded.title,artist_credit=excluded.artist_credit,album_title=excluded.album_title,duration_secs=excluded.duration_secs,sample_rate=excluded.sample_rate,bit_depth=excluded.bit_depth,channels=excluded.channels,composer=excluded.composer,genre=excluded.genre,album_artist=excluded.album_artist,release_year=excluded.release_year,track_number=excluded.track_number,disc_number=excluded.disc_number,has_embedded_art=excluded.has_embedded_art,language=excluded.language,lyrics=excluded.lyrics,original_album=excluded.original_album,original_year=excluded.original_year,file_size=excluded.file_size,mtime=excluded.mtime,is_online=1",
-            params![id,release,mount,dir.to_string_lossy(),folder_name,path.to_string_lossy(),path.file_name().unwrap_or_default().to_string_lossy(),metadata.len() as i64,metadata.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs() as i64).unwrap_or(0),title,parsed.artist,album,parsed.duration,extension.to_uppercase(),parsed.sample_rate,parsed.bit_depth,parsed.channels,composer,genre,album_artist,year,number,disc,has_art_for_release,language,lyrics,original_album,original_year]).map_err(|e|e.to_string())?;
+        tx.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,sample_rate,bit_depth,channels,composer,genre,album_artist,release_year,track_number,disc_number,has_embedded_art,language,lyrics,original_album,original_year,musicbrainz_recording_id,created_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,CURRENT_TIMESTAMP)
+            ON CONFLICT(file_path) DO UPDATE SET mount_id=excluded.mount_id,title=excluded.title,artist_credit=excluded.artist_credit,album_title=excluded.album_title,duration_secs=excluded.duration_secs,sample_rate=excluded.sample_rate,bit_depth=excluded.bit_depth,channels=excluded.channels,composer=excluded.composer,genre=excluded.genre,album_artist=excluded.album_artist,release_year=excluded.release_year,track_number=excluded.track_number,disc_number=excluded.disc_number,has_embedded_art=excluded.has_embedded_art,language=excluded.language,lyrics=excluded.lyrics,original_album=excluded.original_album,original_year=excluded.original_year,musicbrainz_recording_id=COALESCE(excluded.musicbrainz_recording_id, tracks.musicbrainz_recording_id),file_size=excluded.file_size,mtime=excluded.mtime,is_online=1",
+            params![id,release,mount,dir.to_string_lossy(),folder_name,path.to_string_lossy(),path.file_name().unwrap_or_default().to_string_lossy(),metadata.len() as i64,metadata.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs() as i64).unwrap_or(0),title,parsed.artist,album,parsed.duration,extension.to_uppercase(),parsed.sample_rate,parsed.bit_depth,parsed.channels,composer,genre,album_artist,year,number,disc,has_art_for_release,language,lyrics,original_album,original_year,mb_recording_id]).map_err(|e|e.to_string())?;
         let mut updated_art: Option<(String, Vec<u8>)> = None;
         if let Some(jpeg) = new_jpeg {
             let etag = token("art", &format!("{:x}", Sha256::digest(&jpeg)));
@@ -953,6 +954,8 @@ impl Library {
             params![folder_id, id],
         )
         .map_err(|e| e.to_string())?;
+        crate::core_runtime::enrichment::schema::reconcile_track_effective_credits(&tx, &id)
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         drop(conn);
         if let Some(art_entry) = updated_art {
@@ -1381,6 +1384,18 @@ impl Library {
                     .get::<_, Option<String>>(12)?
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let fp_trimmed = fingerprint.as_deref().map(str::trim);
+                let fingerprint_status = if matches!(format.to_ascii_uppercase().as_str(), "DSF" | "DFF" | "DSDIFF")
+                    || fp_trimmed == Some("UNSUPPORTED_DSD")
+                {
+                    "UNSUPPORTED_DSD"
+                } else if fp_trimmed == Some("ERROR_UNREADABLE") {
+                    "FAILED"
+                } else if fp_trimmed.is_some_and(|s| !s.is_empty()) {
+                    "INDEXED"
+                } else {
+                    "PENDING"
+                };
                 Ok((
                     r.get::<_, String>(0)?,
                     json!({
@@ -1393,7 +1408,7 @@ impl Library {
                         "dynamicRange": r.get::<_, Option<i64>>(5)?,
                         "hasCoverArt": r.get::<_, bool>(6)?,
                         "lyrics": r.get::<_, Option<String>>(7)?,
-                        "fingerprintStatus": if matches!(format.as_str(), "DSF" | "DFF" | "DSDIFF") { "UNSUPPORTED_DSD" } else if fingerprint.is_some() { "INDEXED" } else { "PENDING" },
+                        "fingerprintStatus": fingerprint_status,
                         "provenanceStatus": if r.get::<_, Option<String>>(10)?.is_some() { "INDEXED" } else { "PENDING" }
                     }),
                 ))

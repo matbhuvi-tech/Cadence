@@ -23,10 +23,11 @@ import {
   Track,
   PlaybackStatePayload,
 } from '../../core/types'
-import { generateMonogramAvatar } from '../../core/taxonomyUtils'
+import { generateMonogramAvatar, isMissingTrackArtist, splitMultiArtistCredits } from '../../core/taxonomyUtils'
 import {
   deriveCanonicalArtistDetailFromCatalog,
   deriveCanonicalArtistsFromCatalog,
+  normalizeArtistAlias,
   saveClientArtistPreference,
 } from '../../core/libraryProjection'
 import { EngineArtworkImg } from '../common/EngineArtworkImg'
@@ -220,7 +221,7 @@ export const ArtistsView: React.FC<ArtistsViewProps> = ({
 
   // Filtered & Sorted Artists Grid
   const filteredArtists = useMemo(() => {
-    let result = artists
+    let result = artists.filter((a) => !isMissingTrackArtist(a.name))
 
     if (roleFilter === 'composer') {
       result = result.filter(
@@ -407,17 +408,17 @@ export const ArtistsView: React.FC<ArtistsViewProps> = ({
     const isPerformer = isPerformerRole(artist.primaryRole) || artistDetail.roles.some(isPerformerRole)
 
     // Filter discography by role tab
+    const artistAlias = normalizeArtistAlias(artist.name)
     const filteredDiscography = discography.filter((rel) => {
       if (detailRoleTab === 'composer') {
-        return rel.composerName?.toLowerCase().includes(artist.name.toLowerCase())
+        const composerTokens = splitMultiArtistCredits(rel.composerName || '', 'Composer')
+        return (
+          composerTokens.some((c) => normalizeArtistAlias(c.name) === artistAlias) ||
+          appearingTracks.some((t) => t.releaseId === rel.id && isComposerRole(t.role))
+        )
       }
       if (detailRoleTab === 'performer') {
-        return (
-          rel.artistCredit?.toLowerCase().includes(artist.name.toLowerCase()) ||
-          appearingTracks.some(
-            (t) => t.releaseId === rel.id && isPerformerRole(t.role)
-          )
-        )
+        return appearingTracks.some((t) => t.releaseId === rel.id && isPerformerRole(t.role))
       }
       return true
     })
@@ -722,35 +723,43 @@ export const ArtistsView: React.FC<ArtistsViewProps> = ({
                       </div>
 
                       {/* Interactive Collaborators Links */}
-                      <div className="flex items-center gap-1.5 text-[11px] text-[#8E8E93] mt-0.5 truncate">
-                        <span className="truncate">{t.releaseTitle}</span>
-                        {t.coArtists.length > 0 && (
-                          <>
-                            <span className="text-white/30">&bull;</span>
-                            <span className="text-white/50 text-[10px]">with</span>
-                            <div className="flex items-center gap-1">
-                              {t.coArtists.map((co) => (
-                                <button
-                                  key={co}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    // Navigate to co-artist detail!
-                                    const match = artists.find(
-                                      (a) => a.name.toLowerCase() === co.toLowerCase()
-                                    )
-                                    if (match) {
-                                      setSelectedArtistId(match.id)
-                                    }
-                                  }}
-                                  className="text-[#D4AF37] hover:underline hover:text-white transition-colors cursor-pointer text-[11px]"
-                                >
-                                  {co}
-                                </button>
-                              ))}
-                            </div>
-                          </>
-                        )}
-                      </div>
+                      {(() => {
+                        const visibleCoArtists = t.coArtists.filter((co) => !isMissingTrackArtist(co))
+                        return (
+                          <div className="flex items-center gap-1.5 text-[11px] text-[#8E8E93] mt-0.5 truncate">
+                            <span className="truncate">{t.releaseTitle}</span>
+                            {visibleCoArtists.length > 0 && (
+                              <>
+                                <span className="text-white/30">&bull;</span>
+                                <span className="text-white/50 text-[10px]">with</span>
+                                <div className="flex items-center gap-1">
+                                  {visibleCoArtists.map((co) => (
+                                    <button
+                                      key={co}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        // Navigate to co-artist detail!
+                                        const coAlias = normalizeArtistAlias(co)
+                                        const match = artists.find(
+                                          (a) =>
+                                            a.name.toLowerCase() === co.toLowerCase() ||
+                                            (coAlias.length > 0 && normalizeArtistAlias(a.name) === coAlias)
+                                        )
+                                        if (match) {
+                                          setSelectedArtistId(match.id)
+                                        }
+                                      }}
+                                      className="text-[#D4AF37] hover:underline hover:text-white transition-colors cursor-pointer text-[11px]"
+                                    >
+                                      {co}
+                                    </button>
+                                  ))}
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        )
+                      })()}
                     </div>
                   </div>
 

@@ -6,6 +6,7 @@ import {
   resolveFilterTransition, saveDismissedProblem, savePrioritySettings,
   type CurateProblemCategoryId,
 } from '../core/curatePriorities'
+import { isMissingTrackArtist, isPlaceholderTag } from '../core/taxonomyUtils'
 import type { Release, Track } from '../core/types'
 
 const release = {
@@ -22,6 +23,7 @@ const cases: [CurateProblemCategoryId, Partial<Release>, Partial<Track>, Release
   ['artist_as_album_title', { title: 'A. R. Rahman' }, {}],
   ['placeholder_track_titles', {}, { title: 'Audio Track 01' }],
   ['missing_artist_and_composer', { artistCredit: '', composerName: '' }, {}],
+  ['missing_track_artist', {}, { artistCredit: 'VA' }],
   ['track_artist_copied_from_album', {}, { artistCredit: 'roja' }],
   ['featured_artist_missing_from_tag', {}, { title: 'Song (feat. Minmini & Hariharan)' }],
   ['missing_release_year', { releaseYear: 0 }, {}],
@@ -106,4 +108,55 @@ test('persists priority changes and ranks using the highest matching priority', 
   assert.deepEqual(filterAndRankCurateAlbums(albums, summary, { priorities: [], categories: [] }), albums)
   resetPrioritySettings(storage)
   assert.deepEqual(loadPrioritySettings(storage), DEFAULT_PRIORITY_SETTINGS)
+})
+
+test('isMissingTrackArtist and isPlaceholderTag flag placeholder tokens without rejecting real artists', () => {
+  const missingTokens = [
+    '',
+    '   ',
+    null,
+    undefined,
+    'Unknown',
+    'Unknown Artist',
+    'Unknown Album',
+    'Unknown Title',
+    'Unknown Performer',
+    'Untitled',
+    '[Untitled]',
+    'Untitled Album',
+    'none',
+    'N/A',
+    'na',
+    'null',
+    'undefined',
+    'blank',
+    'artist',
+    'album',
+    'Various',
+    'Various Artists',
+    'VA',
+    'V.A.',
+    'v/a',
+    'Untagged',
+    '0000',
+    '???',
+    '12-34',
+    'Track 01',
+    'Track1',
+    'audiotrack 02',
+    'track_03',
+    'CD 1',
+    'Disc 02',
+  ]
+  for (const token of missingTokens) {
+    assert.equal(isMissingTrackArtist(token), true, `expected missing for ${String(token)}`)
+  }
+
+  for (const realArtist of ['Minmini', 'A. R. Rahman', '2Pac', 'Track & Field', 'K. S. Chithra']) {
+    assert.equal(isMissingTrackArtist(realArtist), false, `expected valid artist for ${realArtist}`)
+  }
+
+  for (const aligned of ['va', 'V.A.', 'v/a', 'n/a', 'na', 'artist', '[untitled]', 'unknown title', 'untagged']) {
+    assert.equal(isPlaceholderTag(aligned), true, `expected placeholder for ${aligned}`)
+  }
 })

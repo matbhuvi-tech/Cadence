@@ -1,10 +1,11 @@
 use super::gate::{GateOutcome, GateRegistry};
 use super::image_store::MAX_IMAGE_BYTES;
 use super::matcher::{
-    flexible_text_dist, is_placeholder_value, is_va_artist, string_dist, CandidateAlbum,
-    CandidateTrack, LocalAlbum,
+    flexible_text_dist, is_missing_track_artist, is_placeholder_value, is_va_artist, string_dist,
+    CandidateAlbum, CandidateTrack, CreditProvenance, LocalAlbum, StructuredArtistCredit,
 };
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::future::Future;
@@ -12,6 +13,119 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+#[cfg(test)]
+mod track_credit_regression {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn missing_recording_credit_does_not_become_album_artist() {
+        let release = json!({
+            "id": "release", "title": "Film",
+            "artist-credit": [{"name": "Composer", "artist": {"name": "Composer"}}],
+            "media": [{"tracks": [{"title": "Song", "recording": {"id": "recording", "title": "Song"}}]}]
+        });
+        let parsed = parse_mb_release(&release).unwrap();
+        assert_eq!(parsed.artist, "Composer");
+        assert_eq!(parsed.tracks[0].artist, "");
+        assert_eq!(
+            parsed.tracks[0].artist_provenance,
+            CreditProvenance::ReleaseInferred
+        );
+        assert_eq!(
+            parsed.tracks[0].inferred_release_artist.as_deref(),
+            Some("Composer")
+        );
+        assert!(parsed.tracks[0].structured_credits.is_empty());
+    }
+
+    #[test]
+    fn mb_structured_credits_assign_primary_featured_and_va_correctly() {
+        let ac = json!([
+            {"name": "A. R. Rahman", "joinphrase": " feat. ", "artist": {"id": "mb-arr", "name": "A. R. Rahman", "sort-name": "Rahman, A. R."}},
+            {"name": "Chinmayi", "joinphrase": " & ", "artist": {"id": "mb-chin", "name": "Chinmayi", "sort-name": "Chinmayi"}},
+            {"name": "Karthik", "joinphrase": "", "artist": {"id": "mb-kar", "name": "Karthik", "sort-name": "Karthik"}}
+        ]);
+        let (joined, sc, is_va) = parse_mb_structured_credits(Some(&ac));
+        assert!(!is_va);
+        assert_eq!(joined, "A. R. Rahman feat. Chinmayi & Karthik");
+        assert_eq!(sc.len(), 3);
+        assert_eq!(sc[0].role, "Primary");
+        assert_eq!(sc[0].mbid.as_deref(), Some("mb-arr"));
+        assert_eq!(sc[0].sort_name.as_deref(), Some("Rahman, A. R."));
+        assert_eq!(sc[1].role, "Featured");
+        assert_eq!(sc[2].role, "Featured");
+
+        let va_ac = json!([
+            {"name": "Various Artists", "artist": {"id": VARIOUS_ARTISTS_MBID, "name": "Various Artists"}}
+        ]);
+        let (va_name, va_sc, va_flag) = parse_mb_structured_credits(Some(&va_ac));
+        assert!(va_flag);
+        assert_eq!(va_name, "Various Artists");
+        assert!(va_sc.is_empty());
+    }
+
+    #[test]
+    fn apple_collection_parser_preserves_missing_artist_as_release_inferred() {
+        let payload = json!({
+            "results": [
+                {
+                    "wrapperType": "collection",
+                    "collectionId": 999,
+                    "collectionName": "Roja",
+                    "artistName": "A. R. Rahman",
+                    "releaseDate": "1992-08-15T07:00:00Z"
+                },
+                {
+                    "wrapperType": "track",
+                    "trackId": 1001,
+                    "trackNumber": 1,
+                    "trackName": "Chinna Chinna Aasai",
+                    "artistName": "Minmini",
+                    "artistId": 55501,
+                    "trackTimeMillis": 295000
+                },
+                {
+                    "wrapperType": "track",
+                    "trackId": 1002,
+                    "trackNumber": 2,
+                    "trackName": "Theme",
+                    "trackTimeMillis": 180000
+                },
+                {
+                    "wrapperType": "track",
+                    "trackId": 1003,
+                    "trackNumber": 3,
+                    "trackName": "Kadhal Rojave",
+                    "artistName": "A. R. Rahman",
+                    "artistId": 55500,
+                    "trackTimeMillis": 300000
+                }
+            ]
+        });
+        let cand = parse_apple_collection_response(999, &payload).unwrap();
+        assert_eq!(cand.tracks.len(), 3);
+        assert_eq!(cand.tracks[0].artist, "Minmini");
+        assert_eq!(cand.tracks[0].artist_provenance, CreditProvenance::ExplicitTrack);
+        assert_eq!(
+            cand.tracks[0].structured_credits[0].apple_artist_id.as_deref(),
+            Some("55501")
+        );
+        assert_eq!(cand.tracks[1].artist, "");
+        assert_eq!(cand.tracks[1].artist_provenance, CreditProvenance::ReleaseInferred);
+        assert_eq!(
+            cand.tracks[1].inferred_release_artist.as_deref(),
+            Some("A. R. Rahman")
+        );
+        assert!(cand.tracks[1].structured_credits.is_empty());
+        assert_eq!(cand.tracks[2].artist, "A. R. Rahman");
+        assert_eq!(
+            cand.tracks[2].artist_provenance,
+            CreditProvenance::ExplicitSameAsRelease
+        );
+    }
+}
 
 const USER_AGENT: &str = "CadenceMusicAgent/1.0.0 (https://github.com/cadence-audio)";
 const VARIOUS_ARTISTS_MBID: &str = "89ad4ac3-39f7-470e-963a-56509c546377";
@@ -27,6 +141,20 @@ pub enum ProviderError {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingCandidate {
+    pub provider: String,
+    pub recording_id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_provenance: CreditProvenance,
+    pub structured_credits: Vec<StructuredArtistCredit>,
+    pub duration_secs: Option<f64>,
+    pub release_titles: Vec<String>,
+    pub score: u8,
+}
+
 pub trait MetadataProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn lookup_album<'a>(
@@ -34,6 +162,25 @@ pub trait MetadataProvider: Send + Sync {
         local: &'a LocalAlbum,
         cancel: &'a Notify,
     ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>>;
+
+    fn lookup_recording_by_id<'a>(
+        &'a self,
+        _mbid: &'a str,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Option<RecordingCandidate>, ProviderError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn search_recordings_by_evidence<'a>(
+        &'a self,
+        _track_title: &'a str,
+        _album_hint: Option<&'a str>,
+        _artist_or_composer_hint: Option<&'a str>,
+        _duration_secs: f64,
+        _cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<RecordingCandidate>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 pub trait ExternalArtworkProvider: Send + Sync {
@@ -51,6 +198,16 @@ pub trait ExternalArtworkProvider: Send + Sync {
         artist_name: &'a str,
         cancel: &'a Notify,
     ) -> BoxFuture<'a, Result<(Vec<u8>, String), ProviderError>>;
+}
+
+pub trait AcoustIdClient: Send + Sync {
+    fn lookup_fingerprint<'a>(
+        &'a self,
+        api_key: &'a str,
+        duration_secs: i32,
+        fingerprint: &'a str,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<(f64, Vec<RecordingCandidate>)>, ProviderError>>;
 }
 
 fn build_http_client() -> Client {
@@ -72,14 +229,60 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
         .map(|secs| Duration::from_secs(secs.clamp(5, 3600)))
 }
 
-async fn gated_get_json(
-    client: &Client,
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+pub(crate) fn build_acoustid_form_body(
+    api_key: &str,
+    duration_secs: i32,
+    fingerprint: &str,
+) -> String {
+    let trimmed_key = api_key.trim();
+    let fp_unpadded = fingerprint.trim().trim_end_matches('=');
+    let duration_str = duration_secs.max(1).to_string();
+    reqwest::Url::parse_with_params(
+        "https://api.acoustid.org/v2/lookup",
+        &[
+            ("client", trimmed_key),
+            ("duration", duration_str.as_str()),
+            ("fingerprint", fp_unpadded),
+            ("meta", "recordings releasegroups releases"),
+        ],
+    )
+    .ok()
+    .and_then(|url| url.query().map(str::to_string))
+    .unwrap_or_default()
+}
+
+pub(crate) fn parse_acoustid_error_json(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> ProviderError {
+    if let Ok(json) = serde_json::from_str::<Value>(body) {
+        if json.get("status").and_then(Value::as_str) == Some("error") {
+            if let Some(err) = json.get("error") {
+                let code = err.get("code").and_then(Value::as_i64);
+                let msg = err.get("message").and_then(Value::as_str);
+                if code == Some(5) {
+                    return ProviderError::RetryLater(Duration::from_secs(60));
+                }
+                if let (Some(code), Some(msg)) = (code, msg) {
+                    return ProviderError::Transient(format!(
+                        "HTTP {} AcoustID error {code}: {msg}",
+                        status.as_u16()
+                    ));
+                }
+            }
+        }
+    }
+    ProviderError::Transient(format!("HTTP {status}"))
+}
+
+async fn gated_send_request(
     gates: &GateRegistry,
     provider: &str,
-    url: &str,
-    query: &[(&str, String)],
+    req: reqwest::RequestBuilder,
     cancel: &Notify,
-) -> Result<Value, ProviderError> {
+) -> Result<(u64, reqwest::Response), ProviderError> {
     let (pace_wait, gen) = gates
         .try_acquire_at(provider, Instant::now())
         .map_err(ProviderError::CircuitOpen)?;
@@ -94,7 +297,6 @@ async fn gated_get_json(
         }
     }
 
-    let req = client.get(url).query(query);
     let resp = tokio::select! {
         biased;
         _ = cancel.notified() => {
@@ -111,24 +313,37 @@ async fn gated_get_json(
             }
         }
     };
+    Ok((gen, resp))
+}
 
+fn handle_common_http_status(
+    gates: &GateRegistry,
+    provider: &str,
+    gen: u64,
+    resp: &reqwest::Response,
+) -> Option<ProviderError> {
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
         gates.record_at(provider, gen, GateOutcome::NotFound, Instant::now());
-        return Err(ProviderError::NotFound);
+        return Some(ProviderError::NotFound);
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
     {
         let delay = parse_retry_after(resp.headers()).unwrap_or(Duration::from_secs(60));
         gates.record_at(provider, gen, GateOutcome::RetryLater(delay), Instant::now());
-        return Err(ProviderError::RetryLater(delay));
+        return Some(ProviderError::RetryLater(delay));
     }
-    if !status.is_success() {
-        gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
-        return Err(ProviderError::Transient(format!("HTTP {status}")));
-    }
+    None
+}
 
+async fn read_gated_json_body(
+    gates: &GateRegistry,
+    provider: &str,
+    gen: u64,
+    resp: reqwest::Response,
+    cancel: &Notify,
+) -> Result<Value, ProviderError> {
     let json = tokio::select! {
         biased;
         _ = cancel.notified() => {
@@ -147,6 +362,82 @@ async fn gated_get_json(
     };
     gates.record_at(provider, gen, GateOutcome::Success, Instant::now());
     Ok(json)
+}
+
+async fn gated_get_json(
+    client: &Client,
+    gates: &GateRegistry,
+    provider: &str,
+    url: &str,
+    query: &[(&str, String)],
+    cancel: &Notify,
+) -> Result<Value, ProviderError> {
+    let (gen, resp) =
+        gated_send_request(gates, provider, client.get(url).query(query), cancel).await?;
+    if let Some(err) = handle_common_http_status(gates, provider, gen, &resp) {
+        return Err(err);
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
+        return Err(ProviderError::Transient(format!("HTTP {status}")));
+    }
+    read_gated_json_body(gates, provider, gen, resp, cancel).await
+}
+
+async fn gated_post_form_json(
+    client: &Client,
+    gates: &GateRegistry,
+    provider: &str,
+    url: &str,
+    form_body: String,
+    cancel: &Notify,
+) -> Result<Value, ProviderError> {
+    let req = client
+        .post(url)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            "application/x-www-form-urlencoded",
+        )
+        .body(form_body);
+    let (gen, resp) = gated_send_request(gates, provider, req, cancel).await?;
+    if let Some(err) = handle_common_http_status(gates, provider, gen, &resp) {
+        return Err(err);
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        let body_text = if resp
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_ERROR_BODY_BYTES)
+        {
+            String::new()
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => {
+                    gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
+                    return Err(ProviderError::Cancelled);
+                }
+                raw = resp.bytes() => {
+                    match raw {
+                        Ok(bytes) => {
+                            let bounded = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES)];
+                            String::from_utf8_lossy(bounded).into_owned()
+                        }
+                        Err(_) => String::new(),
+                    }
+                }
+            }
+        };
+        let err = parse_acoustid_error_json(status, &body_text);
+        if let ProviderError::RetryLater(delay) = &err {
+            gates.record_at(provider, gen, GateOutcome::RetryLater(*delay), Instant::now());
+        } else {
+            gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
+        }
+        return Err(err);
+    }
+    read_gated_json_body(gates, provider, gen, resp, cancel).await
 }
 
 async fn gated_get_bytes(
@@ -257,34 +548,91 @@ fn parse_year(date_str: Option<&str>) -> Option<i32> {
     (1889..=2100).contains(&y).then_some(y)
 }
 
-fn parse_mb_artist_credits(credits: Option<&Value>) -> (String, bool) {
+pub(crate) fn parse_mb_structured_credits(
+    credits: Option<&Value>,
+) -> (String, Vec<StructuredArtistCredit>, bool) {
+    parse_structured_credit_array(credits, true)
+}
+
+fn parse_structured_credit_array(
+    credits: Option<&Value>,
+    nested_artist_obj: bool,
+) -> (String, Vec<StructuredArtistCredit>, bool) {
     let Some(arr) = credits.and_then(Value::as_array) else {
-        return (String::new(), false);
+        return (String::new(), Vec::new(), false);
     };
     let mut joined = String::new();
+    let mut structured = Vec::new();
     let mut is_va = false;
-    for el in arr {
-        let artist_obj = el.get("artist");
-        if artist_obj.and_then(|a| a.get("id")).and_then(Value::as_str) == Some(VARIOUS_ARTISTS_MBID) {
+    let mut featured_from_here = false;
+    for (idx, el) in arr.iter().enumerate() {
+        let artist_obj = if nested_artist_obj {
+            el.get("artist")
+        } else {
+            Some(el)
+        };
+        let mbid = artist_obj
+            .and_then(|a| a.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if mbid.as_deref() == Some(VARIOUS_ARTISTS_MBID) {
             is_va = true;
         }
-        let name = el
+        let raw_name = el
             .get("name")
             .and_then(Value::as_str)
             .or_else(|| artist_obj.and_then(|a| a.get("name")).and_then(Value::as_str))
             .unwrap_or("");
-        joined.push_str(name);
-        if let Some(jp) = el.get("joinphrase").and_then(Value::as_str) {
-            joined.push_str(jp);
+        let raw_jp = el
+            .get("joinphrase")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        joined.push_str(raw_name);
+        joined.push_str(raw_jp);
+
+        let trimmed_name = raw_name.trim();
+        if !trimmed_name.is_empty() {
+            let sort_name = artist_obj
+                .and_then(|a| a.get("sort-name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let role = if featured_from_here {
+                "Featured"
+            } else {
+                "Primary"
+            };
+            structured.push(StructuredArtistCredit {
+                name: trimmed_name.to_string(),
+                sort_name,
+                mbid,
+                apple_artist_id: None,
+                role: role.to_string(),
+                join_phrase: raw_jp.to_string(),
+                order: idx as u32,
+            });
+        }
+
+        let jp_lower = raw_jp.to_ascii_lowercase();
+        if jp_lower.contains("feat") || jp_lower.contains("ft.") || jp_lower.contains("with") {
+            featured_from_here = true;
         }
     }
     if is_va {
-        return ("Various Artists".to_string(), true);
+        return ("Various Artists".to_string(), Vec::new(), true);
     }
-    (joined.trim().to_string(), false)
+    (joined.trim().to_string(), structured, false)
 }
 
-fn parse_mb_release(release: &Value) -> Option<CandidateAlbum> {
+fn parse_mb_artist_credits(credits: Option<&Value>) -> (String, bool) {
+    let (joined, _, is_va) = parse_mb_structured_credits(credits);
+    (joined, is_va)
+}
+
+pub(crate) fn parse_mb_release(release: &Value) -> Option<CandidateAlbum> {
     let mbid = release.get("id").and_then(Value::as_str)?.to_string();
     let album = release.get("title").and_then(Value::as_str)?.trim().to_string();
     if album.is_empty() {
@@ -312,6 +660,7 @@ fn parse_mb_release(release: &Value) -> Option<CandidateAlbum> {
     let mediums = media.len().max(1) as u32;
     let mut tracks = Vec::new();
     let mut global_idx = 0u32;
+    let release_artist_norm = crate::db::DbOperations::normalize_artist_alias(&artist);
 
     for (m_idx, medium) in media.iter().enumerate() {
         let disc_num = medium
@@ -341,15 +690,44 @@ fn parse_mb_release(release: &Value) -> Option<CandidateAlbum> {
             if title.is_empty() || title == "[data track]" {
                 continue;
             }
-            let (trk_artist, _) = parse_mb_artist_credits(
-                trk.get("artist-credit")
-                    .or_else(|| rec.and_then(|r| r.get("artist-credit"))),
-            );
-            let effective_artist = if trk_artist.is_empty() {
-                artist.clone()
-            } else {
-                trk_artist
-            };
+            let (mut trk_artist, mut structured_credits, mut trk_is_va, mut source_prov) =
+                match trk.get("artist-credit") {
+                    Some(ac) => {
+                        let (name, sc, va) = parse_mb_structured_credits(Some(ac));
+                        (name, sc, va, CreditProvenance::ExplicitTrack)
+                    }
+                    None => (String::new(), Vec::new(), false, CreditProvenance::Missing),
+                };
+            if trk_artist.is_empty() && !trk_is_va {
+                if let Some(rec_ac) = rec.and_then(|r| r.get("artist-credit")) {
+                    let (name, sc, va) = parse_mb_structured_credits(Some(rec_ac));
+                    trk_artist = name;
+                    structured_credits = sc;
+                    trk_is_va = va;
+                    source_prov = CreditProvenance::ExplicitRecording;
+                }
+            }
+            let (effective_artist, artist_provenance, inferred_release_artist, structured_credits) =
+                if trk_is_va || is_missing_track_artist(&trk_artist) {
+                    let inferred = (!artist.is_empty() && !is_va).then(|| artist.clone());
+                    let prov = if is_va || artist.is_empty() {
+                        CreditProvenance::Missing
+                    } else {
+                        CreditProvenance::ReleaseInferred
+                    };
+                    (String::new(), prov, inferred, Vec::new())
+                } else {
+                    let same_as_release = !is_va
+                        && !artist.is_empty()
+                        && crate::db::DbOperations::normalize_artist_alias(&trk_artist)
+                            == release_artist_norm;
+                    let prov = if same_as_release {
+                        CreditProvenance::ExplicitSameAsRelease
+                    } else {
+                        source_prov
+                    };
+                    (trk_artist, prov, None, structured_credits)
+                };
             let length_ms = trk
                 .get("length")
                 .and_then(Value::as_f64)
@@ -368,6 +746,9 @@ fn parse_mb_release(release: &Value) -> Option<CandidateAlbum> {
                 medium_index,
                 medium: disc_num,
                 duration_secs: length_ms.map(|ms| ms / 1000.0),
+                artist_provenance,
+                inferred_release_artist,
+                structured_credits,
             });
         }
     }
@@ -399,6 +780,72 @@ fn parse_mb_release(release: &Value) -> Option<CandidateAlbum> {
     })
 }
 
+pub(crate) fn parse_mb_recording(rec: &Value) -> Option<RecordingCandidate> {
+    if rec.get("video").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let recording_id = rec.get("id").and_then(Value::as_str)?.trim().to_string();
+    let title = rec.get("title").and_then(Value::as_str)?.trim().to_string();
+    if recording_id.is_empty() || title.is_empty() {
+        return None;
+    }
+    let (joined_artist, structured_credits, is_va) =
+        parse_mb_structured_credits(rec.get("artist-credit"));
+    let (artist, artist_provenance, structured_credits) =
+        if is_va || is_missing_track_artist(&joined_artist) {
+            (String::new(), CreditProvenance::Missing, Vec::new())
+        } else {
+            (
+                joined_artist,
+                CreditProvenance::ExplicitRecording,
+                structured_credits,
+            )
+        };
+    let duration_secs = rec
+        .get("length")
+        .and_then(Value::as_f64)
+        .filter(|&ms| ms > 0.0)
+        .map(|ms| ms / 1000.0);
+    let mut release_titles = Vec::new();
+    if let Some(releases) = rec.get("releases").and_then(Value::as_array) {
+        for rel in releases {
+            if let Some(rt) = rel
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !release_titles.iter().any(|existing: &String| existing == rt) {
+                    release_titles.push(rt.to_string());
+                }
+            }
+        }
+    }
+    let score = rec
+        .get("score")
+        .and_then(Value::as_u64)
+        .map(|s| s.min(100) as u8)
+        .unwrap_or(100);
+    Some(RecordingCandidate {
+        provider: "musicbrainz".to_string(),
+        recording_id,
+        title,
+        artist,
+        artist_provenance,
+        structured_credits,
+        duration_secs,
+        release_titles,
+        score,
+    })
+}
+
+pub(crate) fn parse_mb_recording_search(json: &Value) -> Vec<RecordingCandidate> {
+    json.get("recordings")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(parse_mb_recording).collect())
+        .unwrap_or_default()
+}
+
 pub struct MusicBrainzProvider {
     client: Client,
     gates: Arc<GateRegistry>,
@@ -410,6 +857,115 @@ impl MusicBrainzProvider {
             client: build_http_client(),
             gates,
         }
+    }
+
+    pub async fn lookup_recording_by_id(
+        &self,
+        mbid: &str,
+        cancel: &Notify,
+    ) -> Result<Option<RecordingCandidate>, ProviderError> {
+        let trimmed = mbid.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let url = format!("https://musicbrainz.org/ws/2/recording/{trimmed}");
+        let query = vec![
+            ("fmt", "json".to_string()),
+            ("inc", "artist-credits+releases".to_string()),
+        ];
+        match gated_get_json(&self.client, &self.gates, "musicbrainz", &url, &query, cancel).await {
+            Ok(v) => Ok(parse_mb_recording(&v)),
+            Err(ProviderError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn search_recordings_by_evidence(
+        &self,
+        track_title: &str,
+        album_hint: Option<&str>,
+        artist_or_composer_hint: Option<&str>,
+        _duration_secs: f64,
+        cancel: &Notify,
+    ) -> Result<Vec<RecordingCandidate>, ProviderError> {
+        let clean_title = track_title.trim();
+        if clean_title.is_empty() || is_placeholder_value(clean_title) {
+            return Ok(Vec::new());
+        }
+
+        let clean_album = album_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_placeholder_value(s))
+            .map(|alb| {
+                let (cleaned, _, _) = super::matcher::clean_folder_album_title(alb);
+                if cleaned.is_empty() {
+                    alb.to_string()
+                } else {
+                    cleaned
+                }
+            });
+
+        let primary_query = if let Some(ref alb) = clean_album {
+            format!(
+                "recording:\"{}\" AND release:\"{}\"",
+                escape_lucene(clean_title),
+                escape_lucene(alb)
+            )
+        } else if let Some(art) = artist_or_composer_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_placeholder_value(s) && !is_va_artist(s))
+        {
+            format!(
+                "recording:\"{}\" AND artist:\"{}\"",
+                escape_lucene(clean_title),
+                escape_lucene(art)
+            )
+        } else {
+            format!("recording:\"{}\"", escape_lucene(clean_title))
+        };
+
+        let mut results = match gated_get_json(
+            &self.client,
+            &self.gates,
+            "musicbrainz",
+            "https://musicbrainz.org/ws/2/recording",
+            &[
+                ("query", primary_query),
+                ("limit", "8".to_string()),
+                ("fmt", "json".to_string()),
+            ],
+            cancel,
+        )
+        .await
+        {
+            Ok(v) => parse_mb_recording_search(&v),
+            Err(ProviderError::NotFound) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+
+        if results.is_empty() && clean_album.is_some() {
+            let fallback_query = format!("recording:\"{}\"", escape_lucene(clean_title));
+            results = match gated_get_json(
+                &self.client,
+                &self.gates,
+                "musicbrainz",
+                "https://musicbrainz.org/ws/2/recording",
+                &[
+                    ("query", fallback_query),
+                    ("limit", "8".to_string()),
+                    ("fmt", "json".to_string()),
+                ],
+                cancel,
+            )
+            .await
+            {
+                Ok(v) => parse_mb_recording_search(&v),
+                Err(ProviderError::NotFound) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+        }
+
+        Ok(results)
     }
 
     async fn hydrate_release(
@@ -654,11 +1210,183 @@ impl MetadataProvider for MusicBrainzProvider {
             Ok(out)
         })
     }
+
+    fn lookup_recording_by_id<'a>(
+        &'a self,
+        mbid: &'a str,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Option<RecordingCandidate>, ProviderError>> {
+        Box::pin(async move { MusicBrainzProvider::lookup_recording_by_id(self, mbid, cancel).await })
+    }
+
+    fn search_recordings_by_evidence<'a>(
+        &'a self,
+        track_title: &'a str,
+        album_hint: Option<&'a str>,
+        artist_or_composer_hint: Option<&'a str>,
+        duration_secs: f64,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<RecordingCandidate>, ProviderError>> {
+        Box::pin(async move {
+            MusicBrainzProvider::search_recordings_by_evidence(
+                self,
+                track_title,
+                album_hint,
+                artist_or_composer_hint,
+                duration_secs,
+                cancel,
+            )
+            .await
+        })
+    }
 }
 
 pub struct AppleMusicProvider {
     client: Client,
     gates: Arc<GateRegistry>,
+}
+
+pub(crate) fn parse_apple_collection_response(collection_id: i64, json: &Value) -> Option<CandidateAlbum> {
+    let results = json.get("results").and_then(Value::as_array)?;
+    let col = results.iter().find(|r| {
+        r.get("wrapperType").and_then(Value::as_str) == Some("collection")
+    })?;
+
+    let album = col
+        .get("collectionName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let artist = col
+        .get("artistName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if album.is_empty() {
+        return None;
+    }
+    let year = parse_year(col.get("releaseDate").and_then(Value::as_str));
+    let genre = col
+        .get("primaryGenreName")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let artwork_url = col
+        .get("artworkUrl100")
+        .and_then(Value::as_str)
+        .map(|u| u.replace("100x100bb.jpg", "1200x1200bb.jpg"));
+    let is_va = is_va_artist(&artist)
+        || col.get("collectionType").and_then(Value::as_str) == Some("Compilation")
+            && artist.eq_ignore_ascii_case("Various Artists");
+    let release_artist_norm = crate::db::DbOperations::normalize_artist_alias(&artist);
+
+    let mut tracks = Vec::new();
+    let mut max_disc = 1u32;
+    let mut idx = 0u32;
+    for item in results {
+        if item.get("wrapperType").and_then(Value::as_str) != Some("track") {
+            continue;
+        }
+        let title = item
+            .get("trackName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        idx += 1;
+        let raw_trk_artist = item
+            .get("artistName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let (trk_artist, artist_provenance, inferred_release_artist, structured_credits) =
+            if is_missing_track_artist(raw_trk_artist) {
+                let inferred = (!artist.is_empty() && !is_va).then(|| artist.clone());
+                let prov = if is_va || artist.is_empty() {
+                    CreditProvenance::Missing
+                } else {
+                    CreditProvenance::ReleaseInferred
+                };
+                (String::new(), prov, inferred, Vec::new())
+            } else {
+                let apple_artist_id = item
+                    .get("artistId")
+                    .and_then(Value::as_i64)
+                    .map(|id| id.to_string());
+                let same_as_release = !is_va
+                    && !artist.is_empty()
+                    && crate::db::DbOperations::normalize_artist_alias(raw_trk_artist)
+                        == release_artist_norm;
+                let prov = if same_as_release {
+                    CreditProvenance::ExplicitSameAsRelease
+                } else {
+                    CreditProvenance::ExplicitTrack
+                };
+                let sc = vec![StructuredArtistCredit {
+                    name: raw_trk_artist.to_string(),
+                    sort_name: None,
+                    mbid: None,
+                    apple_artist_id,
+                    role: "Primary".to_string(),
+                    join_phrase: String::new(),
+                    order: 0,
+                }];
+                (raw_trk_artist.to_string(), prov, None, sc)
+            };
+        let disc = item
+            .get("discNumber")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32;
+        max_disc = max_disc.max(disc);
+        let trk_num = item
+            .get("trackNumber")
+            .and_then(Value::as_u64)
+            .unwrap_or(idx as u64) as u32;
+        let dur = item
+            .get("trackTimeMillis")
+            .and_then(Value::as_f64)
+            .map(|ms| ms / 1000.0);
+        tracks.push(CandidateTrack {
+            track_id: item
+                .get("trackId")
+                .and_then(Value::as_i64)
+                .map(|id| id.to_string()),
+            title,
+            artist: trk_artist,
+            index: idx,
+            medium_index: trk_num,
+            medium: disc,
+            duration_secs: dur,
+            artist_provenance,
+            inferred_release_artist,
+            structured_credits,
+        });
+    }
+    if tracks.is_empty() {
+        return None;
+    }
+    Some(CandidateAlbum {
+        provider: "apple_music".to_string(),
+        external_release_id: collection_id.to_string(),
+        album,
+        artist: if artist.is_empty() {
+            "Various Artists".to_string()
+        } else {
+            artist
+        },
+        is_va,
+        year,
+        original_year: year,
+        mediums: max_disc,
+        composer: None,
+        genre,
+        artwork_url,
+        tracks,
+    })
 }
 
 impl AppleMusicProvider {
@@ -686,114 +1414,7 @@ impl AppleMusicProvider {
             cancel,
         )
         .await?;
-        let Some(results) = json.get("results").and_then(Value::as_array) else {
-            return Ok(None);
-        };
-        let collection = results.iter().find(|r| {
-            r.get("wrapperType").and_then(Value::as_str) == Some("collection")
-        });
-        let Some(col) = collection else {
-            return Ok(None);
-        };
-
-        let album = col
-            .get("collectionName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let artist = col
-            .get("artistName")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if album.is_empty() {
-            return Ok(None);
-        }
-        let year = parse_year(col.get("releaseDate").and_then(Value::as_str));
-        let genre = col
-            .get("primaryGenreName")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let artwork_url = col
-            .get("artworkUrl100")
-            .and_then(Value::as_str)
-            .map(|u| u.replace("100x100bb.jpg", "1200x1200bb.jpg"));
-        let is_va = is_va_artist(&artist)
-            || col.get("collectionType").and_then(Value::as_str) == Some("Compilation")
-                && artist.eq_ignore_ascii_case("Various Artists");
-
-        let mut tracks = Vec::new();
-        let mut max_disc = 1u32;
-        let mut idx = 0u32;
-        for item in results {
-            if item.get("wrapperType").and_then(Value::as_str) != Some("track") {
-                continue;
-            }
-            let title = item
-                .get("trackName")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if title.is_empty() {
-                continue;
-            }
-            idx += 1;
-            let trk_artist = item
-                .get("artistName")
-                .and_then(Value::as_str)
-                .unwrap_or(&artist)
-                .trim()
-                .to_string();
-            let disc = item
-                .get("discNumber")
-                .and_then(Value::as_u64)
-                .unwrap_or(1) as u32;
-            max_disc = max_disc.max(disc);
-            let trk_num = item
-                .get("trackNumber")
-                .and_then(Value::as_u64)
-                .unwrap_or(idx as u64) as u32;
-            let dur = item
-                .get("trackTimeMillis")
-                .and_then(Value::as_f64)
-                .map(|ms| ms / 1000.0);
-            tracks.push(CandidateTrack {
-                track_id: item
-                    .get("trackId")
-                    .and_then(Value::as_i64)
-                    .map(|id| id.to_string()),
-                title,
-                artist: trk_artist,
-                index: idx,
-                medium_index: trk_num,
-                medium: disc,
-                duration_secs: dur,
-            });
-        }
-        if tracks.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(CandidateAlbum {
-            provider: "apple_music".to_string(),
-            external_release_id: collection_id.to_string(),
-            album,
-            artist: if artist.is_empty() {
-                "Various Artists".to_string()
-            } else {
-                artist
-            },
-            is_va,
-            year,
-            original_year: year,
-            mediums: max_disc,
-            composer: None,
-            genre,
-            artwork_url,
-            tracks,
-        }))
+        Ok(parse_apple_collection_response(collection_id, &json))
     }
 }
 
@@ -1289,5 +1910,204 @@ impl ExternalArtworkProvider for CompositeArtworkProvider {
 
             Err(last_transient.unwrap_or(ProviderError::NotFound))
         })
+    }
+}
+
+pub(crate) fn parse_acoustid_response(json: &Value) -> Vec<(f64, Vec<RecordingCandidate>)> {
+    let Some(results) = json.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::new();
+    for res in results {
+        let score = res
+            .get("score")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let Some(recordings) = res.get("recordings").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut candidates = Vec::new();
+        for rec in recordings {
+            let Some(recording_id) = rec
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let title = rec
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let duration_secs = rec
+                .get("duration")
+                .and_then(Value::as_f64)
+                .filter(|&d| d > 0.0);
+            let (joined_artist, structured_credits, is_va) =
+                parse_structured_credit_array(rec.get("artists"), false);
+            let (artist, artist_provenance, structured_credits) =
+                if is_va || is_missing_track_artist(&joined_artist) {
+                    (String::new(), CreditProvenance::Missing, Vec::new())
+                } else {
+                    (
+                        joined_artist,
+                        CreditProvenance::ExplicitRecording,
+                        structured_credits,
+                    )
+                };
+            let mut release_titles = Vec::new();
+            for key in ["releasegroups", "releases"] {
+                if let Some(arr) = rec.get(key).and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(rt) = item
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if !release_titles.iter().any(|existing: &String| existing == rt) {
+                                release_titles.push(rt.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            candidates.push(RecordingCandidate {
+                provider: "acoustid".to_string(),
+                recording_id: recording_id.to_string(),
+                title,
+                artist,
+                artist_provenance,
+                structured_credits,
+                duration_secs,
+                release_titles,
+                score: (score * 100.0).round().clamp(0.0, 100.0) as u8,
+            });
+        }
+        if !candidates.is_empty() {
+            parsed.push((score, candidates));
+        }
+    }
+    parsed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    parsed
+}
+
+pub struct AcoustIdProvider {
+    client: Client,
+    gates: Arc<GateRegistry>,
+}
+
+impl AcoustIdProvider {
+    pub fn new(gates: Arc<GateRegistry>) -> Self {
+        Self {
+            client: build_http_client(),
+            gates,
+        }
+    }
+}
+
+impl AcoustIdClient for AcoustIdProvider {
+    fn lookup_fingerprint<'a>(
+        &'a self,
+        api_key: &'a str,
+        duration_secs: i32,
+        fingerprint: &'a str,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<(f64, Vec<RecordingCandidate>)>, ProviderError>> {
+        Box::pin(async move {
+            let trimmed_key = api_key.trim();
+            let trimmed_fp = fingerprint.trim().trim_end_matches('=');
+            if trimmed_key.is_empty() || trimmed_fp.is_empty() {
+                return Ok(Vec::new());
+            }
+            let form_body = build_acoustid_form_body(trimmed_key, duration_secs, trimmed_fp);
+            let json = gated_post_form_json(
+                &self.client,
+                &self.gates,
+                "acoustid",
+                "https://api.acoustid.org/v2/lookup",
+                form_body,
+                cancel,
+            )
+            .await?;
+            if json.get("status").and_then(Value::as_str) == Some("error") {
+                let code = json
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let msg = json
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("AcoustID lookup error");
+                if code == 5 {
+                    return Err(ProviderError::RetryLater(Duration::from_secs(60)));
+                }
+                return Err(ProviderError::Transient(format!(
+                    "AcoustID error {code}: {msg}"
+                )));
+            }
+            Ok(parse_acoustid_response(&json))
+        })
+    }
+}
+
+#[cfg(test)]
+mod acoustid_client_tests {
+    use super::*;
+
+    #[test]
+    fn build_acoustid_form_body_strips_padding_and_encodes_meta_cleanly() {
+        let body = build_acoustid_form_body(" test-key ", 215, " AQAA-abc123== ");
+        assert!(
+            body.contains("client=test-key"),
+            "unexpected client param in {body}"
+        );
+        assert!(
+            body.contains("duration=215"),
+            "unexpected duration param in {body}"
+        );
+        assert!(
+            body.contains("fingerprint=AQAA-abc123") && !body.contains("%3D") && !body.contains("=="),
+            "trailing '=' padding must be stripped from fingerprint in {body}"
+        );
+        assert!(
+            body.contains("meta=recordings+releasegroups+releases") && !body.contains("%2B"),
+            "meta spaces must encode cleanly without double-encoding '+' as '%2B': {body}"
+        );
+    }
+
+    #[test]
+    fn parse_acoustid_error_json_handles_rate_limit_and_http_400_details() {
+        let rate_limited = parse_acoustid_error_json(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"status":"error","error":{"code":5,"message":"rate limit exceeded"}}"#,
+        );
+        assert_eq!(
+            rate_limited,
+            ProviderError::RetryLater(Duration::from_secs(60))
+        );
+
+        let invalid_fp = parse_acoustid_error_json(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"status":"error","error":{"code":3,"message":"invalid fingerprint"}}"#,
+        );
+        assert_eq!(
+            invalid_fp,
+            ProviderError::Transient(
+                "HTTP 400 AcoustID error 3: invalid fingerprint".to_string()
+            )
+        );
+
+        let fallback = parse_acoustid_error_json(reqwest::StatusCode::BAD_GATEWAY, "<html>502</html>");
+        assert_eq!(
+            fallback,
+            ProviderError::Transient("HTTP 502 Bad Gateway".to_string())
+        );
     }
 }

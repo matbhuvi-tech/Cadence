@@ -791,6 +791,14 @@ fn join_artist_credits(credits: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn join_mb_track_artist(track: &Value) -> String {
+    let track_credit = join_artist_credits(&track["artist-credit"]);
+    if !track_credit.is_empty() {
+        return track_credit;
+    }
+    join_artist_credits(&track["recording"]["artist-credit"])
+}
+
 fn is_generic_album_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -981,9 +989,8 @@ async fn execute_musicbrainz_search(params: MusicBrainzSearchParams) -> Result<V
                 }
             };
             let track_artist = matched_track
-                .map(|t| join_artist_credits(&t["artist-credit"]))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| release_artist.clone());
+                .map(join_mb_track_artist)
+                .unwrap_or_default();
             let release_year = detail["date"]
                 .as_str()
                 .and_then(|d| d.get(..4))
@@ -994,19 +1001,11 @@ async fn execute_musicbrainz_search(params: MusicBrainzSearchParams) -> Result<V
                     let pos = t["position"]
                         .as_u64()
                         .or_else(|| t["position"].as_str().and_then(|s| s.parse().ok()));
-                    let artist = {
-                        let joined = join_artist_credits(&t["artist-credit"]);
-                        if joined.is_empty() {
-                            release_artist.clone()
-                        } else {
-                            joined
-                        }
-                    };
                     json!({
                         "trackId": t["id"],
                         "trackNumber": pos,
                         "trackName": t["title"],
-                        "artistName": artist,
+                        "artistName": join_mb_track_artist(t),
                     })
                 })
                 .collect();
@@ -1181,6 +1180,27 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0]["trackId"], "456");
         assert_eq!(tracks[0]["trackName"], "Abhayam Krishna");
+    }
+
+    #[test]
+    fn mb_track_artist_does_not_fallback_to_release_artist() {
+        let missing_track = json!({
+            "id": "t1",
+            "title": "Instrumental",
+            "recording": { "id": "r1", "title": "Instrumental" }
+        });
+        assert_eq!(join_mb_track_artist(&missing_track), "");
+
+        let recording_credit_track = json!({
+            "id": "t2",
+            "title": "Vocal",
+            "recording": {
+                "id": "r2",
+                "title": "Vocal",
+                "artist-credit": [{ "name": "S. Janaki" }]
+            }
+        });
+        assert_eq!(join_mb_track_artist(&recording_credit_track), "S. Janaki");
     }
 }
 

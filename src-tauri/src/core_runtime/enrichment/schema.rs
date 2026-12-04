@@ -53,6 +53,22 @@ pub struct RootEnrichmentProgress {
     pub artist_artwork_covered: usize,
     pub artist_artwork_coverage_percent: u8,
     pub artist_artwork_pending: usize,
+    #[serde(default)]
+    pub total_tracks: usize,
+    #[serde(default)]
+    pub known_track_artists: usize,
+    #[serde(default)]
+    pub missing_track_artists: usize,
+    #[serde(default)]
+    pub track_artist_coverage_percent: u8,
+    #[serde(default)]
+    pub track_artists_pending: usize,
+    #[serde(default)]
+    pub track_artists_needs_review: usize,
+    #[serde(default)]
+    pub track_artists_auto_applied: usize,
+    #[serde(default)]
+    pub performer_artists_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +106,24 @@ pub struct EnrichmentStatusResponse {
     pub artist_artwork_covered: usize,
     pub artist_artwork_coverage_percent: u8,
     pub artist_artwork_pending: usize,
+    #[serde(default)]
+    pub total_tracks: usize,
+    #[serde(default)]
+    pub known_track_artists: usize,
+    #[serde(default)]
+    pub missing_track_artists: usize,
+    #[serde(default)]
+    pub track_artist_coverage_percent: u8,
+    #[serde(default)]
+    pub track_artists_pending: usize,
+    #[serde(default)]
+    pub track_artists_needs_review: usize,
+    #[serde(default)]
+    pub track_artists_auto_applied: usize,
+    #[serde(default)]
+    pub performer_artists_count: usize,
+    #[serde(default)]
+    pub acoustid_configured: bool,
     pub provider_gates: Vec<ProviderGateSnapshot>,
     pub roots: Vec<RootEnrichmentProgress>,
 }
@@ -206,6 +240,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             distance REAL,
             locked INTEGER NOT NULL DEFAULT 0,
             source_signature TEXT,
+            credit_provenance TEXT,
+            structured_credits_json TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (entity_type, entity_id, field_name)
         );
@@ -249,9 +285,24 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             enabled INTEGER NOT NULL DEFAULT 1,
             user_paused INTEGER NOT NULL DEFAULT 0,
             min_local_artwork_px INTEGER NOT NULL DEFAULT 500,
+            acoustid_api_key TEXT,
+            strict_track_auto_apply INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         INSERT OR IGNORE INTO enrichment_config(id) VALUES(1);
+
+        CREATE TABLE IF NOT EXISTS acoustid_cache (
+            fingerprint TEXT PRIMARY KEY,
+            duration INTEGER NOT NULL,
+            mbid TEXT,
+            canonical_title TEXT,
+            canonical_year INTEGER,
+            score REAL,
+            status TEXT NOT NULL DEFAULT 'matched',
+            recordings_json TEXT,
+            expires_at INTEGER NOT NULL DEFAULT 0,
+            resolved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
 
         CREATE TABLE IF NOT EXISTS artwork_queue (
             entity_kind TEXT NOT NULL CHECK(entity_kind IN ('album', 'artist')),
@@ -290,6 +341,40 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             release_id TEXT PRIMARY KEY,
             etag TEXT NOT NULL,
             jpeg BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS enrichment_track_state (
+            track_id TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            release_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN (
+                'pending', 'resolved_auto', 'needs_review', 'no_match',
+                'unsupported_format', 'user_locked', 'failed'
+            )),
+            resolution_route TEXT NOT NULL DEFAULT 'album_pair',
+            reason_code TEXT,
+            provider TEXT,
+            matched_recording_id TEXT,
+            confidence REAL,
+            proposal_json TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            next_retry_at INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_enrichment_track_status
+            ON enrichment_track_state(status, next_retry_at);
+        CREATE INDEX IF NOT EXISTS idx_enrichment_track_release
+            ON enrichment_track_state(release_id, status);
+
+        CREATE TABLE IF NOT EXISTS enrichment_migration_checkpoints (
+            migration_key TEXT PRIMARY KEY,
+            cursor_track_id TEXT NOT NULL DEFAULT '',
+            processed_tracks INTEGER NOT NULL DEFAULT 0,
+            requeued_tracks INTEGER NOT NULL DEFAULT 0,
+            cleaned_inferred_overlays INTEGER NOT NULL DEFAULT 0,
+            baseline_missing_tracks INTEGER,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         ",
     )?;
@@ -356,6 +441,74 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    for (col_name, col_type) in [
+        ("credit_provenance", "TEXT"),
+        ("structured_credits_json", "TEXT"),
+    ] {
+        let has_col: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('metadata_overlays') WHERE name = ?1)",
+                params![col_name],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_col {
+            conn.execute(
+                &format!("ALTER TABLE metadata_overlays ADD COLUMN {col_name} {col_type}"),
+                [],
+            )?;
+        }
+    }
+
+    let has_strict_track_auto_apply: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('enrichment_config') WHERE name = 'strict_track_auto_apply')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_strict_track_auto_apply {
+        conn.execute(
+            "ALTER TABLE enrichment_config ADD COLUMN strict_track_auto_apply INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+
+    let has_acoustid_api_key: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('enrichment_config') WHERE name = 'acoustid_api_key')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_acoustid_api_key {
+        conn.execute(
+            "ALTER TABLE enrichment_config ADD COLUMN acoustid_api_key TEXT",
+            [],
+        )?;
+    }
+
+    for (col_name, col_def) in [
+        ("status", "TEXT NOT NULL DEFAULT 'matched'"),
+        ("recordings_json", "TEXT"),
+        ("expires_at", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        let has_col: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('acoustid_cache') WHERE name = ?1)",
+                params![col_name],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_col {
+            conn.execute(
+                &format!("ALTER TABLE acoustid_cache ADD COLUMN {col_name} {col_def}"),
+                [],
+            )?;
+        }
+    }
+
+    crate::db::schema::upgrade_artist_credits_and_canonical_indexes(conn)?;
     backfill_scan_cover_hashes(conn)?;
     Ok(())
 }
@@ -478,6 +631,19 @@ pub fn get_enrichment_config(conn: &Connection) -> Result<(bool, bool, u32)> {
     .map(|opt| opt.unwrap_or((true, false, 500)))
 }
 
+pub fn get_strict_track_auto_apply(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT strict_track_auto_apply FROM enrichment_config WHERE id = 1",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|v| v != 0)
+    .unwrap_or(true)
+}
+
 pub fn set_enrichment_config(
     conn: &Connection,
     enabled: Option<bool>,
@@ -491,6 +657,75 @@ pub fn set_enrichment_config(
          SET enabled = ?1, user_paused = ?2, updated_at = CURRENT_TIMESTAMP
          WHERE id = 1",
         params![i64::from(next_enabled), i64::from(next_paused)],
+    )?;
+    Ok(())
+}
+
+fn normalize_acoustid_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn read_bounded_acoustid_key_file(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take(513).read_to_string(&mut raw).ok()?;
+    normalize_acoustid_key(&raw)
+}
+
+pub fn resolve_acoustid_api_key(
+    conn: &Connection,
+    data_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Ok(env_val) = std::env::var("CADENCE_ACOUSTID_API_KEY") {
+        if let Some(key) = normalize_acoustid_key(&env_val) {
+            return Some(key);
+        }
+    }
+    if let Some(file_path) = std::env::var_os("CADENCE_ACOUSTID_API_KEY_FILE") {
+        if let Some(key) = read_bounded_acoustid_key_file(std::path::Path::new(&file_path)) {
+            return Some(key);
+        }
+    }
+    if let Some(dir) = data_dir {
+        if let Some(key) = read_bounded_acoustid_key_file(&dir.join("acoustid-api-key")) {
+            return Some(key);
+        }
+    }
+    let db_val: Option<String> = conn
+        .query_row(
+            "SELECT acoustid_api_key FROM enrichment_config WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten();
+    db_val.as_deref().and_then(normalize_acoustid_key)
+}
+
+pub fn set_acoustid_api_key(conn: &Connection, raw_key: Option<&str>) -> Result<()> {
+    let normalized = raw_key.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(key) = normalized {
+        if key.len() > 256 || key.chars().any(|c| c.is_control()) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "Invalid AcoustID API key".to_string(),
+            ));
+        }
+    }
+    conn.execute(
+        "UPDATE enrichment_config
+         SET acoustid_api_key = ?1, updated_at = CURRENT_TIMESTAMP
+         WHERE id = 1",
+        params![normalized],
     )?;
     Ok(())
 }
@@ -643,76 +878,752 @@ pub fn compute_release_raw_signature(conn: &Connection, release_id: &str) -> Res
 }
 
 fn is_ignored_artist_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed.is_empty()
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "unknown" | "unknown artist" | "unknown composer" | "various" | "various artists" | "va"
-        )
+    super::matcher::is_missing_track_artist(name)
+        || name.trim().eq_ignore_ascii_case("unknown composer")
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![table],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+struct ActiveCreditOverlay {
+    value_text: Option<String>,
+    origin: String,
+    provider: Option<String>,
+    locked: bool,
+    structured_credits_json: Option<String>,
+}
+
+fn load_active_credit_overlay(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    field_name: &str,
+    has_structured_col: bool,
+) -> Result<Option<ActiveCreditOverlay>> {
+    let sql = if has_structured_col {
+        "SELECT value_text, origin, provider, locked, structured_credits_json
+         FROM metadata_overlays
+         WHERE entity_type = ?1 AND entity_id = ?2 AND field_name = ?3
+         LIMIT 1"
+    } else {
+        "SELECT value_text, origin, provider, locked, NULL
+         FROM metadata_overlays
+         WHERE entity_type = ?1 AND entity_id = ?2 AND field_name = ?3
+         LIMIT 1"
+    };
+    conn.query_row(sql, params![entity_type, entity_id, field_name], |r| {
+        Ok(ActiveCreditOverlay {
+            value_text: r.get(0)?,
+            origin: r.get(1)?,
+            provider: r.get(2)?,
+            locked: r.get::<_, i64>(3)? != 0,
+            structured_credits_json: r.get(4)?,
+        })
+    })
+    .optional()
+}
+
+fn resolve_or_upsert_canonical_artist(
+    conn: &Connection,
+    credit: &super::matcher::StructuredArtistCredit,
+) -> Result<Option<(String, bool)>> {
+    let trimmed_name = credit.name.trim();
+    if trimmed_name.is_empty() || is_ignored_artist_name(trimmed_name) {
+        return Ok(None);
+    }
+
+    let mbid_clean = credit.mbid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let apple_clean = credit
+        .apple_artist_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sort_clean = credit
+        .sort_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let alias_norm = crate::db::DbOperations::normalize_artist_alias(trimmed_name);
+
+    let mut matched_id: Option<String> = None;
+    if let Some(mbid) = mbid_clean {
+        matched_id = conn
+            .query_row(
+                "SELECT id FROM canonical_artists WHERE mbid = ?1 LIMIT 1",
+                params![mbid],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+    if matched_id.is_none() {
+        if let Some(apple_id) = apple_clean {
+            matched_id = conn
+                .query_row(
+                    "SELECT id FROM canonical_artists WHERE apple_artist_id = ?1 LIMIT 1",
+                    params![apple_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+        }
+    }
+    if matched_id.is_none() && !alias_norm.is_empty() {
+        matched_id = conn
+            .query_row(
+                "SELECT canonical_artist_id FROM artist_aliases WHERE alias_norm = ?1 LIMIT 1",
+                params![alias_norm],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+    if matched_id.is_none() {
+        matched_id = conn
+            .query_row(
+                "SELECT id FROM canonical_artists WHERE LOWER(TRIM(name)) = LOWER(TRIM(?1)) LIMIT 1",
+                params![trimmed_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+    }
+
+    if let Some(existing_id) = matched_id {
+        if let Some(mbid) = mbid_clean {
+            conn.execute(
+                "UPDATE canonical_artists
+                 SET mbid = ?2
+                 WHERE id = ?1
+                   AND (mbid IS NULL OR TRIM(mbid) = '')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM canonical_artists other
+                       WHERE other.mbid = ?2 AND other.id != ?1
+                   )",
+                params![existing_id, mbid],
+            )?;
+        }
+        if let Some(apple_id) = apple_clean {
+            conn.execute(
+                "UPDATE canonical_artists
+                 SET apple_artist_id = ?2
+                 WHERE id = ?1
+                   AND (apple_artist_id IS NULL OR TRIM(apple_artist_id) = '')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM canonical_artists other
+                       WHERE other.apple_artist_id = ?2 AND other.id != ?1
+                   )",
+                params![existing_id, apple_id],
+            )?;
+        }
+        if let Some(sort_name) = sort_clean {
+            conn.execute(
+                "UPDATE canonical_artists
+                 SET sort_name = ?2
+                 WHERE id = ?1
+                   AND (sort_name IS NULL OR TRIM(sort_name) = '')",
+                params![existing_id, sort_name],
+            )?;
+        }
+        if !alias_norm.is_empty() {
+            conn.execute(
+                "INSERT OR IGNORE INTO artist_aliases (alias_norm, canonical_artist_id) VALUES (?1, ?2)",
+                params![alias_norm, existing_id],
+            )?;
+        }
+        return Ok(Some((existing_id, false)));
+    }
+
+    let new_id = format!("art-{}", uuid::Uuid::new_v4().simple());
+    let now = chrono::Utc::now().to_rfc3339();
+    let primary_role = if credit.role.trim().is_empty() {
+        "Performer"
+    } else {
+        credit.role.trim()
+    };
+    let sort_val = sort_clean.unwrap_or(trimmed_name);
+    let inserted = conn.execute(
+        "INSERT INTO canonical_artists
+            (id, name, sort_name, mbid, apple_artist_id, primary_role, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(name) DO NOTHING",
+        params![
+            new_id,
+            trimmed_name,
+            sort_val,
+            mbid_clean,
+            apple_clean,
+            primary_role,
+            now
+        ],
+    )?;
+
+    let (final_id, was_created) = if inserted > 0 {
+        (new_id, true)
+    } else {
+        let existing_id: String = conn.query_row(
+            "SELECT id FROM canonical_artists WHERE name = ?1 LIMIT 1",
+            params![trimmed_name],
+            |r| r.get(0),
+        )?;
+        (existing_id, false)
+    };
+
+    if !alias_norm.is_empty() {
+        conn.execute(
+            "INSERT OR IGNORE INTO artist_aliases (alias_norm, canonical_artist_id) VALUES (?1, ?2)",
+            params![alias_norm, final_id],
+        )?;
+    }
+
+    Ok(Some((final_id, was_created)))
+}
+
+struct DesiredTrackCredit {
+    credit: super::matcher::StructuredArtistCredit,
+    origin: &'static str,
+    provider: Option<String>,
+    locked: bool,
+}
+
+fn overlay_provenance(ov: &ActiveCreditOverlay) -> (&'static str, Option<String>, bool) {
+    let is_user_locked = ov.origin == "user" || ov.locked;
+    let origin = if is_user_locked {
+        "user_overlay"
+    } else {
+        "auto_overlay"
+    };
+    let provider = ov
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (origin, provider, is_user_locked)
+}
+
+/// Reconciles `track_artist_credits` and `canonical_artists` for a single track from raw tags +
+/// active `metadata_overlays`, inside the caller's active transaction or connection.
+pub fn reconcile_track_effective_credits(conn: &Connection, track_id: &str) -> Result<Vec<String>> {
+    if !table_exists(conn, "tracks")
+        || !table_exists(conn, "canonical_artists")
+        || !table_exists(conn, "track_artist_credits")
+    {
+        return Ok(Vec::new());
+    }
+
+    conn.execute_batch("SAVEPOINT reconcile_track_credits_sp")?;
+    let res = (|| -> Result<Vec<String>> {
+        let raw_row: Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = conn
+            .query_row(
+                "SELECT t.artist_credit, t.album_artist, t.composer, t.release_id, t.musicbrainz_recording_id,
+                        r.artist_credit, r.composer_name
+                 FROM tracks t
+                 LEFT JOIN releases r ON r.id = t.release_id
+                 WHERE t.id = ?1",
+                params![track_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            raw_t_artist,
+            raw_t_album_artist,
+            raw_t_composer,
+            raw_release_id,
+            _raw_mb_rec_id,
+            raw_r_artist,
+            raw_r_composer,
+        )) = raw_row
+        else {
+            return Ok(Vec::new());
+        };
+
+        let has_overlays = table_exists(conn, "metadata_overlays");
+        let has_structured_col =
+            has_overlays && column_exists(conn, "metadata_overlays", "structured_credits_json");
+
+        let ov_trk_artist = if has_overlays {
+            load_active_credit_overlay(conn, "track", track_id, "track_artist", has_structured_col)?
+        } else {
+            None
+        };
+        let release_id_clean = raw_release_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (ov_album_artist, ov_composer) = if has_overlays {
+            if let Some(rid) = release_id_clean {
+                (
+                    load_active_credit_overlay(conn, "release", rid, "album_artist", false)?,
+                    load_active_credit_overlay(conn, "release", rid, "composer", false)?,
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let mut desired: Vec<DesiredTrackCredit> = Vec::new();
+        let mut next_order = 0u32;
+
+        // 1. Performers (Primary / Featured)
+        let winning_ov_trk = ov_trk_artist.as_ref().filter(|ov| {
+            ov.value_text
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+                || ov
+                    .structured_credits_json
+                    .as_deref()
+                    .is_some_and(|j| !j.trim().is_empty())
+        });
+
+        let (perf_val, perf_structured_json, perf_origin, perf_provider, perf_locked) =
+            if let Some(ov) = winning_ov_trk {
+                let (origin, provider, locked) = overlay_provenance(ov);
+                (
+                    ov.value_text
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string(),
+                    ov.structured_credits_json.as_deref(),
+                    origin,
+                    provider,
+                    locked,
+                )
+            } else {
+                (
+                    raw_t_artist.trim().to_string(),
+                    None,
+                    "file_tag",
+                    None,
+                    false,
+                )
+            };
+
+        let parsed_structured: Option<Vec<super::matcher::StructuredArtistCredit>> =
+            perf_structured_json
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|json_str| {
+                    serde_json::from_str::<Vec<super::matcher::StructuredArtistCredit>>(json_str).ok()
+                })
+                .map(|vec| {
+                    vec.into_iter()
+                        .filter(|c| !c.name.trim().is_empty() && !is_ignored_artist_name(&c.name))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|vec| !vec.is_empty());
+
+        if let Some(structured_list) = parsed_structured {
+            for mut sc in structured_list {
+                sc.name = sc.name.trim().to_string();
+                if sc.role.trim().is_empty() {
+                    sc.role = "Primary".to_string();
+                }
+                sc.order = next_order;
+                next_order += 1;
+                desired.push(DesiredTrackCredit {
+                    credit: sc,
+                    origin: perf_origin,
+                    provider: perf_provider.clone(),
+                    locked: perf_locked,
+                });
+            }
+        } else {
+            for (name, role, join_phrase, _) in
+                crate::db::DbOperations::split_multi_artist_credits(&perf_val, None)
+            {
+                if is_ignored_artist_name(&name) {
+                    continue;
+                }
+                desired.push(DesiredTrackCredit {
+                    credit: super::matcher::StructuredArtistCredit {
+                        name: name.trim().to_string(),
+                        sort_name: None,
+                        mbid: None,
+                        apple_artist_id: None,
+                        role,
+                        join_phrase,
+                        order: next_order,
+                    },
+                    origin: perf_origin,
+                    provider: perf_provider.clone(),
+                    locked: perf_locked,
+                });
+                next_order += 1;
+            }
+        }
+
+        // 2. Composer
+        let winning_ov_comp = ov_composer.as_ref().filter(|ov| {
+            ov.value_text
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        let raw_comp_fallback = raw_t_composer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw_r_composer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let (comp_val_opt, comp_origin, comp_provider, comp_locked) =
+            if let Some(ov) = winning_ov_comp {
+                let (origin, provider, locked) = overlay_provenance(ov);
+                (
+                    ov.value_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    origin,
+                    provider,
+                    locked,
+                )
+            } else {
+                (
+                    raw_comp_fallback.map(str::to_string),
+                    "file_tag",
+                    None,
+                    false,
+                )
+            };
+        if let Some(ref comp_str) = comp_val_opt {
+            for (name, role, join_phrase, _) in
+                crate::db::DbOperations::split_multi_artist_credits("", Some(comp_str))
+            {
+                if is_ignored_artist_name(&name) {
+                    continue;
+                }
+                desired.push(DesiredTrackCredit {
+                    credit: super::matcher::StructuredArtistCredit {
+                        name: name.trim().to_string(),
+                        sort_name: None,
+                        mbid: None,
+                        apple_artist_id: None,
+                        role,
+                        join_phrase,
+                        order: next_order,
+                    },
+                    origin: comp_origin,
+                    provider: comp_provider.clone(),
+                    locked: comp_locked,
+                });
+                next_order += 1;
+            }
+        }
+
+        // 3. AlbumArtist
+        let winning_ov_aa = ov_album_artist.as_ref().filter(|ov| {
+            ov.value_text
+                .as_deref()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
+        let raw_aa_fallback = raw_t_album_artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                raw_r_artist
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let (aa_val_opt, aa_origin, aa_provider, aa_locked) = if let Some(ov) = winning_ov_aa {
+            let (origin, provider, locked) = overlay_provenance(ov);
+            (
+                ov.value_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                origin,
+                provider,
+                locked,
+            )
+        } else {
+            (raw_aa_fallback.map(str::to_string), "file_tag", None, false)
+        };
+        if let Some(ref aa_str) = aa_val_opt {
+            if !is_ignored_artist_name(aa_str) && !super::matcher::is_va_artist(aa_str) {
+                for (name, _, join_phrase, _) in
+                    crate::db::DbOperations::split_multi_artist_credits(aa_str, None)
+                {
+                    let trimmed = name.trim();
+                    if is_ignored_artist_name(trimmed) || super::matcher::is_va_artist(trimmed) {
+                        continue;
+                    }
+                    let norm_tok = crate::db::DbOperations::normalize_artist_alias(trimmed);
+                    let already_primary_or_composer = desired.iter().any(|existing| {
+                        matches!(existing.credit.role.as_str(), "Primary" | "Composer")
+                            && (existing.credit.name.eq_ignore_ascii_case(trimmed)
+                                || (!norm_tok.is_empty()
+                                    && crate::db::DbOperations::normalize_artist_alias(
+                                        &existing.credit.name,
+                                    ) == norm_tok))
+                    });
+                    if already_primary_or_composer {
+                        continue;
+                    }
+                    desired.push(DesiredTrackCredit {
+                        credit: super::matcher::StructuredArtistCredit {
+                            name: trimmed.to_string(),
+                            sort_name: None,
+                            mbid: None,
+                            apple_artist_id: None,
+                            role: "AlbumArtist".to_string(),
+                            join_phrase,
+                            order: next_order,
+                        },
+                        origin: aa_origin,
+                        provider: aa_provider.clone(),
+                        locked: aa_locked,
+                    });
+                    next_order += 1;
+                }
+            }
+        }
+
+        let previous_artist_ids: HashSet<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT canonical_artist_id FROM track_artist_credits WHERE track_id = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![track_id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<HashSet<_>, _>>()?;
+            rows
+        };
+
+        let mut resolved_rows: Vec<(
+            String,
+            String,
+            String,
+            i32,
+            &'static str,
+            Option<String>,
+            bool,
+        )> = Vec::new();
+        let mut seen_pk: HashSet<(String, String)> = HashSet::new();
+        let mut newly_linked_or_created: Vec<String> = Vec::new();
+        let mut seen_newly_linked: HashSet<String> = HashSet::new();
+        let mut all_linked_ids: Vec<String> = Vec::new();
+        let mut seen_all_linked: HashSet<String> = HashSet::new();
+
+        for item in desired {
+            let Some((artist_id, was_created)) =
+                resolve_or_upsert_canonical_artist(conn, &item.credit)?
+            else {
+                continue;
+            };
+            if seen_all_linked.insert(artist_id.clone()) {
+                all_linked_ids.push(artist_id.clone());
+            }
+            if (was_created || !previous_artist_ids.contains(&artist_id))
+                && seen_newly_linked.insert(artist_id.clone())
+            {
+                newly_linked_or_created.push(artist_id.clone());
+            }
+            if seen_pk.insert((artist_id.clone(), item.credit.role.clone())) {
+                let order = resolved_rows.len() as i32;
+                resolved_rows.push((
+                    artist_id,
+                    item.credit.role,
+                    item.credit.join_phrase,
+                    order,
+                    item.origin,
+                    item.provider,
+                    item.locked,
+                ));
+            }
+        }
+
+        conn.execute(
+            "DELETE FROM track_artist_credits WHERE track_id = ?1",
+            params![track_id],
+        )?;
+
+        {
+            let mut stmt = conn.prepare(
+                "INSERT INTO track_artist_credits
+                    (track_id, canonical_artist_id, role, join_phrase, credit_order, origin, provider, locked, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)",
+            )?;
+            for (artist_id, role, join_phrase, order, origin, provider, locked) in resolved_rows {
+                stmt.execute(params![
+                    track_id,
+                    artist_id,
+                    role,
+                    join_phrase,
+                    order,
+                    origin,
+                    provider,
+                    i64::from(locked)
+                ])?;
+            }
+        }
+
+        if table_exists(conn, "artwork_items") && table_exists(conn, "artwork_queue") {
+            let now = epoch_secs();
+            for artist_id in all_linked_ids {
+                conn.execute(
+                    "INSERT OR IGNORE INTO artwork_queue
+                        (entity_kind, entity_id, priority, attempts, next_retry_at, enqueued_at, last_error)
+                     SELECT 'artist', ?1, 30, 0, 0, ?2, NULL
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM artwork_items WHERE entity_kind = 'artist' AND entity_id = ?1
+                     )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM artwork_queue WHERE entity_kind = 'artist' AND entity_id = ?1
+                     )",
+                    params![artist_id, now],
+                )?;
+            }
+        }
+
+        Ok(newly_linked_or_created)
+    })();
+
+    match res {
+        Ok(ids) => {
+            conn.execute_batch("RELEASE SAVEPOINT reconcile_track_credits_sp")?;
+            Ok(ids)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT reconcile_track_credits_sp;
+                 RELEASE SAVEPOINT reconcile_track_credits_sp;",
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Reconciles `track_artist_credits` and `canonical_artists` for every track in a release,
+/// inside the caller's active transaction or connection.
+pub fn reconcile_release_effective_credits(
+    conn: &Connection,
+    release_id: &str,
+) -> Result<Vec<String>> {
+    if !table_exists(conn, "tracks") {
+        return Ok(Vec::new());
+    }
+    let rid = strip_core_release_prefix(release_id);
+    conn.execute_batch("SAVEPOINT reconcile_release_credits_sp")?;
+    let res = (|| -> Result<Vec<String>> {
+        let track_ids: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM tracks
+                 WHERE release_id = ?1
+                 ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![rid], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let mut all_new = Vec::new();
+        let mut seen = HashSet::new();
+        for tid in track_ids {
+            for aid in reconcile_track_effective_credits(conn, &tid)? {
+                if seen.insert(aid.clone()) {
+                    all_new.push(aid);
+                }
+            }
+        }
+        Ok(all_new)
+    })();
+
+    match res {
+        Ok(ids) => {
+            conn.execute_batch("RELEASE SAVEPOINT reconcile_release_credits_sp")?;
+            Ok(ids)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT reconcile_release_credits_sp;
+                 RELEASE SAVEPOINT reconcile_release_credits_sp;",
+            );
+            Err(err)
+        }
+    }
 }
 
 pub fn sync_canonical_artists_from_tracks(conn: &Connection) -> Result<usize> {
-    let rows: Vec<(String, String, Option<String>, Option<String>)> = {
+    let track_ids: Vec<String> = {
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.artist_credit, COALESCE(NULLIF(TRIM(t.album_artist), ''), r.artist_credit),
-                    COALESCE(NULLIF(TRIM(t.composer), ''), r.composer_name)
+            "SELECT t.id
              FROM tracks t
-             LEFT JOIN releases r ON r.id = t.release_id
              WHERE t.is_online != 0
                AND NOT EXISTS (
                    SELECT 1 FROM track_artist_credits tac WHERE tac.track_id = t.id
                )",
         )?;
         let mapped = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         mapped
     };
 
     let mut linked = 0usize;
-    for (track_id, artist_credit, album_artist, composer) in rows {
-        let mut credits = crate::db::DbOperations::split_multi_artist_credits(
-            &artist_credit,
-            composer.as_deref(),
-        );
-        if let Some(aa) = album_artist.as_deref().map(str::trim).filter(|s| !is_ignored_artist_name(s)) {
-            let aa_credits = crate::db::DbOperations::split_multi_artist_credits(aa, None);
-            let mut order = credits.iter().map(|c| c.3).max().unwrap_or(-1) + 1;
-            for (name, _, join_phrase, _) in aa_credits {
-                if !is_ignored_artist_name(&name)
-                    && !credits.iter().any(|(existing, _, _, _)| existing.eq_ignore_ascii_case(&name))
-                {
-                    credits.push((name, "AlbumArtist".to_string(), join_phrase, order));
-                    order += 1;
-                }
-            }
-        }
-
-        for (artist_name, role, join_phrase, order) in credits {
-            if is_ignored_artist_name(&artist_name) {
-                continue;
-            }
-            let artist_id = crate::db::DbOperations::upsert_canonical_artist_entity(
-                conn,
-                artist_name.trim(),
-                &role,
-            )?;
-            if !artist_id.is_empty() {
-                conn.execute(
-                    "INSERT OR IGNORE INTO track_artist_credits (track_id, canonical_artist_id, role, join_phrase, credit_order)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![track_id, artist_id, role, join_phrase, order],
-                )?;
-                linked += 1;
-            }
-        }
+    for track_id in track_ids {
+        linked += reconcile_track_effective_credits(conn, &track_id)?.len();
     }
 
     Ok(linked)
 }
 
 pub fn seed_pending_albums_and_artwork(conn: &Connection) -> Result<(usize, usize)> {
+    let artist_queue_before: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artwork_queue WHERE entity_kind = 'artist'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let _ = sync_canonical_artists_from_tracks(conn)?;
+    let artist_queue_after: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM artwork_queue WHERE entity_kind = 'artist'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(artist_queue_before);
 
     let release_ids: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -729,7 +1640,7 @@ pub fn seed_pending_albums_and_artwork(conn: &Connection) -> Result<(usize, usiz
 
     let now = epoch_secs();
     let mut seeded_albums = 0usize;
-    let mut seeded_artwork = 0usize;
+    let mut seeded_artwork = artist_queue_after.saturating_sub(artist_queue_before) as usize;
 
     for release_id in release_ids {
         let Some(sig) = compute_release_raw_signature(conn, &release_id)? else {
@@ -755,6 +1666,18 @@ pub fn seed_pending_albums_and_artwork(conn: &Connection) -> Result<(usize, usiz
             }
             Some((cur_status, cur_sig)) => {
                 if cur_sig != sig && cur_status != "user_locked" && !locked {
+                    conn.execute(
+                        "DELETE FROM metadata_overlays
+                         WHERE origin = 'auto'
+                           AND locked = 0
+                           AND (
+                               (entity_type = 'release' AND entity_id = ?1)
+                               OR (entity_type = 'track' AND entity_id IN (SELECT id FROM tracks WHERE release_id = ?1))
+                           )
+                           AND COALESCE(source_signature, '') != ?2",
+                        params![release_id, sig],
+                    )?;
+                    let _ = reconcile_release_effective_credits(conn, &release_id)?;
                     conn.execute(
                         "UPDATE enrichment_album_state
                          SET status = 'pending', raw_signature = ?2, attempt_count = 0,
@@ -793,15 +1716,23 @@ pub fn seed_pending_albums_and_artwork(conn: &Connection) -> Result<(usize, usiz
     // Prioritize composers and album artists ahead of secondary performers.
     let artist_rows: Vec<(String, String)> = {
         let mut stmt = conn.prepare(
-            "SELECT id, COALESCE(primary_role, 'Performer') FROM canonical_artists
+            "SELECT id, COALESCE(primary_role, 'Performer'), name FROM canonical_artists
              WHERE COALESCE(TRIM(name), '') != ''
-               AND LOWER(TRIM(name)) NOT IN ('unknown', 'unknown artist', 'unknown composer', 'various', 'various artists', 'va')
                AND (portrait_status IS NULL OR portrait_status = 'pending')",
         )?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        rows
+        rows.into_iter()
+            .filter(|(_, _, name)| !is_ignored_artist_name(name))
+            .map(|(id, role, _)| (id, role))
+            .collect()
     };
     for (artist_id, primary_role) in artist_rows {
         let needs: bool = conn.query_row(
@@ -840,6 +1771,33 @@ struct BucketCounts {
     artwork_covered: usize,
 }
 
+#[derive(Default, Clone)]
+struct TrackArtistBucketCounts {
+    total_tracks: usize,
+    known_track_artists: usize,
+    missing_track_artists: usize,
+    pending: usize,
+    needs_review: usize,
+    auto_applied: usize,
+}
+
+impl TrackArtistBucketCounts {
+    fn record(&mut self, is_missing: bool, ets_status: Option<&str>) {
+        self.total_tracks += 1;
+        if is_missing {
+            self.missing_track_artists += 1;
+        } else {
+            self.known_track_artists += 1;
+        }
+        match ets_status {
+            Some("pending") => self.pending += 1,
+            Some("needs_review") => self.needs_review += 1,
+            Some("resolved_auto") => self.auto_applied += 1,
+            _ => {}
+        }
+    }
+}
+
 fn pct(part: usize, total: usize) -> u8 {
     if total == 0 {
         return 0;
@@ -873,6 +1831,23 @@ pub fn compute_enrichment_status(
     for (_, mount_id, _, _) in &roots_meta {
         *mount_counts.entry(mount_id.clone()).or_insert(0) += 1;
     }
+
+    let matching_roots_for = |mount_id: &str, folder_path: &str| -> Vec<String> {
+        let mut matched = Vec::new();
+        for (folder_id, _, root_path, _) in &roots_meta {
+            if path_under_root(folder_path, root_path) {
+                matched.push(folder_id.clone());
+            }
+        }
+        if matched.is_empty() {
+            for (folder_id, root_mount_id, _, _) in &roots_meta {
+                if root_mount_id == mount_id && mount_counts.get(root_mount_id) == Some(&1) {
+                    matched.push(folder_id.clone());
+                }
+            }
+        }
+        matched
+    };
 
     // Map each release to enrichment status & artwork covered flag
     let mut release_status: HashMap<String, String> = HashMap::new();
@@ -915,25 +1890,48 @@ pub fn compute_enrichment_status(
             let (release_id, mount_id, folder_path) = row?;
             global_releases.insert(release_id.clone());
 
-            let mut matched_any_prefix = false;
-            for (folder_id, _, root_path, _) in &roots_meta {
-                if path_under_root(&folder_path, root_path) {
-                    root_buckets
-                        .entry(folder_id.clone())
-                        .or_default()
-                        .insert(release_id.clone());
-                    matched_any_prefix = true;
-                }
+            for folder_id in matching_roots_for(&mount_id, &folder_path) {
+                root_buckets
+                    .entry(folder_id)
+                    .or_default()
+                    .insert(release_id.clone());
             }
-            if !matched_any_prefix {
-                for (folder_id, root_mount_id, _, _) in &roots_meta {
-                    if root_mount_id == &mount_id && mount_counts.get(root_mount_id) == Some(&1) {
-                        root_buckets
-                            .entry(folder_id.clone())
-                            .or_default()
-                            .insert(release_id.clone());
-                    }
-                }
+        }
+    }
+
+    let mut global_track_counts = TrackArtistBucketCounts::default();
+    let mut root_track_counts: BTreeMap<String, TrackArtistBucketCounts> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT t.mount_id,
+                    t.folder_path,
+                    COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), TRIM(t.artist_credit), ''),
+                    ets.status
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov_trk_artist
+                 ON ov_trk_artist.entity_type = 'track'
+                AND ov_trk_artist.entity_id = t.id
+                AND ov_trk_artist.field_name = 'track_artist'
+             LEFT JOIN enrichment_track_state ets
+                 ON ets.track_id = t.id
+             WHERE t.is_online != 0",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })? {
+            let (mount_id, folder_path, eff_artist, ets_status) = row?;
+            let is_missing = super::matcher::is_missing_track_artist(&eff_artist);
+            global_track_counts.record(is_missing, ets_status.as_deref());
+            for folder_id in matching_roots_for(&mount_id, &folder_path) {
+                root_track_counts
+                    .entry(folder_id)
+                    .or_default()
+                    .record(is_missing, ets_status.as_deref());
             }
         }
     }
@@ -982,37 +1980,44 @@ pub fn compute_enrichment_status(
         }
     }
 
-    let mut release_to_roots: HashMap<String, Vec<String>> = HashMap::new();
-    for (folder_id, releases_set) in &root_buckets {
-        for rid in releases_set {
-            release_to_roots
-                .entry(rid.clone())
-                .or_default()
-                .push(folder_id.clone());
-        }
-    }
-
     let mut global_artists: HashSet<String> = HashSet::new();
     let mut root_artists: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    let mut global_performer_artists: HashSet<String> = HashSet::new();
+    let mut root_performer_artists: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT tac.canonical_artist_id, t.release_id
+            "SELECT DISTINCT tac.canonical_artist_id, ca.name, tac.role, t.mount_id, t.folder_path
              FROM track_artist_credits tac
              JOIN tracks t ON t.id = tac.track_id
              JOIN canonical_artists ca ON ca.id = tac.canonical_artist_id
-             WHERE t.is_online != 0
-               AND t.release_id IS NOT NULL
-               AND TRIM(t.release_id) != ''
-               AND COALESCE(TRIM(ca.name), '') != ''
-               AND LOWER(TRIM(ca.name)) NOT IN ('unknown', 'unknown artist', 'unknown composer', 'various', 'various artists', 'va')",
+             WHERE t.is_online != 0",
         )?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (artist_id, release_id) = row?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })? {
+            let (artist_id, artist_name, role, mount_id, folder_path) = row?;
+            if is_ignored_artist_name(&artist_name) {
+                continue;
+            }
+            let is_performer = matches!(role.as_str(), "Primary" | "Featured" | "Performer");
             global_artists.insert(artist_id.clone());
-            if let Some(fids) = release_to_roots.get(&release_id) {
-                for fid in fids {
-                    root_artists
-                        .entry(fid.clone())
+            if is_performer {
+                global_performer_artists.insert(artist_id.clone());
+            }
+            for fid in matching_roots_for(&mount_id, &folder_path) {
+                root_artists
+                    .entry(fid.clone())
+                    .or_default()
+                    .insert(artist_id.clone());
+                if is_performer {
+                    root_performer_artists
+                        .entry(fid)
                         .or_default()
                         .insert(artist_id.clone());
                 }
@@ -1044,6 +2049,13 @@ pub fn compute_enrichment_status(
         let artist_set = root_artists.get(&folder_id).cloned().unwrap_or_default();
         let (root_total_artists, root_artist_covered, root_artist_pct, root_artist_pending) =
             tally_artists(&artist_set);
+        let trk = root_track_counts
+            .get(&folder_id)
+            .cloned()
+            .unwrap_or_default();
+        let root_performers = root_performer_artists
+            .get(&folder_id)
+            .map_or(0, |s| s.len());
         roots.push(RootEnrichmentProgress {
             folder_id,
             display_name,
@@ -1063,6 +2075,14 @@ pub fn compute_enrichment_status(
             artist_artwork_covered: root_artist_covered,
             artist_artwork_coverage_percent: root_artist_pct,
             artist_artwork_pending: root_artist_pending,
+            total_tracks: trk.total_tracks,
+            known_track_artists: trk.known_track_artists,
+            missing_track_artists: trk.missing_track_artists,
+            track_artist_coverage_percent: pct(trk.known_track_artists, trk.total_tracks),
+            track_artists_pending: trk.pending,
+            track_artists_needs_review: trk.needs_review,
+            track_artists_auto_applied: trk.auto_applied,
+            performer_artists_count: root_performers,
         });
     }
 
@@ -1071,11 +2091,16 @@ pub fn compute_enrichment_status(
         .unwrap_or(0)
         .max(0) as usize;
 
+    let acoustid_configured = resolve_acoustid_api_key(conn, None).is_some();
+
     let effective_state = if !enabled {
         "disabled".to_string()
     } else if user_paused {
         "user_paused".to_string()
-    } else if global.pending == 0 && artwork_pending_items == 0 {
+    } else if global.pending == 0
+        && artwork_pending_items == 0
+        && global_track_counts.pending == 0
+    {
         "complete".to_string()
     } else {
         runtime_state.to_string()
@@ -1105,6 +2130,18 @@ pub fn compute_enrichment_status(
         artist_artwork_covered: global_artist_covered,
         artist_artwork_coverage_percent: global_artist_pct,
         artist_artwork_pending: global_artist_pending,
+        total_tracks: global_track_counts.total_tracks,
+        known_track_artists: global_track_counts.known_track_artists,
+        missing_track_artists: global_track_counts.missing_track_artists,
+        track_artist_coverage_percent: pct(
+            global_track_counts.known_track_artists,
+            global_track_counts.total_tracks,
+        ),
+        track_artists_pending: global_track_counts.pending,
+        track_artists_needs_review: global_track_counts.needs_review,
+        track_artists_auto_applied: global_track_counts.auto_applied,
+        performer_artists_count: global_performer_artists.len(),
+        acoustid_configured,
         provider_gates,
         roots,
     })
@@ -1535,6 +2572,27 @@ pub fn get_enrichment_album_detail(
     }))
 }
 
+fn clear_auto_populated_recording_mbid_if_unlocked(tx: &Transaction, track_id: &str) -> Result<()> {
+    if !table_exists(tx, "enrichment_track_state") {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE tracks
+         SET musicbrainz_recording_id = NULL
+         WHERE id = ?1
+           AND musicbrainz_recording_id IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM enrichment_track_state ets
+               WHERE ets.track_id = tracks.id
+                 AND ets.matched_recording_id = tracks.musicbrainz_recording_id
+                 AND ets.resolution_route != 'mb_recording_id'
+                 AND ets.status != 'user_locked'
+           )",
+        params![track_id],
+    )?;
+    Ok(())
+}
+
 pub fn apply_user_overlay(
     conn: &mut Connection,
     release_id: &str,
@@ -1674,6 +2732,12 @@ pub fn apply_user_overlay(
         ] {
             let Some(raw_val_in) = opt_val else { continue };
             let trimmed = raw_val_in.trim();
+            let was_user_locked = if field_name == "track_artist" {
+                is_entity_or_field_user_locked(&tx, "track", &tr.track_id, "track_artist")
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             let prev_val: Option<String> = tx
                 .query_row(
                     "SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id=?1 AND field_name=?2",
@@ -1687,8 +2751,8 @@ pub fn apply_user_overlay(
             if differs_from_raw {
                 tx.execute(
                     "INSERT INTO metadata_overlays
-                        (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
-                     VALUES ('track', ?1, ?2, ?3, 'user', 'user_manual', 1.0, 0.0, 1, ?4, CURRENT_TIMESTAMP)
+                        (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, credit_provenance, structured_credits_json, updated_at)
+                     VALUES ('track', ?1, ?2, ?3, 'user', 'user_manual', 1.0, 0.0, 1, ?4, NULL, NULL, CURRENT_TIMESTAMP)
                      ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
                         value_text = excluded.value_text,
                         origin = 'user',
@@ -1697,6 +2761,8 @@ pub fn apply_user_overlay(
                         distance = 0.0,
                         locked = 1,
                         source_signature = excluded.source_signature,
+                        credit_provenance = NULL,
+                        structured_credits_json = NULL,
                         updated_at = CURRENT_TIMESTAMP",
                     params![tr.track_id, field_name, trimmed, sig],
                 )
@@ -1707,6 +2773,21 @@ pub fn apply_user_overlay(
                     params![tr.track_id, field_name],
                 )
                 .map_err(|e| e.to_string())?;
+            }
+            if field_name == "track_artist" {
+                if !was_user_locked {
+                    clear_auto_populated_recording_mbid_if_unlocked(&tx, &tr.track_id)
+                        .map_err(|e| e.to_string())?;
+                }
+                if table_exists(&tx, "enrichment_track_state") {
+                    tx.execute(
+                        "UPDATE enrichment_track_state
+                         SET status = 'user_locked', updated_at = CURRENT_TIMESTAMP
+                         WHERE track_id = ?1",
+                        params![tr.track_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
             let effective_before = prev_val.as_deref().or(raw_t_val);
             let effective_after = (!trimmed.is_empty()).then_some(trimmed).or(raw_t_val);
@@ -1759,17 +2840,59 @@ pub fn apply_user_overlay(
         .map_err(|e| e.to_string())?;
     }
 
-    tx.execute(
-        "INSERT INTO enrichment_album_state(release_id, status, raw_signature, updated_at)
-         VALUES(?1, 'user_locked', ?2, CURRENT_TIMESTAMP)
-         ON CONFLICT(release_id) DO UPDATE SET
-            status = 'user_locked',
-            raw_signature = excluded.raw_signature,
-            updated_at = CURRENT_TIMESTAMP",
-        params![rid, sig],
-    )
-    .map_err(|e| e.to_string())?;
+    let should_lock_album = if is_entity_or_field_user_locked(&tx, "release", rid, "*")
+        .map_err(|e| e.to_string())?
+    {
+        true
+    } else {
+        let release_core_locked =
+            is_entity_or_field_user_locked(&tx, "release", rid, "album")
+                .map_err(|e| e.to_string())?
+                && is_entity_or_field_user_locked(&tx, "release", rid, "album_artist")
+                    .map_err(|e| e.to_string())?;
+        if release_core_locked {
+            let mut stmt = tx
+                .prepare("SELECT id FROM tracks WHERE release_id = ?1 AND is_online != 0")
+                .map_err(|e| e.to_string())?;
+            let track_ids: Vec<String> = stmt
+                .query_map(params![rid], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            !track_ids.is_empty()
+                && track_ids.iter().all(|tid| {
+                    is_entity_or_field_user_locked(&tx, "track", tid, "track_artist")
+                        .unwrap_or(false)
+                })
+        } else {
+            false
+        }
+    };
 
+    if should_lock_album {
+        tx.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, raw_signature, updated_at)
+             VALUES(?1, 'user_locked', ?2, CURRENT_TIMESTAMP)
+             ON CONFLICT(release_id) DO UPDATE SET
+                status = 'user_locked',
+                raw_signature = excluded.raw_signature,
+                updated_at = CURRENT_TIMESTAMP",
+            params![rid, sig],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        tx.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, raw_signature, updated_at)
+             VALUES(?1, 'pending', ?2, CURRENT_TIMESTAMP)
+             ON CONFLICT(release_id) DO UPDATE SET
+                raw_signature = excluded.raw_signature,
+                updated_at = CURRENT_TIMESTAMP",
+            params![rid, sig],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    reconcile_release_effective_credits(&tx, rid).map_err(|e| e.to_string())?;
     mark_curate_queue_projection_stale(&tx, rid).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
@@ -1805,6 +2928,11 @@ pub fn accept_album_proposal(conn: &mut Connection, release_id: &str) -> std::re
         ("composer", "composer"),
         ("genre", "genre"),
     ] {
+        if is_entity_or_field_user_locked(&tx, "release", rid, field_name)
+            .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
         let val = proposal
             .get(json_key)
             .and_then(|v| {
@@ -1857,17 +2985,56 @@ pub fn accept_album_proposal(conn: &mut Connection, release_id: &str) -> std::re
             let Some(tid) = tr.get("localTrackId").and_then(|v| v.as_str()) else {
                 continue;
             };
+            let provenance = tr
+                .get("artistProvenance")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let structured_credits_json: Option<String> = tr
+                .get("structuredCredits")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                .and_then(|v| serde_json::to_string(v).ok());
             for (k, field_name) in [
                 ("proposedArtist", "track_artist"),
                 ("proposedTitle", "track_title"),
             ] {
+                if is_entity_or_field_user_locked(&tx, "track", tid, field_name)
+                    .map_err(|e| e.to_string())?
+                {
+                    continue;
+                }
                 let Some(val) = tr.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
                 };
+                if field_name == "track_artist"
+                    && (super::matcher::is_missing_track_artist(val)
+                        || matches!(provenance, Some("release_inferred" | "missing")))
+                {
+                    continue;
+                }
+                let prev: Option<String> = tx
+                    .query_row(
+                        "SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id=?1 AND field_name=?2",
+                        params![tid, field_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                    .flatten();
+                let (prov_col, credits_col) = if field_name == "track_artist" {
+                    (provenance, structured_credits_json.as_deref())
+                } else {
+                    (None, None)
+                };
+                let matched_recording_id = tr
+                    .get("matchedRecordingId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 tx.execute(
                     "INSERT INTO metadata_overlays
-                        (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
-                     VALUES ('track', ?1, ?2, ?3, 'user', ?4, ?5, ?6, 1, ?7, CURRENT_TIMESTAMP)
+                        (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, credit_provenance, structured_credits_json, updated_at)
+                     VALUES ('track', ?1, ?2, ?3, 'user', ?4, ?5, ?6, 1, ?7, ?8, ?9, CURRENT_TIMESTAMP)
                      ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
                         value_text = excluded.value_text,
                         origin = 'user',
@@ -1876,17 +3043,43 @@ pub fn accept_album_proposal(conn: &mut Connection, release_id: &str) -> std::re
                         distance = excluded.distance,
                         locked = 1,
                         source_signature = excluded.source_signature,
+                        credit_provenance = excluded.credit_provenance,
+                        structured_credits_json = excluded.structured_credits_json,
                         updated_at = CURRENT_TIMESTAMP",
-                    params![tid, field_name, val, prov, conf, dist, sig],
+                    params![tid, field_name, val, prov, conf, dist, sig, prov_col, credits_col],
                 )
                 .map_err(|e| e.to_string())?;
+                if field_name == "track_artist" {
+                    if let Some(rec_id) = matched_recording_id {
+                        if matches!(prov, "musicbrainz" | "acoustid")
+                            && crate::scanner::media::is_valid_uuid(rec_id)
+                        {
+                            tx.execute(
+                                "UPDATE tracks
+                                 SET musicbrainz_recording_id = COALESCE(NULLIF(TRIM(musicbrainz_recording_id), ''), ?2)
+                                 WHERE id = ?1",
+                                params![tid, rec_id.to_ascii_lowercase()],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    if table_exists(&tx, "enrichment_track_state") {
+                        tx.execute(
+                            "UPDATE enrichment_track_state
+                             SET status = 'user_locked', updated_at = CURRENT_TIMESTAMP
+                             WHERE track_id = ?1",
+                            params![tid],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
                 record_user_action(
                     &tx,
                     "track",
                     tid,
                     field_name,
                     "accept_auto",
-                    None,
+                    prev.as_deref(),
                     Some(val),
                     "user",
                 )
@@ -1935,6 +3128,7 @@ pub fn accept_album_proposal(conn: &mut Connection, release_id: &str) -> std::re
     )
     .map_err(|e| e.to_string())?;
 
+    reconcile_release_effective_credits(&tx, rid).map_err(|e| e.to_string())?;
     mark_curate_queue_projection_stale(&tx, rid).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
@@ -1946,6 +3140,30 @@ pub fn revert_album_to_file_tags(conn: &mut Connection, release_id: &str) -> std
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let track_ids_in_release: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM tracks WHERE release_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![rid], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
+    for tid in &track_ids_in_release {
+        clear_auto_populated_recording_mbid_if_unlocked(&tx, tid).map_err(|e| e.to_string())?;
+        if table_exists(&tx, "enrichment_track_state") {
+            tx.execute(
+                "UPDATE enrichment_track_state
+                 SET status = 'user_locked', updated_at = CURRENT_TIMESTAMP
+                 WHERE track_id = ?1",
+                params![tid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
 
     tx.execute(
         "DELETE FROM metadata_overlays WHERE entity_type = 'release' AND entity_id = ?1",
@@ -2022,6 +3240,7 @@ pub fn revert_album_to_file_tags(conn: &mut Connection, release_id: &str) -> std
     )
     .map_err(|e| e.to_string())?;
 
+    reconcile_release_effective_credits(&tx, rid).map_err(|e| e.to_string())?;
     mark_curate_queue_projection_stale(&tx, rid).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
@@ -2045,6 +3264,32 @@ pub fn lock_album_file_tags(conn: &mut Connection, release_id: &str) -> std::res
         params![rid],
     )
     .map_err(|e| e.to_string())?;
+    let track_ids_in_release: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM tracks WHERE release_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![rid], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        rows
+    };
+    for tid in &track_ids_in_release {
+        if !is_entity_or_field_user_locked(&tx, "track", tid, "track_artist").unwrap_or(false) {
+            clear_auto_populated_recording_mbid_if_unlocked(&tx, tid)
+                .map_err(|e| e.to_string())?;
+        }
+        if table_exists(&tx, "enrichment_track_state") {
+            tx.execute(
+                "UPDATE enrichment_track_state
+                 SET status = 'user_locked', updated_at = CURRENT_TIMESTAMP
+                 WHERE track_id = ?1",
+                params![tid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     record_user_action(&tx, "release", rid, "*", "lock_file_tags", None, None, "user")
         .map_err(|e| e.to_string())?;
     tx.execute(
@@ -2057,6 +3302,7 @@ pub fn lock_album_file_tags(conn: &mut Connection, release_id: &str) -> std::res
         params![rid, sig],
     )
     .map_err(|e| e.to_string())?;
+    reconcile_release_effective_credits(&tx, rid).map_err(|e| e.to_string())?;
     mark_curate_queue_projection_stale(&tx, rid).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
@@ -2103,20 +3349,26 @@ pub fn unlock_album_for_enrichment(conn: &mut Connection, release_id: &str) -> s
         params![rid, now],
     )
     .map_err(|e| e.to_string())?;
+    reconcile_release_effective_credits(&tx, rid).map_err(|e| e.to_string())?;
     mark_curate_queue_projection_stale(&tx, rid).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn record_file_commit_for_tracks(
-    conn: &mut Connection,
+pub fn record_file_commit_for_tracks_in_tx(
+    tx: &Transaction,
     track_changes: &[(String, String, String)], // (track_id, field, after_value)
 ) -> Result<()> {
     if track_changes.is_empty() {
         return Ok(());
     }
-    let tx = conn.transaction()?;
+    let has_overlays = table_exists(tx, "metadata_overlays");
+    let has_user_actions = table_exists(tx, "metadata_user_actions");
+    let has_album_state = table_exists(tx, "enrichment_album_state");
+    let has_track_state = table_exists(tx, "enrichment_track_state");
     let mut touched_releases = HashSet::new();
+    let mut orphan_tracks = HashSet::new();
+
     for (track_id, raw_field, after_val) in track_changes {
         let release_id: Option<String> = tx
             .query_row(
@@ -2125,8 +3377,10 @@ pub fn record_file_commit_for_tracks(
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(ref rid) = release_id {
-            touched_releases.insert(rid.clone());
+        if let Some(ref rid) = release_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            touched_releases.insert((*rid).to_string());
+        } else {
+            orphan_tracks.insert(track_id.clone());
         }
         let field_name = match raw_field.as_str() {
             "title" => "track_title",
@@ -2138,52 +3392,410 @@ pub fn record_file_commit_for_tracks(
             other => other,
         };
         if matches!(field_name, "track_title" | "track_artist") {
-            tx.execute(
-                "DELETE FROM metadata_overlays WHERE entity_type='track' AND entity_id=?1 AND field_name=?2",
-                params![track_id, field_name],
-            )?;
-            record_user_action(
-                &tx,
-                "track",
-                track_id,
-                field_name,
-                "commit_to_file",
-                None,
-                Some(after_val),
-                "user",
-            )?;
+            if has_overlays {
+                tx.execute(
+                    "DELETE FROM metadata_overlays WHERE entity_type='track' AND entity_id=?1 AND field_name=?2",
+                    params![track_id, field_name],
+                )?;
+            }
+            if field_name == "track_artist" {
+                clear_auto_populated_recording_mbid_if_unlocked(tx, track_id)?;
+                if has_track_state {
+                    tx.execute(
+                        "UPDATE enrichment_track_state
+                         SET status = 'user_locked', updated_at = CURRENT_TIMESTAMP
+                         WHERE track_id = ?1",
+                        params![track_id],
+                    )?;
+                }
+            }
+            if has_user_actions {
+                record_user_action(
+                    tx,
+                    "track",
+                    track_id,
+                    field_name,
+                    "commit_to_file",
+                    None,
+                    Some(after_val),
+                    "user",
+                )?;
+            }
         } else if let Some(ref rid) = release_id {
-            tx.execute(
-                "DELETE FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name=?2",
-                params![rid, field_name],
-            )?;
-            record_user_action(
-                &tx,
-                "release",
-                rid,
-                field_name,
-                "commit_to_file",
-                None,
-                Some(after_val),
-                "user",
-            )?;
+            if has_overlays {
+                tx.execute(
+                    "DELETE FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name=?2",
+                    params![rid, field_name],
+                )?;
+            }
+            if has_user_actions {
+                record_user_action(
+                    tx,
+                    "release",
+                    rid,
+                    field_name,
+                    "commit_to_file",
+                    None,
+                    Some(after_val),
+                    "user",
+                )?;
+            }
         }
     }
     for rid in touched_releases {
-        let sig = compute_release_raw_signature(&tx, &rid)?.unwrap_or_default();
-        tx.execute(
-            "INSERT INTO enrichment_album_state(release_id, status, raw_signature, updated_at)
-             VALUES(?1, 'user_locked', ?2, CURRENT_TIMESTAMP)
-             ON CONFLICT(release_id) DO UPDATE SET
-                status = 'user_locked',
-                raw_signature = excluded.raw_signature,
-                updated_at = CURRENT_TIMESTAMP",
-            params![rid, sig],
-        )?;
-        mark_curate_queue_projection_stale(&tx, &rid)?;
+        if has_album_state {
+            let sig = compute_release_raw_signature(tx, &rid)?.unwrap_or_default();
+            tx.execute(
+                "INSERT INTO enrichment_album_state(release_id, status, raw_signature, updated_at)
+                 VALUES(?1, 'user_locked', ?2, CURRENT_TIMESTAMP)
+                 ON CONFLICT(release_id) DO UPDATE SET
+                    status = 'user_locked',
+                    raw_signature = excluded.raw_signature,
+                    updated_at = CURRENT_TIMESTAMP",
+                params![rid, sig],
+            )?;
+        }
+        reconcile_release_effective_credits(tx, &rid)?;
+        mark_curate_queue_projection_stale(tx, &rid)?;
     }
+    for tid in orphan_tracks {
+        reconcile_track_effective_credits(tx, &tid)?;
+    }
+    Ok(())
+}
+
+pub fn record_file_commit_for_tracks(
+    conn: &mut Connection,
+    track_changes: &[(String, String, String)], // (track_id, field, after_value)
+) -> Result<()> {
+    if track_changes.is_empty() {
+        return Ok(());
+    }
+    if !table_exists(conn, "enrichment_album_state") || !table_exists(conn, "metadata_user_actions") {
+        ensure_schema(conn)?;
+    }
+    let tx = conn.transaction()?;
+    record_file_commit_for_tracks_in_tx(&tx, track_changes)?;
     tx.commit()?;
     Ok(())
+}
+
+pub const TRACK_ARTIST_MIGRATION_KEY: &str = "track_artist_enrichment_v1";
+
+fn requeue_missing_tracks_for_rerun(
+    conn: &Connection,
+    scoped_release_ids: Option<&[String]>,
+) -> Result<usize> {
+    if !table_exists(conn, "enrichment_track_state") {
+        return Ok(0);
+    }
+    let scoped_set: Option<HashSet<&str>> =
+        scoped_release_ids.map(|rids| rids.iter().map(String::as_str).collect());
+    let mut requeued = 0usize;
+
+    let mut existing_targets: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT ets.track_id, ets.release_id
+             FROM enrichment_track_state ets
+             JOIN tracks t ON t.id = ets.track_id
+             WHERE t.is_online != 0
+               AND ets.status IN ('no_match', 'failed', 'needs_review')",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (tid, rid) = row?;
+            if scoped_set
+                .as_ref()
+                .is_some_and(|set| !set.contains(rid.as_str()))
+            {
+                continue;
+            }
+            existing_targets.push((tid, rid));
+        }
+    }
+    for (tid, rid) in existing_targets {
+        if is_entity_or_field_user_locked(conn, "track", &tid, "track_artist")?
+            || (!rid.is_empty() && is_entity_or_field_user_locked(conn, "release", &rid, "*")?)
+        {
+            continue;
+        }
+        requeued += conn.execute(
+            "UPDATE enrichment_track_state
+             SET status = 'pending',
+                 attempt_count = 0,
+                 next_retry_at = 0,
+                 last_error = NULL,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE track_id = ?1
+               AND status IN ('no_match', 'failed', 'needs_review')",
+            params![tid],
+        )?;
+    }
+
+    let mut missing_untracked: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT t.id,
+                    COALESCE(t.release_id, ''),
+                    COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), TRIM(t.artist_credit), '')
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov_trk_artist
+               ON ov_trk_artist.entity_type = 'track'
+              AND ov_trk_artist.entity_id = t.id
+              AND ov_trk_artist.field_name = 'track_artist'
+             LEFT JOIN enrichment_track_state ets
+               ON ets.track_id = t.id
+             WHERE t.is_online != 0
+               AND ets.track_id IS NULL",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (tid, rid, eff_artist) = row?;
+            if scoped_set
+                .as_ref()
+                .is_some_and(|set| !set.contains(rid.as_str()))
+            {
+                continue;
+            }
+            if super::matcher::is_missing_track_artist(&eff_artist) {
+                missing_untracked.push((tid, rid));
+            }
+        }
+    }
+    for (tid, rid) in missing_untracked {
+        if is_entity_or_field_user_locked(conn, "track", &tid, "track_artist")?
+            || (!rid.is_empty() && is_entity_or_field_user_locked(conn, "release", &rid, "*")?)
+        {
+            continue;
+        }
+        requeued += conn.execute(
+            "INSERT OR IGNORE INTO enrichment_track_state
+                (track_id, release_id, status, resolution_route, next_retry_at, updated_at)
+             VALUES (?1, ?2, 'pending', 'album_pair', 0, CURRENT_TIMESTAMP)",
+            params![tid, rid],
+        )?;
+    }
+
+    Ok(requeued)
+}
+
+pub(crate) fn run_incremental_track_artist_requeue_step_with_stats(
+    conn: &mut Connection,
+    batch_limit: usize,
+) -> Result<(bool, usize, usize)> {
+    if !table_exists(conn, "enrichment_migration_checkpoints") {
+        ensure_schema(conn)?;
+    }
+
+    conn.execute(
+        "INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key) VALUES(?1)",
+        params![TRACK_ARTIST_MIGRATION_KEY],
+    )?;
+
+    let (cursor_track_id, baseline_missing, completed_at): (String, Option<i64>, Option<String>) =
+        conn.query_row(
+            "SELECT cursor_track_id, baseline_missing_tracks, completed_at
+             FROM enrichment_migration_checkpoints
+             WHERE migration_key = ?1",
+            params![TRACK_ARTIST_MIGRATION_KEY],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    if completed_at.is_some() {
+        return Ok((false, 0, 0));
+    }
+
+    let limit = batch_limit.max(1);
+    let tx = conn.transaction()?;
+
+    if baseline_missing.is_none() {
+        let mut count_stmt = tx.prepare(
+            "SELECT COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), TRIM(t.artist_credit), '')
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov_trk_artist
+               ON ov_trk_artist.entity_type = 'track'
+              AND ov_trk_artist.entity_id = t.id
+              AND ov_trk_artist.field_name = 'track_artist'
+             WHERE t.is_online != 0",
+        )?;
+        let mut missing_count = 0i64;
+        for row in count_stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if super::matcher::is_missing_track_artist(&row?) {
+                missing_count += 1;
+            }
+        }
+        drop(count_stmt);
+        tx.execute(
+            "UPDATE enrichment_migration_checkpoints
+             SET baseline_missing_tracks = ?2, updated_at = CURRENT_TIMESTAMP
+             WHERE migration_key = ?1 AND baseline_missing_tracks IS NULL",
+            params![TRACK_ARTIST_MIGRATION_KEY, missing_count],
+        )?;
+    }
+
+    let batch: Vec<(String, String, String, String, String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT t.id,
+                    COALESCE(t.release_id, ''),
+                    COALESCE(t.artist_credit, ''),
+                    COALESCE(r.artist_credit, ''),
+                    COALESCE(r.composer_name, ''),
+                    CASE WHEN COALESCE(r.is_compilation, 0) != 0 OR COALESCE(t.is_compilation, 0) != 0 THEN 1 ELSE 0 END
+             FROM tracks t
+             LEFT JOIN releases r ON r.id = t.release_id
+             WHERE t.is_online != 0 AND t.id > ?1
+             ORDER BY t.id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![cursor_track_id, limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        rows
+    };
+
+    let mut requeued_tracks = 0usize;
+    let mut cleaned_inferred_overlays = 0usize;
+
+    for (track_id, release_id, _raw_artist, rel_artist, rel_composer, is_comp) in &batch {
+        let legacy_ov: Option<(Option<String>, Option<String>, String, i64)> = tx
+            .query_row(
+                "SELECT value_text, credit_provenance, origin, locked
+                 FROM metadata_overlays
+                 WHERE entity_type = 'track'
+                   AND entity_id = ?1
+                   AND field_name = 'track_artist'",
+                params![track_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        if let Some((value_text, credit_provenance, origin, locked)) = legacy_ov {
+            let prov_missing = credit_provenance
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|s| s.is_empty());
+            if origin == "auto" && locked == 0 && prov_missing {
+                let val = value_text.as_deref().unwrap_or("").trim();
+                let norm_val = crate::db::DbOperations::normalize_artist_alias(val);
+                let norm_rel_artist =
+                    crate::db::DbOperations::normalize_artist_alias(rel_artist);
+                let norm_rel_comp =
+                    crate::db::DbOperations::normalize_artist_alias(rel_composer);
+                let should_clean = super::matcher::is_missing_track_artist(val)
+                    || *is_comp != 0
+                    || (!norm_val.is_empty()
+                        && !norm_rel_artist.is_empty()
+                        && norm_val == norm_rel_artist)
+                    || (!norm_val.is_empty()
+                        && !norm_rel_comp.is_empty()
+                        && norm_val == norm_rel_comp);
+                if should_clean {
+                    cleaned_inferred_overlays += tx.execute(
+                        "DELETE FROM metadata_overlays
+                         WHERE entity_type = 'track'
+                           AND entity_id = ?1
+                           AND field_name = 'track_artist'
+                           AND origin = 'auto'
+                           AND locked = 0",
+                        params![track_id],
+                    )?;
+                }
+            }
+        }
+
+        reconcile_track_effective_credits(&tx, track_id)?;
+
+        let eff_artist: String = tx.query_row(
+            "SELECT COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), TRIM(t.artist_credit), '')
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov_trk_artist
+               ON ov_trk_artist.entity_type = 'track'
+              AND ov_trk_artist.entity_id = t.id
+              AND ov_trk_artist.field_name = 'track_artist'
+             WHERE t.id = ?1",
+            params![track_id],
+            |r| r.get(0),
+        )?;
+
+        if super::matcher::is_missing_track_artist(&eff_artist)
+            && !is_entity_or_field_user_locked(&tx, "track", track_id, "track_artist")?
+            && !(!release_id.is_empty()
+                && is_entity_or_field_user_locked(&tx, "release", release_id, "*")?)
+        {
+            let changed = tx.execute(
+                "INSERT INTO enrichment_track_state
+                    (track_id, release_id, status, resolution_route, next_retry_at, updated_at)
+                 VALUES (?1, ?2, 'pending', 'album_pair', 0, CURRENT_TIMESTAMP)
+                 ON CONFLICT(track_id) DO UPDATE SET
+                    status = CASE
+                        WHEN enrichment_track_state.status IN ('user_locked', 'unsupported_format')
+                        THEN enrichment_track_state.status
+                        ELSE 'pending'
+                    END,
+                    next_retry_at = 0,
+                    last_error = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                 WHERE enrichment_track_state.status NOT IN ('user_locked', 'unsupported_format')",
+                params![track_id, release_id],
+            )?;
+            requeued_tracks += changed;
+        }
+    }
+
+    let last_track_id = batch.last().map(|row| row.0.as_str());
+    let processed_count = batch.len();
+    let completed = processed_count < limit;
+
+    tx.execute(
+        "UPDATE enrichment_migration_checkpoints
+         SET cursor_track_id = COALESCE(?2, cursor_track_id),
+             processed_tracks = processed_tracks + ?3,
+             requeued_tracks = requeued_tracks + ?4,
+             cleaned_inferred_overlays = cleaned_inferred_overlays + ?5,
+             completed_at = CASE
+                 WHEN ?6 != 0 THEN COALESCE(completed_at, CURRENT_TIMESTAMP)
+                 ELSE completed_at
+             END,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE migration_key = ?1",
+        params![
+            TRACK_ARTIST_MIGRATION_KEY,
+            last_track_id,
+            processed_count as i64,
+            requeued_tracks as i64,
+            cleaned_inferred_overlays as i64,
+            i64::from(completed),
+        ],
+    )?;
+
+    tx.commit()?;
+    Ok((
+        processed_count == limit,
+        requeued_tracks,
+        cleaned_inferred_overlays,
+    ))
+}
+
+pub fn run_incremental_track_artist_requeue_step(
+    conn: &mut Connection,
+    batch_limit: usize,
+) -> Result<bool> {
+    let (more_remain, _, _) =
+        run_incremental_track_artist_requeue_step_with_stats(conn, batch_limit)?;
+    Ok(more_remain)
 }
 
 pub fn enqueue_rerun(
@@ -2235,7 +3847,7 @@ pub fn enqueue_rerun_with_options(
     if let Some(raw_rid) = release_id {
         let rid = strip_core_release_prefix(raw_rid);
         let route = resolve_route_for(rid);
-        let changed = conn.execute(
+        let mut changed = conn.execute(
             "INSERT INTO enrichment_album_state(release_id, status, attempt_count, next_retry_at, last_error, enrichment_route, updated_at)
              VALUES(?1, 'pending', 0, 0, NULL, ?2, CURRENT_TIMESTAMP)
              ON CONFLICT(release_id) DO UPDATE SET
@@ -2254,6 +3866,9 @@ pub fn enqueue_rerun_with_options(
                 priority = 5, attempts = 0, next_retry_at = 0, last_error = NULL",
             params![rid, now],
         );
+        if only_missing_or_failed {
+            changed += requeue_missing_tracks_for_rerun(conn, Some(&[rid.to_string()]))?;
+        }
         return Ok(changed);
     }
 
@@ -2332,33 +3947,44 @@ pub fn enqueue_rerun_with_options(
         queued += 1;
     }
 
+    if only_missing_or_failed {
+        let scope = if folder_id.is_some() {
+            Some(target_rids.as_slice())
+        } else {
+            None
+        };
+        queued += requeue_missing_tracks_for_rerun(conn, scope)?;
+    }
+
     // Re-queue artists/composers associated with target releases when rerunning a root or missing items.
     let _ = sync_canonical_artists_from_tracks(conn);
     if !target_rids.is_empty() {
         let mut artist_ids = HashSet::new();
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT tac.canonical_artist_id, COALESCE(ca.portrait_status, 'pending'), ca.portrait_url,
+            "SELECT DISTINCT tac.canonical_artist_id, ca.name, COALESCE(ca.portrait_status, 'pending'), ca.portrait_url,
                              COALESCE(ai.status, '')
              FROM track_artist_credits tac
              JOIN tracks t ON t.id = tac.track_id
              JOIN canonical_artists ca ON ca.id = tac.canonical_artist_id
              LEFT JOIN artwork_items ai ON ai.entity_kind = 'artist' AND ai.entity_id = ca.id
              WHERE t.release_id = ?1
-               AND t.is_online != 0
-               AND COALESCE(TRIM(ca.name), '') != ''
-               AND LOWER(TRIM(ca.name)) NOT IN ('unknown', 'unknown artist', 'unknown composer', 'various', 'various artists', 'va')",
+               AND t.is_online != 0",
         )?;
         for rid in &target_rids {
             let rows = stmt.query_map(params![rid], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })?;
             for row in rows {
-                let (aid, p_status, p_url, art_status) = row?;
+                let (aid, ca_name, p_status, p_url, art_status) = row?;
+                if is_ignored_artist_name(&ca_name) {
+                    continue;
+                }
                 if p_status == "manual_override" || art_status == "user_override" {
                     continue;
                 }
@@ -3039,6 +4665,201 @@ pub fn enqueue_rerun_all(
     enqueue_rerun_with_options(conn, None, None, false, route_mode)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleTrackResolution {
+    pub release_id: String,
+    pub track_id: String,
+    pub route: String,
+    pub provider: Option<String>,
+    pub provenance: Option<String>,
+    pub confidence: Option<f64>,
+    pub status: String,
+    pub reason_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackArtistAudit {
+    pub migration_completed: bool,
+    pub processed_tracks: usize,
+    pub requeued_tracks: usize,
+    pub cleaned_inferred_overlays: usize,
+    pub baseline_missing_tracks: Option<usize>,
+    pub current_missing_tracks: usize,
+    pub known_track_artists: usize,
+    pub resolved_by_route: BTreeMap<String, usize>,
+    pub needs_review_by_reason: BTreeMap<String, usize>,
+    pub unsupported_format_tracks: usize,
+    pub strict_holdout_enabled: bool,
+    pub sample_resolutions: Vec<SampleTrackResolution>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrichmentSupportAudit {
+    pub summary: serde_json::Value,
+    pub duplicate_cover_clusters: Vec<serde_json::Value>,
+    pub duplicate_title_clusters: Vec<serde_json::Value>,
+    pub flagged_samples: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub track_artist_audit: TrackArtistAudit,
+}
+
+fn build_track_artist_audit(conn: &Connection) -> Result<TrackArtistAudit> {
+    let checkpoint_row: Option<(i64, i64, i64, Option<i64>, Option<String>)> =
+        if table_exists(conn, "enrichment_migration_checkpoints") {
+            conn.query_row(
+                "SELECT processed_tracks, requeued_tracks, cleaned_inferred_overlays,
+                        baseline_missing_tracks, completed_at
+                 FROM enrichment_migration_checkpoints
+                 WHERE migration_key = ?1",
+                params![TRACK_ARTIST_MIGRATION_KEY],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+
+    let (
+        processed_tracks,
+        requeued_tracks,
+        cleaned_inferred_overlays,
+        baseline_missing_tracks,
+        migration_completed,
+    ) = match checkpoint_row {
+        Some((proc_t, req_t, cleaned, base_missing, completed_at)) => (
+            proc_t.max(0) as usize,
+            req_t.max(0) as usize,
+            cleaned.max(0) as usize,
+            base_missing.map(|v| v.max(0) as usize),
+            completed_at.is_some(),
+        ),
+        None => (0, 0, 0, None, false),
+    };
+
+    let mut current_missing_tracks = 0usize;
+    let mut known_track_artists = 0usize;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), TRIM(t.artist_credit), '')
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov_trk_artist
+               ON ov_trk_artist.entity_type = 'track'
+              AND ov_trk_artist.entity_id = t.id
+              AND ov_trk_artist.field_name = 'track_artist'
+             WHERE t.is_online != 0",
+        )?;
+        for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if super::matcher::is_missing_track_artist(&row?) {
+                current_missing_tracks += 1;
+            } else {
+                known_track_artists += 1;
+            }
+        }
+    }
+
+    let mut resolved_by_route: BTreeMap<String, usize> = BTreeMap::new();
+    let mut needs_review_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unsupported_format_tracks = 0usize;
+    let mut sample_resolutions: Vec<SampleTrackResolution> = Vec::new();
+
+    if table_exists(conn, "enrichment_track_state") {
+        let mut stmt = conn.prepare(
+            "SELECT ets.status, ets.resolution_route, ets.reason_code
+             FROM enrichment_track_state ets
+             JOIN tracks t ON t.id = ets.track_id
+             WHERE t.is_online != 0",
+        )?;
+        for row in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })? {
+            let (status, route, reason_code) = row?;
+            match status.as_str() {
+                "resolved_auto" => {
+                    let key = if route.trim().is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        route
+                    };
+                    *resolved_by_route.entry(key).or_insert(0) += 1;
+                }
+                "needs_review" => {
+                    let key = reason_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unspecified")
+                        .to_string();
+                    *needs_review_by_reason.entry(key).or_insert(0) += 1;
+                }
+                "unsupported_format" => {
+                    unsupported_format_tracks += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let has_prov_col = column_exists(conn, "metadata_overlays", "credit_provenance");
+        let sample_sql = if has_prov_col {
+            "SELECT ets.release_id, ets.track_id, ets.resolution_route, ets.provider,
+                    ov_trk_artist.credit_provenance, ets.confidence, ets.status, ets.reason_code
+             FROM enrichment_track_state ets
+             JOIN tracks t ON t.id = ets.track_id
+             LEFT JOIN metadata_overlays ov_trk_artist
+               ON ov_trk_artist.entity_type = 'track'
+              AND ov_trk_artist.entity_id = ets.track_id
+              AND ov_trk_artist.field_name = 'track_artist'
+             WHERE t.is_online != 0
+             ORDER BY ets.updated_at DESC, ets.track_id ASC
+             LIMIT 25"
+        } else {
+            "SELECT ets.release_id, ets.track_id, ets.resolution_route, ets.provider,
+                    NULL, ets.confidence, ets.status, ets.reason_code
+             FROM enrichment_track_state ets
+             JOIN tracks t ON t.id = ets.track_id
+             WHERE t.is_online != 0
+             ORDER BY ets.updated_at DESC, ets.track_id ASC
+             LIMIT 25"
+        };
+        let mut s_stmt = conn.prepare(sample_sql)?;
+        for row in s_stmt.query_map([], |r| {
+            Ok(SampleTrackResolution {
+                release_id: r.get(0)?,
+                track_id: r.get(1)?,
+                route: r.get(2)?,
+                provider: r.get(3)?,
+                provenance: r.get(4)?,
+                confidence: r.get(5)?,
+                status: r.get(6)?,
+                reason_code: r.get(7)?,
+            })
+        })? {
+            sample_resolutions.push(row?);
+        }
+    }
+
+    Ok(TrackArtistAudit {
+        migration_completed,
+        processed_tracks,
+        requeued_tracks,
+        cleaned_inferred_overlays,
+        baseline_missing_tracks,
+        current_missing_tracks,
+        known_track_artists,
+        resolved_by_route,
+        needs_review_by_reason,
+        unsupported_format_tracks,
+        strict_holdout_enabled: get_strict_track_auto_apply(conn),
+        sample_resolutions,
+    })
+}
+
 pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::Value> {
     let report = detect_corrupted_duplicate_releases(conn)?;
     let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
@@ -3173,8 +4994,9 @@ pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::V
         }
     }
 
-    Ok(serde_json::json!({
-        "summary": {
+    let track_artist_audit = build_track_artist_audit(conn)?;
+    let audit = EnrichmentSupportAudit {
+        summary: serde_json::json!({
             "totalOnlineReleases": report.total_online_releases,
             "releasesWithCoverHash": report.releases_with_cover_hash,
             "duplicateCoverClusterCount": report.duplicate_cover_clusters.len(),
@@ -3192,9 +5014,12 @@ pub fn build_enrichment_support_audit(conn: &Connection) -> Result<serde_json::V
                 "genres": vocab.known_genres.len(),
                 "artistAliases": vocab.known_artists.len(),
             }
-        },
-        "duplicateCoverClusters": cover_clusters,
-        "duplicateTitleClusters": title_clusters,
-        "flaggedSamples": flagged_samples,
-    }))
+        }),
+        duplicate_cover_clusters: cover_clusters,
+        duplicate_title_clusters: title_clusters,
+        flagged_samples,
+        track_artist_audit,
+    };
+
+    Ok(serde_json::to_value(audit).unwrap_or_else(|_| serde_json::json!({})))
 }
