@@ -87,3 +87,19 @@ it('uses the revision-bearing v2 catalog when the engine supports it', async () 
   expect(snapshot.catalog.revision).toBe(7)
   expect(requests.find(r => r.operation === 'session.snapshot')?.protocolVersion).toBe(2)
 })
+
+it('stops requesting catalog pages when the engine selection changes', async () => {
+  let active = true
+  let pages = 0
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body)
+    const data = req.operation === 'core.hello'
+      ? { protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core', capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'], ready: true }
+      : req.operation === 'session.snapshot'
+        ? { engineId: 'engine', libraryId: 'library', revision: 1, catalog: { revision: 0, tracks: [], nextCursor: 'page_1' }, queue: { entries: [], currentEntryId: null, repeat: 'off', shuffle: false }, playback: { activity: 'idle', positionSeconds: 0 }, output: null }
+        : (pages++, active = false, { revision: 0, tracks: [{ id: 'one', durationSeconds: 1 }], nextCursor: 'page_2' })
+    return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
+  }
+  await expect(createPwaCoreClient(profile, post, () => active).prepare()).rejects.toMatchObject({ code: 'unavailable' })
+  expect(pages).toBe(1)
+})
