@@ -250,7 +250,7 @@ export function parseCoreDescriptor(
     throw new CoreClientError('not_ready');
   }
   return {
-    protocolVersion: CORE_PROTOCOL_VERSION,
+    protocolVersion: obj.protocolVersion,
     engineId,
     libraryId,
     label: nonEmptyString(obj.label),
@@ -707,7 +707,13 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
 
   async function ensureHello(force = false): Promise<CoreDescriptor> {
     if (!cachedDescriptor || force) {
-      const raw = await requestCore({ operation: 'core.hello' });
+      let raw: unknown;
+      try {
+        raw = await requestCore({ protocolVersion: 2, operation: 'core.hello' });
+      } catch (err) {
+        if (!(err instanceof CoreClientError) || !['incompatible_protocol', 'invalid_payload'].includes(err.code)) throw err;
+        raw = await requestCore({ operation: 'core.hello' });
+      }
       cachedDescriptor = parseCoreDescriptor(raw, profile);
     }
     return cachedDescriptor;
@@ -741,9 +747,9 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       }
       cursors.add(cursor);
       pages++;
-      const rawPage = await requestCore({ operation: 'catalog.page', cursor, limit: 200 });
+      const rawPage = await requestCore({ protocolVersion: cachedDescriptor?.protocolVersion ?? 1, operation: 'catalog.page', cursor, limit: 200 });
       const pageObj = assertRecord(rawPage);
-      if (!Array.isArray(pageObj.tracks) || pageObj.revision !== snapshot.catalog.revision ||
+      if (!Array.isArray(pageObj.tracks) || pageObj.tracks.length > 200 || pageObj.revision !== snapshot.catalog.revision ||
           (pageObj.nextCursor !== null && (typeof pageObj.nextCursor !== 'string' || !pageObj.nextCursor))) {
         throw new CoreClientError('invalid_payload');
       }
@@ -775,14 +781,14 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
   return {
     async prepare(): Promise<{ descriptor: CoreDescriptor; snapshot: CoreSnapshot }> {
       const descriptor = await ensureHello(true);
-      const rawSnap = await requestCore({ operation: 'session.snapshot' });
+      const rawSnap = await requestCore({ protocolVersion: descriptor.protocolVersion, operation: 'session.snapshot' });
       const snapshot = await hydrateCatalog(parseCoreSnapshot(rawSnap, profile));
       return { descriptor, snapshot };
     },
 
     async getSnapshot(): Promise<CoreSnapshot> {
-      await ensureHello(false);
-      const rawSnap = await requestCore({ operation: 'session.snapshot' });
+      const descriptor = await ensureHello(false);
+      const rawSnap = await requestCore({ protocolVersion: descriptor.protocolVersion, operation: 'session.snapshot' });
       return hydrateCatalog(parseCoreSnapshot(rawSnap, profile));
     },
 
@@ -796,7 +802,13 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
         throw new CoreClientError('unsupported_capability');
       }
       const rawSnap = await requestCore(command);
-      return hydrateCatalog(parseCoreSnapshot(rawSnap, profile));
+      const snapshot = parseCoreSnapshot(rawSnap, profile);
+      // v1 command responses do not carry the v2 catalog revision. Retain the
+      // last complete projection until a subsequent v2 snapshot refreshes it.
+      if (hello.protocolVersion === 2 && cachedCatalogTracks && cachedCatalogRevision !== null) {
+        return { ...snapshot, catalog: { revision: cachedCatalogRevision, tracks: cachedCatalogTracks, nextCursor: null } };
+      }
+      return hydrateCatalog(snapshot);
     },
 
     async listOutputs(): Promise<CoreOutputDevice[] | null> {
