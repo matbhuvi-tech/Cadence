@@ -13,3 +13,18 @@ it('loads and searches albums beyond the first 2,000 releases', async () => {
   await userEvent.type(screen.getByPlaceholderText(/search/i), 'Album 2050')
   expect(await screen.findByText('Album 2050')).toBeInTheDocument()
 })
+
+it('shows the first page while a later page loads and preserves it on failure', async () => {
+  const albums = Array.from({ length: 200 }, (_, i) => ({ id: `${i}`, title: `Partial Album ${i}`, artistCredit: 'Artist', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true }))
+  let failPage!: (reason: Error) => void
+  vi.mocked(fetchReleases).mockImplementation((_token, _limit, offset) => offset === 0
+    ? Promise.resolve(albums)
+    : new Promise((_resolve, reject) => { failPage = reject }))
+  render(<CatalogView token="partial-test" onPlayRelease={vi.fn()} onQueueRelease={vi.fn()} onPlayTrack={vi.fn()} onQueueTrack={vi.fn()} />)
+  expect(await screen.findByText('Partial Album 0')).toBeInTheDocument()
+  expect(screen.getByText(/loading more albums/i)).toBeInTheDocument()
+  failPage(new Error('offline'))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/could not be loaded/i)
+  expect(screen.getByText('Partial Album 0')).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument()
+})
