@@ -733,11 +733,20 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
     const seen = new Set(merged.map((t) => t.id));
     let cursor: string | null = snapshot.catalog.nextCursor;
     let pages = 0;
-    while (cursor && pages < 100) {
+    const cursors = new Set<string>();
+    while (cursor) {
+      // Keep each request sequential and bound pathological servers as well as memory use.
+      if (pages >= 1000 || cursors.has(cursor) || (typeof document !== 'undefined' && document.hidden)) {
+        throw new CoreClientError('unavailable');
+      }
+      cursors.add(cursor);
       pages++;
       const rawPage = await requestCore({ operation: 'catalog.page', cursor, limit: 200 });
       const pageObj = assertRecord(rawPage);
-      if (!Array.isArray(pageObj.tracks)) break;
+      if (!Array.isArray(pageObj.tracks) || pageObj.revision !== snapshot.catalog.revision ||
+          (pageObj.nextCursor !== null && (typeof pageObj.nextCursor !== 'string' || !pageObj.nextCursor))) {
+        throw new CoreClientError('invalid_payload');
+      }
       for (const item of pageObj.tracks) {
         const parsed = parseCoreCatalogTrack(item);
         if (!seen.has(parsed.id)) {
@@ -745,12 +754,11 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
           merged.push(parsed);
         }
       }
-      const next = pageObj.nextCursor === null ? null : typeof pageObj.nextCursor === 'string' ? pageObj.nextCursor : null;
-      if (!next || next === cursor) {
-        cursor = null;
-      } else {
-        cursor = next;
+      const next = pageObj.nextCursor as string | null;
+      if (next !== null && (cursors.has(next) || pageObj.tracks.length === 0)) {
+        throw new CoreClientError('invalid_payload');
       }
+      cursor = next;
     }
     cachedCatalogRevision = snapshot.catalog.revision;
     cachedCatalogTracks = merged;
