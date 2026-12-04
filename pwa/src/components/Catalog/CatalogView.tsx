@@ -21,6 +21,8 @@ interface CatalogViewProps {
   engineKind?: EngineKind;
   coreReleases?: DbRelease[];
   coreCatalogAvailable?: boolean;
+  coreCatalogIncomplete?: boolean;
+  coreCatalogLoading?: boolean;
   coreTracksByRelease?: Map<string, DbTrack[]>;
   onRefreshCoreCatalog?: () => Promise<void> | void;
   activeTrackPath?: string | null;
@@ -39,6 +41,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   engineKind,
   coreReleases,
   coreCatalogAvailable = true,
+  coreCatalogIncomplete = false,
+  coreCatalogLoading = false,
   coreTracksByRelease,
   onRefreshCoreCatalog,
   activeTrackPath = null,
@@ -56,6 +60,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     isCoreMode ? coreReleases ?? [] : releaseCache.get(cacheKey) ?? []
   );
   const [loading, setLoading] = useState<boolean>(!isCoreMode);
+  const catalogLoading = loading || (isCoreMode && coreCatalogLoading);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [facets, setFacets] = useState<CatalogFacets>({});
   const [sortBy, setSortBy] = useState<SortBy>('year_desc');
@@ -197,7 +202,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-28">
         {isCoreMode && !coreCatalogAvailable ? (
           <p role="status" className="py-20 text-center text-sm text-zinc-400">Connect to load the library.</p>
-        ) : loading && releases.length === 0 ? (
+        ) : catalogLoading && releases.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-24 text-zinc-500">
             <RefreshCw className="w-8 h-8 animate-spin text-[#D4AF37]" />
             <span role="status" className="text-xs mt-3">Loading catalog… {loadedCount > 0 && `${loadedCount} albums loaded`}</span>
@@ -210,8 +215,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         ) : filteredReleases.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-center px-4">
             <Disc3 className="w-12 h-12 text-zinc-700 stroke-[1.2] mb-2" />
-            <p className="text-sm font-medium text-zinc-400">{loading ? 'Searching loaded albums…' : loadError ? 'Results may be incomplete' : releases.length === 0 ? 'This engine has no music yet' : 'No releases found'}</p>
-            {!loading && !loadError && <p className="text-xs text-zinc-600 mt-1">{releases.length === 0 ? 'Add music from Cadence Desktop.' : 'Try clearing your filters or search terms'}</p>}
+            <p className="text-sm font-medium text-zinc-400">{catalogLoading ? 'Searching loaded albums…' : loadError || coreCatalogIncomplete ? 'Results may be incomplete' : releases.length === 0 ? 'This engine has no music yet' : 'No releases found'}</p>
+            {!catalogLoading && !loadError && !coreCatalogIncomplete && <p className="text-xs text-zinc-600 mt-1">{releases.length === 0 ? 'Add music from Cadence Desktop.' : 'Try clearing your filters or search terms'}</p>}
           </div>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -267,8 +272,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             {visibleCount < filteredReleases.length && <button type="button" onClick={() => setVisibleCount(count => count + 100)} className="col-span-full min-h-12 rounded-xl border border-zinc-700 text-sm text-zinc-200">Show more albums ({filteredReleases.length - visibleCount} remaining)</button>}
           </div>
         )}
-        {releases.length > 0 && loading && <p role="status" className="py-3 text-xs text-zinc-400">Loading more albums… {loadedCount} loaded</p>}
+        {releases.length > 0 && catalogLoading && <p role="status" className="py-3 text-xs text-zinc-400">Loading more albums… {!isCoreMode && `${loadedCount} loaded`}</p>}
         {releases.length > 0 && loadError && <div className="py-3"><p role="alert" className="text-sm text-rose-300">{loadError} Results may be incomplete.</p><button type="button" onClick={() => loadData(true)} className="mt-3 rounded-xl border border-zinc-700 px-4 py-2 text-xs text-zinc-200">Try again</button></div>}
+        {isCoreMode && coreCatalogIncomplete && !catalogLoading && <div className="py-3"><p role="alert" className="text-sm text-rose-300">The library could not be fully loaded. Results may be incomplete.</p><button type="button" onClick={() => loadData(true)} className="mt-3 rounded-xl border border-zinc-700 px-4 py-2 text-xs text-zinc-200">Try again</button></div>}
       </div>
 
       {/* Album Detail Modal */}

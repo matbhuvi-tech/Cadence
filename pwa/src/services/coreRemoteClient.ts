@@ -780,10 +780,12 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
   }
 
   return {
-    async prepare(): Promise<{ descriptor: CoreDescriptor; snapshot: CoreSnapshot }> {
+    async prepare(onFirstPage?: (snapshot: CoreSnapshot) => void): Promise<{ descriptor: CoreDescriptor; snapshot: CoreSnapshot }> {
       const descriptor = await ensureHello(true);
       const rawSnap = await requestCore({ protocolVersion: descriptor.protocolVersion, operation: 'session.snapshot' });
-      const snapshot = await hydrateCatalog(parseCoreSnapshot(rawSnap, profile));
+      const initial = parseCoreSnapshot(rawSnap, profile);
+      if (initial.catalog.nextCursor && shouldContinue()) onFirstPage?.(initial);
+      const snapshot = await hydrateCatalog(initial);
       return { descriptor, snapshot };
     },
 

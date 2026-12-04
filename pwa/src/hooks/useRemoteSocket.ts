@@ -784,7 +784,11 @@ export function useRemoteSocket() {
           await syncNativeServerProfile(target);
           if (!isCurrent()) return;
           const client = createPwaCoreClient(target, undefined, isCurrent);
-          const prepared = await client.prepare();
+          const prepared = await client.prepare((initial) => {
+            if (!isCurrent()) return;
+            coreSnapshotRef.current = initial;
+            setCoreSnapshot(initial);
+          });
           if (!isCurrent()) return;
           coreClientRef.current = client;
           coreSyncFailuresRef.current = 0;
@@ -1345,6 +1349,10 @@ export function useRemoteSocket() {
           return false;
         }
         const action = typeof cmd.action === 'string' ? cmd.action : '';
+        if (snap.catalog.nextCursor && ['play_release', 'play_track_in_release', 'queue_release'].includes(action)) {
+          setConflictEvent('The album is still loading. Wait for the library to finish loading and try again.');
+          return false;
+        }
         const makeCmdId = (tag: string) =>
           `pwa_${tag}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 

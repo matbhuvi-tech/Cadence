@@ -240,6 +240,8 @@ export function App() {
             engineKind={activeProfile.engineKind}
             coreReleases={activeProfile.engineKind === 'core' ? coreCatalog.releases : undefined}
             coreCatalogAvailable={activeProfile.engineKind !== 'core' || coreSnapshot !== null}
+            coreCatalogIncomplete={activeProfile.engineKind === 'core' && Boolean(coreSnapshot?.catalog.nextCursor)}
+            coreCatalogLoading={activeProfile.engineKind === 'core' && isConnecting}
             coreTracksByRelease={
               activeProfile.engineKind === 'core' ? coreCatalog.tracksByRelease : undefined
             }
