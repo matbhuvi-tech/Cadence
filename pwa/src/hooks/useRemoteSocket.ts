@@ -783,7 +783,7 @@ export function useRemoteSocket() {
         try {
           await syncNativeServerProfile(target);
           if (!isCurrent()) return;
-          const client = createPwaCoreClient(target);
+          const client = createPwaCoreClient(target, undefined, isCurrent);
           const prepared = await client.prepare();
           if (!isCurrent()) return;
           coreClientRef.current = client;

@@ -623,7 +623,7 @@ export function mapCoreSnapshotToPwa(
   };
 }
 
-export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostFn) {
+export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostFn, shouldContinue: () => boolean = () => true) {
   const sendPost: CorePostFn =
     postJson ||
     (async (url, body) => {
@@ -742,12 +742,13 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
     const cursors = new Set<string>();
     while (cursor) {
       // Keep each request sequential and bound pathological servers as well as memory use.
-      if (pages >= 1000 || cursors.has(cursor) || (typeof document !== 'undefined' && document.hidden)) {
+      if (pages >= 1000 || cursors.has(cursor) || !shouldContinue() || (typeof document !== 'undefined' && document.hidden)) {
         throw new CoreClientError('unavailable');
       }
       cursors.add(cursor);
       pages++;
       const rawPage = await requestCore({ protocolVersion: cachedDescriptor?.protocolVersion ?? 1, operation: 'catalog.page', cursor, limit: 200 });
+      if (!shouldContinue() || (typeof document !== 'undefined' && document.hidden)) throw new CoreClientError('unavailable');
       const pageObj = assertRecord(rawPage);
       if (!Array.isArray(pageObj.tracks) || pageObj.tracks.length > 200 || pageObj.revision !== snapshot.catalog.revision ||
           (pageObj.nextCursor !== null && (typeof pageObj.nextCursor !== 'string' || !pageObj.nextCursor))) {
