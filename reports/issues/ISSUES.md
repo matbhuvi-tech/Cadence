@@ -1,5 +1,19 @@
 # Issue Log
 
+## Mobile Catalog Completeness and Loading (`feat/mobile-catalog-completeness`)
+
+- **Branch:** `feat/mobile-catalog-completeness`
+- **Reported behavior:**
+  1. Core hydration stopped after 100 continuation pages and marked the catalog complete; `v1` pages carried a fixed `0` revision, preventing reliable detection of mid-load catalog mutations.
+  2. Desktop catalog loading accumulated pages privately and only rendered after completion, discarding partial results if a later page failed or switching engines left stale pages visible.
+  3. Disconnected, loading, incomplete, empty-library, and zero-match search states were not cleanly distinguished, and album-wide playback could be triggered on a partial Core catalog.
+- **Changes:**
+  1. `pwa/src/services/coreRemoteClient.ts`: Negotiates Core protocol `v2` (`core.hello`, `session.snapshot`, `catalog.page`) with `v1` fallback, sequentially validates continuation pages (up to 1,000 pages, matching revision, non-empty/non-cyclic cursors, foreground/scope cancellation), and preserves the last complete `v2` catalog projection across `v1` command replies.
+  2. `pwa/src/hooks/useRemoteSocket.ts` & `pwa/src/App.tsx`: Exposes Core's first confirmed catalog page during loading, passes availability/incomplete/loading flags to `CatalogView`, and blocks album-wide actions (`play_release`, `play_track_in_release`, `queue_release`) until pagination completes.
+  3. `pwa/src/components/Catalog/CatalogView.tsx`: Streams Desktop pages into view as they arrive, preserves partial results with retry on error, cancels stale loads across engine switches, and distinguishes disconnected, loading, incomplete, empty-library, and no-match states.
+  4. `pwa/src/components/Catalog/CatalogView.test.tsx`, `pwa/src/hooks/useRemoteSocket.test.ts`, `pwa/src/services/coreRemoteClient.test.ts`, & `src-tauri/src/remote/dist/`: Added unit/UI regression coverage and rebuilt embedded PWA distribution assets.
+- **Status:** Implemented on `feat/mobile-catalog-completeness`; Vitest (12 files, 48 tests), `oxlint` (0 errors, 15 warnings), and `npm run --prefix pwa build` passed; Playwright E2E (`npm run test:e2e:core`) blocked by missing Python 3 (`resolvePythonBin`); awaiting user verification.
+
 ## GitHub #80 — Preserve upcoming queue entries when playing an album
 
 - [Issue #80](https://github.com/matbhuvi-tech/Cadence/issues/80)

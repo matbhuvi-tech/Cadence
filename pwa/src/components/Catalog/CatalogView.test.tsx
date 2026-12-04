@@ -46,6 +46,48 @@ it('does not show an old engine page after switching catalogs', async () => {
 it('distinguishes an empty library from a search with no matches', async () => {
   vi.mocked(fetchReleases).mockResolvedValueOnce([])
   const props = { onPlayRelease: vi.fn(), onQueueRelease: vi.fn(), onPlayTrack: vi.fn(), onQueueTrack: vi.fn() }
-  render(<CatalogView token="empty-library" {...props} />)
+  const { unmount } = render(<CatalogView token="empty-library" {...props} />)
   expect(await screen.findByText(/this engine has no music yet/i)).toBeInTheDocument()
+  unmount()
+
+  vi.mocked(fetchReleases).mockResolvedValueOnce([
+    { id: '1', title: 'Blue Train', artistCredit: 'John Coltrane', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true },
+  ])
+  render(<CatalogView token="populated-library" {...props} />)
+  expect(await screen.findByText('Blue Train')).toBeInTheDocument()
+  await userEvent.type(screen.getByPlaceholderText(/search/i), 'Nonexistent Album')
+  expect(await screen.findByText('No releases found')).toBeInTheDocument()
+})
+
+it('shows connect prompt when Core catalog is unavailable and incomplete notice on Core search miss', async () => {
+  const props = { onPlayRelease: vi.fn(), onQueueRelease: vi.fn(), onPlayTrack: vi.fn(), onQueueTrack: vi.fn() }
+  const { rerender } = render(
+    <CatalogView
+      token="core-disconnected"
+      engineKind="core"
+      coreCatalogAvailable={false}
+      coreReleases={[]}
+      {...props}
+    />
+  )
+  expect(screen.getByText('Connect to load the library.')).toBeInTheDocument()
+  expect(screen.queryByText(/this engine has no music yet/i)).not.toBeInTheDocument()
+  expect(screen.queryByText('No releases found')).not.toBeInTheDocument()
+
+  rerender(
+    <CatalogView
+      token="core-incomplete"
+      engineKind="core"
+      coreCatalogAvailable={true}
+      coreCatalogIncomplete={true}
+      coreCatalogLoading={false}
+      coreReleases={[
+        { id: 'c1', title: 'Kind of Blue', artistCredit: 'Miles Davis', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true },
+      ]}
+      {...props}
+    />
+  )
+  await userEvent.type(screen.getByPlaceholderText(/search/i), 'Nonexistent Core Album')
+  expect(await screen.findByText('Results may be incomplete')).toBeInTheDocument()
+  expect(screen.queryByText('No releases found')).not.toBeInTheDocument()
 })

@@ -147,3 +147,19 @@ it('plays an album using one ordered selection command', async () => {
     entries: [{ trackId: 'disc1a' }, { trackId: 'disc1b' }, { trackId: 'disc2' }],
   })
 })
+
+it('does not play a partial album while Core catalog pages are still loading', async () => {
+  const { client, result } = setup()
+  const partial = { ...snapshot, catalog: { ...snapshot.catalog, nextCursor: 'page_1' } }
+  let finish!: (value: { descriptor: typeof descriptor, snapshot: CoreSnapshot }) => void
+  client.prepare.mockImplementation((firstPage?: (value: CoreSnapshot) => void) => {
+    firstPage?.(partial)
+    return new Promise(resolve => { finish = resolve })
+  })
+  await act(async () => { void result.current.retryConnection(); await Promise.resolve() })
+  await waitFor(() => expect(result.current.coreSnapshot?.catalog.nextCursor).toBe('page_1'))
+  await act(async () => { expect(await result.current.playRelease('rel')).toBe(false) })
+  expect(client.execute).not.toHaveBeenCalled()
+  expect(result.current.conflictEvent).toMatch(/still loading/i)
+  await act(async () => { finish({ descriptor, snapshot }) })
+})

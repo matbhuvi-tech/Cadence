@@ -123,3 +123,19 @@ it('exposes the confirmed first catalog page before waiting for continuation', a
   releasePage({ revision: 0, tracks: [], nextCursor: null })
   await loading
 })
+
+it('falls back to v1 when an older engine rejects v2 hello', async () => {
+  const versions: number[] = []
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body)
+    versions.push(req.protocolVersion)
+    const data = req.operation === 'core.hello'
+      ? { protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core', capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'], ready: true }
+      : { engineId: 'engine', libraryId: 'library', revision: 1, catalog: { revision: 0, tracks: [], nextCursor: null }, queue: { entries: [], currentEntryId: null, repeat: 'off', shuffle: false }, playback: { activity: 'idle', positionSeconds: 0 }, output: null }
+    const response = req.protocolVersion === 2 ? { ok: false, error: { code: 'incompatible_protocol' } } : { ok: true, data }
+    return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify(response) }
+  }
+  const result = await createPwaCoreClient(profile, post).prepare()
+  expect(result.descriptor.protocolVersion).toBe(1)
+  expect(versions).toEqual([2, 1, 1])
+})
