@@ -1,5 +1,15 @@
 # Issue Log
 
+## Spotlight Album Drill-Down & 1-Click Play (`feat/spotlight-open-and-play`)
+
+- **Branch:** `feat/spotlight-open-and-play` (branched from `fix/81-allow-underscore-capabilities`)
+- **Reported behavior:** Clicking an album or track in Cadence Spotlight closed Spotlight without drilling into the album view or offering 1-click playback.
+- **Changes:**
+  1. `src/App.tsx`: Updated `OmniCommandBar`'s `onSelectEntity` to switch to Listen (`topMode: 'library'`, `viewMode: 'cover_grid'`, `activeCoverTab: 'albums'`) and set `selectedAlbumId` (plus `selectedTrackId`) for both album and track selections.
+  2. `src/components/CommandBar/OmniCommandBar.tsx`: Split dialog mount on `isOpen` so closed Spotlight has zero `AudioPlayerContext` subscription overhead; added explicit `Play` button on album/track rows and `Shift+Enter` shortcut (`handlePlayEntity`).
+  3. `src/components/CommandBar/OmniCommandBar.test.tsx`: Added unit coverage verifying row click navigates without playback, while Play buttons and `Shift+Enter` invoke playback and close Spotlight.
+- **Status:** Implemented on `feat/spotlight-open-and-play`; awaiting user verification.
+
 ## GitHub #81 — Desktop cannot pair/connect to Playback Engine advertising `queue.play_selection`
 
 - [Issue #81](https://github.com/matbhuvi-tech/Cadence/issues/81)

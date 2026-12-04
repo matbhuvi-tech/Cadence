@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react'
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import {
   Search,
   Disc3,
@@ -11,6 +11,7 @@ import {
   Sparkles,
   Sliders,
   Check,
+  Play,
 } from 'lucide-react'
 import {
   OmnibarRowItem,
@@ -26,6 +27,7 @@ import {
 } from '../../core/searchIntentClassifier'
 import { FacetSelections } from '../../core/types'
 import { graphEngine } from '../../core/graphEngine'
+import { useOptionalAudioPlayer } from '../../context/AudioPlayerContext'
 
 export type CommandItem = SystemCommandItem
 
@@ -35,29 +37,64 @@ export interface OmniCommandBarProps {
   commands: CommandItem[]
   onOpenAgent?: (initialPrompt?: string) => void
   onSelectEntity?: (item: CatalogEntityMatch) => void
+  onPlayEntity?: (item: CatalogEntityMatch) => void
   onInspectEntity?: (item: CatalogEntityMatch) => void
   onEnrichEntity?: (item: CatalogEntityMatch) => void
   onApplyFacetFilter?: (facets: FacetSelections, residualQuery?: string) => void
   initialQuery?: string
 }
 
-export const OmniCommandBar: React.FC<OmniCommandBarProps> = ({
+export const OmniCommandBar: React.FC<OmniCommandBarProps> = (props) => {
+  if (!props.isOpen) return null
+  return <OmniCommandBarDialog {...props} />
+}
+
+const OmniCommandBarDialog: React.FC<OmniCommandBarProps> = ({
   isOpen,
   onClose,
   commands,
   onOpenAgent,
   onSelectEntity,
+  onPlayEntity,
   onInspectEntity,
   onEnrichEntity,
   onApplyFacetFilter,
   initialQuery = '',
 }) => {
-  const [query, setQuery] = useState('')
-  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const player = useOptionalAudioPlayer()
+  const [query, setQuery] = useState(() => (initialQuery || '').trim())
+  const [debouncedQuery, setDebouncedQuery] = useState(() => (initialQuery || '').trim())
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [mode, setMode] = useState<'search' | 'agent'>('search')
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null)
   const listContainerRef = useRef<HTMLDivElement | null>(null)
+
+  const handlePlayEntity = useCallback(
+    (entity: CatalogEntityMatch) => {
+      if (onPlayEntity) {
+        onPlayEntity(entity)
+        return
+      }
+      if (!player) return
+      if (entity.type === 'album') {
+        const albumTracks = graphEngine
+          .getAllTracks()
+          .filter((t) => t.releaseId === entity.id)
+          .sort(
+            (a, b) =>
+              (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+              (a.trackNumber ?? 0) - (b.trackNumber ?? 0)
+          )
+        if (albumTracks.length > 0) {
+          player.playTrack(albumTracks[0], albumTracks, entity.release)
+        }
+      } else if (entity.type === 'track') {
+        const rel = graphEngine.getReleaseById(entity.releaseId) ?? undefined
+        player.playTrack(entity.track, [entity.track], rel)
+      }
+    },
+    [onPlayEntity, player]
+  )
 
   // 25ms micro-debounce to guarantee zero GPU lag and 60 FPS typing
   useEffect(() => {
@@ -271,12 +308,15 @@ export const OmniCommandBar: React.FC<OmniCommandBarProps> = ({
         }
       }
 
-      // Enter: Intent Execution
+      // Enter: Intent Execution (Shift+Enter plays albums/tracks immediately)
       if (e.key === 'Enter') {
         e.preventDefault()
         if (!activeRow) return
 
-        if (
+        if (e.shiftKey && (activeRow.kind === 'album' || activeRow.kind === 'track')) {
+          handlePlayEntity(activeRow.entity)
+          onClose()
+        } else if (
           activeRow.kind === 'album' ||
           activeRow.kind === 'track' ||
           activeRow.kind === 'artist'
@@ -310,6 +350,7 @@ export const OmniCommandBar: React.FC<OmniCommandBarProps> = ({
     onClose,
     onOpenAgent,
     onSelectEntity,
+    handlePlayEntity,
     onInspectEntity,
     onEnrichEntity,
     onApplyFacetFilter,
@@ -368,6 +409,7 @@ export const OmniCommandBar: React.FC<OmniCommandBarProps> = ({
       return (
         <div className="flex items-center gap-3">
           <span className="text-[#EDEDED] font-medium">↵ Open View</span>
+          <span className="text-[#D4AF37] font-medium">⇧↵ Play</span>
           <span className="text-[#00F5FF]">⇥ Inspect Metadata (Sidecar)</span>
           <span className="text-[#ADFF2F]">⌘E Enrich</span>
           <span className="text-[#8E8E93]">⌘↵ Copilot</span>
@@ -530,6 +572,19 @@ export const OmniCommandBar: React.FC<OmniCommandBarProps> = ({
                       <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/[0.05] text-[#00F5FF] border border-white/[0.08]">
                         {entity.formatBadge}
                       </span>
+                      <button
+                        type="button"
+                        aria-label={`Play ${entity.title}`}
+                        title="Play album (Shift+Enter)"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handlePlayEntity(entity)
+                          onClose()
+                        }}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[#D4AF37] bg-[#D4AF37]/10 hover:bg-[#D4AF37]/25 border border-[#D4AF37]/30 transition-colors"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                      </button>
                       <CornerDownLeft
                         className={`w-3.5 h-3.5 ${
                           isSelected ? 'text-[#D4AF37] opacity-100' : 'opacity-0'
@@ -582,6 +637,19 @@ export const OmniCommandBar: React.FC<OmniCommandBarProps> = ({
                       <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/40 text-[#8E8E93] border border-white/[0.06]">
                         {entity.formatBadge}
                       </span>
+                      <button
+                        type="button"
+                        aria-label={`Play ${entity.title}`}
+                        title="Play track (Shift+Enter)"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          handlePlayEntity(entity)
+                          onClose()
+                        }}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[#D4AF37] bg-[#D4AF37]/10 hover:bg-[#D4AF37]/25 border border-[#D4AF37]/30 transition-colors"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                      </button>
                       <CornerDownLeft
                         className={`w-3.5 h-3.5 ${
                           isSelected ? 'text-[#D4AF37] opacity-100' : 'opacity-0'

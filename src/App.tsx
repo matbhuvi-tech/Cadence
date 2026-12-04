@@ -2326,14 +2326,24 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
         commands={commands}
         initialQuery={searchQuery}
         onSelectEntity={(entity) => {
-          // Safe navigation: selects/focuses entity, never mutates AudioEngine playback!
+          // Safe navigation: drills into Listen album view & focuses track without mutating playback
           if (entity.type === 'album') {
+            setTopMode('library')
+            setViewMode('cover_grid')
+            setActiveCoverTab('albums')
+            setSelectedAlbumId(entity.id)
             const relTracks = tracks.filter((t) => t.releaseId === entity.id)
             if (relTracks.length > 0) {
               setSelectedTrackId(relTracks[0].id)
             }
-            setViewMode('cover_grid')
           } else if (entity.type === 'track') {
+            const trk = tracks.find((t) => t.id === entity.id)
+            setTopMode('library')
+            setViewMode('cover_grid')
+            setActiveCoverTab('albums')
+            if (trk?.releaseId) {
+              setSelectedAlbumId(trk.releaseId)
+            }
             setSelectedTrackId(entity.id)
           } else if (entity.type === 'artist') {
             const isComposer = entity.role === 'Composer'
