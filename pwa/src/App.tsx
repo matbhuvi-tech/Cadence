@@ -239,6 +239,7 @@ export function App() {
             baseUrl={baseUrl}
             engineKind={activeProfile.engineKind}
             coreReleases={activeProfile.engineKind === 'core' ? coreCatalog.releases : undefined}
+            coreCatalogAvailable={activeProfile.engineKind !== 'core' || coreSnapshot !== null}
             coreTracksByRelease={
               activeProfile.engineKind === 'core' ? coreCatalog.tracksByRelease : undefined
             }

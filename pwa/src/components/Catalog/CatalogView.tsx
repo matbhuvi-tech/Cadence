@@ -20,6 +20,7 @@ interface CatalogViewProps {
   baseUrl?: string;
   engineKind?: EngineKind;
   coreReleases?: DbRelease[];
+  coreCatalogAvailable?: boolean;
   coreTracksByRelease?: Map<string, DbTrack[]>;
   onRefreshCoreCatalog?: () => Promise<void> | void;
   activeTrackPath?: string | null;
@@ -37,6 +38,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   baseUrl,
   engineKind,
   coreReleases,
+  coreCatalogAvailable = true,
   coreTracksByRelease,
   onRefreshCoreCatalog,
   activeTrackPath = null,
@@ -193,7 +195,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
       {/* Album Grid */}
       <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-28">
-        {loading && releases.length === 0 ? (
+        {isCoreMode && !coreCatalogAvailable ? (
+          <p role="status" className="py-20 text-center text-sm text-zinc-400">Connect to load the library.</p>
+        ) : loading && releases.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-24 text-zinc-500">
             <RefreshCw className="w-8 h-8 animate-spin text-[#D4AF37]" />
             <span role="status" className="text-xs mt-3">Loading catalog… {loadedCount > 0 && `${loadedCount} albums loaded`}</span>
@@ -206,8 +210,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         ) : filteredReleases.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20 text-center px-4">
             <Disc3 className="w-12 h-12 text-zinc-700 stroke-[1.2] mb-2" />
-            <p className="text-sm font-medium text-zinc-400">{loading ? 'Searching loaded albums…' : loadError ? 'Results may be incomplete' : 'No releases found'}</p>
-            {!loading && !loadError && <p className="text-xs text-zinc-600 mt-1">Try clearing your filters or search terms</p>}
+            <p className="text-sm font-medium text-zinc-400">{loading ? 'Searching loaded albums…' : loadError ? 'Results may be incomplete' : releases.length === 0 ? 'This engine has no music yet' : 'No releases found'}</p>
+            {!loading && !loadError && <p className="text-xs text-zinc-600 mt-1">{releases.length === 0 ? 'Add music from Cadence Desktop.' : 'Try clearing your filters or search terms'}</p>}
           </div>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
