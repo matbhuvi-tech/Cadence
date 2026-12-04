@@ -40,3 +40,33 @@ it('projects each Core track into the mobile filter metadata', async () => {
   ])
   expect(projected.releases[0].trackFacets).toEqual([{ composer: 'Composer', performer: 'Singer', dr: 15, format: 'FLAC', sampleRate: 96000, bitDepth: 24 }])
 })
+
+function catalogClient(page: (cursor: string) => unknown) {
+  const post: CorePostFn = async (_url, body) => {
+    const request = JSON.parse(body)
+    const track = (id: string) => ({ id, title: id, artist: 'Artist', album: 'Album', durationSeconds: 1 })
+    const data = request.operation === 'core.hello'
+      ? { protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core', capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'], ready: true }
+      : request.operation === 'session.snapshot'
+        ? { engineId: 'engine', libraryId: 'library', revision: 1, catalog: { revision: 1, tracks: [track('first')], nextCursor: 'page_1' }, queue: { entries: [], currentEntryId: null, repeat: 'off', shuffle: false }, playback: { activity: 'idle', positionSeconds: 0 }, output: null }
+        : page(request.cursor)
+    return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
+  }
+  return createPwaCoreClient(profile, post)
+}
+
+it('does not silently truncate a catalog after 100 continuation pages', async () => {
+  const client = catalogClient((cursor) => {
+    const index = Number(cursor.slice(5))
+    return { revision: 1, tracks: [{ id: `track-${index}`, title: 'Track', artist: 'Artist', album: 'Album', durationSeconds: 1 }], nextCursor: index < 101 ? `page_${index + 1}` : null }
+  })
+  const { snapshot } = await client.prepare()
+  expect(snapshot.catalog.tracks.at(-1)?.id).toBe('track-101')
+  expect(snapshot.catalog.nextCursor).toBeNull()
+})
+
+it('rejects malformed or revision-changing pages instead of marking the catalog complete', async () => {
+  for (const page of [{ revision: 1, nextCursor: null }, { revision: 2, tracks: [], nextCursor: null }, { revision: 1, tracks: [], nextCursor: 'page_1' }]) {
+    await expect(catalogClient(() => page).prepare()).rejects.toMatchObject({ code: 'invalid_payload' })
+  }
+})
