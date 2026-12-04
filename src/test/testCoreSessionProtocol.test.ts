@@ -4,8 +4,10 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   CoreServiceError,
+  parseCoreDescriptor,
   parseCoreRequest,
   parseCoreV2CatalogPage,
+  parseCoreV2Descriptor,
   type CoreCommand,
   type CoreDescriptor,
   type EngineEnrichmentAlbumDetail,
@@ -70,6 +72,50 @@ test('queue coordination requires its negotiated capability before sending mutat
   hello.capabilities.push('queue.coordinate')
   assert.deepEqual(await service.execute(command), state)
   assert.equal(calls.length, 3)
+})
+
+test('parseCoreDescriptor and parseCoreV2Descriptor accept underscored capabilities like queue.play_selection', () => {
+  const baseCapabilities = ['catalog.read', 'session.read', 'playback.control', 'queue.write', 'queue.coordinate', 'queue.play_selection']
+  const v1 = parseCoreDescriptor({
+    protocolVersion: 1,
+    engineId: core.engineId,
+    libraryId: core.libraryId,
+    label: core.label,
+    capabilities: baseCapabilities,
+    ready: true,
+  }, core)
+  assert.ok(v1.capabilities.includes('queue.play_selection'))
+
+  const v2 = parseCoreV2Descriptor({
+    protocolVersion: 2,
+    protocolRevision: 2,
+    engineId: core.engineId,
+    libraryId: core.libraryId,
+    label: core.label,
+    capabilities: [...baseCapabilities, 'enrichment.manage'],
+    ready: true,
+  }, core)
+  assert.ok(v2.capabilities.includes('queue.play_selection'))
+
+  for (const bad of ['Queue.Bad', 'bad cap', 'nodot', '_leading.cap', 'queue.']) {
+    assert.throws(() => parseCoreDescriptor({
+      protocolVersion: 1,
+      engineId: core.engineId,
+      libraryId: core.libraryId,
+      label: core.label,
+      capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write', bad],
+      ready: true,
+    }, core), CoreServiceError)
+
+    assert.throws(() => parseCoreV2Descriptor({
+      protocolVersion: 2,
+      engineId: core.engineId,
+      libraryId: core.libraryId,
+      label: core.label,
+      capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write', bad],
+      ready: true,
+    }, core), CoreServiceError)
+  }
 })
 
 const engineProfile = {

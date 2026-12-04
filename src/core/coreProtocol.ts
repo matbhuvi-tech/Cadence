@@ -288,6 +288,8 @@ function identity(value: Record<string, unknown>, expected: Readonly<EngineConte
   requireValue(value.engineId === expected.engineId && value.libraryId === expected.libraryId, 'identity_mismatch')
 }
 
+const CORE_CAPABILITY_PATTERN = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/
+
 export function parseCoreDescriptor(value: unknown, expected: Readonly<EngineContext>): CoreDescriptor {
   const object = fields(boundedCopy(value), ['protocolVersion', 'engineId', 'libraryId', 'label', 'capabilities', 'ready'])
   requireValue(object.protocolVersion === CORE_PROTOCOL_VERSION, 'incompatible_protocol')
@@ -296,7 +298,7 @@ export function parseCoreDescriptor(value: unknown, expected: Readonly<EngineCon
   const capabilities = object.capabilities
   requireValue(Array.isArray(capabilities) && capabilities.length <= 32)
   for (const capability of capabilities) {
-    requireValue(typeof capability === 'string' && capability.length <= 64 && /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/.test(capability))
+    requireValue(typeof capability === 'string' && capability.length <= 64 && CORE_CAPABILITY_PATTERN.test(capability))
   }
   requireValue(new Set(capabilities).size === capabilities.length)
   requireValue(CORE_REQUIRED_CAPABILITIES.every(capability => capabilities.includes(capability)), 'unsupported_capability')
@@ -373,7 +375,7 @@ export function parseCoreV2Descriptor(value: unknown, expected: Readonly<EngineC
   const capabilities = object.capabilities
   requireValue(Array.isArray(capabilities) && capabilities.length <= 32)
   for (const capability of capabilities) {
-    requireValue(typeof capability === 'string' && capability.length <= 64 && /^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/.test(capability))
+    requireValue(typeof capability === 'string' && capability.length <= 64 && CORE_CAPABILITY_PATTERN.test(capability))
   }
   requireValue(new Set(capabilities).size === capabilities.length)
   requireValue(CORE_REQUIRED_CAPABILITIES.every(capability => capabilities.includes(capability)), 'unsupported_capability')

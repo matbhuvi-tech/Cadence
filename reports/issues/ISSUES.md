@@ -1,5 +1,24 @@
 # Issue Log
 
+## Spotlight Album Drill-Down & 1-Click Play (`feat/spotlight-open-and-play`)
+
+- **Branch:** `feat/spotlight-open-and-play` (branched from `fix/81-allow-underscore-capabilities`)
+- **Reported behavior:** Clicking an album or track in Cadence Spotlight closed Spotlight without drilling into the album view or offering 1-click playback.
+- **Changes:**
+  1. `src/App.tsx`: Updated `OmniCommandBar`'s `onSelectEntity` to switch to Listen (`topMode: 'library'`, `viewMode: 'cover_grid'`, `activeCoverTab: 'albums'`) and set `selectedAlbumId` (plus `selectedTrackId`) for both album and track selections.
+  2. `src/components/CommandBar/OmniCommandBar.tsx`: Split dialog mount on `isOpen` so closed Spotlight has zero `AudioPlayerContext` subscription overhead; added explicit `Play` button on album/track rows and `Shift+Enter` shortcut (`handlePlayEntity`).
+  3. `src/components/CommandBar/OmniCommandBar.test.tsx`: Added unit coverage verifying row click navigates without playback, while Play buttons and `Shift+Enter` invoke playback and close Spotlight.
+- **Status:** Verified and merged to `main` for `v0.1.0-rc.6`.
+
+## GitHub #81 — Desktop cannot pair/connect to Playback Engine advertising `queue.play_selection`
+
+- [Issue #81](https://github.com/matbhuvi-tech/Cadence/issues/81)
+- **Branch:** `fix/81-allow-underscore-capabilities`
+- **Reported behavior:** Pairing Windows Desktop with a newly deployed NAS Playback Engine fails with `Core request or response is invalid or exceeds its limit.`.
+- **Root cause:** `parseCoreDescriptor` and `parseCoreV2Descriptor` in `src/core/coreProtocol.ts` rejected underscored capability names (`queue.play_selection` advertised by `core.hello`).
+- **Fix:** Updated the shared capability regex (`CORE_CAPABILITY_PATTERN`) in `src/core/coreProtocol.ts` to allow underscores within lowercase capability segments and added unit regression tests in `src/test/testCoreSessionProtocol.test.ts`.
+- **Status:** Verified and merged to `main` for `v0.1.0-rc.6`.
+
 ## Mobile Catalog Completeness, Navigation, Search, Home & Accessibility (`feat/mobile-catalog-completeness`)
 
 - **Branch:** `feat/mobile-catalog-completeness`
@@ -10,7 +29,7 @@
   3. `pwa/src/components/Navigation/TabBar.tsx`, `TopHeader.tsx`, `Home/HomeView.tsx`, `Search/SearchView.tsx`, `Catalog/CatalogView.tsx`, `Catalog/AlbumModal.tsx`: Replaced 2-tab shell with **Home / Library / Search** (bottom bar on `< lg`, left rail on `>= lg`), persistent **Up Next** header button + `QueueView` overlay, data-backed Home shelves, multi-scope Search (`All / Songs / Albums / Artists` with `Play next`, `Add to end`, `Go to album`), Library `Albums / Artists / Composers / Performers` tabs, `>= lg` inline `AlbumDetailPane` master-detail layout, and multi-disc `Disc N` headings.
   4. `pwa/src/components/Connection/DiagnosticsSheet.tsx`, `NowPlaying/NowPlayingView.tsx`, `Queue/QueueView.tsx`, `App.tsx`, & `tests/e2e/core-and-pwa.spec.ts`: Fixed `http://` profiles showing `Local HTTP` instead of `Pinned TLS`, added `Playback position` seek slider aria label, `Escape` key dismissal across dialogs/overlays, short-landscape Now Playing layout, and updated E2E Up Next selector.
   5. `pwa/src/App.test.tsx` & component tests, `src-tauri/src/remote/dist/`, & `reports/mobile-redesign-verification.md`: Added round-trip, safety, security-badge, multi-disc, and accessibility regression tests; rebuilt embedded PWA assets.
-- **Status:** Implemented on `feat/mobile-catalog-completeness`; `npm run --prefix pwa build`, Vitest (13 files, 52 tests), and `oxlint` (0 errors, 16 warnings) passed; Playwright E2E (`npm run test:e2e:core`) blocked by missing Python 3 (`resolvePythonBin`); awaiting user verification.
+- **Status:** Verified and merged to `main` for `v0.1.0-rc.6`.
 
 ## GitHub #80 — Preserve upcoming queue entries when playing an album
 
