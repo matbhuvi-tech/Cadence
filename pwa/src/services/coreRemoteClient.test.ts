@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { createPwaCoreClient, type CorePostFn } from './coreRemoteClient'
 
 const profile = {
@@ -102,4 +102,24 @@ it('stops requesting catalog pages when the engine selection changes', async () 
   }
   await expect(createPwaCoreClient(profile, post, () => active).prepare()).rejects.toMatchObject({ code: 'unavailable' })
   expect(pages).toBe(1)
+})
+
+it('exposes the confirmed first catalog page before waiting for continuation', async () => {
+  let releasePage!: (value: unknown) => void
+  const pending = new Promise<unknown>(resolve => { releasePage = resolve })
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body)
+    const data = req.operation === 'core.hello'
+      ? { protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core', capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'], ready: true }
+      : req.operation === 'session.snapshot'
+        ? { engineId: 'engine', libraryId: 'library', revision: 1, catalog: { revision: 0, tracks: [{ id: 'first', title: 'First', artist: 'Artist', album: 'Album', durationSeconds: 1 }], nextCursor: 'page_1' }, queue: { entries: [], currentEntryId: null, repeat: 'off', shuffle: false }, playback: { activity: 'idle', positionSeconds: 0 }, output: null }
+        : await pending
+    return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
+  }
+  const firstPage = vi.fn()
+  const loading = createPwaCoreClient(profile, post).prepare(firstPage)
+  await vi.waitFor(() => expect(firstPage).toHaveBeenCalledOnce())
+  expect(firstPage.mock.calls[0][0].catalog.nextCursor).toBe('page_1')
+  releasePage({ revision: 0, tracks: [], nextCursor: null })
+  await loading
 })
