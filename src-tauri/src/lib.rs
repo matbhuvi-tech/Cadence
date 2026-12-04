@@ -10,6 +10,8 @@ pub mod desktop_artwork_store;
 pub mod curation;
 pub mod db;
 pub mod diagnostics;
+#[cfg(feature = "bundled-sqlite")]
+pub mod fingerprint;
 pub mod gemini;
 pub mod support_bundle;
 #[cfg(feature = "desktop")]

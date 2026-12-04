@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react'
+import React, { useState, useMemo, useEffect, useRef } from 'react'
 import {
   Users2,
   Plus,
@@ -8,17 +8,30 @@ import {
   Film,
   Sparkles,
   RefreshCw,
-  Disc3,
-  ShieldCheck,
 } from 'lucide-react'
 import { Track, Credit, CreditRole } from '../../core/types'
 import { splitMultiArtistCredits, canonicalizeComposer } from '../../core/taxonomyUtils'
 import { acoustIdService } from '../../services/acoustidService'
+import { ambientCurationService } from '../../services/ambientCurationService'
 import { tauriBridge } from '../../services/tauriBridge'
+import { useOptionalAudioPlayer } from '../../context/AudioPlayerContext'
+
+export const DEFERRED_FINGERPRINT_MESSAGE =
+  'Fingerprinting deferred while audio is playing or cooling down.'
+
+async function isTransportIdleForFingerprinting(): Promise<boolean> {
+  const ambientState = ambientCurationService.getState().state
+  if (ambientState === 'paused_playback' || ambientState === 'cooldown') {
+    return false
+  }
+  const status = await tauriBridge.getPlaybackStatus().catch(() => null)
+  return !(status?.isPlaying || status?.isPaused || status?.playbackState === 'Loading')
+}
 
 interface GranularCreditMatrixProps {
   track: Track
   onAddCredit: (credit: Credit) => void
+  isPlaybackActive?: boolean
 }
 
 interface DisplayCredit {
@@ -32,7 +45,29 @@ interface DisplayCredit {
 export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
   track,
   onAddCredit,
+  isPlaybackActive = false,
 }) => {
+  const audio = useOptionalAudioPlayer()
+  const [isAmbientDeferred, setIsAmbientDeferred] = useState<boolean>(() => {
+    const state = ambientCurationService.getState().state
+    return state === 'cooldown' || state === 'paused_playback'
+  })
+
+  useEffect(() => {
+    return ambientCurationService.subscribe((next) => {
+      const deferred = next.state === 'cooldown' || next.state === 'paused_playback'
+      setIsAmbientDeferred((prev) => (prev === deferred ? prev : deferred))
+    })
+  }, [])
+
+  const isPlaybackBusy = Boolean(
+    isPlaybackActive ||
+      audio?.isPlaying ||
+      audio?.isPaused ||
+      audio?.isLoadingTrack ||
+      isAmbientDeferred
+  )
+
   const [isAdding, setIsAdding] = useState(false)
   const [newPersonName, setNewPersonName] = useState('')
   const [newRole, setNewRole] = useState<CreditRole>('recording_engineer')
@@ -43,9 +78,20 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
   const [liveFingerprint, setLiveFingerprint] = useState<string | null>(null)
   const [resolvedMbid, setResolvedMbid] = useState<string | null>(null)
   const [resolvedOrigin, setResolvedOrigin] = useState<{ title: string; year?: number; isMaster?: boolean } | null>(null)
+  const resolveAbortRef = useRef<AbortController | null>(null)
+
+  // Abort in-flight network verification immediately if playback or cooldown engages
+  useEffect(() => {
+    if (isPlaybackBusy && resolveAbortRef.current) {
+      resolveAbortRef.current.abort()
+      resolveAbortRef.current = null
+    }
+  }, [isPlaybackBusy])
 
   // Reset transient verification state when selecting a different track (prevents state bleed)
   useEffect(() => {
+    resolveAbortRef.current?.abort()
+    resolveAbortRef.current = null
     setIsResolvingAcoustId(false)
     setAcoustIdResult(null)
     setLiveFingerprint(null)
@@ -53,6 +99,10 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
     setResolvedOrigin(null)
     setCopiedField(null)
     setIsAdding(false)
+    return () => {
+      resolveAbortRef.current?.abort()
+      resolveAbortRef.current = null
+    }
   }, [track.id])
 
   const targetRelease =
@@ -70,7 +120,13 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
 
       let fp = track.acoustidFingerprint || track.acousticFingerprint
       if (!fp) {
+        // Audiophile Guard: never compute audio fingerprints on disk while playback/cooldown is active
+        if (isPlaybackBusy) return
+        const idle = await isTransportIdleForFingerprinting()
+        if (!idle || isCancelled) return
+
         const fpResult = await tauriBridge.getTrackFingerprint(track.id)
+        if (isCancelled) return
         if (fpResult && fpResult[0]) {
           fp = fpResult[0]
           track.acoustidFingerprint = fp
@@ -110,7 +166,14 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
     return () => {
       isCancelled = true
     }
-  }, [track.id, track.acoustidFingerprint, targetRelease])
+  }, [
+    track.id,
+    track.acoustidFingerprint,
+    track.acousticFingerprint,
+    track.originalAlbum,
+    targetRelease,
+    isPlaybackBusy,
+  ])
 
   // Derive effective origin from local state or SQLite track metadata
   const effectiveOrigin = useMemo(() => {
@@ -148,20 +211,45 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
   ])
 
   const handleAcousticResolve = async () => {
+    if (isPlaybackBusy) {
+      setAcoustIdResult(DEFERRED_FINGERPRINT_MESSAGE)
+      return
+    }
+
     setIsResolvingAcoustId(true)
     setAcoustIdResult(null)
+    const controller = new AbortController()
+    resolveAbortRef.current?.abort()
+    resolveAbortRef.current = controller
+
     try {
-      const res = await acoustIdService.resolveTrackProvenance(track, true)
-      if (res?.fingerprint && !res.fingerprint.startsWith('ERROR')) {
+      const idle = await isTransportIdleForFingerprinting()
+      if (!idle || controller.signal.aborted) {
+        setAcoustIdResult(DEFERRED_FINGERPRINT_MESSAGE)
+        return
+      }
+
+      const res = await acoustIdService.resolveTrackProvenance(track, true, controller.signal)
+      if (controller.signal.aborted) {
+        setAcoustIdResult(DEFERRED_FINGERPRINT_MESSAGE)
+        return
+      }
+      if (!res) {
+        const stillIdle = await isTransportIdleForFingerprinting()
+        setAcoustIdResult(stillIdle ? 'No match' : DEFERRED_FINGERPRINT_MESSAGE)
+        return
+      }
+
+      if (res.fingerprint && !res.fingerprint.startsWith('ERROR')) {
         setLiveFingerprint(res.fingerprint)
         track.acoustidFingerprint = res.fingerprint
       }
-      if (res?.mbid) {
+      if (res.mbid) {
         setResolvedMbid(res.mbid)
         track.musicbrainzRecordingId = res.mbid
         track.recordingId = res.mbid
       }
-      if (res?.canonicalTitle) {
+      if (res.canonicalTitle) {
         track.originalAlbum = res.canonicalTitle
         track.originalYear = res.canonicalYear
 
@@ -187,8 +275,11 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
         setAcoustIdResult('No match')
       }
     } catch {
-      setAcoustIdResult('Failed')
+      setAcoustIdResult(controller.signal.aborted ? DEFERRED_FINGERPRINT_MESSAGE : 'Failed')
     } finally {
+      if (resolveAbortRef.current === controller) {
+        resolveAbortRef.current = null
+      }
       setIsResolvingAcoustId(false)
     }
   }
@@ -529,7 +620,7 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
                     : 'Acoustically resolved to canonical movie soundtrack release.'}
                 </p>
               </div>
-            ) : acoustIdResult === 'No match' ? (
+            ) : acoustIdResult === DEFERRED_FINGERPRINT_MESSAGE ? null : acoustIdResult === 'No match' ? (
               <div className="pt-1.5 border-t border-white/[0.04]">
                 <p className="text-[10px] text-amber-400/90 leading-normal">
                   No matching master recording found in MusicBrainz or AcoustID.
@@ -545,6 +636,14 @@ export const GranularCreditMatrix: React.FC<GranularCreditMatrixProps> = ({
               <p className="text-[10px] text-[#8E8E93]/80 leading-normal">
                 Click Verify to match acoustic origin against MusicBrainz & AcoustID master catalog.
               </p>
+            )}
+
+            {acoustIdResult === DEFERRED_FINGERPRINT_MESSAGE && (
+              <div role="status" className="pt-1.5 border-t border-white/[0.04]">
+                <p className="text-[10px] text-amber-400/90 leading-normal">
+                  {DEFERRED_FINGERPRINT_MESSAGE}
+                </p>
+              </div>
             )}
 
             {/* If unverified or compilation, offer AI compilation resolver */}

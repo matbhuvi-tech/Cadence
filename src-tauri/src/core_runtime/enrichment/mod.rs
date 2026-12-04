@@ -20,8 +20,8 @@ use schema::{
     enqueue_rerun_all, enqueue_rerun_with_options, get_enrichment_album_detail,
     get_enrichment_config, list_enrichment_albums, list_enrichment_artist_portraits,
     lock_album_file_tags, revert_album_to_file_tags, seed_pending_albums_and_artwork,
-    set_enrichment_config, strip_core_release_prefix, unlock_album_for_enrichment,
-    UserTrackOverlayEdit,
+    set_acoustid_api_key, set_enrichment_config, strip_core_release_prefix,
+    unlock_album_for_enrichment, UserTrackOverlayEdit,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -118,6 +118,22 @@ pub fn handle_enrichment_request(
                     if let Ok((en, paused, _)) = get_enrichment_config(&conn) {
                         gate.sync_config(en, paused);
                     }
+                }
+                "set_acoustid_key" => {
+                    let key_opt = match req.get("acoustidApiKey") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(s)) => Some(s.as_str()),
+                        _ => {
+                            return fail(
+                                "invalid_payload",
+                                "acoustidApiKey must be a string or null".into(),
+                            )
+                        }
+                    };
+                    if let Err(e) = set_acoustid_api_key(&conn, key_opt) {
+                        return fail("invalid_payload", e.to_string());
+                    }
+                    gate.wake();
                 }
                 "rerun_root" => {
                     let Some(fid) = req.get("folderId").and_then(Value::as_str) else {

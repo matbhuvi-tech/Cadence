@@ -1,3 +1,4 @@
+use super::providers::RecordingCandidate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -47,7 +48,35 @@ pub struct LocalAlbum {
     pub folder_evidence_mode: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditProvenance {
+    ExplicitRecording,
+    ExplicitTrack,
+    ExplicitSameAsRelease,
+    ReleaseInferred,
+    #[default]
+    Missing,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructuredArtistCredit {
+    pub name: String,
+    #[serde(default)]
+    pub sort_name: Option<String>,
+    #[serde(default)]
+    pub mbid: Option<String>,
+    #[serde(default)]
+    pub apple_artist_id: Option<String>,
+    pub role: String, // "Primary" | "Featured" | "Composer"
+    #[serde(default)]
+    pub join_phrase: String,
+    #[serde(default)]
+    pub order: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateTrack {
     pub track_id: Option<String>,
@@ -57,6 +86,12 @@ pub struct CandidateTrack {
     pub medium_index: u32,
     pub medium: u32,
     pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub artist_provenance: CreditProvenance,
+    #[serde(default)]
+    pub inferred_release_artist: Option<String>,
+    #[serde(default)]
+    pub structured_credits: Vec<StructuredArtistCredit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,7 +138,7 @@ pub enum MatchOutcome {
     NoMatch,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackProposal {
     pub local_track_id: String,
@@ -114,6 +149,16 @@ pub struct TrackProposal {
     pub track_distance: f64,
     pub auto_apply_fields: Vec<String>,
     pub review_fields: Vec<String>,
+    #[serde(default)]
+    pub matched_recording_id: Option<String>,
+    #[serde(default)]
+    pub artist_provenance: CreditProvenance,
+    #[serde(default)]
+    pub inferred_release_artist: Option<String>,
+    #[serde(default)]
+    pub structured_credits: Vec<StructuredArtistCredit>,
+    #[serde(default)]
+    pub review_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,7 +194,7 @@ pub fn is_va_artist(value: &str) -> bool {
     matches!(norm.as_str(), "various artists" | "various" | "va" | "v.a.")
 }
 
-pub fn is_placeholder_value(value: &str) -> bool {
+pub fn is_missing_track_artist(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return true;
@@ -158,9 +203,10 @@ pub fn is_placeholder_value(value: &str) -> bool {
     if matches!(
         lower.as_str(),
         "unknown"
-            | "unknown album"
             | "unknown artist"
+            | "unknown album"
             | "unknown title"
+            | "unknown performer"
             | "untitled"
             | "[untitled]"
             | "untitled album"
@@ -168,19 +214,27 @@ pub fn is_placeholder_value(value: &str) -> bool {
             | "n/a"
             | "na"
             | "null"
+            | "undefined"
+            | "blank"
             | "artist"
             | "album"
             | "various"
             | "various artists"
             | "va"
             | "v.a."
+            | "v/a"
+            | "untagged"
+            | "0000"
     ) {
+        return true;
+    }
+    if lower.chars().all(|c| c == '?') {
         return true;
     }
     if lower.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ' ') {
         return true;
     }
-    for prefix in ["track ", "audiotrack ", "track_", "cd ", "disc "] {
+    for prefix in ["track ", "track", "audiotrack ", "track_", "cd ", "disc "] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let digits = rest.trim();
             if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
@@ -189,6 +243,10 @@ pub fn is_placeholder_value(value: &str) -> bool {
         }
     }
     false
+}
+
+pub fn is_placeholder_value(value: &str) -> bool {
+    is_missing_track_artist(value)
 }
 
 fn fold_latin_char(ch: char) -> char {
@@ -1010,8 +1068,15 @@ pub fn evaluate_album_candidates(
         destructive = true;
     }
     for &(li, ci, _) in &best.pairs {
-        if !is_placeholder_value(&local.tracks[li].artist)
-            && is_placeholder_value(&best.cand.tracks[ci].artist)
+        let ct = &best.cand.tracks[ci];
+        let is_uncredited_skip = ct.artist.trim().is_empty()
+            && matches!(
+                ct.artist_provenance,
+                CreditProvenance::ReleaseInferred | CreditProvenance::Missing
+            );
+        if !is_uncredited_skip
+            && !is_placeholder_value(&local.tracks[li].artist)
+            && is_placeholder_value(&ct.artist)
         {
             destructive = true;
             break;
@@ -1183,6 +1248,20 @@ pub fn evaluate_album_candidates(
         }
     }
 
+    let norm_release_artist = crate::db::DbOperations::normalize_artist_alias(&best.cand.artist);
+    let cand_has_distinct_track_vocalists = best.cand.tracks.iter().any(|ct| {
+        matches!(
+            ct.artist_provenance,
+            CreditProvenance::ExplicitTrack | CreditProvenance::ExplicitRecording
+        ) && !is_missing_track_artist(&ct.artist)
+            && crate::db::DbOperations::normalize_artist_alias(&ct.artist) != norm_release_artist
+    });
+    let has_soundtrack_or_va_cues = local.is_compilation
+        || best.cand.is_va
+        || has_multi_soundtrack_cues(local)
+        || cand_has_distinct_track_vocalists
+        || is_va_artist(&local.artist);
+
     let mut track_proposals = Vec::with_capacity(best.pairs.len());
     let mut any_track_auto = false;
     let mut any_track_review = false;
@@ -1192,13 +1271,36 @@ pub fn evaluate_album_candidates(
         let ct = &best.cand.tracks[ci];
         let mut auto_fields = Vec::new();
         let mut rev_fields = Vec::new();
+        let mut proposed_artist: Option<String> = None;
+        let mut review_reason: Option<String> = None;
 
-        if !ct.artist.trim().is_empty()
-            && !is_placeholder_value(&ct.artist)
-            && (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
+        if matches!(
+            ct.artist_provenance,
+            CreditProvenance::ReleaseInferred | CreditProvenance::Missing
+        ) || is_missing_track_artist(&ct.artist)
+        {
+            if is_missing_track_artist(&lt.artist)
+                && ct.artist_provenance == CreditProvenance::ReleaseInferred
+            {
+                review_reason = Some("provider_credit_release_inferred".to_string());
+            }
+        } else if ct.artist_provenance == CreditProvenance::ExplicitSameAsRelease
+            && has_soundtrack_or_va_cues
+        {
+            if (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
+                && !lt.locked_fields.contains("track_artist")
+                && !local.album_locked
+            {
+                rev_fields.push("track_artist".to_string());
+                proposed_artist = Some(ct.artist.clone());
+                review_reason = Some("soundtrack_composer_as_track_artist_suspect".to_string());
+                any_track_review = true;
+            }
+        } else if (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
             && !lt.locked_fields.contains("track_artist")
             && !local.album_locked
         {
+            proposed_artist = Some(ct.artist.clone());
             let is_missing = is_placeholder_value(&lt.artist) || local.folder_evidence_mode;
             let eligible = if is_missing {
                 relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing
@@ -1208,6 +1310,80 @@ pub fn evaluate_album_candidates(
             if vetoes.is_empty() && eligible {
                 auto_fields.push("track_artist".to_string());
                 any_track_auto = true;
+            } else if !has_blocking_release_veto && is_missing_track_artist(&lt.artist) {
+                let dur_diff_opt = ct
+                    .duration_secs
+                    .filter(|&d| d > 0.0 && lt.duration_secs > 0.0)
+                    .map(|cd| (lt.duration_secs - cd).abs());
+                let title_dist = if local.folder_evidence_mode {
+                    filename_title_dist(&lt.title, &ct.title, dur_diff_opt)
+                } else {
+                    string_dist(Some(&lt.title), Some(&ct.title))
+                };
+                let title_thresh = if local.folder_evidence_mode { 0.10 } else { 0.08 };
+                let title_ok = !is_placeholder_value(&lt.title) && title_dist <= title_thresh;
+
+                let mbid_exact = lt
+                    .mb_recording_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|id| {
+                        ct.track_id
+                            .as_deref()
+                            .is_some_and(|cid| cid.eq_ignore_ascii_case(id))
+                    });
+                let album_ok =
+                    (!is_placeholder_value(&local.title) && album_div <= 0.18) || mbid_exact;
+
+                let both_dur = lt.duration_secs > 0.0 && ct.duration_secs.unwrap_or(0.0) > 0.0;
+                let dur_diff = if both_dur {
+                    (lt.duration_secs - ct.duration_secs.unwrap()).abs()
+                } else {
+                    f64::INFINITY
+                };
+                let duration_ok = both_dur && dur_diff <= 4.0;
+
+                let has_duplicate_sibling = !is_placeholder_value(&lt.title)
+                    && (local.tracks.iter().enumerate().any(|(idx, other)| {
+                        idx != li && flexible_text_dist(&lt.title, &other.title) <= 0.15
+                    }) || best.cand.tracks.iter().enumerate().any(|(idx, other)| {
+                        idx != ci && flexible_text_dist(&lt.title, &other.title) <= 0.15
+                    }));
+
+                let runner_up_disagrees = runner_up
+                    .filter(|ru| (ru.relaxed_dist.distance() - relaxed_d) < 0.15)
+                    .and_then(|ru| {
+                        ru.pairs
+                            .iter()
+                            .find(|&&(r_li, _, _)| r_li == li)
+                            .map(|&(_, r_ci, _)| &ru.cand.tracks[r_ci])
+                    })
+                    .is_some_and(|ru_ct| {
+                        is_missing_track_artist(&ru_ct.artist)
+                            || crate::db::DbOperations::normalize_artist_alias(&ct.artist)
+                                != crate::db::DbOperations::normalize_artist_alias(&ru_ct.artist)
+                    });
+
+                if title_ok
+                    && album_ok
+                    && duration_ok
+                    && !has_duplicate_sibling
+                    && !runner_up_disagrees
+                {
+                    auto_fields.push("track_artist".to_string());
+                    any_track_auto = true;
+                } else {
+                    if both_dur && dur_diff > 4.0 {
+                        review_reason = Some("duration_drift".to_string());
+                    } else if has_duplicate_sibling {
+                        review_reason = Some("duplicate_title_on_release".to_string());
+                    } else if runner_up_disagrees {
+                        review_reason = Some("ambiguous_runner_up_track_artist".to_string());
+                    }
+                    rev_fields.push("track_artist".to_string());
+                    any_track_review = true;
+                }
             } else {
                 rev_fields.push("track_artist".to_string());
                 any_track_review = true;
@@ -1237,11 +1413,15 @@ pub fn evaluate_album_candidates(
             candidate_artist: ct.artist.clone(),
             proposed_title: (local.folder_evidence_mode || lt.title.trim() != ct.title.trim())
                 .then(|| ct.title.clone()),
-            proposed_artist: (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
-                .then(|| ct.artist.clone()),
+            proposed_artist,
             track_distance: (td.distance() * 10_000.0).round() / 10_000.0,
             auto_apply_fields: auto_fields,
             review_fields: rev_fields,
+            matched_recording_id: ct.track_id.clone(),
+            artist_provenance: ct.artist_provenance,
+            inferred_release_artist: ct.inferred_release_artist.clone(),
+            structured_credits: ct.structured_credits.clone(),
+            review_reason,
         });
     }
 
@@ -1263,9 +1443,10 @@ pub fn evaluate_album_candidates(
     let outcome = if relaxed_d > effective_review_threshold
         && strict_d > effective_review_threshold
         && vetoes.iter().all(|v| v.code != VetoCode::UserHistoryLocked)
+        && !has_auto_changes
     {
         MatchOutcome::NoMatch
-    } else if has_review_changes || (!vetoes.is_empty() && in_review_band) {
+    } else if has_review_changes || (!vetoes.is_empty() && (in_review_band || has_auto_changes)) {
         // Note: if `has_auto_changes` is also true (e.g., empty fields fixed while overwrite fields wait for review),
         // the worker applies `auto_apply_*` fields AND marks album `needs_review` so the user can approve overwrite fields.
         MatchOutcome::NeedsReview
@@ -1301,6 +1482,233 @@ pub fn evaluate_album_candidates(
         runner_up_distance: runner_up_distance.map(|d| (d * 10_000.0).round() / 10_000.0),
         vetoes,
         proposal,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackResolutionOutcome {
+    ResolvedAuto,
+    NeedsReview,
+    NoMatch,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackResolutionDecision {
+    pub outcome: TrackResolutionOutcome,
+    pub resolution_route: String,
+    pub reason_code: Option<String>,
+    pub provider: Option<String>,
+    pub matched_recording_id: Option<String>,
+    pub proposed_artist: Option<String>,
+    pub artist_provenance: CreditProvenance,
+    pub structured_credits: Vec<StructuredArtistCredit>,
+    pub confidence: f64,
+}
+
+fn has_soundtrack_title_cue(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    lower.contains("soundtrack")
+        || lower.contains("original motion picture")
+        || lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ost")
+}
+
+fn has_distinct_local_track_artists(local_album: &LocalAlbum) -> bool {
+    if is_placeholder_value(&local_album.artist) || is_va_artist(&local_album.artist) {
+        return false;
+    }
+    let norm_rel = crate::db::DbOperations::normalize_artist_alias(&local_album.artist);
+    local_album.tracks.iter().any(|t| {
+        !is_missing_track_artist(&t.artist)
+            && crate::db::DbOperations::normalize_artist_alias(&t.artist) != norm_rel
+    })
+}
+
+pub fn evaluate_recording_candidates_for_track(
+    local_album: &LocalAlbum,
+    local_track: &LocalTrack,
+    by_id: Option<&RecordingCandidate>,
+    search_cands: &[RecordingCandidate],
+    strict_holdout: bool,
+) -> TrackResolutionDecision {
+    if let Some(rec) = by_id {
+        if !is_missing_track_artist(&rec.artist)
+            && !matches!(
+                rec.artist_provenance,
+                CreditProvenance::ReleaseInferred | CreditProvenance::Missing
+            )
+        {
+            if local_track.duration_secs > 0.0
+                && rec
+                    .duration_secs
+                    .is_some_and(|cd| cd > 0.0 && (local_track.duration_secs - cd).abs() > 5.0)
+            {
+                return TrackResolutionDecision {
+                    outcome: TrackResolutionOutcome::NeedsReview,
+                    resolution_route: "mb_recording_id".to_string(),
+                    reason_code: Some("mbid_duration_divergence".to_string()),
+                    provider: Some(rec.provider.clone()),
+                    matched_recording_id: Some(rec.recording_id.clone()),
+                    proposed_artist: Some(rec.artist.clone()),
+                    artist_provenance: rec.artist_provenance,
+                    structured_credits: rec.structured_credits.clone(),
+                    confidence: 0.50,
+                };
+            }
+            if !is_placeholder_value(&local_track.title)
+                && flexible_text_dist(&local_track.title, &rec.title) > 0.30
+            {
+                return TrackResolutionDecision {
+                    outcome: TrackResolutionOutcome::NeedsReview,
+                    resolution_route: "mb_recording_id".to_string(),
+                    reason_code: Some("mbid_title_divergence".to_string()),
+                    provider: Some(rec.provider.clone()),
+                    matched_recording_id: Some(rec.recording_id.clone()),
+                    proposed_artist: Some(rec.artist.clone()),
+                    artist_provenance: rec.artist_provenance,
+                    structured_credits: rec.structured_credits.clone(),
+                    confidence: 0.45,
+                };
+            }
+            return TrackResolutionDecision {
+                outcome: TrackResolutionOutcome::ResolvedAuto,
+                resolution_route: "mb_recording_id".to_string(),
+                reason_code: None,
+                provider: Some(rec.provider.clone()),
+                matched_recording_id: Some(rec.recording_id.clone()),
+                proposed_artist: Some(rec.artist.clone()),
+                artist_provenance: rec.artist_provenance,
+                structured_credits: rec.structured_credits.clone(),
+                confidence: 0.96,
+            };
+        }
+    }
+
+    if is_placeholder_value(&local_track.title) || local_track.duration_secs <= 0.0 {
+        return TrackResolutionDecision {
+            outcome: TrackResolutionOutcome::NoMatch,
+            resolution_route: "track_search".to_string(),
+            reason_code: Some("insufficient_local_evidence".to_string()),
+            provider: None,
+            matched_recording_id: None,
+            proposed_artist: None,
+            artist_provenance: CreditProvenance::Missing,
+            structured_credits: Vec::new(),
+            confidence: 0.0,
+        };
+    }
+
+    let has_soundtrack_or_va_cues = local_album.is_compilation
+        || is_va_artist(&local_album.artist)
+        || has_multi_soundtrack_cues(local_album)
+        || has_soundtrack_title_cue(&local_album.title)
+        || has_distinct_local_track_artists(local_album);
+    let norm_album_artist = (!is_placeholder_value(&local_album.artist)
+        && !is_va_artist(&local_album.artist))
+    .then(|| crate::db::DbOperations::normalize_artist_alias(&local_album.artist));
+    let album_non_placeholder = !is_placeholder_value(&local_album.title);
+
+    let mut groups: BTreeMap<String, Vec<&RecordingCandidate>> = BTreeMap::new();
+    for cand in search_cands {
+        if is_missing_track_artist(&cand.artist)
+            || matches!(
+                cand.artist_provenance,
+                CreditProvenance::ReleaseInferred | CreditProvenance::Missing
+            )
+        {
+            continue;
+        }
+        let norm_cand_artist = crate::db::DbOperations::normalize_artist_alias(&cand.artist);
+        if has_soundtrack_or_va_cues
+            && (cand.artist_provenance == CreditProvenance::ExplicitSameAsRelease
+                || norm_album_artist
+                    .as_deref()
+                    .is_some_and(|na| na == norm_cand_artist))
+        {
+            continue;
+        }
+        if flexible_text_dist(&local_track.title, &cand.title) > 0.08 {
+            continue;
+        }
+        let Some(cd) = cand.duration_secs.filter(|&d| d > 0.0) else {
+            continue;
+        };
+        if (local_track.duration_secs - cd).abs() > 4.0 {
+            continue;
+        }
+        if album_non_placeholder
+            && !cand
+                .release_titles
+                .iter()
+                .any(|rt| flexible_text_dist(&local_album.title, rt) <= 0.18)
+        {
+            continue;
+        }
+        groups.entry(norm_cand_artist).or_default().push(cand);
+    }
+
+    if groups.is_empty() {
+        return TrackResolutionDecision {
+            outcome: TrackResolutionOutcome::NoMatch,
+            resolution_route: "track_search".to_string(),
+            reason_code: Some("no_corroborating_recording".to_string()),
+            provider: None,
+            matched_recording_id: None,
+            proposed_artist: None,
+            artist_provenance: CreditProvenance::Missing,
+            structured_credits: Vec::new(),
+            confidence: 0.0,
+        };
+    }
+
+    if groups.len() > 1 {
+        let rep = groups
+            .values()
+            .max_by(|a, b| {
+                a.len().cmp(&b.len()).then_with(|| {
+                    a.iter()
+                        .map(|c| c.score)
+                        .max()
+                        .cmp(&b.iter().map(|c| c.score).max())
+                })
+            })
+            .and_then(|v| v.iter().max_by_key(|c| c.score).copied())
+            .unwrap();
+        return TrackResolutionDecision {
+            outcome: TrackResolutionOutcome::NeedsReview,
+            resolution_route: "track_search".to_string(),
+            reason_code: Some("ambiguous_recording_credits".to_string()),
+            provider: Some(rep.provider.clone()),
+            matched_recording_id: Some(rep.recording_id.clone()),
+            proposed_artist: Some(rep.artist.clone()),
+            artist_provenance: rep.artist_provenance,
+            structured_credits: rep.structured_credits.clone(),
+            confidence: 0.65,
+        };
+    }
+
+    let group = groups.into_values().next().unwrap();
+    let rep = group.iter().max_by_key(|c| c.score).copied().unwrap();
+    let confidence = if group.len() >= 2 { 0.94 } else { 0.89 };
+    let (outcome, reason_code) = if !strict_holdout || confidence >= 0.92 {
+        (TrackResolutionOutcome::ResolvedAuto, None)
+    } else {
+        (
+            TrackResolutionOutcome::NeedsReview,
+            Some("strict_holdout_single_recording".to_string()),
+        )
+    };
+    TrackResolutionDecision {
+        outcome,
+        resolution_route: "track_search".to_string(),
+        reason_code,
+        provider: Some(rep.provider.clone()),
+        matched_recording_id: Some(rep.recording_id.clone()),
+        proposed_artist: Some(rep.artist.clone()),
+        artist_provenance: rep.artist_provenance,
+        structured_credits: rep.structured_credits.clone(),
+        confidence,
     }
 }
 

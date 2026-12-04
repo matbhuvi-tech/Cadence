@@ -6,6 +6,7 @@ import {
   resolveFilterTransition, saveDismissedProblem, savePrioritySettings,
   type CurateProblemCategoryId,
 } from '../core/curatePriorities'
+import { isMissingTrackArtist, isPlaceholderTag } from '../core/taxonomyUtils'
 import type { Release, Track } from '../core/types'
 
 const release = {
@@ -22,6 +23,7 @@ const cases: [CurateProblemCategoryId, Partial<Release>, Partial<Track>, Release
   ['artist_as_album_title', { title: 'A. R. Rahman' }, {}],
   ['placeholder_track_titles', {}, { title: 'Audio Track 01' }],
   ['missing_artist_and_composer', { artistCredit: '', composerName: '' }, {}],
+  ['missing_track_artist', {}, { artistCredit: 'VA' }],
   ['track_artist_copied_from_album', {}, { artistCredit: 'roja' }],
   ['featured_artist_missing_from_tag', {}, { title: 'Song (feat. Minmini & Hariharan)' }],
   ['missing_release_year', { releaseYear: 0 }, {}],
@@ -33,6 +35,22 @@ const cases: [CurateProblemCategoryId, Partial<Release>, Partial<Track>, Release
   ['multi_soundtrack_missing_provenance', { physicalComboTitle: 'Roja / Bombay' }, { originalAlbum: '' }],
   ['duplicate_editions_missing_note', {}, {}, { ...release, id: 'duplicate' }],
 ]
+
+test('counts missing track artists as P1 independently of album credits and filters affected albums', () => {
+  const tracks = [
+    { ...track, id: 'blank', artistCredit: '  ' },
+    { ...track, id: 'unknown', artistCredit: 'Unknown Artist' },
+    { ...track, id: 'known', artistCredit: 'Minmini' },
+  ]
+  const summary = evaluateCatalogProblems(tracks, [release], DEFAULT_PRIORITY_SETTINGS)
+  assert.deepEqual(summary.categoryCounts.missing_track_artist, { count: 2, unit: 'tracks' })
+  assert.deepEqual(summary.albumProblems.get('album')?.find(p => p.categoryId === 'missing_track_artist'), {
+    categoryId: 'missing_track_artist', priority: 'P1', affectedTrackIds: ['blank', 'unknown'],
+  })
+  assert.deepEqual(filterAndRankCurateAlbums([release], summary, {
+    priorities: ['P1'], categories: ['missing_track_artist'],
+  }), [release])
+})
 
 for (const [category, releasePatch, trackPatch, duplicate] of cases) {
   test(`detects ${category} only when its predicate is met`, () => {
@@ -90,4 +108,55 @@ test('persists priority changes and ranks using the highest matching priority', 
   assert.deepEqual(filterAndRankCurateAlbums(albums, summary, { priorities: [], categories: [] }), albums)
   resetPrioritySettings(storage)
   assert.deepEqual(loadPrioritySettings(storage), DEFAULT_PRIORITY_SETTINGS)
+})
+
+test('isMissingTrackArtist and isPlaceholderTag flag placeholder tokens without rejecting real artists', () => {
+  const missingTokens = [
+    '',
+    '   ',
+    null,
+    undefined,
+    'Unknown',
+    'Unknown Artist',
+    'Unknown Album',
+    'Unknown Title',
+    'Unknown Performer',
+    'Untitled',
+    '[Untitled]',
+    'Untitled Album',
+    'none',
+    'N/A',
+    'na',
+    'null',
+    'undefined',
+    'blank',
+    'artist',
+    'album',
+    'Various',
+    'Various Artists',
+    'VA',
+    'V.A.',
+    'v/a',
+    'Untagged',
+    '0000',
+    '???',
+    '12-34',
+    'Track 01',
+    'Track1',
+    'audiotrack 02',
+    'track_03',
+    'CD 1',
+    'Disc 02',
+  ]
+  for (const token of missingTokens) {
+    assert.equal(isMissingTrackArtist(token), true, `expected missing for ${String(token)}`)
+  }
+
+  for (const realArtist of ['Minmini', 'A. R. Rahman', '2Pac', 'Track & Field', 'K. S. Chithra']) {
+    assert.equal(isMissingTrackArtist(realArtist), false, `expected valid artist for ${realArtist}`)
+  }
+
+  for (const aligned of ['va', 'V.A.', 'v/a', 'n/a', 'na', 'artist', '[untitled]', 'unknown title', 'untagged']) {
+    assert.equal(isPlaceholderTag(aligned), true, `expected placeholder for ${aligned}`)
+  }
 })

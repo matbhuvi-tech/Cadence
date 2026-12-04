@@ -717,51 +717,193 @@ impl DbOperations {
     }
 
     // Releases
+    const RELEASE_EFFECTIVE_SELECT: &'static str = "
+        r.id,
+        COALESCE(NULLIF(TRIM(ov_album.value_text), ''), r.title),
+        r.folder_path,
+        r.folder_name,
+        COALESCE(NULLIF(TRIM(ov_album_artist.value_text), ''), r.artist_credit),
+        COALESCE(NULLIF(TRIM(ov_comp.value_text), ''), r.composer_name),
+        COALESCE(CAST(NULLIF(TRIM(ov_rel_year.value_text), '') AS INTEGER), r.release_year),
+        COALESCE(NULLIF(TRIM(ov_genre.value_text), ''), r.genre_tags),
+        r.front_cover_url,
+        r.backdrop_url,
+        r.target_folder_path,
+        r.is_compilation,
+        r.physical_combo_title,
+        r.created_at,
+        r.master_album_id,
+        r.is_favorite,
+        r.scan_cover_hash,
+        r.scan_cover_source";
+
+    const RELEASE_OVERLAY_JOINS: &'static str = "
+        LEFT JOIN metadata_overlays ov_album
+            ON ov_album.entity_type = 'release' AND ov_album.entity_id = r.id AND ov_album.field_name = 'album'
+        LEFT JOIN metadata_overlays ov_album_artist
+            ON ov_album_artist.entity_type = 'release' AND ov_album_artist.entity_id = r.id AND ov_album_artist.field_name = 'album_artist'
+        LEFT JOIN metadata_overlays ov_rel_year
+            ON ov_rel_year.entity_type = 'release' AND ov_rel_year.entity_id = r.id AND ov_rel_year.field_name = 'year'
+        LEFT JOIN metadata_overlays ov_comp
+            ON ov_comp.entity_type = 'release' AND ov_comp.entity_id = r.id AND ov_comp.field_name = 'composer'
+        LEFT JOIN metadata_overlays ov_genre
+            ON ov_genre.entity_type = 'release' AND ov_genre.entity_id = r.id AND ov_genre.field_name = 'genre'";
+
+    const TRACK_EFFECTIVE_SELECT: &'static str = "
+        t.id,
+        t.release_id,
+        t.mount_id,
+        t.folder_path,
+        t.folder_name,
+        t.file_path,
+        t.file_name,
+        t.file_size,
+        t.mtime,
+        COALESCE(NULLIF(TRIM(ov_trk_title.value_text), ''), t.title),
+        COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), t.artist_credit),
+        COALESCE(NULLIF(TRIM(ov_album.value_text), ''), t.album_title),
+        COALESCE(
+            CAST(NULLIF(TRIM(ov_trk_year.value_text), '') AS INTEGER),
+            CAST(NULLIF(TRIM(ov_rel_year.value_text), '') AS INTEGER),
+            t.release_year,
+            r.release_year
+        ),
+        t.track_number,
+        COALESCE(NULLIF(TRIM(ov_genre.value_text), ''), t.genre),
+        COALESCE(NULLIF(TRIM(ov_comp.value_text), ''), t.composer),
+        t.duration_secs,
+        t.format,
+        t.sample_rate,
+        t.bit_depth,
+        t.channels,
+        t.dr_score,
+        t.has_embedded_art,
+        t.sidecar_status,
+        t.sidecar_edits_json,
+        t.is_online,
+        t.work_title,
+        t.movement_number,
+        t.movement_title,
+        t.is_compilation,
+        COALESCE(
+            NULLIF(TRIM(ov_album_artist.value_text), ''),
+            NULLIF(TRIM(t.album_artist), ''),
+            NULLIF(TRIM(r.artist_credit), '')
+        ),
+        t.original_album,
+        t.original_year,
+        t.acoustid_fingerprint,
+        t.musicbrainz_recording_id,
+        t.created_at,
+        t.disc_number";
+
+    const TRACK_OVERLAY_JOINS: &'static str = "
+        LEFT JOIN releases r ON r.id = t.release_id
+        LEFT JOIN metadata_overlays ov_album
+            ON ov_album.entity_type = 'release' AND ov_album.entity_id = t.release_id AND ov_album.field_name = 'album'
+        LEFT JOIN metadata_overlays ov_album_artist
+            ON ov_album_artist.entity_type = 'release' AND ov_album_artist.entity_id = t.release_id AND ov_album_artist.field_name = 'album_artist'
+        LEFT JOIN metadata_overlays ov_rel_year
+            ON ov_rel_year.entity_type = 'release' AND ov_rel_year.entity_id = t.release_id AND ov_rel_year.field_name = 'year'
+        LEFT JOIN metadata_overlays ov_comp
+            ON ov_comp.entity_type = 'release' AND ov_comp.entity_id = t.release_id AND ov_comp.field_name = 'composer'
+        LEFT JOIN metadata_overlays ov_genre
+            ON ov_genre.entity_type = 'release' AND ov_genre.entity_id = t.release_id AND ov_genre.field_name = 'genre'
+        LEFT JOIN metadata_overlays ov_trk_title
+            ON ov_trk_title.entity_type = 'track' AND ov_trk_title.entity_id = t.id AND ov_trk_title.field_name = 'track_title'
+        LEFT JOIN metadata_overlays ov_trk_artist
+            ON ov_trk_artist.entity_type = 'track' AND ov_trk_artist.entity_id = t.id AND ov_trk_artist.field_name = 'track_artist'
+        LEFT JOIN metadata_overlays ov_trk_year
+            ON ov_trk_year.entity_type = 'track' AND ov_trk_year.entity_id = t.id AND ov_trk_year.field_name = 'year'";
+
+    fn map_db_release_row(row: &rusqlite::Row<'_>) -> Result<DbRelease> {
+        Ok(DbRelease {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            folder_path: row.get(2)?,
+            folder_name: row.get(3)?,
+            artist_credit: row.get(4)?,
+            composer_name: row.get(5)?,
+            release_year: row.get(6)?,
+            genre_tags: row.get(7)?,
+            front_cover_url: row.get(8)?,
+            backdrop_url: row.get(9)?,
+            target_folder_path: row.get(10)?,
+            is_compilation: row.get::<_, i32>(11).unwrap_or(0) != 0,
+            physical_combo_title: row.get(12)?,
+            created_at: row.get(13)?,
+            master_album_id: row.get(14)?,
+            is_favorite: row.get::<_, i32>(15).unwrap_or(0) != 0,
+            scan_cover_hash: row.get(16).ok().flatten(),
+            scan_cover_source: row.get(17).ok().flatten(),
+        })
+    }
+
+    fn map_db_track_row(row: &rusqlite::Row<'_>) -> Result<DbTrack> {
+        Ok(DbTrack {
+            id: row.get(0)?,
+            release_id: row.get(1)?,
+            mount_id: row.get(2)?,
+            folder_path: row.get(3)?,
+            folder_name: row.get(4)?,
+            file_path: row.get(5)?,
+            file_name: row.get(6)?,
+            file_size: row.get(7)?,
+            mtime: row.get(8)?,
+            title: row.get(9)?,
+            artist_credit: row.get(10)?,
+            album_title: row.get(11)?,
+            release_year: row.get(12)?,
+            track_number: row.get(13)?,
+            disc_number: row.get(36)?,
+            genre: row.get(14)?,
+            composer: row.get(15)?,
+            duration_secs: row.get(16)?,
+            format: row.get(17)?,
+            sample_rate: row.get(18)?,
+            bit_depth: row.get(19)?,
+            channels: row.get(20)?,
+            dr_score: row.get(21)?,
+            has_embedded_art: row.get::<_, i32>(22)? != 0,
+            sidecar_status: row.get(23)?,
+            sidecar_edits_json: row.get(24)?,
+            is_online: row.get::<_, i32>(25)? != 0,
+            work_title: row.get(26)?,
+            movement_number: row.get(27)?,
+            movement_title: row.get(28)?,
+            is_compilation: row.get::<_, i32>(29).unwrap_or(0) != 0,
+            album_artist: row.get(30)?,
+            original_album: row.get(31)?,
+            original_year: row.get(32)?,
+            acoustid_fingerprint: row.get(33)?,
+            musicbrainz_recording_id: row.get(34)?,
+            created_at: row.get(35)?,
+        })
+    }
+
     pub fn get_releases(conn: &Connection, only_online: Option<bool>) -> Result<Vec<DbRelease>> {
         Self::get_releases_page(conn, only_online, i64::MAX, 0)
     }
 
     pub fn get_releases_page(conn: &Connection, only_online: Option<bool>, limit: i64, offset: i64) -> Result<Vec<DbRelease>> {
-        let sql = if only_online.unwrap_or(false) {
-            "SELECT DISTINCT r.id, r.title, r.folder_path, r.folder_name, r.artist_credit, r.composer_name,
-                    r.release_year, r.genre_tags, r.front_cover_url, r.backdrop_url, r.target_folder_path,
-                    r.is_compilation, r.physical_combo_title, r.created_at, r.master_album_id, r.is_favorite,
-                    r.scan_cover_hash, r.scan_cover_source
-             FROM releases r
-             WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online = 1)
-             ORDER BY r.title ASC, r.id ASC LIMIT ?1 OFFSET ?2"
+        let where_clause = if only_online.unwrap_or(false) {
+            "WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.release_id = r.id AND t.is_online = 1)"
         } else {
-            "SELECT id, title, folder_path, folder_name, artist_credit, composer_name,
-                    release_year, genre_tags, front_cover_url, backdrop_url, target_folder_path,
-                    is_compilation, physical_combo_title, created_at, master_album_id, is_favorite,
-                    scan_cover_hash, scan_cover_source
-             FROM releases ORDER BY title ASC, id ASC LIMIT ?1 OFFSET ?2"
+            ""
         };
+        let sql = format!(
+            "SELECT DISTINCT {}
+             FROM releases r
+             {}
+             {}
+             ORDER BY COALESCE(NULLIF(TRIM(ov_album.value_text), ''), r.title) ASC, r.id ASC LIMIT ?1 OFFSET ?2",
+            Self::RELEASE_EFFECTIVE_SELECT,
+            Self::RELEASE_OVERLAY_JOINS,
+            where_clause
+        );
 
-        let mut stmt = conn.prepare(sql)?;
-
-        let rows = stmt.query_map(params![limit, offset], |row| {
-            Ok(DbRelease {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                folder_path: row.get(2)?,
-                folder_name: row.get(3)?,
-                artist_credit: row.get(4)?,
-                composer_name: row.get(5)?,
-                release_year: row.get(6)?,
-                genre_tags: row.get(7)?,
-                front_cover_url: row.get(8)?,
-                backdrop_url: row.get(9)?,
-                target_folder_path: row.get(10)?,
-                is_compilation: row.get::<_, i32>(11).unwrap_or(0) != 0,
-                physical_combo_title: row.get(12)?,
-                created_at: row.get(13)?,
-                master_album_id: row.get(14)?,
-                is_favorite: row.get::<_, i32>(15).unwrap_or(0) != 0,
-                scan_cover_hash: row.get(16).ok().flatten(),
-                scan_cover_source: row.get(17).ok().flatten(),
-            })
-        })?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![limit, offset], Self::map_db_release_row)?;
 
         let mut list = Vec::new();
         for r in rows {
@@ -1047,7 +1189,7 @@ impl DbOperations {
         only_online: Option<bool>,
     ) -> Result<Vec<DbTrack>> {
         let where_clause = if only_online.unwrap_or(false) {
-            "WHERE is_online = 1"
+            "WHERE t.is_online = 1"
         } else {
             ""
         };
@@ -1059,59 +1201,20 @@ impl DbOperations {
         };
 
         let sql = format!(
-            "SELECT id, release_id, mount_id, folder_path, folder_name, file_path, file_name,
-                    file_size, mtime, title, artist_credit, album_title, release_year, track_number,
-                    genre, composer, duration_secs, format, sample_rate, bit_depth, channels,
-                    dr_score, has_embedded_art, sidecar_status, sidecar_edits_json, is_online,
-                    work_title, movement_number, movement_title,
-                    is_compilation, album_artist, original_album, original_year,
-                    acoustid_fingerprint, musicbrainz_recording_id, created_at, disc_number
-             FROM tracks {} ORDER BY album_title ASC, track_number ASC {}",
-            where_clause, pagination_clause
+            "SELECT {}
+             FROM tracks t
+             {}
+             {}
+             ORDER BY COALESCE(NULLIF(TRIM(ov_album.value_text), ''), t.album_title) ASC,
+                      t.track_number ASC {}",
+            Self::TRACK_EFFECTIVE_SELECT,
+            Self::TRACK_OVERLAY_JOINS,
+            where_clause,
+            pagination_clause
         );
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok(DbTrack {
-                id: row.get(0)?,
-                release_id: row.get(1)?,
-                mount_id: row.get(2)?,
-                folder_path: row.get(3)?,
-                folder_name: row.get(4)?,
-                file_path: row.get(5)?,
-                file_name: row.get(6)?,
-                file_size: row.get(7)?,
-                mtime: row.get(8)?,
-                title: row.get(9)?,
-                artist_credit: row.get(10)?,
-                album_title: row.get(11)?,
-                release_year: row.get(12)?,
-                track_number: row.get(13)?,
-                disc_number: row.get("disc_number")?,
-                genre: row.get(14)?,
-                composer: row.get(15)?,
-                duration_secs: row.get(16)?,
-                format: row.get(17)?,
-                sample_rate: row.get(18)?,
-                bit_depth: row.get(19)?,
-                channels: row.get(20)?,
-                dr_score: row.get(21)?,
-                has_embedded_art: row.get::<_, i32>(22)? != 0,
-                sidecar_status: row.get(23)?,
-                sidecar_edits_json: row.get(24)?,
-                is_online: row.get::<_, i32>(25)? != 0,
-                work_title: row.get(26)?,
-                movement_number: row.get(27)?,
-                movement_title: row.get(28)?,
-                is_compilation: row.get::<_, i32>(29).unwrap_or(0) != 0,
-                album_artist: row.get(30)?,
-                original_album: row.get(31)?,
-                original_year: row.get(32)?,
-                acoustid_fingerprint: row.get(33)?,
-                musicbrainz_recording_id: row.get(34)?,
-                created_at: row.get(35)?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::map_db_track_row)?;
 
         let mut tracks = Vec::new();
         for r in rows {
@@ -1716,7 +1819,7 @@ impl DbOperations {
         let mut order = 0;
 
         let trimmed_artist = raw_artist.trim();
-        if !trimmed_artist.is_empty() && !trimmed_artist.eq_ignore_ascii_case("unknown artist") && !trimmed_artist.eq_ignore_ascii_case("various artists") {
+        if !crate::core_runtime::enrichment::matcher::is_missing_track_artist(trimmed_artist) {
             if Self::is_compound_exception(trimmed_artist) {
                 credits.push((trimmed_artist.to_string(), "Primary".to_string(), String::new(), order));
                 order += 1;
@@ -1765,7 +1868,7 @@ impl DbOperations {
                         let sub_cleaned = chunk.replace(" & ", ", ").replace(" and ", ", ");
                         for tok in sub_cleaned.split(',') {
                             let t = tok.trim();
-                            if !t.is_empty() && !t.eq_ignore_ascii_case("unknown artist") && !t.eq_ignore_ascii_case("various artists") {
+                            if !crate::core_runtime::enrichment::matcher::is_missing_track_artist(t) {
                                 tokens.push(t.to_string());
                             }
                         }
@@ -1793,7 +1896,9 @@ impl DbOperations {
 
         if let Some(comp_str) = composer {
             let comp_trimmed = comp_str.trim();
-            if !comp_trimmed.is_empty() && !comp_trimmed.eq_ignore_ascii_case("unknown composer") && !comp_trimmed.eq_ignore_ascii_case("unknown") {
+            if !crate::core_runtime::enrichment::matcher::is_missing_track_artist(comp_trimmed)
+                && !comp_trimmed.eq_ignore_ascii_case("unknown composer")
+            {
                 if Self::is_compound_exception(comp_trimmed) {
                     if !credits.iter().any(|(name, role, _, _)| name.eq_ignore_ascii_case(comp_trimmed) && role == "Composer") {
                         credits.push((comp_trimmed.to_string(), "Composer".to_string(), String::new(), order));
@@ -1806,7 +1911,9 @@ impl DbOperations {
                                                    .replace(" and ", ", ");
                     for chunk in comp_cleaned.split(',') {
                         let t = chunk.trim();
-                        if !t.is_empty() && !t.eq_ignore_ascii_case("unknown") {
+                        if !crate::core_runtime::enrichment::matcher::is_missing_track_artist(t)
+                            && !t.eq_ignore_ascii_case("unknown composer")
+                        {
                             if !credits.iter().any(|(name, role, _, _)| name.eq_ignore_ascii_case(t) && role == "Composer") {
                                 credits.push((t.to_string(), "Composer".to_string(), String::new(), order));
                                 order += 1;
@@ -1873,10 +1980,15 @@ impl DbOperations {
         credits: &[(String, String, String, i32)],
     ) -> Result<()> {
         let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM track_artist_credits WHERE track_id = ?1",
+            params![track_id],
+        )?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO track_artist_credits (track_id, canonical_artist_id, role, join_phrase, credit_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5)"
+                "INSERT OR IGNORE INTO track_artist_credits
+                    (track_id, canonical_artist_id, role, join_phrase, credit_order, origin, provider, locked, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'file_tag', NULL, 0, CURRENT_TIMESTAMP)",
             )?;
 
             for (artist_name, role, join_phrase, order) in credits {
@@ -2367,37 +2479,20 @@ impl DbOperations {
         // 1. Search Releases
         let mut albums = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT id, title, folder_path, folder_name, artist_credit, composer_name,
-                        release_year, genre_tags, front_cover_url, backdrop_url, target_folder_path,
-                        is_compilation, physical_combo_title, created_at, master_album_id, is_favorite,
-                        scan_cover_hash, scan_cover_source
-                 FROM releases
-                 WHERE title LIKE ?1 OR artist_credit LIKE ?1 OR composer_name LIKE ?1 OR folder_name LIKE ?1
-                 LIMIT ?2"
-            )?;
-            let rows = stmt.query_map(params![like_pat, lim], |row| {
-                Ok(DbRelease {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    folder_path: row.get(2)?,
-                    folder_name: row.get(3)?,
-                    artist_credit: row.get(4)?,
-                    composer_name: row.get(5)?,
-                    release_year: row.get(6)?,
-                    genre_tags: row.get(7)?,
-                    front_cover_url: row.get(8)?,
-                    backdrop_url: row.get(9)?,
-                    target_folder_path: row.get(10)?,
-                    is_compilation: row.get::<_, i32>(11).unwrap_or(0) != 0,
-                    physical_combo_title: row.get(12)?,
-                    created_at: row.get(13)?,
-                    master_album_id: row.get(14)?,
-                    is_favorite: row.get::<_, i32>(15).unwrap_or(0) != 0,
-                    scan_cover_hash: row.get(16).ok().flatten(),
-                    scan_cover_source: row.get(17).ok().flatten(),
-                })
-            })?;
+            let sql = format!(
+                "SELECT {}
+                 FROM releases r
+                 {}
+                 WHERE COALESCE(NULLIF(TRIM(ov_album.value_text), ''), r.title) LIKE ?1
+                    OR COALESCE(NULLIF(TRIM(ov_album_artist.value_text), ''), r.artist_credit) LIKE ?1
+                    OR COALESCE(NULLIF(TRIM(ov_comp.value_text), ''), r.composer_name) LIKE ?1
+                    OR r.folder_name LIKE ?1
+                 LIMIT ?2",
+                Self::RELEASE_EFFECTIVE_SELECT,
+                Self::RELEASE_OVERLAY_JOINS
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![like_pat, lim], Self::map_db_release_row)?;
             for r in rows.flatten() {
                 albums.push(r);
             }
@@ -2406,59 +2501,21 @@ impl DbOperations {
         // 2. Search Tracks
         let mut tracks = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT id, release_id, mount_id, folder_path, folder_name, file_path, file_name,
-                        file_size, mtime, title, artist_credit, album_title, release_year, track_number,
-                        genre, composer, duration_secs, format, sample_rate, bit_depth, channels,
-                        dr_score, has_embedded_art, sidecar_status, sidecar_edits_json, is_online,
-                        work_title, movement_number, movement_title,
-                        is_compilation, album_artist, original_album, original_year,
-                        acoustid_fingerprint, musicbrainz_recording_id, created_at, disc_number
-                 FROM tracks
-                 WHERE title LIKE ?1 OR artist_credit LIKE ?1 OR composer LIKE ?1 OR work_title LIKE ?1 OR movement_title LIKE ?1
-                 LIMIT ?2"
-            )?;
-            let rows = stmt.query_map(params![like_pat, lim], |row| {
-                Ok(DbTrack {
-                    id: row.get(0)?,
-                    release_id: row.get(1)?,
-                    mount_id: row.get(2)?,
-                    folder_path: row.get(3)?,
-                    folder_name: row.get(4)?,
-                    file_path: row.get(5)?,
-                    file_name: row.get(6)?,
-                    file_size: row.get(7)?,
-                    mtime: row.get(8)?,
-                    title: row.get(9)?,
-                    artist_credit: row.get(10)?,
-                    album_title: row.get(11)?,
-                    release_year: row.get(12)?,
-                    track_number: row.get(13)?,
-                    disc_number: row.get("disc_number")?,
-                    genre: row.get(14)?,
-                    composer: row.get(15)?,
-                    duration_secs: row.get(16)?,
-                    format: row.get(17)?,
-                    sample_rate: row.get(18)?,
-                    bit_depth: row.get(19)?,
-                    channels: row.get(20)?,
-                    dr_score: row.get(21)?,
-                    has_embedded_art: row.get::<_, i32>(22)? != 0,
-                    sidecar_status: row.get(23)?,
-                    sidecar_edits_json: row.get(24)?,
-                    is_online: row.get::<_, i32>(25)? != 0,
-                    work_title: row.get(26)?,
-                    movement_number: row.get(27)?,
-                    movement_title: row.get(28)?,
-                    is_compilation: row.get::<_, i32>(29).unwrap_or(0) != 0,
-                    album_artist: row.get(30)?,
-                    original_album: row.get(31)?,
-                    original_year: row.get(32)?,
-                    acoustid_fingerprint: row.get(33)?,
-                    musicbrainz_recording_id: row.get(34)?,
-                    created_at: row.get(35)?,
-                })
-            })?;
+            let sql = format!(
+                "SELECT {}
+                 FROM tracks t
+                 {}
+                 WHERE COALESCE(NULLIF(TRIM(ov_trk_title.value_text), ''), t.title) LIKE ?1
+                    OR COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), t.artist_credit) LIKE ?1
+                    OR COALESCE(NULLIF(TRIM(ov_comp.value_text), ''), t.composer) LIKE ?1
+                    OR t.work_title LIKE ?1
+                    OR t.movement_title LIKE ?1
+                 LIMIT ?2",
+                Self::TRACK_EFFECTIVE_SELECT,
+                Self::TRACK_OVERLAY_JOINS
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![like_pat, lim], Self::map_db_track_row)?;
             for t in rows.flatten() {
                 tracks.push(t);
             }
@@ -2588,63 +2645,19 @@ impl DbOperations {
         };
 
         // Fetch tracks ordered by pt.position ASC
-        let mut stmt_t = conn.prepare(
-            "SELECT t.id, t.release_id, t.mount_id, t.folder_path, t.folder_name,
-                    t.file_path, t.file_name, t.file_size, t.mtime, t.title,
-                    t.artist_credit, t.album_title, t.release_year, t.track_number,
-                    t.genre, t.composer, t.duration_secs, t.format, t.sample_rate,
-                    t.bit_depth, t.channels, t.dr_score, t.has_embedded_art,
-                    t.sidecar_status, t.sidecar_edits_json, t.is_online,
-                    t.work_title, t.movement_number, t.movement_title,
-                    t.is_compilation, t.album_artist, t.original_album, t.original_year,
-                    t.acoustid_fingerprint, t.musicbrainz_recording_id, t.created_at, t.disc_number
+        let sql_t = format!(
+            "SELECT {}
              FROM playlist_tracks pt
              JOIN tracks t ON t.id = pt.track_id
+             {}
              WHERE pt.playlist_id = ?1
-             ORDER BY pt.position ASC"
-        )?;
+             ORDER BY pt.position ASC",
+            Self::TRACK_EFFECTIVE_SELECT,
+            Self::TRACK_OVERLAY_JOINS
+        );
+        let mut stmt_t = conn.prepare(&sql_t)?;
 
-        let track_rows = stmt_t.query_map(params![playlist_id], |row| {
-            Ok(DbTrack {
-                id: row.get(0)?,
-                release_id: row.get(1)?,
-                mount_id: row.get(2)?,
-                folder_path: row.get(3)?,
-                folder_name: row.get(4)?,
-                file_path: row.get(5)?,
-                file_name: row.get(6)?,
-                file_size: row.get(7)?,
-                mtime: row.get(8)?,
-                title: row.get(9)?,
-                artist_credit: row.get(10)?,
-                album_title: row.get(11)?,
-                release_year: row.get(12)?,
-                track_number: row.get(13)?,
-                disc_number: row.get("disc_number")?,
-                genre: row.get(14)?,
-                composer: row.get(15)?,
-                duration_secs: row.get(16)?,
-                format: row.get(17)?,
-                sample_rate: row.get(18)?,
-                bit_depth: row.get(19)?,
-                channels: row.get(20)?,
-                dr_score: row.get(21)?,
-                has_embedded_art: row.get::<_, i64>(22)? != 0,
-                sidecar_status: row.get(23)?,
-                sidecar_edits_json: row.get(24)?,
-                is_online: row.get::<_, i64>(25)? != 0,
-                work_title: row.get(26)?,
-                movement_number: row.get(27)?,
-                movement_title: row.get(28)?,
-                is_compilation: row.get::<_, i32>(29).unwrap_or(0) != 0,
-                album_artist: row.get(30)?,
-                original_album: row.get(31)?,
-                original_year: row.get(32)?,
-                acoustid_fingerprint: row.get(33)?,
-                musicbrainz_recording_id: row.get(34)?,
-                created_at: row.get(35)?,
-            })
-        })?;
+        let track_rows = stmt_t.query_map(params![playlist_id], Self::map_db_track_row)?;
 
         let mut tracks = Vec::new();
         for t in track_rows.flatten() {
@@ -3806,5 +3819,229 @@ mod tests {
             .filter_map(|r| r.ok())
             .collect();
         assert_eq!(remaining_ids, vec!["rel-ext-empty".to_string(), "rel-new-i".to_string()]);
+    }
+
+    #[test]
+    fn split_multi_artist_credits_rejects_missing_artist_placeholders() {
+        for placeholder in [
+            "Unknown",
+            "VA",
+            "V.A.",
+            "V/A",
+            "Various",
+            "Various Artists",
+            "Untagged",
+            "Track 01",
+            "???",
+            "0000",
+        ] {
+            assert!(
+                DbOperations::split_multi_artist_credits(placeholder, None).is_empty(),
+                "expected no credits for {placeholder:?}"
+            );
+        }
+
+        let mixed = DbOperations::split_multi_artist_credits(
+            "A. R. Rahman, VA, Untagged feat. S. P. Balasubrahmanyam, V.A.",
+            Some("N/A"),
+        );
+        let names: Vec<(&str, &str)> = mixed
+            .iter()
+            .map(|(n, r, _, _)| (n.as_str(), r.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("A. R. Rahman", "Primary"),
+                ("S. P. Balasubrahmanyam", "Featured"),
+            ]
+        );
+    }
+
+    #[test]
+    fn desktop_sqlite_queries_apply_metadata_overlays_without_album_artist_fallback() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+
+        let mount = DbStorageMount {
+            id: "m1".into(),
+            name: "Local".into(),
+            mount_path: "/music".into(),
+            r#type: "local".into(),
+            file_system: "ext4".into(),
+            total_bytes: 1_000,
+            used_bytes: 100,
+            is_read_only_locked: false,
+            status: "online".into(),
+            health_score: "healthy".into(),
+            smart_ok: true,
+            temp_celsius: 35.0,
+            last_seen_timestamp: "2026-01-01T00:00:00Z".into(),
+        };
+        DbOperations::upsert_storage_mount(&conn, &mount).unwrap();
+
+        let release = DbRelease {
+            id: "rel-1".into(),
+            title: "Raw Album".into(),
+            folder_path: "/music/Raw".into(),
+            folder_name: "Raw".into(),
+            artist_credit: "Raw Album Artist".into(),
+            composer_name: Some("Raw Composer".into()),
+            release_year: Some(1990),
+            genre_tags: Some("Soundtrack".into()),
+            front_cover_url: None,
+            backdrop_url: None,
+            target_folder_path: None,
+            is_compilation: false,
+            physical_combo_title: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            master_album_id: None,
+            is_favorite: false,
+            scan_cover_hash: None,
+            scan_cover_source: None,
+        };
+        DbOperations::upsert_releases_batch(&mut conn, &[release]).unwrap();
+
+        let trk_overlaid = DbTrack {
+            id: "trk-1".into(),
+            release_id: "rel-1".into(),
+            mount_id: "m1".into(),
+            folder_path: "/music/Raw".into(),
+            folder_name: "Raw".into(),
+            file_path: "/music/Raw/01.flac".into(),
+            file_name: "01.flac".into(),
+            file_size: 100,
+            mtime: 1,
+            title: "Track 01".into(),
+            artist_credit: "Unknown Artist".into(),
+            album_title: "Raw Album".into(),
+            release_year: Some(1990),
+            track_number: Some(1),
+            disc_number: Some(1),
+            genre: Some("Soundtrack".into()),
+            composer: Some("Raw Composer".into()),
+            duration_secs: 200.0,
+            format: "FLAC".into(),
+            sample_rate: Some(44100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            dr_score: None,
+            has_embedded_art: false,
+            sidecar_status: "in_sync".into(),
+            sidecar_edits_json: None,
+            is_online: true,
+            work_title: None,
+            movement_number: None,
+            movement_title: None,
+            is_compilation: false,
+            album_artist: Some("Raw Album Artist".into()),
+            original_album: None,
+            original_year: None,
+            acoustid_fingerprint: None,
+            musicbrainz_recording_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let trk_missing_artist = DbTrack {
+            id: "trk-2".into(),
+            file_path: "/music/Raw/02.flac".into(),
+            file_name: "02.flac".into(),
+            title: "Track 02".into(),
+            artist_credit: "Unknown Artist".into(),
+            track_number: Some(2),
+            ..trk_overlaid.clone()
+        };
+        DbOperations::upsert_tracks_batch(&mut conn, &[trk_overlaid, trk_missing_artist]).unwrap();
+
+        // Apply release and track overlays (trk-2 intentionally has NO track_artist overlay).
+        conn.execute_batch(
+            "
+            INSERT INTO metadata_overlays(entity_type, entity_id, field_name, value_text, origin, locked)
+            VALUES
+                ('release', 'rel-1', 'album', 'Roja (1992)', 'auto', 0),
+                ('release', 'rel-1', 'album_artist', 'A. R. Rahman', 'auto', 0),
+                ('release', 'rel-1', 'year', '1992', 'auto', 0),
+                ('release', 'rel-1', 'composer', 'A. R. Rahman', 'auto', 0),
+                ('release', 'rel-1', 'genre', 'Film Score', 'auto', 0),
+                ('track', 'trk-1', 'track_title', 'Chinna Chinna Aasai', 'user', 1),
+                ('track', 'trk-1', 'track_artist', 'Minmini', 'user', 1),
+                ('track', 'trk-1', 'year', '1993', 'user', 1);
+            ",
+        )
+        .unwrap();
+
+        let tracks = DbOperations::get_tracks(&conn, None, None, Some(true)).unwrap();
+        assert_eq!(tracks.len(), 2);
+        let t1 = tracks.iter().find(|t| t.id == "trk-1").unwrap();
+        assert_eq!(t1.title, "Chinna Chinna Aasai");
+        assert_eq!(t1.artist_credit, "Minmini");
+        assert_eq!(t1.album_title, "Roja (1992)");
+        assert_eq!(t1.album_artist.as_deref(), Some("A. R. Rahman"));
+        assert_eq!(t1.composer.as_deref(), Some("A. R. Rahman"));
+        assert_eq!(t1.genre.as_deref(), Some("Film Score"));
+        assert_eq!(t1.release_year, Some(1993));
+
+        // trk-2 keeps raw "Unknown Artist" and NEVER falls back to album_artist ("A. R. Rahman").
+        let t2 = tracks.iter().find(|t| t.id == "trk-2").unwrap();
+        assert_eq!(t2.artist_credit, "Unknown Artist");
+        assert_eq!(t2.album_title, "Roja (1992)");
+        assert_eq!(t2.release_year, Some(1992));
+
+        let releases = DbOperations::get_releases_page(&conn, Some(true), 10, 0).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].title, "Roja (1992)");
+        assert_eq!(releases[0].artist_credit, "A. R. Rahman");
+        assert_eq!(releases[0].composer_name.as_deref(), Some("A. R. Rahman"));
+        assert_eq!(releases[0].genre_tags.as_deref(), Some("Film Score"));
+        assert_eq!(releases[0].release_year, Some(1992));
+
+        let search = DbOperations::search_catalog(&conn, "Minmini", 10).unwrap();
+        assert_eq!(search.tracks.len(), 1);
+        assert_eq!(search.tracks[0].id, "trk-1");
+        assert_eq!(search.tracks[0].title, "Chinna Chinna Aasai");
+
+        let search_alb = DbOperations::search_catalog(&conn, "Roja", 10).unwrap();
+        assert_eq!(search_alb.albums.len(), 1);
+        assert_eq!(search_alb.albums[0].title, "Roja (1992)");
+
+        DbOperations::create_playlist(
+            &mut conn,
+            "pl-1",
+            "OST Picks",
+            None,
+            None,
+            None,
+            None,
+            &["trk-1".into(), "trk-2".into()],
+        )
+        .unwrap();
+        let pl = DbOperations::get_playlist_details(&conn, "pl-1").unwrap().unwrap();
+        assert_eq!(pl.tracks.len(), 2);
+
+        // Verify upsert_track_artist_credits deletes stale credits on re-upsert
+        DbOperations::upsert_track_artist_credits(
+            &mut conn,
+            "trk-1",
+            &[("Wrong Artist".into(), "Primary".into(), String::new(), 0)],
+        )
+        .unwrap();
+        DbOperations::upsert_track_artist_credits(
+            &mut conn,
+            "trk-1",
+            &[("Minmini".into(), "Primary".into(), String::new(), 0)],
+        )
+        .unwrap();
+        let credit_names: Vec<String> = conn
+            .prepare(
+                "SELECT ca.name FROM track_artist_credits tac JOIN canonical_artists ca ON ca.id=tac.canonical_artist_id WHERE tac.track_id='trk-1'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(credit_names, vec!["Minmini"]);
+        assert_eq!(pl.tracks[0].title, "Chinna Chinna Aasai");
+        assert_eq!(pl.tracks[0].artist_credit, "Minmini");
+        assert_eq!(pl.tracks[1].artist_credit, "Unknown Artist");
     }
 }

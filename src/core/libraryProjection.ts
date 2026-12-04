@@ -6,9 +6,60 @@ import type {
   Track,
 } from './types'
 import { groupAlbumReleases } from '../services/albumGroupingService'
-import { splitMultiArtistCredits } from './taxonomyUtils'
+import { isMissingTrackArtist, splitMultiArtistCredits } from './taxonomyUtils'
 
 const ARTIST_PREFS_STORAGE_KEY = 'cadence:artist_editorial_prefs:v1'
+
+export interface ResolvedArtistCredit {
+  artistId?: string
+  name: string
+  role: string
+}
+
+export function normalizeArtistAlias(name: string): string {
+  return name.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase()
+}
+
+function normalizeProjectedCreditRole(role?: string): string {
+  const trimmed = (role || '').trim()
+  const lower = trimmed.toLowerCase()
+  if (lower === 'primary' || lower === 'primary_artist' || lower === 'performer') return 'Performer'
+  if (lower === 'featured' || lower === 'featured_artist' || lower === 'featured performer') return 'Featured'
+  if (lower === 'composer') return 'Composer'
+  if (lower === 'albumartist' || lower === 'album_artist' || lower === 'album artist') return 'AlbumArtist'
+  return trimmed || 'Performer'
+}
+
+export function resolveArtistCredits(track: Track): ResolvedArtistCredit[] {
+  if (Array.isArray(track.credits) && track.credits.length > 0) {
+    const valid = track.credits
+      .filter((c) => Boolean(c.personName?.trim()) && !isMissingTrackArtist(c.personName))
+      .map((c) => ({
+        artistId: c.personId?.trim() || undefined,
+        name: c.personName.trim(),
+        role: normalizeProjectedCreditRole(c.role),
+      }))
+    if (valid.length > 0) {
+      const nonAlbumCredits = valid.filter((c) => c.role !== 'AlbumArtist')
+      return nonAlbumCredits.length > 0 ? nonAlbumCredits : valid
+    }
+  }
+
+  const fallback: ResolvedArtistCredit[] = []
+  if (track.composerName?.trim()) {
+    for (const s of splitMultiArtistCredits(track.composerName, 'Composer')) {
+      if (!s.name.trim() || isMissingTrackArtist(s.name)) continue
+      fallback.push({ name: s.name.trim(), role: s.role })
+    }
+  }
+  if (track.artistCredit?.trim()) {
+    for (const s of splitMultiArtistCredits(track.artistCredit, 'Performer')) {
+      if (!s.name.trim() || isMissingTrackArtist(s.name)) continue
+      fallback.push({ name: s.name.trim(), role: s.role })
+    }
+  }
+  return fallback
+}
 
 export interface ClientArtistPreference {
   portraitUrl?: string
@@ -78,19 +129,22 @@ export function deriveCanonicalArtistsFromCatalog(
     }
   >()
 
-  const ensureEntry = (rawName: string) => {
+  const ensureEntry = (rawName: string, explicitArtistId?: string) => {
     const trimmed = rawName.trim()
-    const key = trimmed.toLowerCase()
-    let entry = artistMap.get(key)
+    const aliasKey = normalizeArtistAlias(trimmed) || trimmed.toLowerCase()
+    let entry = artistMap.get(aliasKey)
+    const cleanExplicitId = explicitArtistId?.trim()
     if (!entry) {
       entry = {
-        id: `art-${key.replace(/[^a-z0-9]/g, '_')}`,
+        id: cleanExplicitId || `art-${trimmed.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
         name: trimmed,
         albums: new Set(),
         tracks: new Set(),
         roles: new Set(),
       }
-      artistMap.set(key, entry)
+      artistMap.set(aliasKey, entry)
+    } else if (cleanExplicitId && entry.id.startsWith('art-')) {
+      entry.id = cleanExplicitId
     }
     return entry
   }
@@ -98,49 +152,45 @@ export function deriveCanonicalArtistsFromCatalog(
   for (const r of releases) {
     const masterReleaseId = releaseToMasterId.get(r.id) || r.id
     if (r.composerName?.trim()) {
-      const entry = ensureEntry(r.composerName)
-      entry.albums.add(masterReleaseId)
-      entry.roles.add('Composer')
-    }
-    if (r.artistCredit?.trim()) {
-      for (const s of splitMultiArtistCredits(r.artistCredit, 'Performer')) {
-        if (!s.name.trim()) continue
+      for (const s of splitMultiArtistCredits(r.composerName, 'Composer')) {
+        if (!s.name.trim() || isMissingTrackArtist(s.name)) continue
         const entry = ensureEntry(s.name)
         entry.albums.add(masterReleaseId)
         entry.roles.add(s.role)
+      }
+    }
+    if (r.artistCredit?.trim() && !isMissingTrackArtist(r.artistCredit)) {
+      for (const s of splitMultiArtistCredits(r.artistCredit, 'AlbumArtist')) {
+        if (!s.name.trim() || isMissingTrackArtist(s.name)) continue
+        const entry = ensureEntry(s.name)
+        entry.albums.add(masterReleaseId)
+        entry.roles.add('AlbumArtist')
       }
     }
   }
 
   for (const t of tracks) {
     const masterReleaseId = (t.releaseId && releaseToMasterId.get(t.releaseId)) || t.releaseId
-    if (t.composerName?.trim()) {
-      const entry = ensureEntry(t.composerName)
+    for (const credit of resolveArtistCredits(t)) {
+      if (!credit.name.trim() || isMissingTrackArtist(credit.name)) continue
+      const entry = ensureEntry(credit.name, credit.artistId)
       if (masterReleaseId) entry.albums.add(masterReleaseId)
       entry.tracks.add(t.id)
-      entry.roles.add('Composer')
-    }
-    if (t.artistCredit?.trim()) {
-      for (const s of splitMultiArtistCredits(t.artistCredit, 'Performer')) {
-        if (!s.name.trim()) continue
-        const entry = ensureEntry(s.name)
-        if (masterReleaseId) entry.albums.add(masterReleaseId)
-        entry.tracks.add(t.id)
-        entry.roles.add(s.role)
-      }
+      entry.roles.add(credit.role)
     }
   }
 
   const summaries: ArtistSummary[] = []
   for (const [key, item] of artistMap.entries()) {
+    if (isMissingTrackArtist(item.name)) continue
     if (item.tracks.size === 0 && item.albums.size === 0) continue
     const rolesArr = Array.from(item.roles)
     const primaryRole = rolesArr.includes('Composer')
       ? 'Composer'
-      : rolesArr.includes('Performer')
+      : rolesArr.some((r) => r === 'Performer' || r === 'Featured' || r === 'Featured Performer')
         ? 'Performer'
         : rolesArr[0] || 'Performer'
-    const cached = prefs[item.id.toLowerCase()] ?? prefs[key]
+    const cached = prefs[item.id.toLowerCase()] ?? prefs[item.name.toLowerCase()] ?? prefs[key]
     summaries.push({
       id: item.id,
       name: item.name,
@@ -164,30 +214,55 @@ export function deriveCanonicalArtistDetailFromCatalog(
 ): ArtistDetail | null {
   if (releases.length === 0 && tracks.length === 0) return null
   const summaries = deriveCanonicalArtistsFromCatalog(releases, tracks, splitReleaseIds)
+  const requestedAlias = normalizeArtistAlias(artistId)
   const summary = summaries.find(
-    (s) => s.id === artistId || s.name.toLowerCase() === artistId.toLowerCase(),
+    (s) =>
+      s.id === artistId ||
+      s.name.toLowerCase() === artistId.toLowerCase() ||
+      (requestedAlias.length > 0 && normalizeArtistAlias(s.name) === requestedAlias),
   )
-  if (!summary) return null
+  if (!summary || isMissingTrackArtist(summary.name)) return null
 
   const normName = summary.name.toLowerCase()
+  const targetAlias = normalizeArtistAlias(summary.name)
   const prefs = readArtistPreferences()
-  const cached = prefs[summary.id.toLowerCase()] ?? prefs[normName]
+  const cached = prefs[summary.id.toLowerCase()] ?? prefs[normName] ?? prefs[targetAlias]
   const releaseById = new Map(releases.map((r) => [r.id, r]))
 
-  const matchingReleases = releases.filter(
-    (r) =>
-      (r.composerName && r.composerName.toLowerCase().includes(normName)) ||
-      (r.artistCredit && r.artistCredit.toLowerCase().includes(normName)),
-  )
+  const matchesSummaryCredit = (credit: { artistId?: string; name: string }): boolean => {
+    if (!credit.name.trim() || isMissingTrackArtist(credit.name)) return false
+    if (credit.artistId && summary.id && !summary.id.startsWith('art-') && credit.artistId === summary.id) {
+      return true
+    }
+    return targetAlias.length > 0 && normalizeArtistAlias(credit.name) === targetAlias
+  }
 
   const appearingTracks: ArtistCreditItem[] = []
+  const appearingReleaseIds = new Set<string>()
   for (const t of tracks) {
-    const isComposer = Boolean(t.composerName?.toLowerCase().includes(normName))
-    const isPerformer = Boolean(t.artistCredit?.toLowerCase().includes(normName))
-    if (!isComposer && !isPerformer) continue
-    const coArtists = splitMultiArtistCredits(t.artistCredit || '')
-      .map((s) => s.name)
-      .filter((n) => n.toLowerCase() !== normName)
+    const resolved = resolveArtistCredits(t)
+    const matched = resolved.filter(matchesSummaryCredit)
+    if (matched.length === 0) continue
+
+    const role = matched.some((c) => c.role === 'Composer')
+      ? 'Composer'
+      : matched.some((c) => c.role === 'Performer')
+        ? 'Performer'
+        : matched[0].role
+
+    const coArtists: string[] = []
+    const coSeen = new Set<string>()
+    for (const c of resolved) {
+      if (c.role === 'Composer' || c.role === 'AlbumArtist') continue
+      if (matchesSummaryCredit(c)) continue
+      const coAlias = normalizeArtistAlias(c.name)
+      if (coAlias && !coSeen.has(coAlias)) {
+        coSeen.add(coAlias)
+        coArtists.push(c.name)
+      }
+    }
+
+    if (t.releaseId) appearingReleaseIds.add(t.releaseId)
     const rel = releaseById.get(t.releaseId)
     appearingTracks.push({
       trackId: t.id,
@@ -196,7 +271,7 @@ export function deriveCanonicalArtistDetailFromCatalog(
       releaseId: t.releaseId,
       releaseTitle: rel?.title || t.albumTitle || 'Unknown Release',
       releaseYear: rel?.releaseYear ?? t.canonicalReleaseYear,
-      role: isComposer ? 'Composer' : 'Performer',
+      role,
       format: t.format,
       sampleRate: t.sampleRate,
       bitDepth: t.bitDepth,
@@ -206,6 +281,24 @@ export function deriveCanonicalArtistDetailFromCatalog(
       coArtists,
     })
   }
+
+  const matchingReleases = releases.filter((r) => {
+    if (appearingReleaseIds.has(r.id)) return true
+    if (
+      r.composerName?.trim() &&
+      splitMultiArtistCredits(r.composerName, 'Composer').some((c) => matchesSummaryCredit(c))
+    ) {
+      return true
+    }
+    if (
+      r.artistCredit?.trim() &&
+      !isMissingTrackArtist(r.artistCredit) &&
+      splitMultiArtistCredits(r.artistCredit, 'AlbumArtist').some((c) => matchesSummaryCredit(c))
+    ) {
+      return true
+    }
+    return false
+  })
 
   const groupedMatching = groupAlbumReleases(matchingReleases, new Set(splitReleaseIds ?? []))
   return {

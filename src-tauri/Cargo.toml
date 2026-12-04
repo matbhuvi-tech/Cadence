@@ -46,7 +46,7 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop", "bundled-sqlite"]
-bundled-sqlite = ["rusqlite/bundled"]
+bundled-sqlite = ["rusqlite/bundled", "dep:symphonia", "dep:rusty-chromaprint", "dep:base64"]
 engine-audio = [
     "bundled-sqlite",
     "dep:socket2",

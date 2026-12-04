@@ -2,26 +2,31 @@ use super::artwork_worker::{process_album_artwork_item, process_artist_artwork_i
 use super::gate::GateRegistry;
 use super::image_store::ImageStore;
 use super::matcher::{
-    evaluate_album_candidates, is_placeholder_value, parse_filename_evidence,
-    parse_folder_path_evidence, CandidateAlbum, CatalogueFolderVocabulary, LocalAlbum,
-    LocalTrack, MatchOutcome, ParsedFolderEvidence,
+    evaluate_album_candidates, evaluate_recording_candidates_for_track, is_missing_track_artist,
+    is_placeholder_value, is_va_artist, parse_filename_evidence, parse_folder_path_evidence,
+    CandidateAlbum, CatalogueFolderVocabulary, CreditProvenance, LocalAlbum, LocalTrack,
+    MatchOutcome, ParsedFolderEvidence, TrackProposal, TrackResolutionDecision,
+    TrackResolutionOutcome,
 };
 use super::providers::{
-    AppleMusicProvider, ExternalArtworkProvider, MetadataProvider, MusicBrainzProvider,
-    ProviderError,
+    AcoustIdClient, AcoustIdProvider, AppleMusicProvider, ExternalArtworkProvider,
+    MetadataProvider, MusicBrainzProvider, ProviderError, RecordingCandidate,
 };
 use super::schema::{
     build_catalogue_folder_vocabulary, compute_release_raw_signature, ensure_schema,
     enqueue_folder_evidence_candidates, epoch_secs, get_enrichment_config,
-    is_entity_or_field_user_locked, is_release_in_corrupted_duplicate_cluster,
-    list_watched_root_paths, mark_curate_queue_projection_stale,
-    seed_pending_albums_and_artwork, ProviderGateSnapshot,
+    get_strict_track_auto_apply, is_entity_or_field_user_locked,
+    is_release_in_corrupted_duplicate_cluster, list_watched_root_paths,
+    mark_curate_queue_projection_stale, reconcile_release_effective_credits,
+    reconcile_track_effective_credits, resolve_acoustid_api_key,
+    run_incremental_track_artist_requeue_step_with_stats, seed_pending_albums_and_artwork,
+    ProviderGateSnapshot,
 };
 use crate::db::AppDb;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -323,8 +328,19 @@ impl EnrichmentWorker {
         } else {
             None
         };
+        let acoustid_client: Option<Arc<dyn AcoustIdClient>> = if config.enable_external {
+            Some(Arc::new(AcoustIdProvider::new(Arc::clone(&gates))))
+        } else {
+            None
+        };
 
-        Self::start_with_providers(config, gate, providers, ext_art)
+        Self::start_with_providers_and_acoustid(
+            config,
+            gate,
+            providers,
+            ext_art,
+            acoustid_client,
+        )
     }
 
     pub fn start_with_providers(
@@ -333,12 +349,28 @@ impl EnrichmentWorker {
         providers: Vec<Arc<dyn MetadataProvider>>,
         external_artwork: Option<Arc<dyn ExternalArtworkProvider>>,
     ) -> Self {
+        Self::start_with_providers_and_acoustid(config, gate, providers, external_artwork, None)
+    }
+
+    pub fn start_with_providers_and_acoustid(
+        config: EnrichmentWorkerConfig,
+        gate: Arc<EnrichmentIdleGate>,
+        providers: Vec<Arc<dyn MetadataProvider>>,
+        external_artwork: Option<Arc<dyn ExternalArtworkProvider>>,
+        acoustid_client: Option<Arc<dyn AcoustIdClient>>,
+    ) -> Self {
         let gate_thread = Arc::clone(&gate);
         let join = thread::Builder::new()
             .name("cadence-enrichment".into())
             .spawn(move || {
                 apply_background_thread_isolation();
-                run_worker_loop(config, gate_thread, providers, external_artwork);
+                run_worker_loop(
+                    config,
+                    gate_thread,
+                    providers,
+                    external_artwork,
+                    acoustid_client,
+                );
             })
             .ok();
 
@@ -412,6 +444,7 @@ fn run_worker_loop(
     gate: Arc<EnrichmentIdleGate>,
     providers: Vec<Arc<dyn MetadataProvider>>,
     external_artwork: Option<Arc<dyn ExternalArtworkProvider>>,
+    acoustid_client: Option<Arc<dyn AcoustIdClient>>,
 ) {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -423,6 +456,7 @@ fn run_worker_loop(
         return;
     };
     let store = ImageStore::new(config.artwork_dir);
+    let data_dir = config.db_path.parent().map(Path::to_path_buf);
 
     let mut pending_catalog_flush = 0usize;
     let mut last_change_at: Option<Instant> = None;
@@ -608,6 +642,43 @@ fn run_worker_loop(
                 continue;
             }
 
+            // Step A2: Incremental 100-track cursor migration & track-artist requeue
+            if gate.is_idle_now() {
+                match run_incremental_track_artist_requeue_step_with_stats(&mut conn, 100) {
+                    Ok((more_remain, requeued, cleaned)) => {
+                        if more_remain || requeued > 0 || cleaned > 0 {
+                            did_work = true;
+                        }
+                        if requeued > 0 || cleaned > 0 {
+                            pending_catalog_flush += 1;
+                            last_change_at = Some(Instant::now());
+                            gate.push_event(
+                                "enrichment.updated",
+                                json!({
+                                    "migration": "track_artist_enrichment_v1",
+                                    "requeuedTracks": requeued,
+                                    "cleanedInferredOverlays": cleaned,
+                                }),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        crate::diag_log!(
+                            crate::diagnostics::DiagCategory::Enrichment,
+                            0,
+                            0,
+                            0,
+                            "track_artist_migration_error",
+                            "error={error}"
+                        );
+                    }
+                }
+            }
+
+            if !gate.is_idle_now() {
+                continue;
+            }
+
             // Step B: Text Metadata Enrichment (1 album per step)
             if !providers.is_empty() {
                 if let Some(release_id) = next_pending_album(&conn) {
@@ -620,6 +691,32 @@ fn run_worker_loop(
                         config.db_path.parent(),
                     ));
                     gate.set_current_album(None);
+                    if changed {
+                        pending_catalog_flush += 1;
+                        last_change_at = Some(Instant::now());
+                    }
+                }
+            }
+
+            if !gate.is_idle_now() {
+                continue;
+            }
+
+            // Step B2: Individual Track-Artist Resolution (1 track per idle tick)
+            if !providers.is_empty() || acoustid_client.is_some() {
+                if let Some((track_id, release_id)) = next_pending_track(&conn) {
+                    did_work = true;
+                    let strict_holdout = get_strict_track_auto_apply(&conn);
+                    let changed = rt.block_on(process_track_artist_resolution_with_acoustid(
+                        &mut conn,
+                        &track_id,
+                        &release_id,
+                        &providers,
+                        acoustid_client.as_ref(),
+                        &gate,
+                        strict_holdout,
+                        data_dir.as_deref(),
+                    ));
                     if changed {
                         pending_catalog_flush += 1;
                         last_change_at = Some(Instant::now());
@@ -774,6 +871,29 @@ fn next_pending_album(conn: &Connection) -> Option<String> {
     .flatten()
 }
 
+pub(crate) fn next_pending_track(conn: &Connection) -> Option<(String, String)> {
+    let now = epoch_secs();
+    conn.query_row(
+        "SELECT ets.track_id, ets.release_id
+         FROM enrichment_track_state ets
+         JOIN tracks t ON t.id = ets.track_id
+         WHERE ets.status = 'pending'
+           AND ets.next_retry_at <= ?1
+           AND t.is_online != 0
+         ORDER BY
+           CASE WHEN NULLIF(TRIM(t.musicbrainz_recording_id), '') IS NOT NULL THEN 0 ELSE 1 END ASC,
+           ets.attempt_count ASC,
+           ets.updated_at ASC,
+           ets.track_id ASC
+         LIMIT 1",
+        params![now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub fn load_local_album_for_matching(
     conn: &Connection,
     release_id: &str,
@@ -917,7 +1037,7 @@ pub fn load_local_album_from_folder_evidence(
     let mut tracks = Vec::new();
     let mut max_disc = folder_ev.disc_number.unwrap_or(1);
     let mut stmt = conn.prepare(
-        "SELECT id, file_name, folder_path, duration_secs
+        "SELECT id, file_name, folder_path, duration_secs, musicbrainz_recording_id
          FROM tracks
          WHERE release_id = ?1 AND is_online != 0
          ORDER BY file_name ASC, id ASC",
@@ -928,9 +1048,10 @@ pub fn load_local_album_from_folder_evidence(
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, f64>(3)?,
+            r.get::<_, Option<String>>(4)?,
         ))
     })? {
-        let (track_id, file_name, track_folder_path, duration_secs) = row?;
+        let (track_id, file_name, track_folder_path, duration_secs, mb_recording_id) = row?;
         let fn_ev = parse_filename_evidence(&file_name);
         let track_disc = fn_ev
             .disc_number
@@ -954,7 +1075,7 @@ pub fn load_local_album_from_folder_evidence(
             disc_number: track_disc,
             duration_secs,
             release_year: folder_ev.year_hint,
-            mb_recording_id: None,
+            mb_recording_id,
             original_album: None,
             is_compilation: folder_ev.is_compilation_hint,
             locked_fields,
@@ -1244,17 +1365,43 @@ pub async fn process_text_enrichment_album(
                     _ => None,
                 };
                 if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                    let (prov_opt, credits_json_opt): (Option<String>, Option<String>) =
+                        if field == "track_artist" {
+                            let prov = serde_json::to_value(tr.artist_provenance)
+                                .ok()
+                                .and_then(|val| val.as_str().map(str::to_string));
+                            let cj = (!tr.structured_credits.is_empty())
+                                .then(|| serde_json::to_string(&tr.structured_credits).ok())
+                                .flatten();
+                            (prov, cj)
+                        } else {
+                            (None, None)
+                        };
                     let _ = tx.execute(
                         "INSERT INTO metadata_overlays
-                            (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
-                         VALUES('track', ?1, ?2, ?3, 'auto', ?4, ?5, ?6, 0, ?7, CURRENT_TIMESTAMP)
+                            (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, credit_provenance, structured_credits_json, updated_at)
+                         VALUES('track', ?1, ?2, ?3, 'auto', ?4, ?5, ?6, 0, ?7, ?8, ?9, CURRENT_TIMESTAMP)
                          ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
                             value_text = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.value_text ELSE excluded.value_text END,
                             origin = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.origin ELSE 'auto' END,
                             provider = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.provider ELSE excluded.provider END,
+                            confidence = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.confidence ELSE excluded.confidence END,
+                            distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
+                            credit_provenance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.credit_provenance ELSE excluded.credit_provenance END,
+                            structured_credits_json = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.structured_credits_json ELSE excluded.structured_credits_json END,
                             source_signature = excluded.source_signature,
                             updated_at = CURRENT_TIMESTAMP",
-                        params![tr.local_track_id, field, v, prop.provider, conf, tr.track_distance, sig],
+                        params![
+                            tr.local_track_id,
+                            field,
+                            v,
+                            prop.provider,
+                            conf,
+                            tr.track_distance,
+                            sig,
+                            prov_opt,
+                            credits_json_opt
+                        ],
                     );
                     applied_any = true;
                 }
@@ -1357,6 +1504,8 @@ pub async fn process_text_enrichment_album(
         let _ = mark_curate_queue_projection_stale(&tx, release_id);
     }
 
+    sync_release_track_states_after_album(&tx, release_id, &local, &eval, prov_opt);
+
     if is_dup_cluster {
         // Demote polluted local artwork so artwork worker fetches authentic artwork instead of keeping a shared corrupted cover
         let updated_art = tx
@@ -1412,6 +1561,10 @@ pub async fn process_text_enrichment_album(
         }
     }
 
+    if reconcile_release_effective_credits(&tx, release_id).is_err() {
+        return false;
+    }
+
     if tx.commit().is_err() {
         return false;
     }
@@ -1464,4 +1617,1274 @@ pub(crate) fn compute_transient_defer_secs(
     }
     let base = retry_delay.map(|d| d.as_secs() as i64).unwrap_or(30).max(10);
     Some((base * (1i64 << attempts.clamp(0, 4))).min(600))
+}
+
+fn upsert_track_state(
+    tx: &rusqlite::Transaction<'_>,
+    track_id: &str,
+    release_id: &str,
+    status: &str,
+    resolution_route: &str,
+    reason_code: Option<&str>,
+    provider: Option<&str>,
+    matched_recording_id: Option<&str>,
+    confidence: Option<f64>,
+    proposal_json: Option<&str>,
+    last_error: Option<&str>,
+) {
+    let _ = tx.execute(
+        "INSERT INTO enrichment_track_state
+            (track_id, release_id, status, resolution_route, reason_code, provider, matched_recording_id, confidence, proposal_json, attempt_count, next_retry_at, last_error, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10, CURRENT_TIMESTAMP)
+         ON CONFLICT(track_id) DO UPDATE SET
+            release_id = excluded.release_id,
+            status = excluded.status,
+            resolution_route = excluded.resolution_route,
+            reason_code = excluded.reason_code,
+            provider = excluded.provider,
+            matched_recording_id = excluded.matched_recording_id,
+            confidence = excluded.confidence,
+            proposal_json = excluded.proposal_json,
+            attempt_count = 0,
+            next_retry_at = 0,
+            last_error = excluded.last_error,
+            updated_at = CURRENT_TIMESTAMP",
+        params![
+            track_id,
+            release_id,
+            status,
+            resolution_route,
+            reason_code,
+            provider,
+            matched_recording_id,
+            confidence,
+            proposal_json,
+            last_error
+        ],
+    );
+}
+
+fn sync_release_track_states_after_album(
+    tx: &rusqlite::Transaction<'_>,
+    release_id: &str,
+    local: &LocalAlbum,
+    eval: &super::matcher::MatchEvaluation,
+    prov_opt: Option<&str>,
+) {
+    let rows: Vec<(String, String)> = {
+        let Ok(mut stmt) = tx.prepare(
+            "SELECT t.id, COALESCE(NULLIF(TRIM(ov.value_text), ''), TRIM(t.artist_credit), '')
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov
+                 ON ov.entity_type = 'track'
+                AND ov.entity_id = t.id
+                AND ov.field_name = 'track_artist'
+             WHERE t.release_id = ?1 AND t.is_online != 0",
+        ) else {
+            return;
+        };
+        let Ok(mapped) = stmt.query_map(params![release_id], |r| Ok((r.get(0)?, r.get(1)?))) else {
+            return;
+        };
+        mapped.filter_map(Result::ok).collect()
+    };
+
+    let track_prop_map: HashMap<&str, &TrackProposal> = eval
+        .proposal
+        .as_ref()
+        .map(|p| {
+            p.tracks
+                .iter()
+                .map(|tp| (tp.local_track_id.as_str(), tp))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for (tid, eff_artist) in rows {
+        let locked = local.album_locked
+            || is_entity_or_field_user_locked(tx, "track", &tid, "track_artist").unwrap_or(false);
+        if locked {
+            upsert_track_state(
+                tx,
+                &tid,
+                release_id,
+                "user_locked",
+                "album_pair",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            continue;
+        }
+
+        if !is_missing_track_artist(&eff_artist) {
+            let tp_opt = track_prop_map.get(tid.as_str()).copied();
+            let auto_by_pair = tp_opt.is_some_and(|tp| {
+                tp.auto_apply_fields.iter().any(|f| f == "track_artist")
+            });
+            if auto_by_pair {
+                upsert_track_state(
+                    tx,
+                    &tid,
+                    release_id,
+                    "resolved_auto",
+                    "album_pair",
+                    None,
+                    prov_opt,
+                    tp_opt.and_then(|tp| tp.matched_recording_id.as_deref()),
+                    Some((1.0 - eval.effective_distance).clamp(0.0, 1.0)),
+                    None,
+                    None,
+                );
+            } else {
+                // Track already had a known artist; clear stale non-resolved queue state
+                // without inflating trackArtistsAutoApplied / resolvedByRoute.album_pair.
+                let _ = tx.execute(
+                    "DELETE FROM enrichment_track_state
+                     WHERE track_id = ?1
+                       AND status IN ('pending', 'needs_review', 'no_match', 'failed')",
+                    params![tid],
+                );
+            }
+        } else if let Some(tp) = track_prop_map
+            .get(tid.as_str())
+            .copied()
+            .filter(|tp| tp.review_fields.iter().any(|f| f == "track_artist"))
+        {
+            let tp_json = serde_json::to_string(tp).ok();
+            let conf = Some((1.0 - tp.track_distance).clamp(0.0, 1.0));
+            upsert_track_state(
+                tx,
+                &tid,
+                release_id,
+                "needs_review",
+                "album_pair",
+                tp.review_reason.as_deref(),
+                prov_opt,
+                tp.matched_recording_id.as_deref(),
+                conf,
+                tp_json.as_deref(),
+                None,
+            );
+        } else {
+            upsert_track_state(
+                tx,
+                &tid,
+                release_id,
+                "pending",
+                "album_pair",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+    }
+}
+
+const ACOUSTID_MIN_SCORE: f64 = 0.85;
+const ACOUSTID_STRICT_AUTO_SCORE: f64 = 0.95;
+const ACOUSTID_MAX_DURATION_DELTA_SECS: f64 = 5.0;
+const ACOUSTID_POSITIVE_CACHE_TTL_SECS: i64 = 30 * 86_400;
+const ACOUSTID_NEGATIVE_CACHE_TTL_SECS: i64 = 7 * 86_400;
+
+fn is_valid_cached_fingerprint(fp: &str) -> bool {
+    let trimmed = fp.trim();
+    !trimmed.is_empty() && trimmed != "ERROR_UNREADABLE" && trimmed != "UNSUPPORTED_DSD"
+}
+
+enum LocalFingerprintResult {
+    Ok(String, i32),
+    Cancelled,
+    UnsupportedDsd,
+    Failed(String),
+}
+
+#[cfg(feature = "bundled-sqlite")]
+fn generate_local_fingerprint(
+    path: &Path,
+    max_duration_secs: u32,
+    gate: &EnrichmentIdleGate,
+) -> LocalFingerprintResult {
+    match crate::fingerprint::generate_fingerprint_cancellable(path, max_duration_secs, || {
+        !gate.is_idle_now()
+    }) {
+        Ok((fp, dur)) => LocalFingerprintResult::Ok(fp, dur),
+        Err(crate::fingerprint::FingerprintError::Cancelled) => LocalFingerprintResult::Cancelled,
+        Err(crate::fingerprint::FingerprintError::UnsupportedDsd) => {
+            LocalFingerprintResult::UnsupportedDsd
+        }
+        Err(crate::fingerprint::FingerprintError::Io(msg))
+        | Err(crate::fingerprint::FingerprintError::Decode(msg)) => {
+            LocalFingerprintResult::Failed(msg)
+        }
+    }
+}
+
+#[cfg(not(feature = "bundled-sqlite"))]
+fn generate_local_fingerprint(
+    _path: &Path,
+    _max_duration_secs: u32,
+    _gate: &EnrichmentIdleGate,
+) -> LocalFingerprintResult {
+    LocalFingerprintResult::Failed("Fingerprinting feature not enabled in this build".into())
+}
+
+enum AcoustIdFallbackOutcome {
+    Aborted,
+    Deferred,
+    Decision(TrackResolutionDecision),
+    TerminalState {
+        status: &'static str,
+        reason_code: &'static str,
+        last_error: Option<String>,
+    },
+}
+
+fn defer_track_transient(
+    conn: &Connection,
+    track_id: &str,
+    err_msg: &str,
+    retry_delay: Option<Duration>,
+    any_provider_succeeded: bool,
+) -> bool {
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT attempt_count FROM enrichment_track_state WHERE track_id = ?1",
+            params![track_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if let Some(delay) =
+        compute_transient_defer_secs(attempts, retry_delay, any_provider_succeeded)
+    {
+        let next_retry = epoch_secs() + delay;
+        let _ = conn.execute(
+            "UPDATE enrichment_track_state
+             SET attempt_count = ?2, next_retry_at = ?3, last_error = ?4, updated_at = CURRENT_TIMESTAMP
+             WHERE track_id = ?1",
+            params![track_id, attempts + 1, next_retry, err_msg],
+        );
+        return true;
+    }
+    false
+}
+
+fn store_acoustid_cache(
+    conn: &Connection,
+    fingerprint: &str,
+    duration_secs: i32,
+    results: &[(f64, Vec<RecordingCandidate>)],
+) {
+    let has_usable = results
+        .iter()
+        .any(|(score, recs)| *score >= ACOUSTID_MIN_SCORE && !recs.is_empty());
+    let (status, ttl) = if has_usable {
+        ("matched", ACOUSTID_POSITIVE_CACHE_TTL_SECS)
+    } else {
+        ("no_match", ACOUSTID_NEGATIVE_CACHE_TTL_SECS)
+    };
+    let top_rec = results.iter().find_map(|(score, recs)| {
+        recs.first().map(|rec| (*score, rec))
+    });
+    let mbid = top_rec.map(|(_, r)| r.recording_id.as_str());
+    let canonical_title = top_rec
+        .map(|(_, r)| r.title.trim())
+        .filter(|s| !s.is_empty());
+    let top_score = top_rec.map(|(s, _)| s);
+    let recordings_json = serde_json::to_string(results).ok();
+    let expires_at = epoch_secs() + ttl;
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO acoustid_cache
+            (fingerprint, duration, mbid, canonical_title, canonical_year, score, status, recordings_json, expires_at, resolved_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)",
+        params![
+            fingerprint,
+            duration_secs.max(1),
+            mbid,
+            canonical_title,
+            top_score,
+            status,
+            recordings_json,
+            expires_at
+        ],
+    );
+}
+
+fn evaluate_acoustid_candidates(
+    surviving: Vec<(f64, RecordingCandidate)>,
+    strict_holdout: bool,
+) -> TrackResolutionDecision {
+    if surviving.is_empty() {
+        return TrackResolutionDecision {
+            outcome: TrackResolutionOutcome::NoMatch,
+            resolution_route: "acoustid".to_string(),
+            reason_code: Some("acoustid_no_match".to_string()),
+            provider: None,
+            matched_recording_id: None,
+            proposed_artist: None,
+            artist_provenance: CreditProvenance::Missing,
+            structured_credits: Vec::new(),
+            confidence: 0.0,
+        };
+    }
+
+    let mut groups: BTreeMap<String, Vec<(f64, RecordingCandidate)>> = BTreeMap::new();
+    for (score, rec) in surviving {
+        let norm_artist = crate::db::DbOperations::normalize_artist_alias(&rec.artist);
+        if norm_artist.is_empty() {
+            continue;
+        }
+        groups.entry(norm_artist).or_default().push((score, rec));
+    }
+
+    if groups.is_empty() {
+        return TrackResolutionDecision {
+            outcome: TrackResolutionOutcome::NoMatch,
+            resolution_route: "acoustid".to_string(),
+            reason_code: Some("acoustid_no_match".to_string()),
+            provider: None,
+            matched_recording_id: None,
+            proposed_artist: None,
+            artist_provenance: CreditProvenance::Missing,
+            structured_credits: Vec::new(),
+            confidence: 0.0,
+        };
+    }
+
+    if groups.len() > 1 {
+        let (best_score, rep) = groups
+            .into_values()
+            .max_by(|a, b| {
+                let sa = a.iter().map(|(s, _)| *s).fold(0.0f64, f64::max);
+                let sb = b.iter().map(|(s, _)| *s).fold(0.0f64, f64::max);
+                a.len()
+                    .cmp(&b.len())
+                    .then_with(|| sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .and_then(|v| {
+                v.into_iter().max_by(|a, b| {
+                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                })
+            })
+            .unwrap();
+        return TrackResolutionDecision {
+            outcome: TrackResolutionOutcome::NeedsReview,
+            resolution_route: "acoustid".to_string(),
+            reason_code: Some("acoustid_ambiguous".to_string()),
+            provider: Some("acoustid".to_string()),
+            matched_recording_id: Some(rep.recording_id),
+            proposed_artist: Some(rep.artist),
+            artist_provenance: rep.artist_provenance,
+            structured_credits: rep.structured_credits,
+            confidence: best_score,
+        };
+    }
+
+    let group = groups.into_values().next().unwrap();
+    let (best_score, rep) = group
+        .into_iter()
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap();
+
+    let (outcome, reason_code) = if !strict_holdout || best_score >= ACOUSTID_STRICT_AUTO_SCORE {
+        (TrackResolutionOutcome::ResolvedAuto, None)
+    } else {
+        (
+            TrackResolutionOutcome::NeedsReview,
+            Some("acoustid_review_required".to_string()),
+        )
+    };
+
+    TrackResolutionDecision {
+        outcome,
+        resolution_route: "acoustid".to_string(),
+        reason_code,
+        provider: Some("acoustid".to_string()),
+        matched_recording_id: Some(rep.recording_id),
+        proposed_artist: Some(rep.artist),
+        artist_provenance: rep.artist_provenance,
+        structured_credits: rep.structured_credits,
+        confidence: best_score,
+    }
+}
+
+async fn resolve_track_via_acoustid(
+    conn: &Connection,
+    track_id: &str,
+    local_track: &LocalTrack,
+    providers: &[Arc<dyn MetadataProvider>],
+    acoustid_client: Option<&Arc<dyn AcoustIdClient>>,
+    gate: &EnrichmentIdleGate,
+    strict_holdout: bool,
+    data_dir: Option<&Path>,
+) -> AcoustIdFallbackOutcome {
+    let track_media: Option<(String, String, f64, Option<String>)> = conn
+        .query_row(
+            "SELECT file_path, format, duration_secs, acoustid_fingerprint
+             FROM tracks
+             WHERE id = ?1 AND is_online != 0",
+            params![track_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+
+    let Some((file_path, format, track_duration_secs, cached_fp_opt)) = track_media else {
+        return AcoustIdFallbackOutcome::Aborted;
+    };
+
+    let is_dsd = crate::scanner::dsd::is_dsd_path(Path::new(&file_path))
+        || matches!(
+            format.trim().to_ascii_uppercase().as_str(),
+            "DSF" | "DFF" | "DSDIFF"
+        );
+    if is_dsd {
+        return AcoustIdFallbackOutcome::TerminalState {
+            status: "unsupported_format",
+            reason_code: "unsupported_dsd_fingerprint",
+            last_error: None,
+        };
+    }
+
+    let Some(api_key) = resolve_acoustid_api_key(conn, data_dir) else {
+        return AcoustIdFallbackOutcome::TerminalState {
+            status: "no_match",
+            reason_code: "acoustid_unconfigured",
+            last_error: None,
+        };
+    };
+
+    let (fp, fp_dur) = if let Some(existing_fp) = cached_fp_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_valid_cached_fingerprint(s))
+    {
+        (
+            existing_fp.to_string(),
+            track_duration_secs.round().max(1.0) as i32,
+        )
+    } else {
+        if !gate.is_idle_now() {
+            return AcoustIdFallbackOutcome::Aborted;
+        }
+        match generate_local_fingerprint(Path::new(&file_path), 120, gate) {
+            LocalFingerprintResult::Ok(new_fp, new_dur) => {
+                if !gate.is_idle_now() {
+                    return AcoustIdFallbackOutcome::Aborted;
+                }
+                let _ = conn.execute(
+                    "UPDATE tracks SET acoustid_fingerprint = ?2 WHERE id = ?1",
+                    params![track_id, new_fp],
+                );
+                let dur = if new_dur > 0 {
+                    new_dur
+                } else {
+                    track_duration_secs.round().max(1.0) as i32
+                };
+                (new_fp, dur)
+            }
+            LocalFingerprintResult::Cancelled => return AcoustIdFallbackOutcome::Aborted,
+            LocalFingerprintResult::UnsupportedDsd => {
+                return AcoustIdFallbackOutcome::TerminalState {
+                    status: "unsupported_format",
+                    reason_code: "unsupported_dsd_fingerprint",
+                    last_error: None,
+                };
+            }
+            LocalFingerprintResult::Failed(msg) => {
+                let _ = conn.execute(
+                    "UPDATE tracks SET acoustid_fingerprint = 'ERROR_UNREADABLE' WHERE id = ?1",
+                    params![track_id],
+                );
+                return AcoustIdFallbackOutcome::TerminalState {
+                    status: "failed",
+                    reason_code: "fingerprint_decode_error",
+                    last_error: Some(msg),
+                };
+            }
+        }
+    };
+
+    let now_ts = epoch_secs();
+    let cached_row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT status, recordings_json
+             FROM acoustid_cache
+             WHERE fingerprint = ?1 AND expires_at > ?2",
+            params![fp, now_ts],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+
+    let raw_results: Vec<(f64, Vec<RecordingCandidate>)> = if let Some((status, json_opt)) = cached_row {
+        if status == "no_match" {
+            Vec::new()
+        } else if let Some(parsed) = json_opt
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<(f64, Vec<RecordingCandidate>)>>(raw).ok())
+        {
+            parsed
+        } else {
+            Vec::new()
+        }
+    } else {
+        let Some(client) = acoustid_client else {
+            return AcoustIdFallbackOutcome::TerminalState {
+                status: "no_match",
+                reason_code: "acoustid_unconfigured",
+                last_error: None,
+            };
+        };
+        if !gate.is_idle_now() {
+            return AcoustIdFallbackOutcome::Aborted;
+        }
+        match client
+            .lookup_fingerprint(&api_key, fp_dur, &fp, gate.cancel_notify())
+            .await
+        {
+            Ok(results) => {
+                store_acoustid_cache(conn, &fp, fp_dur, &results);
+                results
+            }
+            Err(ProviderError::Cancelled) => return AcoustIdFallbackOutcome::Aborted,
+            Err(ProviderError::NotFound) => {
+                store_acoustid_cache(conn, &fp, fp_dur, &[]);
+                Vec::new()
+            }
+            Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
+                let err_msg = format!("rate/breaker deferred {}s", d.as_secs());
+                if defer_track_transient(conn, track_id, &err_msg, Some(d), false) {
+                    return AcoustIdFallbackOutcome::Deferred;
+                }
+                return AcoustIdFallbackOutcome::TerminalState {
+                    status: "no_match",
+                    reason_code: "transient_exhausted",
+                    last_error: Some(err_msg),
+                };
+            }
+            Err(ProviderError::Transient(msg)) => {
+                if defer_track_transient(conn, track_id, &msg, None, false) {
+                    return AcoustIdFallbackOutcome::Deferred;
+                }
+                return AcoustIdFallbackOutcome::TerminalState {
+                    status: "no_match",
+                    reason_code: "transient_exhausted",
+                    last_error: Some(msg),
+                };
+            }
+        }
+    };
+
+    let local_dur = if local_track.duration_secs > 0.0 {
+        local_track.duration_secs
+    } else {
+        fp_dur as f64
+    };
+
+    let mut candidate_pairs: Vec<(f64, RecordingCandidate)> = Vec::new();
+    for (score, recs) in raw_results {
+        if score < ACOUSTID_MIN_SCORE {
+            continue;
+        }
+        for rec in recs {
+            let dur_ok = rec.duration_secs.is_none_or(|cd| {
+                cd <= 0.0
+                    || local_dur <= 0.0
+                    || (local_dur - cd).abs() <= ACOUSTID_MAX_DURATION_DELTA_SECS
+            });
+            if dur_ok {
+                candidate_pairs.push((score, rec));
+            }
+        }
+    }
+
+    if candidate_pairs.is_empty() {
+        return AcoustIdFallbackOutcome::Decision(evaluate_acoustid_candidates(
+            Vec::new(),
+            strict_holdout,
+        ));
+    }
+
+    // Hydrate top recording MBIDs when artist credits or duration are missing
+    let mut hydrated_map: HashMap<String, RecordingCandidate> = HashMap::new();
+    let mut hydration_transient: Option<(String, Option<Duration>)> = None;
+    let mut any_hydration_succeeded = false;
+    let mut hydrated_attempts = 0usize;
+
+    for (_, rec) in &candidate_pairs {
+        if hydrated_attempts >= 3 {
+            break;
+        }
+        let needs_hydration = is_missing_track_artist(&rec.artist)
+            || rec.structured_credits.is_empty()
+            || rec.duration_secs.is_none();
+        if !needs_hydration
+            || !crate::scanner::media::is_valid_uuid(&rec.recording_id)
+            || hydrated_map.contains_key(&rec.recording_id)
+        {
+            continue;
+        }
+        hydrated_attempts += 1;
+        for provider in providers {
+            if !gate.is_idle_now() {
+                return AcoustIdFallbackOutcome::Aborted;
+            }
+            match provider
+                .lookup_recording_by_id(&rec.recording_id, gate.cancel_notify())
+                .await
+            {
+                Ok(Some(hydrated)) => {
+                    any_hydration_succeeded = true;
+                    hydrated_map.insert(rec.recording_id.clone(), hydrated);
+                    break;
+                }
+                Ok(None) => {
+                    any_hydration_succeeded = true;
+                }
+                Err(ProviderError::Cancelled) => return AcoustIdFallbackOutcome::Aborted,
+                Err(ProviderError::NotFound) => {
+                    any_hydration_succeeded = true;
+                }
+                Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
+                    hydration_transient =
+                        Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
+                }
+                Err(ProviderError::Transient(msg)) => {
+                    hydration_transient = Some((msg, None));
+                }
+            }
+        }
+    }
+
+    let mut surviving: Vec<(f64, RecordingCandidate)> = Vec::new();
+    for (score, mut rec) in candidate_pairs {
+        if let Some(h) = hydrated_map.get(&rec.recording_id) {
+            if !h.title.is_empty() {
+                rec.title = h.title.clone();
+            }
+            if !is_missing_track_artist(&h.artist) {
+                rec.artist = h.artist.clone();
+                rec.artist_provenance = h.artist_provenance;
+            }
+            if !h.structured_credits.is_empty() {
+                rec.structured_credits = h.structured_credits.clone();
+            }
+            if h.duration_secs.is_some() {
+                rec.duration_secs = h.duration_secs;
+            }
+            if !h.release_titles.is_empty() {
+                rec.release_titles = h.release_titles.clone();
+            }
+        }
+
+        let dur_ok = rec.duration_secs.is_none_or(|cd| {
+            cd <= 0.0
+                || local_dur <= 0.0
+                || (local_dur - cd).abs() <= ACOUSTID_MAX_DURATION_DELTA_SECS
+        });
+        let artist_ok = !is_missing_track_artist(&rec.artist)
+            && !matches!(
+                rec.artist_provenance,
+                CreditProvenance::ReleaseInferred | CreditProvenance::Missing
+            );
+        if dur_ok && artist_ok {
+            surviving.push((score, rec));
+        }
+    }
+
+    if surviving.is_empty() {
+        if let Some((err_msg, retry_delay)) = hydration_transient {
+            if defer_track_transient(conn, track_id, &err_msg, retry_delay, any_hydration_succeeded)
+            {
+                return AcoustIdFallbackOutcome::Deferred;
+            }
+            return AcoustIdFallbackOutcome::TerminalState {
+                status: "no_match",
+                reason_code: "transient_exhausted",
+                last_error: Some(err_msg),
+            };
+        }
+    }
+
+    AcoustIdFallbackOutcome::Decision(evaluate_acoustid_candidates(surviving, strict_holdout))
+}
+
+pub async fn process_track_artist_resolution(
+    conn: &mut Connection,
+    track_id: &str,
+    release_id: &str,
+    providers: &[Arc<dyn MetadataProvider>],
+    gate: &EnrichmentIdleGate,
+    strict_holdout: bool,
+) -> bool {
+    process_track_artist_resolution_with_acoustid(
+        conn,
+        track_id,
+        release_id,
+        providers,
+        None,
+        gate,
+        strict_holdout,
+        None,
+    )
+    .await
+}
+
+pub async fn process_track_artist_resolution_with_acoustid(
+    conn: &mut Connection,
+    track_id: &str,
+    release_id: &str,
+    providers: &[Arc<dyn MetadataProvider>],
+    acoustid_client: Option<&Arc<dyn AcoustIdClient>>,
+    gate: &EnrichmentIdleGate,
+    strict_holdout: bool,
+    data_dir: Option<&Path>,
+) -> bool {
+    if !gate.is_idle_now() {
+        return false;
+    }
+
+    let eff_artist: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(NULLIF(TRIM(ov.value_text), ''), TRIM(t.artist_credit), '')
+             FROM tracks t
+             LEFT JOIN metadata_overlays ov
+                 ON ov.entity_type = 'track'
+                AND ov.entity_id = t.id
+                AND ov.field_name = 'track_artist'
+             WHERE t.id = ?1 AND t.is_online != 0",
+            params![track_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+
+    let Some(eff_artist) = eff_artist else {
+        let _ = conn.execute(
+            "DELETE FROM enrichment_track_state WHERE track_id = ?1",
+            params![track_id],
+        );
+        return false;
+    };
+
+    let route: String = conn
+        .query_row(
+            "SELECT COALESCE(enrichment_route, 'standard') FROM enrichment_album_state WHERE release_id = ?1",
+            params![release_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None)
+        .unwrap_or_else(|| "standard".into());
+
+    let local_album = if route == "folder_evidence" {
+        let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
+        let vocab = build_catalogue_folder_vocabulary(conn).unwrap_or_default();
+        match load_local_album_from_folder_evidence(conn, release_id, &watched_roots, &vocab) {
+            Ok(Some((loc, _))) => loc,
+            _ => {
+                let _ = conn.execute(
+                    "DELETE FROM enrichment_track_state WHERE track_id = ?1",
+                    params![track_id],
+                );
+                return false;
+            }
+        }
+    } else {
+        match load_local_album_for_matching(conn, release_id) {
+            Ok(Some(loc)) => loc,
+            _ => {
+                let _ = conn.execute(
+                    "DELETE FROM enrichment_track_state WHERE track_id = ?1",
+                    params![track_id],
+                );
+                return false;
+            }
+        }
+    };
+
+    let Some(local_track) = local_album
+        .tracks
+        .iter()
+        .find(|t| t.track_id == track_id)
+        .cloned()
+    else {
+        let _ = conn.execute(
+            "DELETE FROM enrichment_track_state WHERE track_id = ?1",
+            params![track_id],
+        );
+        return false;
+    };
+
+    let track_locked = local_album.album_locked
+        || local_track.locked_fields.contains("track_artist")
+        || is_entity_or_field_user_locked(conn, "track", track_id, "track_artist").unwrap_or(false);
+    if track_locked {
+        let _ = conn.execute(
+            "UPDATE enrichment_track_state SET status = 'user_locked', updated_at = CURRENT_TIMESTAMP WHERE track_id = ?1",
+            params![track_id],
+        );
+        return false;
+    }
+
+    if !is_missing_track_artist(&eff_artist) {
+        let _ = conn.execute(
+            "UPDATE enrichment_track_state SET status = 'resolved_auto', updated_at = CURRENT_TIMESTAMP WHERE track_id = ?1",
+            params![track_id],
+        );
+        return false;
+    }
+
+    let mut by_id: Option<RecordingCandidate> = None;
+    let mut search_cands: Vec<RecordingCandidate> = Vec::new();
+    let mut transient_error: Option<(String, Option<Duration>)> = None;
+    let mut any_provider_succeeded = false;
+
+    for provider in providers {
+        if !gate.is_idle_now() {
+            return false;
+        }
+        if by_id.is_none() {
+            if let Some(mbid) = local_track
+                .mb_recording_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match provider
+                    .lookup_recording_by_id(mbid, gate.cancel_notify())
+                    .await
+                {
+                    Ok(Some(rec)) => {
+                        any_provider_succeeded = true;
+                        by_id = Some(rec);
+                    }
+                    Ok(None) => {
+                        any_provider_succeeded = true;
+                    }
+                    Err(ProviderError::Cancelled) => return false,
+                    Err(ProviderError::NotFound) => {
+                        any_provider_succeeded = true;
+                    }
+                    Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
+                        transient_error =
+                            Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
+                    }
+                    Err(ProviderError::Transient(msg)) => {
+                        transient_error = Some((msg, None));
+                    }
+                }
+            }
+        }
+
+        let by_id_has_explicit_artist = by_id
+            .as_ref()
+            .is_some_and(|rec| !is_missing_track_artist(&rec.artist));
+        if !by_id_has_explicit_artist && !is_placeholder_value(&local_track.title) {
+            if !gate.is_idle_now() {
+                return false;
+            }
+            let album_hint =
+                (!is_placeholder_value(&local_album.title)).then_some(local_album.title.as_str());
+            let artist_hint = (!is_placeholder_value(&local_album.artist)
+                && !is_va_artist(&local_album.artist))
+            .then_some(local_album.artist.as_str());
+            match provider
+                .search_recordings_by_evidence(
+                    &local_track.title,
+                    album_hint,
+                    artist_hint,
+                    local_track.duration_secs,
+                    gate.cancel_notify(),
+                )
+                .await
+            {
+                Ok(cands) => {
+                    any_provider_succeeded = true;
+                    search_cands.extend(cands);
+                }
+                Err(ProviderError::Cancelled) => return false,
+                Err(ProviderError::NotFound) => {
+                    any_provider_succeeded = true;
+                }
+                Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
+                    transient_error =
+                        Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
+                }
+                Err(ProviderError::Transient(msg)) => {
+                    transient_error = Some((msg, None));
+                }
+            }
+        }
+    }
+
+    if !gate.is_idle_now() {
+        return false;
+    }
+
+    let mut decision: TrackResolutionDecision = evaluate_recording_candidates_for_track(
+        &local_album,
+        &local_track,
+        by_id.as_ref(),
+        &search_cands,
+        strict_holdout,
+    );
+
+    if decision.outcome == TrackResolutionOutcome::NoMatch {
+        if let Some((ref err_msg, retry_delay)) = transient_error {
+            if defer_track_transient(conn, track_id, err_msg, retry_delay, any_provider_succeeded)
+            {
+                return false;
+            }
+        } else {
+            match resolve_track_via_acoustid(
+                conn,
+                track_id,
+                &local_track,
+                providers,
+                acoustid_client,
+                gate,
+                strict_holdout,
+                data_dir,
+            )
+            .await
+            {
+                AcoustIdFallbackOutcome::Aborted | AcoustIdFallbackOutcome::Deferred => {
+                    return false;
+                }
+                AcoustIdFallbackOutcome::Decision(acoustid_decision) => {
+                    decision = acoustid_decision;
+                }
+                AcoustIdFallbackOutcome::TerminalState {
+                    status,
+                    reason_code,
+                    last_error,
+                } => {
+                    if let Ok(tx) = conn.transaction() {
+                        upsert_track_state(
+                            &tx,
+                            track_id,
+                            release_id,
+                            status,
+                            "acoustid",
+                            Some(reason_code),
+                            None,
+                            None,
+                            None,
+                            None,
+                            last_error.as_deref(),
+                        );
+                        let _ = tx.commit();
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    let sig = compute_release_raw_signature(conn, release_id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let Ok(tx) = conn.transaction() else {
+        return false;
+    };
+
+    let mut applied_overlay = false;
+    match decision.outcome {
+        TrackResolutionOutcome::ResolvedAuto => {
+            if let Some(ref artist_val) = decision
+                .proposed_artist
+                .as_ref()
+                .filter(|s| !is_missing_track_artist(s))
+            {
+                let still_unlocked = !is_entity_or_field_user_locked(&tx, "release", release_id, "*")
+                    .unwrap_or(true)
+                    && !is_entity_or_field_user_locked(&tx, "track", track_id, "track_artist")
+                        .unwrap_or(true);
+                if still_unlocked {
+                    let prov_str = serde_json::to_value(decision.artist_provenance)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string));
+                    let credits_json = (!decision.structured_credits.is_empty())
+                        .then(|| serde_json::to_string(&decision.structured_credits).ok())
+                        .flatten();
+                    let dist = (1.0 - decision.confidence).clamp(0.0, 1.0);
+                    let _ = tx.execute(
+                        "INSERT INTO metadata_overlays
+                            (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, credit_provenance, structured_credits_json, updated_at)
+                         VALUES('track', ?1, 'track_artist', ?2, 'auto', ?3, ?4, ?5, 0, ?6, ?7, ?8, CURRENT_TIMESTAMP)
+                         ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                            value_text = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.value_text ELSE excluded.value_text END,
+                            origin = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.origin ELSE 'auto' END,
+                            provider = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.provider ELSE excluded.provider END,
+                            confidence = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.confidence ELSE excluded.confidence END,
+                            distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
+                            credit_provenance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.credit_provenance ELSE excluded.credit_provenance END,
+                            structured_credits_json = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.structured_credits_json ELSE excluded.structured_credits_json END,
+                            source_signature = excluded.source_signature,
+                            updated_at = CURRENT_TIMESTAMP",
+                        params![
+                            track_id,
+                            artist_val,
+                            decision.provider.as_deref().unwrap_or("musicbrainz"),
+                            decision.confidence,
+                            dist,
+                            sig,
+                            prov_str,
+                            credits_json
+                        ],
+                    );
+                    if let Some(ref rec_id) = decision.matched_recording_id {
+                        if matches!(decision.provider.as_deref(), Some("musicbrainz" | "acoustid"))
+                            && crate::scanner::media::is_valid_uuid(rec_id)
+                        {
+                            let _ = tx.execute(
+                                "UPDATE tracks
+                                 SET musicbrainz_recording_id = COALESCE(NULLIF(TRIM(musicbrainz_recording_id), ''), ?2)
+                                 WHERE id = ?1",
+                                params![track_id, rec_id.to_ascii_lowercase()],
+                            );
+                        }
+                    }
+                    applied_overlay = true;
+                }
+            }
+            upsert_track_state(
+                &tx,
+                track_id,
+                release_id,
+                if applied_overlay {
+                    "resolved_auto"
+                } else {
+                    "user_locked"
+                },
+                &decision.resolution_route,
+                None,
+                decision.provider.as_deref(),
+                decision.matched_recording_id.as_deref(),
+                Some(decision.confidence),
+                None,
+                None,
+            );
+            if applied_overlay {
+                let _ = mark_curate_queue_projection_stale(&tx, release_id);
+            }
+        }
+        TrackResolutionOutcome::NeedsReview => {
+            let prop_json = serde_json::to_string(&decision).ok();
+            upsert_track_state(
+                &tx,
+                track_id,
+                release_id,
+                "needs_review",
+                &decision.resolution_route,
+                decision.reason_code.as_deref(),
+                decision.provider.as_deref(),
+                decision.matched_recording_id.as_deref(),
+                Some(decision.confidence),
+                prop_json.as_deref(),
+                None,
+            );
+        }
+        TrackResolutionOutcome::NoMatch => {
+            let err_str = transient_error.as_ref().map(|(m, _)| m.as_str());
+            let reason = if err_str.is_some() {
+                Some("transient_exhausted")
+            } else {
+                decision.reason_code.as_deref()
+            };
+            upsert_track_state(
+                &tx,
+                track_id,
+                release_id,
+                "no_match",
+                &decision.resolution_route,
+                reason,
+                decision.provider.as_deref(),
+                decision.matched_recording_id.as_deref(),
+                Some(decision.confidence),
+                None,
+                err_str,
+            );
+        }
+    }
+
+    if reconcile_track_effective_credits(&tx, track_id).is_err() {
+        return false;
+    }
+
+    if tx.commit().is_err() {
+        return false;
+    }
+
+    if applied_overlay {
+        gate.push_event(
+            "enrichment.updated",
+            json!({
+                "releaseId": release_id,
+                "trackId": track_id,
+                "trackStatus": "resolved_auto",
+                "appliedOverlay": true,
+            }),
+        );
+    }
+
+    applied_overlay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_runtime::enrichment::matcher::AlbumProposal;
+
+    #[test]
+    fn sync_release_track_states_does_not_mark_already_known_tracks_as_resolved_auto() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::schema::initialize_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+
+        conn.execute(
+            "INSERT INTO storage_mounts (id, name, mount_path, mount_type, file_system, last_seen_timestamp)
+             VALUES ('m1', 'Local', '/music', 'local', 'ext4', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO releases (id, title, artist_credit, folder_path, folder_name, created_at)
+             VALUES ('rel-1', 'Album One', 'A. R. Rahman', '/music/rel-1', 'rel-1', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks (id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, sample_rate, bit_depth, channels, is_online, created_at)
+             VALUES ('t-known', 'rel-1', 'm1', '/music/rel-1', 'rel-1', '/music/rel-1/01.flac', '01.flac', 1000, 0, 'Track One', 'Hariharan', 'Album One', 1, 240.0, 'FLAC', 44100, 16, 2, 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tracks (id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, track_number, duration_secs, format, sample_rate, bit_depth, channels, is_online, created_at)
+             VALUES ('t-auto', 'rel-1', 'm1', '/music/rel-1', 'rel-1', '/music/rel-1/02.flac', '02.flac', 1000, 0, 'Track Two', '', 'Album One', 2, 240.0, 'FLAC', 44100, 16, 2, 1, '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Simulate an overlay applied during album_pair for t-auto, and a stale pending row for t-known.
+        conn.execute(
+            "INSERT INTO metadata_overlays (entity_type, entity_id, field_name, value_text, origin, provider, locked)
+             VALUES ('track', 't-auto', 'track_artist', 'Sadhana Sargam', 'auto', 'apple_music', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_track_state (track_id, release_id, status, resolution_route)
+             VALUES ('t-known', 'rel-1', 'pending', 'album_pair')",
+            [],
+        )
+        .unwrap();
+
+        let local = LocalAlbum {
+            release_id: "rel-1".to_string(),
+            title: "Album One".to_string(),
+            artist: "A. R. Rahman".to_string(),
+            year: Some(2000),
+            is_compilation: false,
+            discs_total: 1,
+            locked_release_fields: HashSet::new(),
+            album_locked: false,
+            tracks: Vec::new(),
+            language_hint: None,
+            raw_artist_alias: None,
+            folder_evidence_mode: false,
+        };
+        let eval = super::super::matcher::MatchEvaluation {
+            outcome: MatchOutcome::AutoApply,
+            distance: 0.05,
+            effective_distance: 0.05,
+            runner_up_distance: None,
+            vetoes: Vec::new(),
+            proposal: Some(AlbumProposal {
+                provider: "apple_music".to_string(),
+                external_release_id: "am-1".to_string(),
+                album: Some("Album One".to_string()),
+                album_artist: Some("A. R. Rahman".to_string()),
+                year: Some(2000),
+                composer: None,
+                genre: None,
+                artwork_url: None,
+                auto_apply_release_fields: Vec::new(),
+                review_release_fields: Vec::new(),
+                tracks: vec![
+                    TrackProposal {
+                        local_track_id: "t-known".to_string(),
+                        candidate_title: "Track One".to_string(),
+                        candidate_artist: "Hariharan".to_string(),
+                        proposed_title: None,
+                        proposed_artist: None,
+                        track_distance: 0.02,
+                        auto_apply_fields: Vec::new(),
+                        review_fields: Vec::new(),
+                        matched_recording_id: None,
+                        artist_provenance: CreditProvenance::ExplicitTrack,
+                        inferred_release_artist: None,
+                        structured_credits: Vec::new(),
+                        review_reason: None,
+                    },
+                    TrackProposal {
+                        local_track_id: "t-auto".to_string(),
+                        candidate_title: "Track Two".to_string(),
+                        candidate_artist: "Sadhana Sargam".to_string(),
+                        proposed_title: None,
+                        proposed_artist: Some("Sadhana Sargam".to_string()),
+                        track_distance: 0.02,
+                        auto_apply_fields: vec!["track_artist".to_string()],
+                        review_fields: Vec::new(),
+                        matched_recording_id: None,
+                        artist_provenance: CreditProvenance::ExplicitTrack,
+                        inferred_release_artist: None,
+                        structured_credits: Vec::new(),
+                        review_reason: None,
+                    },
+                ],
+                penalties: BTreeMap::new(),
+            }),
+        };
+
+        let tx = conn.transaction().unwrap();
+        sync_release_track_states_after_album(&tx, "rel-1", &local, &eval, Some("apple_music"));
+        tx.commit().unwrap();
+
+        let known_row: Option<String> = conn
+            .query_row(
+                "SELECT status FROM enrichment_track_state WHERE track_id = 't-known'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            known_row, None,
+            "already-known track must clear stale pending state and not be counted as resolved_auto"
+        );
+
+        let auto_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT status, resolution_route FROM enrichment_track_state WHERE track_id = 't-auto'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(
+            auto_row,
+            Some(("resolved_auto".to_string(), "album_pair".to_string()))
+        );
+    }
 }

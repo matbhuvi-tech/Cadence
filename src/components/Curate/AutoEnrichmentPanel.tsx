@@ -27,6 +27,10 @@ export function formatProviderDisplayName(provider?: string | null): string {
       return 'Apple Music'
     case 'musicbrainz':
       return 'MusicBrainz'
+    case 'musicbrainz_recording':
+      return 'MusicBrainz Recording'
+    case 'acoustid':
+      return 'AcoustID'
     case 'coverartarchive':
     case 'caa':
       return 'Cover Art Archive'
@@ -181,6 +185,8 @@ export interface CachedEnrichmentTrackProposal {
   artist?: string
   proposedTitle?: string
   proposedArtist?: string
+  provenance?: string
+  creditProvenance?: string
   trackDistance?: number
   autoApplyFields: string[]
   reviewFields: string[]
@@ -189,7 +195,7 @@ export interface CachedEnrichmentTrackProposal {
 export interface CachedEnrichmentProposal {
   releaseId: string
   status: string
-  provider: 'apple' | 'musicbrainz'
+  provider: 'apple' | 'musicbrainz' | 'acoustid' | 'musicbrainz_recording'
   albumTitle?: string
   albumArtist?: string
   composer?: string
@@ -214,12 +220,16 @@ export function extractCachedEnrichmentProposal(
   }
   const prop = detail.proposal as Record<string, unknown>
   const rawProvider = nonEmptyText(prop.provider) ?? detail.provider ?? undefined
-  const provider: 'apple' | 'musicbrainz' | null =
+  const provider: CachedEnrichmentProposal['provider'] | null =
     rawProvider === 'apple_music'
       ? 'apple'
       : rawProvider === 'musicbrainz'
         ? 'musicbrainz'
-        : null
+        : rawProvider === 'acoustid'
+          ? 'acoustid'
+          : rawProvider === 'musicbrainz_recording'
+            ? 'musicbrainz_recording'
+            : null
   if (!provider) return null
 
   const tracksById = new Map<string, CachedEnrichmentTrackProposal>()
@@ -229,12 +239,18 @@ export function extractCachedEnrichmentProposal(
       const tr = raw as Record<string, unknown>
       const localTrackId = nonEmptyText(tr.localTrackId)
       if (!localTrackId) continue
+      const provenance =
+        nonEmptyText(tr.provenance) ??
+        nonEmptyText(tr.creditProvenance) ??
+        nonEmptyText(tr.artistProvenance)
       tracksById.set(localTrackId, {
         localTrackId,
         title: nonEmptyText(tr.candidateTitle),
         artist: nonEmptyText(tr.candidateArtist),
         proposedTitle: nonEmptyText(tr.proposedTitle),
         proposedArtist: nonEmptyText(tr.proposedArtist),
+        ...(provenance ? { provenance } : {}),
+        ...(nonEmptyText(tr.creditProvenance) ? { creditProvenance: nonEmptyText(tr.creditProvenance) } : {}),
         trackDistance: typeof tr.trackDistance === 'number' ? tr.trackDistance : undefined,
         autoApplyFields: Array.isArray(tr.autoApplyFields)
           ? tr.autoApplyFields.filter((f): f is string => typeof f === 'string')
@@ -263,6 +279,30 @@ export function extractCachedEnrichmentProposal(
   }
 }
 
+function hasTrackArtistMetrics(status: EngineEnrichmentStatus): boolean {
+  return (
+    (status.totalTracks ?? 0) > 0 ||
+    (status.trackArtistsPending ?? 0) > 0 ||
+    (status.missingTrackArtists ?? 0) > 0 ||
+    (status.trackArtistsNeedsReview ?? 0) > 0 ||
+    status.knownTrackArtists !== undefined
+  )
+}
+
+function formatTrackArtistCoverageText(status: EngineEnrichmentStatus): string {
+  const total = status.totalTracks ?? 0
+  const known = status.knownTrackArtists ?? 0
+  const pct = status.trackArtistCoveragePercent ?? (total > 0 ? Math.round((known / total) * 100) : 0)
+  const missing = status.missingTrackArtists ?? Math.max(0, total - known)
+  const pending = status.trackArtistsPending ?? 0
+  const review = status.trackArtistsNeedsReview ?? 0
+  const segments = [`Track Artists ${pct}% (${known}/${total})`]
+  if (missing > 0 || status.missingTrackArtists !== undefined) segments.push(`${missing} missing`)
+  if (pending > 0 || status.trackArtistsPending !== undefined) segments.push(`${pending} pending`)
+  if (review > 0 || status.trackArtistsNeedsReview !== undefined) segments.push(`${review} review`)
+  return segments.join(' · ')
+}
+
 export interface AutoEnrichmentHeaderStripProps {
   status: EngineEnrichmentStatus | null
   busy: boolean
@@ -277,24 +317,40 @@ export const AutoEnrichmentHeaderStrip: React.FC<AutoEnrichmentHeaderStripProps>
   if (status?.seedError) {
     return <div role="alert">Auto-Enrichment could not queue albums. The engine will retry when idle. {status.seedError}</div>
   }
+  const hasPendingTrackArtists = (status?.trackArtistsPending ?? 0) > 0
   if (
     !status ||
-    status.totalAlbums === 0 ||
-    status.state === 'complete' ||
-    status.state === 'disabled'
+    status.state === 'disabled' ||
+    ((status.totalAlbums === 0 || status.state === 'complete') && !hasPendingTrackArtists)
   ) {
     return null
   }
   return (
     <div
       data-testid="curate-auto-enrichment-strip"
-      className="px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.08] flex items-center gap-2 text-[11px]"
+      className="px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.08] flex flex-wrap items-center gap-2 text-[11px]"
       title="Background Auto-Enrichment runs on Engine only when playback is idle and cooldown has elapsed"
     >
       <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
       <span className="text-white/75 font-mono">
         {`Auto-Enrich ${status.coveragePercent}% (${status.coveredAlbums}/${status.totalAlbums})`}
       </span>
+      {hasTrackArtistMetrics(status) && (
+        <span
+          className="text-white/70 font-mono"
+          data-testid="curate-auto-enrichment-track-artists"
+        >
+          {`· ${formatTrackArtistCoverageText(status)}`}
+        </span>
+      )}
+      {(status.totalArtists ?? 0) > 0 && (
+        <span
+          className="text-white/55 font-mono"
+          data-testid="curate-auto-enrichment-artist-portraits"
+        >
+          {`· Artist Portraits ${status.artistArtworkCoveragePercent ?? 0}% (${status.artistArtworkCovered ?? 0}/${status.totalArtists})`}
+        </span>
+      )}
       <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[10px] text-white/70">
         {formatEnrichmentStateLabel(status)}
       </span>
@@ -361,6 +417,7 @@ export function formatEnrichmentAlbumStatusBadge(status: string): {
 export interface AutoEnrichmentInspectorCardProps {
   albumId: string
   engineClient: EngineClient
+  status?: EngineEnrichmentStatus | null
   selectedFields?: {
     album?: string
     albumArtist?: string
@@ -432,6 +489,7 @@ export function formatStripStatusBadge(detail: EngineEnrichmentAlbumDetail | nul
 export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardProps> = ({
   albumId,
   engineClient,
+  status,
   onCatalogMutated,
   onDetailChange,
   onApplyProposal,
@@ -498,7 +556,7 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
     }
   }
 
-  if (!detail && !loading) return null
+  if (!detail && !loading && !status) return null
 
   const badge = formatStripStatusBadge(detail)
   const matchConfidencePct =
@@ -526,12 +584,45 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
       ? 'text-amber-300/90'
       : 'text-cyan-300/90'
     : 'text-white/60'
+  const showTrackArtistCoverage = Boolean(status && hasTrackArtistMetrics(status))
+  const showAlbumCoverage = Boolean(status && status.totalAlbums > 0)
+  const showPortraitCoverage = Boolean(status && (status.totalArtists ?? 0) > 0)
 
   return (
     <section
       data-testid="curate-auto-enrichment-inspector"
       className="rounded-xl border border-white/[0.08] bg-[#121318]/70 px-3.5 py-2.5 space-y-2"
     >
+      {(showAlbumCoverage || showTrackArtistCoverage || showPortraitCoverage) && status && (
+        <div
+          data-testid="curate-auto-enrichment-coverage"
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-white/70 pb-1.5 border-b border-white/[0.06]"
+        >
+          {showAlbumCoverage && (
+            <span data-testid="curate-inspector-album-coverage">
+              {`Albums ${status.coveragePercent}% (${status.coveredAlbums}/${status.totalAlbums})`}
+            </span>
+          )}
+          {showTrackArtistCoverage && (
+            <span
+              data-testid="curate-inspector-track-artists"
+              className="text-amber-200/90"
+            >
+              {formatTrackArtistCoverageText(status)}
+            </span>
+          )}
+          {showPortraitCoverage && (
+            <span
+              data-testid="curate-inspector-artist-portraits"
+              className="text-white/55"
+            >
+              {`Artist Portraits ${status.artistArtworkCoveragePercent ?? 0}% (${status.artistArtworkCovered ?? 0}/${status.totalArtists})`}
+            </span>
+          )}
+        </div>
+      )}
+
+      {(detail || loading) && (
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Sparkles className="w-3.5 h-3.5 text-[#D4AF37] shrink-0" />
@@ -659,6 +750,7 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
           )}
         </div>
       </div>
+      )}
 
       {vetoes.length > 0 && (
         <div className="space-y-1" data-testid="curate-auto-enrichment-vetoes">

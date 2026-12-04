@@ -501,8 +501,9 @@ impl ScannerController {
                 let _ = DbOperations::upsert_tracks_batch(&mut conn, pending_tracks);
 
                 for trk in pending_tracks.iter() {
-                    let credits = DbOperations::split_multi_artist_credits(&trk.artist_credit, trk.composer.as_deref());
-                    let _ = DbOperations::upsert_track_artist_credits(&mut conn, &trk.id, &credits);
+                    if let Err(err) = crate::core_runtime::enrichment::schema::reconcile_track_effective_credits(&conn, &trk.id) {
+                        eprintln!("[Scanner] Warning: Failed to reconcile artist credits for {}: {}", trk.id, err);
+                    }
                 }
 
                 let _ = app.emit(
@@ -939,7 +940,7 @@ impl ScannerController {
                         original_album,
                         original_year,
                         acoustid_fingerprint: None,
-                        musicbrainz_recording_id: None,
+                        musicbrainz_recording_id: crate::scanner::media::extract_musicbrainz_recording_id(tag),
                         created_at: Utc::now().to_rfc3339(),
                     });
 

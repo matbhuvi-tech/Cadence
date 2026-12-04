@@ -72,7 +72,7 @@ test('CadenceSettingsModal renders Playback Engine tab cleanly on This PC by def
   assert.match(html, /Connect to Cadence Core/)
 })
 
-test('CadenceSettingsModal renders Priority Settings tab with all 14 categories and Info · Exempt', () => {
+test('CadenceSettingsModal renders Priority Settings tab with all 15 categories and Info · Exempt', () => {
   const html = renderToStaticMarkup(
     createElement(CadenceSettingsModal, {
       isOpen: true,
@@ -85,7 +85,7 @@ test('CadenceSettingsModal renders Priority Settings tab with all 14 categories 
   )
 
   const priorityPanel = html.split(/role="tabpanel"[^>]*aria-labelledby="[^"]*-tab-priorities"/)[1] ?? html
-  assert.equal(priorityPanel.match(/<select\b/g)?.length, 14)
+  assert.equal(priorityPanel.match(/<select\b/g)?.length, Object.keys(DEFAULT_PRIORITY_SETTINGS).length)
   assert.match(html, /Info · Exempt/)
   assert.match(html, /Save priorities/)
 })

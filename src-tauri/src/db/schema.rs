@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Result};
+use rusqlite::{params, Connection, Result};
 
 pub fn initialize_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -201,6 +201,10 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
             role TEXT NOT NULL DEFAULT 'Performer',
             join_phrase TEXT,
             credit_order INTEGER NOT NULL DEFAULT 0,
+            origin TEXT NOT NULL DEFAULT 'file_tag',
+            provider TEXT,
+            locked INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (track_id, canonical_artist_id, role)
         );
 
@@ -308,6 +312,23 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_compilation_cache_created_at ON compilation_provenance_cache(created_at);
+
+        CREATE TABLE IF NOT EXISTS metadata_overlays (
+            entity_type TEXT NOT NULL CHECK(entity_type IN ('release', 'track')),
+            entity_id TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            value_text TEXT,
+            origin TEXT NOT NULL CHECK(origin IN ('user', 'auto')),
+            provider TEXT,
+            confidence REAL,
+            distance REAL,
+            locked INTEGER NOT NULL DEFAULT 0,
+            source_signature TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (entity_type, entity_id, field_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_metadata_overlays_entity
+            ON metadata_overlays(entity_type, entity_id);
         "
     )?;
 
@@ -486,6 +507,258 @@ pub fn initialize_schema(conn: &Connection) -> Result<()> {
         )",
         [],
     )?;
+    upgrade_artist_credits_and_canonical_indexes(conn)?;
     super::curate_identity::initialize(conn)?;
+    Ok(())
+}
+
+fn schema_table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        params![table],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn schema_column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+fn deduplicate_canonical_artists_by_column(conn: &Connection, col: &str) -> Result<()> {
+    let dup_keys: Vec<String> = {
+        let sql = format!(
+            "SELECT {col} FROM canonical_artists
+             WHERE {col} IS NOT NULL AND TRIM({col}) != ''
+             GROUP BY {col}
+             HAVING COUNT(*) > 1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        rows
+    };
+    if dup_keys.is_empty() {
+        return Ok(());
+    }
+
+    let has_aliases = schema_table_exists(conn, "artist_aliases");
+    let has_credits = schema_table_exists(conn, "track_artist_credits");
+    let has_artwork_items = schema_table_exists(conn, "artwork_items");
+    let has_artwork_queue = schema_table_exists(conn, "artwork_queue");
+
+    for key_val in dup_keys {
+        let candidates: Vec<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = {
+            let sql = format!(
+                "SELECT id, sort_name, mbid, apple_artist_id, portrait_url, bio_summary, era_active
+                 FROM canonical_artists
+                 WHERE {col} = ?1
+                 ORDER BY CASE WHEN portrait_status = 'enriched' THEN 0 ELSE 1 END ASC,
+                          CASE WHEN portrait_url IS NOT NULL AND TRIM(portrait_url) != '' THEN 0 ELSE 1 END ASC,
+                          created_at ASC,
+                          rowid ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![key_val], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        if candidates.len() <= 1 {
+            continue;
+        }
+
+        let keeper_id = candidates[0].0.clone();
+        let mut merged_sort = candidates[0].1.clone().filter(|s| !s.trim().is_empty());
+        let mut merged_mbid = candidates[0].2.clone().filter(|s| !s.trim().is_empty());
+        let mut merged_apple = candidates[0].3.clone().filter(|s| !s.trim().is_empty());
+        let mut merged_portrait = candidates[0].4.clone().filter(|s| !s.trim().is_empty());
+        let mut merged_bio = candidates[0].5.clone().filter(|s| !s.trim().is_empty());
+        let mut merged_era = candidates[0].6.clone().filter(|s| !s.trim().is_empty());
+
+        for (dup_id, sort_name, mbid, apple_id, portrait_url, bio_summary, era_active) in
+            candidates.into_iter().skip(1)
+        {
+            if merged_sort.is_none() {
+                merged_sort = sort_name.filter(|s| !s.trim().is_empty());
+            }
+            if merged_mbid.is_none() {
+                merged_mbid = mbid.filter(|s| !s.trim().is_empty());
+            }
+            if merged_apple.is_none() {
+                merged_apple = apple_id.filter(|s| !s.trim().is_empty());
+            }
+            if merged_portrait.is_none() {
+                merged_portrait = portrait_url.filter(|s| !s.trim().is_empty());
+            }
+            if merged_bio.is_none() {
+                merged_bio = bio_summary.filter(|s| !s.trim().is_empty());
+            }
+            if merged_era.is_none() {
+                merged_era = era_active.filter(|s| !s.trim().is_empty());
+            }
+
+            if has_aliases {
+                conn.execute(
+                    "UPDATE OR IGNORE artist_aliases
+                     SET canonical_artist_id = ?1
+                     WHERE canonical_artist_id = ?2",
+                    params![keeper_id, dup_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM artist_aliases WHERE canonical_artist_id = ?1",
+                    params![dup_id],
+                )?;
+            }
+
+            if has_credits {
+                conn.execute(
+                    "INSERT OR IGNORE INTO track_artist_credits
+                        (track_id, canonical_artist_id, role, join_phrase, credit_order, origin, provider, locked, updated_at)
+                     SELECT track_id, ?1, role, join_phrase, credit_order, origin, provider, locked, updated_at
+                     FROM track_artist_credits
+                     WHERE canonical_artist_id = ?2",
+                    params![keeper_id, dup_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM track_artist_credits WHERE canonical_artist_id = ?1",
+                    params![dup_id],
+                )?;
+            }
+
+            if has_artwork_items {
+                conn.execute(
+                    "INSERT OR IGNORE INTO artwork_items
+                        (entity_kind, entity_id, status, image_hash, mime, width, height, size_bytes, source, source_path, ref_mtime, trace_json, updated_at)
+                     SELECT entity_kind, ?1, status, image_hash, mime, width, height, size_bytes, source, source_path, ref_mtime, trace_json, updated_at
+                     FROM artwork_items
+                     WHERE entity_kind = 'artist' AND entity_id = ?2",
+                    params![keeper_id, dup_id],
+                )?;
+                conn.execute(
+                    "DELETE FROM artwork_items WHERE entity_kind = 'artist' AND entity_id = ?1",
+                    params![dup_id],
+                )?;
+            }
+
+            if has_artwork_queue {
+                conn.execute(
+                    "DELETE FROM artwork_queue WHERE entity_kind = 'artist' AND entity_id = ?1",
+                    params![dup_id],
+                )?;
+            }
+
+            conn.execute(
+                "DELETE FROM canonical_artists WHERE id = ?1",
+                params![dup_id],
+            )?;
+        }
+
+        conn.execute(
+            "UPDATE canonical_artists
+             SET sort_name = COALESCE(NULLIF(TRIM(sort_name), ''), ?2),
+                 mbid = COALESCE(NULLIF(TRIM(mbid), ''), ?3),
+                 apple_artist_id = COALESCE(NULLIF(TRIM(apple_artist_id), ''), ?4),
+                 portrait_url = COALESCE(NULLIF(TRIM(portrait_url), ''), ?5),
+                 bio_summary = COALESCE(NULLIF(TRIM(bio_summary), ''), ?6),
+                 era_active = COALESCE(NULLIF(TRIM(era_active), ''), ?7)
+             WHERE id = ?1",
+            params![
+                keeper_id,
+                merged_sort,
+                merged_mbid,
+                merged_apple,
+                merged_portrait,
+                merged_bio,
+                merged_era,
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Idempotently upgrades `track_artist_credits` provenance columns and deduplicates
+/// `canonical_artists` provider ID collisions before creating partial unique indexes.
+pub fn upgrade_artist_credits_and_canonical_indexes(conn: &Connection) -> Result<()> {
+    if schema_table_exists(conn, "track_artist_credits") {
+        for (col_name, col_def) in [
+            ("origin", "TEXT NOT NULL DEFAULT 'file_tag'"),
+            ("provider", "TEXT"),
+            ("locked", "INTEGER NOT NULL DEFAULT 0"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !schema_column_exists(conn, "track_artist_credits", col_name) {
+                conn.execute(
+                    &format!("ALTER TABLE track_artist_credits ADD COLUMN {col_name} {col_def}"),
+                    [],
+                )?;
+                if col_name == "updated_at" {
+                    conn.execute(
+                        "UPDATE track_artist_credits SET updated_at = CURRENT_TIMESTAMP WHERE updated_at = ''",
+                        [],
+                    )?;
+                }
+            }
+        }
+    }
+
+    if schema_table_exists(conn, "canonical_artists")
+        && schema_column_exists(conn, "canonical_artists", "mbid")
+        && schema_column_exists(conn, "canonical_artists", "apple_artist_id")
+    {
+        conn.execute_batch("SAVEPOINT upgrade_canonical_artists_sp")?;
+        let res = (|| -> Result<()> {
+            deduplicate_canonical_artists_by_column(conn, "mbid")?;
+            deduplicate_canonical_artists_by_column(conn, "apple_artist_id")?;
+            conn.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_canonical_artists_mbid
+                    ON canonical_artists(mbid)
+                    WHERE mbid IS NOT NULL AND TRIM(mbid) != '';
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_canonical_artists_apple_id
+                    ON canonical_artists(apple_artist_id)
+                    WHERE apple_artist_id IS NOT NULL AND TRIM(apple_artist_id) != '';",
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT upgrade_canonical_artists_sp")?;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT upgrade_canonical_artists_sp;
+                     RELEASE SAVEPOINT upgrade_canonical_artists_sp;",
+                );
+                return Err(err);
+            }
+        }
+    }
+
     Ok(())
 }

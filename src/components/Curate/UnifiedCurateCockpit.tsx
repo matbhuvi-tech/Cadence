@@ -58,7 +58,7 @@ import { labels } from './curateProblemLabels'
 import type { EnqueueBatchPayload } from '../../types/commit'
 import {
   applyCurateTrackSelection, captureCurateDraft, captureCurateBaseline, restoreCurateDraft, migrateCurateDraft, mergeCurateProposal, selectCurateTrackFields,
-  type CurateDraft, type CurateDraftTrack,
+  type CurateDraft, type CurateDraftTrack, type CurateTrackField,
 } from '../../core/curateDraft'
 import { federatedResolversService, type ProviderResult } from '../../services/federatedResolvers'
 import { compilationCanonicalizerService } from '../../services/compilationCanonicalizerService'
@@ -77,6 +77,7 @@ import {
   formatEnrichmentAlbumStatusBadge,
   formatProviderDisplayName,
   type CachedEnrichmentProposal,
+  type CachedEnrichmentTrackProposal,
 } from './AutoEnrichmentPanel'
 import {
   deleteUiCurateDraft,
@@ -95,7 +96,7 @@ import { SteerProgressBar } from './SteerProgressBar'
 import { CurationDecisionTraceDrawer } from './CurationDecisionTraceDrawer'
 import {
   cleanConsensusTitle,
-  isPlaceholderTag,
+  isMissingTrackArtist,
   detectLanguage,
 } from '../../core/taxonomyUtils'
 
@@ -173,6 +174,64 @@ function SelectedChangeNote({ change, label }: { change: CurateValueChange | nul
       {label && `${label} · `}
       {change.previous === undefined ? 'Added · No local value' : `Was: ${change.previous}`}
     </span>
+  )
+}
+
+export function SelectedTrackArtistDisplay({
+  matchedArtists,
+  change,
+}: {
+  matchedArtists?: string | null
+  change?: CurateValueChange | null
+}) {
+  if (!isMissingTrackArtist(matchedArtists)) {
+    return (
+      <div className="min-w-0 text-[11px] text-white/80">
+        <div className="break-words">{matchedArtists}</div>
+        <SelectedChangeNote change={change} />
+      </div>
+    )
+  }
+  const trimmed = matchedArtists?.trim()
+  return (
+    <span
+      data-testid="curate-missing-track-artist-warning"
+      className="text-[10px] text-amber-300 font-medium"
+    >
+      {trimmed
+        ? `⚠️ Requires Action (Missing Artist: ${trimmed})`
+        : '⚠️ Requires Action (Missing Artist)'}
+    </span>
+  )
+}
+
+export function applyProposalToTrack(
+  trk: CurateDraftTrack,
+  propTrk: CachedEnrichmentTrackProposal | undefined,
+): CurateDraftTrack {
+  if (!propTrk || trk.userOverridden) return trk
+  const isReleaseInferredArtist =
+    (propTrk.provenance ?? propTrk.creditProvenance)?.toLowerCase() === 'release_inferred'
+  const candidateTitle = propTrk.proposedTitle ?? propTrk.title
+  const candidateArtist = isReleaseInferredArtist
+    ? undefined
+    : (propTrk.proposedArtist ?? propTrk.artist)
+  const updatedFields: CurateTrackField[] = []
+  if (candidateTitle !== undefined) updatedFields.push('matchedTitle')
+  if (candidateArtist !== undefined) updatedFields.push('matchedArtists')
+  if (updatedFields.length === 0) return trk
+  const nextTitle = candidateTitle ?? trk.matchedTitle
+  const nextArtists = candidateArtist ?? trk.matchedArtists
+  return selectCurateTrackFields(
+    {
+      ...trk,
+      matchedTitle: nextTitle,
+      matchedArtists: nextArtists,
+      userOverridden: true,
+      requiresHumanReview: isMissingTrackArtist(nextArtists),
+      source: 'single_provider_match',
+    },
+    ...updatedFields,
   )
 }
 
@@ -842,7 +901,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           provenanceSource: t.originalAlbum ? ('local_fallback' as any) : undefined,
           confidence: 0.90,
           source: 'local_fallback',
-          requiresHumanReview: isPlaceholderTag(t.artistCredit || ''),
+          requiresHumanReview: isMissingTrackArtist(t.artistCredit || ''),
           filePath: t.filePath,
           fileName: resolveDisplayFileName(t.fileName, t.filePath, t.id),
           format: t.format,
@@ -1731,24 +1790,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         coverArt: proposal.coverArtUrl
           ? { ...current.coverArt, selected: proposal.coverArtUrl, userOverridden: true, requiresHumanReview: false, source: 'single_provider_match' }
           : current.coverArt,
-        tracks: current.tracks.map((trk) => {
-          const propTrk = proposal.tracksById.get(trk.trackId)
-          if (!propTrk) return trk
-          const nextTitle = propTrk.proposedTitle ?? propTrk.title ?? trk.matchedTitle
-          const nextArtists = propTrk.proposedArtist ?? propTrk.artist ?? trk.matchedArtists
-          return selectCurateTrackFields(
-            {
-              ...trk,
-              matchedTitle: nextTitle,
-              matchedArtists: nextArtists,
-              userOverridden: true,
-              requiresHumanReview: false,
-              source: 'single_provider_match',
-            },
-            'matchedTitle',
-            'matchedArtists',
-          )
-        }),
+        tracks: current.tracks.map((trk) => applyProposalToTrack(trk, proposal.tracksById.get(trk.trackId))),
       })
       return next
     })
@@ -1789,10 +1831,14 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               matchedArtists: saved.artist || track.matchedArtists,
             })
           } else if (cachedTrack) {
+            const isReleaseInferred =
+              (cachedTrack.provenance ?? cachedTrack.creditProvenance)?.toLowerCase() === 'release_inferred'
             trackSuggestions.set(track.trackId, {
               ...track,
               matchedTitle: cachedTrack.proposedTitle || cachedTrack.title || track.matchedTitle,
-              matchedArtists: cachedTrack.proposedArtist || cachedTrack.artist || track.matchedArtists,
+              matchedArtists: isReleaseInferred
+                ? track.matchedArtists
+                : (cachedTrack.proposedArtist || cachedTrack.artist || track.matchedArtists),
             })
           }
         }
@@ -3252,6 +3298,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               <AutoEnrichmentInspectorCard
                 albumId={selectedAlbum.id}
                 engineClient={engineClient}
+                status={enrichmentStatus}
                 refreshNonce={enrichmentRefreshNonce}
                 onDetailChange={setCachedEnrichmentDetail}
                 onApplyProposal={applyProposalIntoSelected}
@@ -3597,16 +3644,10 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                                   </button>
                                 </div>
                                 <div className="flex items-center justify-between gap-2 mt-0.5">
-                                  {trk.matchedArtists ? (
-                                    <div className="min-w-0 text-[11px] text-white/80">
-                                      <div className="break-words">{trk.matchedArtists}</div>
-                                      <SelectedChangeNote change={change?.singers} />
-                                    </div>
-                                  ) : (
-                                    <span className="text-[10px] text-amber-300 font-medium">
-                                      ⚠️ Requires Action (Empty)
-                                    </span>
-                                  )}
+                                  <SelectedTrackArtistDisplay
+                                    matchedArtists={trk.matchedArtists}
+                                    change={change?.singers}
+                                  />
                                   <button
                                     onClick={() => {
                                       setEditingTrack({ trackId: trk.trackId, field: 'artists' })

@@ -888,6 +888,16 @@ pub fn execute_pending_jobs(
         )
         .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
         tx.execute("DELETE FROM remote_curate_journal WHERE job_id=?1",params![job_id]).map_err(|e|RemoteCurateError::Database(e.to_string()))?;
+        let committed_tuples: Vec<(String, String, String)> = changes
+            .iter()
+            .map(|ch| (track_id.clone(), ch.field.clone(), ch.after.clone()))
+            .collect();
+        let _ = crate::core_runtime::enrichment::schema::record_file_commit_for_tracks_in_tx(
+            &tx,
+            &committed_tuples,
+        );
+        crate::core_runtime::enrichment::schema::reconcile_track_effective_credits(&tx, &track_id)
+            .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
         tx.commit()
             .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
 
@@ -899,23 +909,6 @@ pub fn execute_pending_jobs(
             }
             mark_job_failed(db,&job_id,&format!("Projection failed; original restored: {error:?}"))?;
             continue;
-        }
-
-        let committed_tuples: Vec<(String, String, String)> = changes
-            .iter()
-            .map(|ch| (track_id.clone(), ch.field.clone(), ch.after.clone()))
-            .collect();
-        if let Some(mut conn) = db.conn.try_lock() {
-            let _ = crate::core_runtime::enrichment::schema::record_file_commit_for_tracks(
-                &mut conn,
-                &committed_tuples,
-            );
-        } else {
-            let mut conn = db.conn.lock();
-            let _ = crate::core_runtime::enrichment::schema::record_file_commit_for_tracks(
-                &mut conn,
-                &committed_tuples,
-            );
         }
 
         receipts.push(CurateApprovalReceipt {

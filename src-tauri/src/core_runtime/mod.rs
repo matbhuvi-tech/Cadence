@@ -28,8 +28,9 @@ pub use platform::{
 pub(crate) use platform::LockedTrackReader;
 
 use crate::core_session::{
-    CatalogTrack, ErrorCode, ExternalPlaybackInfo, Output, Renderer, RendererAction, RendererError,
-    RendererEvent, RunToken, SessionConfig, SessionOwner, MAX_MESSAGE_BYTES,
+    CatalogTrack, CatalogTrackCredit, ErrorCode, ExternalPlaybackInfo, Output, Renderer,
+    RendererAction, RendererError, RendererEvent, RunToken, SessionConfig, SessionOwner,
+    MAX_MESSAGE_BYTES,
 };
 use crate::db::AppDb;
 use serde_json::{json, Value};
@@ -1071,6 +1072,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
 
         let mut enrichment_counts: HashMap<String, i64> = HashMap::new();
         let mut enrichment_errors: Vec<Value> = Vec::new();
+        let mut track_errors: Vec<Value> = Vec::new();
         let mut artwork_queue_count: i64 = 0;
         let mut artwork_errors: Vec<Value> = Vec::new();
         let mut shares: Vec<smb::NetworkShareRecord> = Vec::new();
@@ -1212,6 +1214,28 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                             }))
                         }) {
                             enrichment_errors.extend(rows.flatten());
+                        }
+                    }
+                    if let Ok(mut stmt) = conn.prepare(
+                        "SELECT track_id, release_id, status, resolution_route, attempt_count, next_retry_at, reason_code, last_error, updated_at
+                         FROM enrichment_track_state
+                         WHERE last_error IS NOT NULL AND TRIM(last_error) != ''
+                         ORDER BY updated_at DESC LIMIT 15",
+                    ) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok(json!({
+                                "trackId": r.get::<_, String>(0)?,
+                                "releaseId": r.get::<_, String>(1)?,
+                                "status": r.get::<_, String>(2)?,
+                                "route": r.get::<_, String>(3)?,
+                                "attemptCount": r.get::<_, i64>(4)?,
+                                "nextRetryAt": r.get::<_, i64>(5)?,
+                                "reasonCode": r.get::<_, Option<String>>(6)?,
+                                "lastError": r.get::<_, String>(7)?,
+                                "updatedAt": r.get::<_, String>(8)?,
+                            }))
+                        }) {
+                            track_errors.extend(rows.flatten());
                         }
                     }
                     artwork_queue_count = conn
@@ -1436,6 +1460,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                 "providerGates": provider_gates,
                 "albumStatusCounts": enrichment_counts,
                 "recentAlbumErrors": enrichment_errors,
+                "recentTrackErrors": track_errors,
                 "artworkQueueCount": artwork_queue_count,
                 "recentArtworkErrors": artwork_errors,
             },
@@ -1898,6 +1923,48 @@ fn load_catalog_projection(
     db: &AppDb,
 ) -> Result<(Vec<CatalogTrack>, HashMap<String, PathBuf>), RuntimeError> {
     let conn = db.conn.lock();
+    let mut credits_by_track: HashMap<String, Vec<CatalogTrackCredit>> = HashMap::new();
+    {
+        let mut cstmt = conn
+            .prepare(
+                "SELECT tac.track_id, tac.canonical_artist_id, ca.name, tac.role, NULLIF(TRIM(ca.mbid), '')
+                 FROM track_artist_credits tac
+                 JOIN canonical_artists ca ON ca.id = tac.canonical_artist_id
+                 JOIN tracks t ON t.id = tac.track_id
+                 WHERE t.is_online != 0
+                 ORDER BY tac.track_id ASC, tac.credit_order ASC, tac.rowid ASC",
+            )
+            .map_err(|e| RuntimeError::Database(e.to_string()))?;
+        let credit_rows = cstmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(|e| RuntimeError::Database(e.to_string()))?;
+        for row in credit_rows {
+            let (track_id, artist_id, name, role, mbid) =
+                row.map_err(|e| RuntimeError::Database(e.to_string()))?;
+            let clean_name = name.trim();
+            if clean_name.is_empty() || enrichment::matcher::is_missing_track_artist(clean_name) {
+                continue;
+            }
+            let entry = credits_by_track.entry(track_id).or_default();
+            if entry.len() < 12 {
+                entry.push(CatalogTrackCredit {
+                    artist_id,
+                    name: clean_name.to_string(),
+                    role,
+                    mbid: mbid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                });
+            }
+        }
+    }
+
     let mut stmt = conn
         .prepare(
             "SELECT t.id,
@@ -1925,7 +1992,8 @@ fn load_catalog_projection(
                     ),
                     CASE WHEN COALESCE(r.is_compilation, 0) != 0 OR COALESCE(t.is_compilation, 0) != 0 THEN 1 ELSE 0 END,
                     COALESCE(NULLIF(TRIM(r.folder_name), ''), NULLIF(TRIM(t.folder_name), '')),
-                    CASE WHEN ov_album.value_text IS NOT NULL AND TRIM(ov_album.value_text) != '' THEN 1 ELSE 0 END
+                    CASE WHEN ov_album.value_text IS NOT NULL AND TRIM(ov_album.value_text) != '' THEN 1 ELSE 0 END,
+                    NULLIF(TRIM(ov_trk_artist.credit_provenance), '')
              FROM tracks t
              LEFT JOIN releases r ON t.release_id = r.id
              LEFT JOIN metadata_overlays ov_album
@@ -1970,6 +2038,7 @@ fn load_catalog_projection(
                 row.get::<_, i64>(14)?,
                 row.get::<_, Option<String>>(15)?,
                 row.get::<_, i64>(16)? != 0,
+                row.get::<_, Option<String>>(17)?,
             ))
         })
         .map_err(|e| RuntimeError::Database(e.to_string()))?;
@@ -1997,6 +2066,7 @@ fn load_catalog_projection(
             raw_is_compilation,
             raw_folder_name,
             has_album_overlay,
+            raw_artist_provenance,
         ) = row.map_err(|e| RuntimeError::Database(e.to_string()))?;
         let token_id = sanitize_or_hash_token(&raw_id, &mut used_ids);
         let safe_duration = if duration_secs.is_finite() && (0.001..=86_400.0).contains(&duration_secs) {
@@ -2051,6 +2121,12 @@ fn load_catalog_projection(
             &clean_album,
             has_album_overlay,
         );
+        let credits = credits_by_track.remove(&raw_id).unwrap_or_default();
+        let artist_provenance = raw_artist_provenance
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         catalog.push(CatalogTrack {
             id: token_id.clone(),
@@ -2068,6 +2144,8 @@ fn load_catalog_projection(
             track_number,
             disc_number,
             release_year,
+            credits,
+            artist_provenance,
         });
         track_files.insert(token_id, PathBuf::from(file_path));
     }

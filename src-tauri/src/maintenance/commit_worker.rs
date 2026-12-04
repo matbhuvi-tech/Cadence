@@ -796,7 +796,7 @@ impl CommitQueueWorker {
 
         // Update SQLite track cache so UI reflects tags immediately
         {
-            let conn = self.lock_db();
+            let mut conn = self.lock_db();
             let update_cache = |conn: &rusqlite::Connection| -> rusqlite::Result<()> {
                 conn.execute(
                 "UPDATE tracks SET
@@ -867,6 +867,59 @@ impl CommitQueueWorker {
                 })?;
             } else if let Err(err) = update_cache(&conn) {
                 eprintln!("[CommitQueueWorker] Warning: Failed to update track cache for {}: {}", item.track_id, err);
+            }
+
+            let mut committed_fields: Vec<(String, String, String)> = Vec::new();
+            for (field_name, raw_val) in [
+                ("title", payload.get("title").and_then(|v| v.as_str())),
+                (
+                    "artist",
+                    payload
+                        .get("artist")
+                        .or_else(|| payload.get("artistCredit"))
+                        .and_then(|v| v.as_str()),
+                ),
+                ("album", payload.get("album").and_then(|v| v.as_str())),
+                ("albumArtist", payload.get("albumArtist").and_then(|v| v.as_str())),
+                (
+                    "composer",
+                    payload
+                        .get("composer")
+                        .or_else(|| payload.get("composerName"))
+                        .and_then(|v| v.as_str()),
+                ),
+                ("genre", payload.get("genre").and_then(|v| v.as_str())),
+            ] {
+                if let Some(val) = raw_val.map(str::trim).filter(|s| !s.is_empty()) {
+                    committed_fields.push((
+                        item.track_id.clone(),
+                        field_name.to_string(),
+                        val.to_string(),
+                    ));
+                }
+            }
+            if !committed_fields.is_empty() {
+                if let Err(err) =
+                    crate::core_runtime::enrichment::schema::record_file_commit_for_tracks(
+                        &mut conn,
+                        &committed_fields,
+                    )
+                {
+                    eprintln!(
+                        "[CommitQueueWorker] Warning: Failed to record file commit overlays for {}: {}",
+                        item.track_id, err
+                    );
+                }
+            } else if let Err(err) =
+                crate::core_runtime::enrichment::schema::reconcile_track_effective_credits(
+                    &conn,
+                    &item.track_id,
+                )
+            {
+                eprintln!(
+                    "[CommitQueueWorker] Warning: Failed to reconcile artist credits for {}: {}",
+                    item.track_id, err
+                );
             }
         }
 

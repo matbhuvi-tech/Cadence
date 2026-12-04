@@ -2,7 +2,7 @@
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{Picture, PictureType};
-use lofty::tag::{Accessor, ItemKey, Tag};
+use lofty::tag::{Accessor, ItemKey, ItemValue, Tag};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -103,6 +103,56 @@ pub fn inspect(path: &Path, extension: &str) -> Result<MediaMetadata, String> {
 
 pub fn text(tag: Option<&Tag>, key: ItemKey) -> Option<String> {
     tag.and_then(|t| t.get_string(&key)).map(str::to_string)
+}
+
+/// Validates canonical 36-character lowercase/uppercase ASCII hex UUID (`8-4-4-4-12`).
+pub fn is_valid_uuid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Extracts and normalizes an embedded MusicBrainz Recording ID (canonical lowercase 36-char UUID)
+/// from standard `ItemKey::MusicBrainzRecordingId` or common Vorbis/ID3/MP4 custom tags.
+pub fn extract_musicbrainz_recording_id(tag: Option<&Tag>) -> Option<String> {
+    let tag = tag?;
+    if let Some(raw) = tag.get_string(&ItemKey::MusicBrainzRecordingId) {
+        let trimmed = raw.trim();
+        if is_valid_uuid(trimmed) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    for item in tag.items() {
+        let matches_key = match item.key() {
+            ItemKey::MusicBrainzRecordingId => true,
+            ItemKey::Unknown(desc) => {
+                let lower = desc.trim().to_ascii_lowercase();
+                lower == "musicbrainz_trackid"
+                    || lower == "musicbrainz track id"
+                    || lower == "http://musicbrainz.org"
+                    || lower.ends_with(":musicbrainz track id")
+                    || lower.ends_with(":musicbrainz_trackid")
+            }
+            _ => false,
+        };
+        if !matches_key {
+            continue;
+        }
+        let raw_val = match item.value() {
+            ItemValue::Text(s) | ItemValue::Locator(s) => s.as_str(),
+            _ => continue,
+        };
+        let trimmed = raw_val.trim();
+        if is_valid_uuid(trimmed) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 /// Selects the most appropriate album cover picture from an audio tag,
@@ -392,5 +442,51 @@ mod tests {
             .tag_parse_error
             .as_deref()
             .is_some_and(|e| e.contains("Timestamp segment is too short")));
+    }
+
+    #[test]
+    fn uuid_validation_and_musicbrainz_recording_id_extraction() {
+        use lofty::tag::{TagItem, TagType};
+
+        assert!(is_valid_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_valid_uuid("550E8400-E29B-41D4-A716-446655440000"));
+        assert!(!is_valid_uuid("550e8400e29b41d4a716446655440000"));
+        assert!(!is_valid_uuid("550e8400-e29b-41d4-a716-44665544000g"));
+        assert!(!is_valid_uuid("not-a-uuid"));
+        assert_eq!(extract_musicbrainz_recording_id(None), None);
+
+        let mut std_tag = Tag::new(TagType::VorbisComments);
+        std_tag.insert_unchecked(TagItem::new(
+            ItemKey::MusicBrainzRecordingId,
+            ItemValue::Text("  550E8400-E29B-41D4-A716-446655440000  ".into()),
+        ));
+        assert_eq!(
+            extract_musicbrainz_recording_id(Some(&std_tag)).as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+
+        let mut custom_tag = Tag::new(TagType::Id3v2);
+        custom_tag.insert_unchecked(TagItem::new(
+            ItemKey::Unknown("MUSICBRAINZ_TRACKID".into()),
+            ItemValue::Text("bad-uuid".into()),
+        ));
+        custom_tag.insert_unchecked(TagItem::new(
+            ItemKey::Unknown("MusicBrainz Track Id".into()),
+            ItemValue::Locator("6ba7b810-9dad-11d1-80b4-00c04fd430c8".into()),
+        ));
+        assert_eq!(
+            extract_musicbrainz_recording_id(Some(&custom_tag)).as_deref(),
+            Some("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
+        );
+
+        let mut ufid_tag = Tag::new(TagType::Id3v2);
+        ufid_tag.insert_unchecked(TagItem::new(
+            ItemKey::Unknown("http://musicbrainz.org".into()),
+            ItemValue::Text("7C9E6679-7425-40DE-944B-E07FC1F90AE7".into()),
+        ));
+        assert_eq!(
+            extract_musicbrainz_recording_id(Some(&ufid_tag)).as_deref(),
+            Some("7c9e6679-7425-40de-944b-e07fc1f90ae7")
+        );
     }
 }

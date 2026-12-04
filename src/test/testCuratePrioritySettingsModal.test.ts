@@ -13,7 +13,7 @@ test('Priority Settings displays all actionable rows and an informational exempt
   const markup = renderToStaticMarkup(createElement(CuratePriorityPopover, {
     settings: draft, summary, onSave: () => {},
   }))
-  assert.equal(markup.match(/<select\b/g)?.length, 14)
+  assert.equal(markup.match(/<select\b/g)?.length, Object.keys(DEFAULT_PRIORITY_SETTINGS).length)
   assert.match(markup, /Info · Exempt/)
   assert.match(markup, /Valid album artist and no composer/)
 })

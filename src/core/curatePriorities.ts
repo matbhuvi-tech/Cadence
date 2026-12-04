@@ -1,6 +1,6 @@
 import { curateReviewKeys } from './curateCommit'
 import {
-  cleanRipNoise, disambiguateComboTitle, isDefectiveArtistTag, isPlaceholderTag,
+  cleanRipNoise, disambiguateComboTitle, isDefectiveArtistTag, isMissingTrackArtist, isPlaceholderTag,
   normalizeCanonicalAlbumTitle, stripRipNoiseAndTags,
 } from './taxonomyUtils'
 import type { Release, Track } from './types'
@@ -13,6 +13,7 @@ const categories = {
   artist_as_album_title: ['P0', 'releases'],
   placeholder_track_titles: ['P0', 'tracks'],
   missing_artist_and_composer: ['P0', 'releases'],
+  missing_track_artist: ['P1', 'tracks'],
   track_artist_copied_from_album: ['P1', 'tracks'],
   featured_artist_missing_from_tag: ['P1', 'tracks'],
   missing_release_year: ['P1', 'releases'],
@@ -128,6 +129,7 @@ function collectAlbumProblems(
 
   trackProblems('placeholder_track_titles', track => isPlaceholderTag(track.title) ||
     /^(?:(?:audio\s+)?track\s*\d+|unknown title|\d+)$/i.test(track.title.trim()))
+  trackProblems('missing_track_artist', track => isMissingTrackArtist(track.artistCredit))
   trackProblems('track_artist_copied_from_album', track => {
     const credit = normalizeCredit(track.artistCredit)
     return Boolean(credit && [normalizedTitle, normalizeCredit(track.folderName), normalizeCredit(release?.folderName)].includes(credit))
