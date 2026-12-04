@@ -1,5 +1,14 @@
 # Issue Log
 
+## GitHub #81 — Desktop cannot pair/connect to Playback Engine advertising `queue.play_selection`
+
+- [Issue #81](https://github.com/matbhuvi-tech/Cadence/issues/81)
+- **Branch:** `fix/81-allow-underscore-capabilities`
+- **Reported behavior:** Pairing Windows Desktop with a newly deployed NAS Playback Engine fails with `Core request or response is invalid or exceeds its limit.`.
+- **Root cause:** `parseCoreDescriptor` and `parseCoreV2Descriptor` in `src/core/coreProtocol.ts` rejected underscored capability names (`queue.play_selection` advertised by `core.hello`).
+- **Fix:** Updated the shared capability regex (`CORE_CAPABILITY_PATTERN`) in `src/core/coreProtocol.ts` to allow underscores within lowercase capability segments and added unit regression tests in `src/test/testCoreSessionProtocol.test.ts`.
+- **Status:** Implemented on `fix/81-allow-underscore-capabilities`; awaiting user verification.
+
 ## GitHub #80 — Preserve upcoming queue entries when playing an album
 
 - [Issue #80](https://github.com/matbhuvi-tech/Cadence/issues/80)
