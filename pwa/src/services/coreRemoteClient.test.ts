@@ -70,3 +70,20 @@ it('rejects malformed or revision-changing pages instead of marking the catalog 
     await expect(catalogClient(() => page).prepare()).rejects.toMatchObject({ code: 'invalid_payload' })
   }
 })
+
+it('uses the revision-bearing v2 catalog when the engine supports it', async () => {
+  const requests: { operation: string, protocolVersion: number }[] = []
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body)
+    requests.push(req)
+    const track = { id: 'first', title: 'First', artist: 'Artist', album: 'Album', durationSeconds: 1 }
+    const data = req.operation === 'core.hello'
+      ? { protocolVersion: req.protocolVersion, engineId: 'engine', libraryId: 'library', label: 'Core', capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'], ready: true }
+      : { engineId: 'engine', libraryId: 'library', revision: 1, catalog: { revision: 7, tracks: [track], nextCursor: null }, queue: { entries: [], currentEntryId: null, repeat: 'off', shuffle: false }, playback: { activity: 'idle', positionSeconds: 0 }, output: null }
+    return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
+  }
+  const { descriptor, snapshot } = await createPwaCoreClient(profile, post).prepare()
+  expect(descriptor.protocolVersion).toBe(2)
+  expect(snapshot.catalog.revision).toBe(7)
+  expect(requests.find(r => r.operation === 'session.snapshot')?.protocolVersion).toBe(2)
+})

@@ -28,3 +28,17 @@ it('shows the first page while a later page loads and preserves it on failure', 
   expect(screen.getByText('Partial Album 0')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: /try again/i })).toBeInTheDocument()
 })
+
+it('does not show an old engine page after switching catalogs', async () => {
+  let finishOld!: (albums: never[]) => void
+  vi.mocked(fetchReleases).mockImplementation((token) => token === 'old-engine'
+    ? new Promise(resolve => { finishOld = resolve })
+    : Promise.resolve([{ id: 'new', title: 'New engine album', artistCredit: 'Artist', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true }]))
+  const props = { onPlayRelease: vi.fn(), onQueueRelease: vi.fn(), onPlayTrack: vi.fn(), onQueueTrack: vi.fn() }
+  const view = render(<CatalogView token="old-engine" {...props} />)
+  await waitFor(() => expect(finishOld).toBeDefined())
+  view.rerender(<CatalogView token="new-engine" {...props} />)
+  expect(await screen.findByText('New engine album')).toBeInTheDocument()
+  finishOld([])
+  await waitFor(() => expect(screen.getByText('New engine album')).toBeInTheDocument())
+})
