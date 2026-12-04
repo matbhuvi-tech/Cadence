@@ -116,6 +116,7 @@ pub(crate) enum Action {
     Stop,
     Seek(f64),
     Replace(Vec<QueueEntry>),
+    PlaySelection(Vec<QueueEntry>),
     Next,
     Previous,
     Jump(String),
@@ -220,8 +221,12 @@ pub(crate) fn parse(input: &[u8], engine: &str, library: &str) -> Result<Operati
                 .ok_or(ErrorCode::InvalidPayload)?;
             seconds(revision)?;
             ensure(revision.fract() == 0.0)?;
-            let action = if operation == "queue.replace" {
+            let action = if operation == "queue.replace" || (operation == "playback.control" && object.get("action").and_then(Value::as_str) == Some("play_selection")) {
+                if operation == "playback.control" {
+                    fields(object, &["commandId", "expectedRevision", "action", "entries"])?;
+                } else {
                 fields(object, &["commandId", "expectedRevision", "entries"])?;
+                }
                 let entries: Vec<QueueEntry> = serde_json::from_value(object["entries"].clone())
                     .map_err(|_| ErrorCode::InvalidPayload)?;
                 ensure(entries.len() <= MAX_QUEUE_ENTRIES)?;
@@ -231,7 +236,12 @@ pub(crate) fn parse(input: &[u8], engine: &str, library: &str) -> Result<Operati
                     token(&entry.track_id)?;
                     ensure(ids.insert(&entry.entry_id))?;
                 }
-                Action::Replace(entries)
+                if operation == "playback.control" {
+                    ensure(!entries.is_empty())?;
+                    Action::PlaySelection(entries)
+                } else {
+                    Action::Replace(entries)
+                }
             } else {
                 let action = string(object, "action")?;
                 let mut keys = vec!["commandId", "expectedRevision", "action"];

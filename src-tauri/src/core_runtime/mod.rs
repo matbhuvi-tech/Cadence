@@ -598,7 +598,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             return false;
         };
         if parsed.get("operation").and_then(Value::as_str) != Some("playback.control")
-            || parsed.get("action").and_then(Value::as_str) != Some("play")
+            || !matches!(parsed.get("action").and_then(Value::as_str), Some("play" | "play_selection"))
         {
             return false;
         }
@@ -671,8 +671,8 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                     return true;
                 }
             }
-        } else if op == "queue.replace" {
-            if self.current_activity() == "idle" {
+        } else if op == "queue.replace" || (op == "playback.control" && parsed["action"] == "play_selection") {
+            if self.current_activity() == "idle" || op == "playback.control" {
                 if let Some(first_track_id) = parsed
                     .get("entries")
                     .and_then(Value::as_array)

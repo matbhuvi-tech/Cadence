@@ -118,6 +118,13 @@ export interface CoreSnapshot {
 export type CoreClientCommand =
   | {
     operation: 'playback.control';
+    action: 'play_selection';
+    entries: { entryId: string; trackId: string }[];
+    commandId: string;
+    expectedRevision: number;
+  }
+  | {
+    operation: 'playback.control';
     action: 'play';
     trackId: string;
     forceTakeover?: boolean;
@@ -773,6 +780,10 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
 
     async execute(command: CoreClientCommand): Promise<CoreSnapshot> {
       const hello = await ensureHello(false);
+      if (command.operation === 'playback.control' && command.action === 'play_selection' &&
+          !hello.capabilities.includes('queue.play_selection')) {
+        throw new CoreClientError('unsupported_capability');
+      }
       if (command.operation === 'queue.control' && !hello.capabilities.includes('queue.coordinate')) {
         throw new CoreClientError('unsupported_capability');
       }

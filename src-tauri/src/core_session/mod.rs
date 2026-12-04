@@ -359,7 +359,7 @@ impl<R: Renderer> SessionOwner<R> {
             match operation {
                 Operation::Hello => Ok(json!({"protocolVersion":1,"engineId":self.config.engine_id,
                     "libraryId":self.config.library_id,"label":self.config.label,
-                    "capabilities":["catalog.read","session.read","playback.control","queue.write","queue.coordinate"],
+                    "capabilities":["catalog.read","session.read","playback.control","queue.write","queue.coordinate","queue.play_selection"],
                     "ready":session.state.ready})),
                 Operation::Snapshot => Ok(self.snapshot(&session.state)),
                 Operation::Page { cursor, limit } => self.page(cursor, limit),
@@ -502,7 +502,7 @@ impl<R: Renderer> SessionOwner<R> {
             Action::Play {
                 force_takeover: false,
                 ..
-            }
+            } | Action::PlaySelection(_)
         ) && external_active
         {
             return Err(ErrorCode::TakeoverRequired);
@@ -521,6 +521,21 @@ impl<R: Renderer> SessionOwner<R> {
 
     fn plan(&self, next: &mut State, action: &Action) -> Result<Option<RendererAction>> {
         match action {
+            Action::PlaySelection(entries) => {
+                self.require_output()?;
+                for entry in entries {
+                    ensure(self.durations.contains_key(&entry.track_id))?;
+                    ensure(!next.entries.iter().any(|old| old.entry_id == entry.entry_id))?;
+                }
+                let start = next.current_index().map_or(0, |index| index + 1);
+                let upcoming = next.entries[start..].to_vec();
+                ensure(entries.len() + upcoming.len() <= MAX_QUEUE_ENTRIES)?;
+                next.entries = entries.clone();
+                next.entries.extend(upcoming);
+                next.current = None;
+                next.rebuild_order();
+                Ok(Some(next.start(0)))
+            }
             Action::Replace(entries) => {
                 for entry in entries {
                     ensure(self.durations.contains_key(&entry.track_id))?;

@@ -1728,7 +1728,7 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
         && (parsed["protocolVersion"].as_f64() != Some(1.0)
             || parsed["engineId"].as_str() != Some(rt.config.engine_id.as_str())
             || parsed["libraryId"].as_str() != Some(rt.config.library_id.as_str())
-            || (op == "queue.replace" && rt.current_activity() != "idle"))
+            || ((op == "queue.replace" || (op == "playback.control" && parsed["action"] == "play_selection")) && rt.current_activity() != "idle"))
     {
         return Ok(());
     }
@@ -1751,7 +1751,7 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
             keep_ids.insert(next_id.clone());
             ids_to_admit.push(next_id);
         }
-    } else if op == "queue.replace" {
+    } else if op == "queue.replace" || (op == "playback.control" && parsed["action"] == "play_selection") {
         if let Some(entries) = parsed.get("entries").and_then(Value::as_array) {
             for (idx, entry) in entries.iter().enumerate() {
                 if let Some(tid) = entry.get("trackId").and_then(Value::as_str) {

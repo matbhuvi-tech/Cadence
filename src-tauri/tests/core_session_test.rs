@@ -89,6 +89,29 @@ fn entries() -> Value {
     ])
 }
 
+#[test]
+fn play_selection_preserves_upcoming_entries_and_rejects_stale_revision() {
+    let (owner, _) = fixture();
+    let original = json!([
+        {"entryId":"blue1","trackId":"song-b"},
+        {"entryId":"blue2","trackId":"song-b"}
+    ]);
+    assert_eq!(mutate(&owner, "queued", json!({"operation":"queue.replace","entries":original}))["ok"], true);
+    let selection = json!([{"entryId":"gold","trackId":"song-a"}]);
+    let result = mutate(&owner, "album", json!({"operation":"playback.control","action":"play_selection","entries":selection}));
+    assert_eq!(result["ok"], true, "{result}");
+    let state = snapshot(&owner);
+    assert_eq!(state["queue"]["currentEntryId"], "gold");
+    assert_eq!(state["queue"]["entries"], json!([
+        {"entryId":"gold","trackId":"song-a"},
+        {"entryId":"blue1","trackId":"song-b"},
+        {"entryId":"blue2","trackId":"song-b"}
+    ]));
+    let stale = request(&owner, json!({"operation":"playback.control","action":"play_selection","entries":[{"entryId":"other","trackId":"song-c"}],"commandId":"stale","expectedRevision":0}));
+    assert_eq!(stale["error"]["code"], "stale_revision");
+    assert_eq!(snapshot(&owner), state);
+}
+
 fn queue(owner: &Owner) {
     assert_eq!(mutate(owner, "queue", json!({"operation":"queue.replace","entries":entries()}))["ok"], true);
 }
