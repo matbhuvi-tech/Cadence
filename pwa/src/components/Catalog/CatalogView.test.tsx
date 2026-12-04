@@ -42,3 +42,10 @@ it('does not show an old engine page after switching catalogs', async () => {
   finishOld([])
   await waitFor(() => expect(screen.getByText('New engine album')).toBeInTheDocument())
 })
+
+it('distinguishes an empty library from a search with no matches', async () => {
+  vi.mocked(fetchReleases).mockResolvedValueOnce([])
+  const props = { onPlayRelease: vi.fn(), onQueueRelease: vi.fn(), onPlayTrack: vi.fn(), onQueueTrack: vi.fn() }
+  render(<CatalogView token="empty-library" {...props} />)
+  expect(await screen.findByText(/this engine has no music yet/i)).toBeInTheDocument()
+})
