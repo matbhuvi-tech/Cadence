@@ -23,8 +23,8 @@ When invoked without `--data-dir` on Windows while `CadencePlaybackEngine` is ru
 Example healthy output:
 
 ```text
-Cadence Engine Doctor (data_dir=C:\Users\Mathan\AppData\Local\CadenceEngine, control_port=4040)
-[OK] data_directory: C:\Users\Mathan\AppData\Local\CadenceEngine exists
+Cadence Engine Doctor (data_dir=C:\Users\<user>\AppData\Local\CadenceEngine, control_port=4040)
+[OK] data_directory: C:\Users\<user>\AppData\Local\CadenceEngine exists
 [OK] identity_and_tls: engineId=core_... schemaVersion=1 tls/token files present
 [OK] sqlite_integrity: PRAGMA integrity_check passed (ok)
 [OK] sqlite_foreign_keys: PRAGMA foreign_key_check passed (0 violations)

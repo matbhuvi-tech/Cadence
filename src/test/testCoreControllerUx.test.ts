@@ -971,7 +971,7 @@ test('Stage P1: mapCoreCatalogToUi separates editions by releaseId and serialize
         action: 'play',
         trackId: 'trk_1',
       }),
-    /RS130 is currently playing|external/i,
+    /UPnP renderer is currently playing|external/i,
   )
   assert.equal(store.getState().switchPrompt?.kind, 'external_rs130_takeover')
   store.dismissSwitchPrompt()

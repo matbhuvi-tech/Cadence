@@ -20,7 +20,7 @@ Library roots must not overlap persistent app data. Linux requires `openat2`
 (kernel 5.6+); unsupported kernels fail closed. Symlinks beneath roots are rejected,
 including symlinks targeting another otherwise authorized directory.
 
-Mount separate datasets at `/music/master` and `/music/rajafans` to browse and scan
+Mount separate datasets at `/music/master` and `/music/archive` to browse and scan
 both beneath `/music` (or mount extra roots such as `/music-share2` and list them colon-separated in `CADENCE_BROWSE_ROOTS`); examples are included in Compose. In the Custom App YAML,
 add one `hostPath` volume and `volumeMount` for each submount, retaining
 `readOnly: true` for playback-only deployments.
@@ -56,7 +56,7 @@ for supported operations, writer limits and release gates.
 2. **Music Dataset (Read-Only by default):**
    Mount your music dataset at `/music` with `readOnly: true` and grant `apps` (`568:568`) read-only traversal/read ACLs.
 3. **Wired LAN IP:**
-   Set `CADENCE_ADVERTISED_IP` to the wired LAN IPv4 address of the TrueNAS host reachable by your HiFi ROSE RS130. Pod (`172.16.x.x` / `10.42.x.x`), loopback (`127.x.x.x`), unspecified (`0.0.0.0`), link-local (`169.254.x.x`), and Tailscale/CGNAT (`100.64.0.0/10`) addresses are rejected at startup.
+   Set `CADENCE_ADVERTISED_IP` to the wired LAN IPv4 address of the TrueNAS host reachable by your UPnP renderer. Pod (`172.16.x.x` / `10.42.x.x`), loopback (`127.x.x.x`), unspecified (`0.0.0.0`), link-local (`169.254.x.x`), and Tailscale/CGNAT (`100.64.0.0/10`) addresses are rejected at startup.
 4. **Ports & Host Networking:**
    `hostNetwork: true` exposes fixed TCP `4040` (controller), TCP `18890` (UPnP media HTTP), and UDP `1900` (SSDP) without kube-proxy NAT. Fixed listener conflicts fail `/healthz` readiness immediately.
 5. **Memory & `CAP_IPC_LOCK`:**

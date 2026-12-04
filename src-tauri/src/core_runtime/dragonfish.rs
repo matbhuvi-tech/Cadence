@@ -92,7 +92,7 @@ impl Default for DragonfishConfig {
             allow_loopback_for_tests: false,
             control_bind_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_CONTROL_PORT)),
             media_bind_addr: SocketAddr::from(([0, 0, 0, 0], DEFAULT_MEDIA_PORT)),
-            label: "TrueNAS Cadence Core".into(),
+            label: "Cadence Core".into(),
             pinned_rs130_udn: None,
             headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
             min_lockable_bytes: 64 * 1024 * 1024,
@@ -539,8 +539,11 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         );
         let output_label = initial_device
             .as_ref()
-            .map(|d| format!("{} ({})", d.friendly_name, d.model_name.as_deref().unwrap_or("RS130")))
-            .unwrap_or_else(|| "HiFi ROSE RS130".into());
+            .map(|d| match d.model_name.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                Some(model) => format!("{} ({})", d.friendly_name, model),
+                None => d.friendly_name.clone(),
+            })
+            .unwrap_or_else(|| "UPnP Renderer".into());
 
         // 9. Open persistent WAL SQLite database at `/var/lib/cadence/cadence.db`
         let db_path = config.app_data_dir.join("cadence.db");
@@ -877,7 +880,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
 
         conn.execute(
             "INSERT OR IGNORE INTO storage_mounts (id, name, mount_path, mount_type, file_system, last_seen_timestamp)
-             VALUES ('mount-dragonfish', 'TrueNAS Music', ?1, 'nas', 'zfs', '2026-11-15T00:00:00Z')",
+             VALUES ('mount-dragonfish', 'Network Music', ?1, 'nas', 'zfs', '2026-11-15T00:00:00Z')",
             rusqlite::params![mount_str],
         )
         .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
@@ -1289,7 +1292,7 @@ pub(crate) fn load_or_create_identity(
         engine_id: format!("core_{}", &engine_uuid[..16]),
         library_id: format!("lib_{}", &lib_uuid[..16]),
         label: if config.label.trim().is_empty() {
-            "TrueNAS Cadence Core".into()
+            "Cadence Core".into()
         } else {
             config.label.trim().to_string()
         },

@@ -2144,7 +2144,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                       <div className="flex items-center gap-2 min-w-0">
                         <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
                         <span className="text-amber-200 truncate">
-                          {engineState.view.session.active.label}: RS130 is currently playing via HiFi ROSE (
+                          {engineState.view.session.active.label}: {activeCoreSnapshot.output?.label || 'UPnP renderer'} is currently playing via an external controller (
                           {activeCoreSnapshot.playback.externalPlayback?.transportState || 'PLAYING'}
                           ). External playback remains undisturbed until you confirm takeover.
                         </span>

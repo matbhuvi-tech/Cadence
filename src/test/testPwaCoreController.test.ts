@@ -343,9 +343,9 @@ test('Phase 10 PWA Core client paginates catalog.page cursors across multi-page 
   }))
   const client = createPwaCoreClient(
     {
-      id: 'https://192.168.1.6:4040',
+      id: 'https://192.168.1.50:4040',
       label: 'Music Room Core',
-      baseUrl: 'https://192.168.1.6:4040',
+      baseUrl: 'https://192.168.1.50:4040',
       port: 4040,
       token: 'core-token',
       engineKind: 'core',

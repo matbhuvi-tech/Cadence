@@ -676,7 +676,7 @@ export const PlaybackEnginePanel: React.FC<PlaybackEnginePanelProps> = ({ onEngi
           )}
           <div>Session revision: {snapshot?.revision ?? 0}</div>
           <div>
-            Note: Controller readiness checks API protocol and trust only. Physical DAC/RS130
+            Note: Controller readiness checks API protocol and trust only. Physical DAC/UPnP renderer
             qualification is verified separately per deployment.
           </div>
         </div>

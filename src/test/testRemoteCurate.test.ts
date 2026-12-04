@@ -119,7 +119,7 @@ test('read-only Core root retains Draft saved and exposes dry-run block reason w
 test('shared-root writer exclusion blocks Windows local commits on Core-leased paths', () => {
   const leases: CoreRootLease[] = [
     {
-      rootPath: '\\\\192.168.1.6\\Mathan\\Music Collection',
+      rootPath: '\\\\192.168.1.50\\Media\\Music Collection',
       engineId: 'core_13858f53085d46e3',
       label: 'Music Room Core',
     },
@@ -128,13 +128,13 @@ test('shared-root writer exclusion blocks Windows local commits on Core-leased p
   assert.throws(
     () =>
       assertWindowsRootNotLeasedToCore(
-        '\\\\192.168.1.6\\Mathan\\Music Collection\\Master\\Hindi\\Track.flac',
+        '\\\\192.168.1.50\\Media\\Music Collection\\Master\\Hindi\\Track.flac',
         leases,
       ),
     /Music Room Core/,
   )
 
   assert.doesNotThrow(() =>
-    assertWindowsRootNotLeasedToCore('E:\\Mathan\\Music\\DSD\\Track.dsf', leases),
+    assertWindowsRootNotLeasedToCore('E:\\Media\\Music\\DSD\\Track.dsf', leases),
   )
 })

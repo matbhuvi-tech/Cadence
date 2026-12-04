@@ -139,7 +139,7 @@ async function runTests() {
       id: 'trk-02',
       trackNumber: 2,
       title: '02 Barso Re.wav',
-      filePath: '\\\\192.168.1.6\\Music\\CD01\\02 Barso Re.wav',
+      filePath: '\\\\192.168.1.50\\Music\\CD01\\02 Barso Re.wav',
       fileName: '02 Barso Re.wav',
       format: 'WAV',
       bitDepth: 24,

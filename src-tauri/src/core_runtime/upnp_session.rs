@@ -1606,7 +1606,7 @@ pub fn inspect_rs130_description(
     }
 
     let friendly_name = extract_xml_tag(&response, "friendlyName")
-        .unwrap_or_else(|| "RS130 Streamer".to_string());
+        .unwrap_or_else(|| "UPnP Renderer".to_string());
     let model_name = extract_xml_tag(&response, "modelName");
     let model_description = extract_xml_tag(&response, "modelDescription");
     let manufacturer = extract_xml_tag(&response, "manufacturer");

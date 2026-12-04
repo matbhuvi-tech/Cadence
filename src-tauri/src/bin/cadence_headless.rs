@@ -470,7 +470,7 @@ fn parse_args() -> Result<CliMode, String> {
     let mut library_id = String::from("default-library");
     let mut label = String::from("Cadence Headless Core");
     let mut output_id = String::from("rs130-upnp");
-    let mut output_label = String::from("HiFi ROSE RS130");
+    let mut output_label = String::from("UPnP Renderer");
     let mut headroom_bytes = DEFAULT_CONTAINER_HEADROOM_BYTES;
 
     let mut i = 0;

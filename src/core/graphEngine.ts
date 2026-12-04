@@ -181,7 +181,7 @@ export class RelationalGraphEngine {
         const userMount: StorageMount = {
           id: mId,
           name: isUnc
-            ? `TrueNAS Network Storage (${rootKey})`
+            ? `Network Storage (${rootKey})`
             : isWin
             ? `Drive ${rootKey} (Local Audio Disk)`
             : `Storage Volume (${rootKey})`,

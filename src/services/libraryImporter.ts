@@ -673,7 +673,7 @@ export class LibraryImporter {
         storageMountsMap.set(mId, {
           id: mId,
           name: isUnc
-            ? `TrueNAS Network Share (${rootKey})`
+            ? `Network Share (${rootKey})`
             : rootKey.includes(':')
             ? `Drive ${rootKey} (Local Audio)`
             : `Storage Volume (${rootKey})`,
@@ -757,7 +757,7 @@ export class LibraryImporter {
             {
               id: mId,
               name: isUnc
-                ? `TrueNAS Network Storage (${drive})`
+                ? `Network Storage (${drive})`
                 : drive.includes(':')
                 ? `Drive ${drive} (Local Storage)`
                 : `Volume (${drive})`,
@@ -974,7 +974,7 @@ export class LibraryImporter {
         {
           id: mId,
           name: isUnc
-            ? `TrueNAS Network Storage (${drive})`
+            ? `Network Storage (${drive})`
             : drive.includes(':')
             ? `Drive ${drive} (Local Storage)`
             : `Volume (${drive})`,

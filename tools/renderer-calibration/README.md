@@ -45,7 +45,7 @@ For Windows or manual capture hosts (requires Wireshark/TShark and Python 3.9+):
 ```text
 python tools/renderer-calibration/calibrate.py \
   --interface 1 \
-  --sender 192.168.1.6 \
+  --sender 192.168.1.50 \
   --renderer 192.168.1.106 \
   --udn uuid:renderer-id \
   --link wired \

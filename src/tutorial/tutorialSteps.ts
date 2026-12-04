@@ -903,7 +903,7 @@ export const TUTORIAL_STEPS: TutorialStep[] = [
     title: '2-Phase Commit Safe Parity Pipeline',
     role: '5-phase atomic transactional commit engine writing .sidecar.json files to disk with atomic rollback.',
     humanExplanation:
-      'The heart of Cadence\'s safety architecture. Before modifying anything, Phase 1 validates storage mount write locks, checks bitstream checksums, and creates a pre-commit snapshot. Phase 2 calls /api/commit-tags to write .sidecar.json and cadence-album.sidecar.json files directly to the directory on disk (including TrueNAS network shares). Rollback button allows 1-click snapshot restoration.',
+      'The heart of Cadence\'s safety architecture. Before modifying anything, Phase 1 validates storage mount write locks, checks bitstream checksums, and creates a pre-commit snapshot. Phase 2 calls /api/commit-tags to write .sidecar.json and cadence-album.sidecar.json files directly to the directory on disk (including SMB/NAS network shares). Rollback button allows 1-click snapshot restoration.',
     agentProtocol: {
       selector: '[data-tutorial-id="modal-staged-commit-pipeline"]',
       interactionType: 'click',

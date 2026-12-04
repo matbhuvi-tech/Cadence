@@ -9,20 +9,20 @@ import {
 test('maps Windows UNC and drive prefixes to Linux paths while preserving case sensitivity', () => {
   const mappings: RootPathMapping[] = [
     {
-      windowsPrefix: '\\\\192.168.1.6\\Mathan\\Music Collection',
+      windowsPrefix: '\\\\192.168.1.50\\Media\\Music Collection',
       corePrefix: '/music',
     },
   ]
 
   assert.equal(
     mapWindowsPathToCorePath(
-      '\\\\192.168.1.6\\mathan\\Music Collection\\Master\\Hindi\\Track 01.flac',
+      '\\\\192.168.1.50\\media\\Music Collection\\Master\\Hindi\\Track 01.flac',
       mappings,
     ),
     '/music/Master/Hindi/Track 01.flac',
   )
 
-  assert.equal(mapWindowsPathToCorePath('E:\\Mathan\\Music\\DSD\\Sweep.dsf', mappings), null)
+  assert.equal(mapWindowsPathToCorePath('E:\\Media\\Music\\DSD\\Sweep.dsf', mappings), null)
 })
 
 test('onboarding options support Start a new library and Import existing Cadence library with independent catalog flag', () => {

@@ -18,7 +18,7 @@ const profile: SavedCoreProfile = {
   engineId: 'core_nas_01',
   libraryId: 'lib_master_01',
   label: 'Music Room Core',
-  baseUrl: 'https://192.168.1.6:4040',
+  baseUrl: 'https://192.168.1.50:4040',
   pairingToken: 'tok-secret',
   certFingerprint: '0123'.repeat(16),
   musicRoots: ['/music'],
@@ -65,7 +65,7 @@ test('Phase 2: parseCoreV2Descriptor & enriched CatalogTrack v2 fields', () => {
         composerName: 'Ilaiyaraaja',
         genreTags: ['Soundtrack'],
         folderName: 'Thillana',
-        folderPath: '//192.168.1.6/rajafans/Master/Tamil/Ilaiyaraaja/Thillana',
+        folderPath: '//192.168.1.50/archive/Master/Tamil/Ilaiyaraaja/Thillana',
         fileName: '01 Thillana.dsf',
         language: null,
         dynamicRange: null,
@@ -79,7 +79,7 @@ test('Phase 2: parseCoreV2Descriptor & enriched CatalogTrack v2 fields', () => {
   assert.equal(page.tracks[0].fingerprintStatus, 'UNSUPPORTED_DSD')
   assert.equal(page.tracks[0].hasCoverArt, true)
   assert.equal(page.tracks[0].composerName, 'Ilaiyaraaja')
-  assert.equal(page.tracks[0].folderPath, '//192.168.1.6/rajafans/Master/Tamil/Ilaiyaraaja/Thillana')
+  assert.equal(page.tracks[0].folderPath, '//192.168.1.50/archive/Master/Tamil/Ilaiyaraaja/Thillana')
   assert.equal(page.tracks[0].fileName, '01 Thillana.dsf')
 })
 
@@ -94,7 +94,7 @@ test('Phase 2: EngineClient invokes v2 fs.browse, folders, playlists, split, and
           ok: true,
           data: {
             entries: [
-              { name: 'Tamil', path: '/music/rajafans/Master/Tamil', isDir: true, readable: true, isWatched: false },
+              { name: 'Tamil', path: '/music/archive/Master/Tamil', isDir: true, readable: true, isWatched: false },
             ],
             cached: false,
           },
@@ -115,9 +115,9 @@ test('Phase 2: EngineClient invokes v2 fs.browse, folders, playlists, split, and
     }
   })
 
-  const browse = await client.fsBrowse('/music/rajafans/Master')
-  assert.equal(browse.entries[0].path, '/music/rajafans/Master/Tamil')
-  const added = await client.addFolder({ path: '/music/rajafans/Master/Tamil', scanMode: 'manual' })
+  const browse = await client.fsBrowse('/music/archive/Master')
+  assert.equal(browse.entries[0].path, '/music/archive/Master/Tamil')
+  const added = await client.addFolder({ path: '/music/archive/Master/Tamil', scanMode: 'manual' })
   assert.equal(added.id, 'folder_1')
   const scan = await client.scanFolders({ folderId: added.id, forceFull: false })
   assert.equal(scan.status, 'queued')
@@ -319,7 +319,7 @@ test('Phase 2: EngineClient invokes v2 SMB share status/list/add/remove endpoint
     {
       engineId: 'core_1',
       libraryId: 'lib_1',
-      baseUrl: 'https://192.168.1.6:4040',
+      baseUrl: 'https://192.168.1.50:4040',
     },
     async (_target, body) => {
       const req = body as Record<string, unknown>
@@ -344,7 +344,7 @@ test('Phase 2: EngineClient invokes v2 SMB share status/list/add/remove endpoint
               share: 'Lossless',
               mountPath: '/tmp/cadence-mounts/smb_1',
               displayName: '//192.168.1.10/Lossless',
-              username: 'mathan',
+              username: 'nasuser',
               smbVersion: '3.1.1',
               readOnly: true,
               mounted: true,
@@ -365,7 +365,7 @@ test('Phase 2: EngineClient invokes v2 SMB share status/list/add/remove endpoint
   const added = await client.addSmbShare({
     server: '192.168.1.10',
     share: 'Lossless',
-    username: 'mathan',
+    username: 'nasuser',
     password: 'pw',
     smbVersion: '3.1.1',
     readOnly: true,
@@ -389,10 +389,10 @@ test('Phase 2: SMB display path helpers hide internal /tmp mountpoint paths', as
   const shares = [
     {
       id: 'smb_78ff06d46cafb9b8',
-      server: '192.168.1.6',
-      share: 'rajafans',
+      server: '192.168.1.50',
+      share: 'archive',
       mountPath: '/tmp/cadence-mounts/smb_78ff06d46cafb9b8',
-      displayName: 'rajafans',
+      displayName: 'archive',
       readOnly: false,
       mounted: true,
     },
@@ -400,15 +400,15 @@ test('Phase 2: SMB display path helpers hide internal /tmp mountpoint paths', as
 
   assert.equal(
     formatEngineDisplayPath('/tmp/cadence-mounts/smb_78ff06d46cafb9b8', shares),
-    '//192.168.1.6/rajafans',
+    '//192.168.1.50/archive',
   )
   assert.equal(
     formatEngineDisplayPath('/tmp/cadence-mounts/smb_78ff06d46cafb9b8/Master/Hindi/A.R.Rahman', shares),
-    '//192.168.1.6/rajafans/Master/Hindi/A.R.Rahman',
+    '//192.168.1.50/archive/Master/Hindi/A.R.Rahman',
   )
   assert.equal(
     formatEngineDisplayName('/tmp/cadence-mounts/smb_78ff06d46cafb9b8', 'smb_78ff06d46cafb9b8', shares),
-    'rajafans',
+    'archive',
   )
   assert.equal(
     isSmbBackedPath('/tmp/cadence-mounts/smb_78ff06d46cafb9b8/Master', shares),

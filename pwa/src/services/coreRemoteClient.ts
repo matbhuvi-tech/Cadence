@@ -197,7 +197,7 @@ function defaultMessageForCode(code: CoreErrorCode): string {
     case 'not_ready':
       return 'Cadence Core is not ready yet.';
     case 'takeover_required':
-      return 'RS130 is currently playing from an external controller (HiFi ROSE). Confirm takeover before starting Core playback.';
+      return 'The UPnP renderer is currently playing from an external controller. Confirm takeover before starting Core playback.';
     case 'stale_revision':
       return 'Queue or playback state changed on Core. Refreshed authoritative snapshot.';
     case 'invalid_payload':

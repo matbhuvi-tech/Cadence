@@ -405,7 +405,7 @@ export async function probeCoreNodeAddress(
       trustInsecure: Boolean(options.trustInsecure),
       musicRoots: options.musicRoots ?? [],
       pinnedOutputId: health.pinnedRs130Udn ?? undefined,
-      pinnedOutputLabel: health.pinnedRs130Udn ? 'RS130' : undefined,
+      pinnedOutputLabel: health.pinnedRs130Udn ? 'Pinned UPnP Renderer' : undefined,
     },
     health,
   }

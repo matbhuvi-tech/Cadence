@@ -43,6 +43,6 @@ services:
       - "${CADENCE_HOST_MUSIC_DIR:-./music}:/music:ro"
       # Alternatively mount independent datasets beneath /music:
       # - "${CADENCE_HOST_MASTER_DIR}:/music/master:ro"
-      # - "${CADENCE_HOST_RAJAFANS_DIR}:/music/rajafans:ro"
+      # - "${CADENCE_HOST_ARCHIVE_DIR}:/music/archive:ro"
       # Writable Curate needs BOTH CADENCE_MUSIC_READ_ONLY=false and ':rw' on
       # the intended music mount. Keep defaults read-only for normal testing.

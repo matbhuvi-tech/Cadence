@@ -54,7 +54,7 @@ export const EngineSwitchPromptModal: React.FC = () => {
                   : prompt.kind === 'core_to_local'
                     ? `${prompt.coreLabel} is ${prompt.sourceActivity}`
                     : prompt.kind === 'external_rs130_takeover'
-                      ? 'RS130 is Playing via HiFi ROSE'
+                      ? 'Renderer is Playing Externally'
                       : 'Coordinate Renderer Takeover'}
               </h2>
               <p className="mt-1 text-xs text-white/65 leading-relaxed">
@@ -63,7 +63,7 @@ export const EngineSwitchPromptModal: React.FC = () => {
                   : prompt.kind === 'core_to_local'
                     ? `Choose whether ${prompt.coreLabel} should keep playing in the background or stop before returning to This PC. Local audio will not start automatically.`
                     : prompt.kind === 'external_rs130_takeover'
-                      ? `${prompt.coreLabel} observed active external playback on the RS130. Keep HiFi ROSE playing undisturbed, or confirm takeover to play your selected track.`
+                      ? `${prompt.coreLabel} observed active external playback on the UPnP renderer. Keep external playback running undisturbed, or confirm takeover to play your selected track.`
                       : `${getEndpointDisplayName(prompt.endpoint)} is currently associated with ${prompt.coreLabel}. Confirm before claiming it from This PC.`}
               </p>
             </div>
@@ -86,7 +86,7 @@ export const EngineSwitchPromptModal: React.FC = () => {
               : prompt.kind === 'core_to_local'
                 ? 'Switching to This PC restores your local view with local playback stopped.'
                 : prompt.kind === 'external_rs130_takeover'
-                  ? 'Declining leaves existing RS130 playback completely undisturbed and does not import or replace the external queue.'
+                  ? 'Declining leaves existing renderer playback completely undisturbed and does not import or replace the external queue.'
                   : 'Merely browsing engines never seizes an active UPnP renderer.'}
           </span>
         </div>
@@ -167,7 +167,7 @@ export const EngineSwitchPromptModal: React.FC = () => {
                 onClick={() => engine.dismissSwitchPrompt()}
                 className="rounded-xl border border-white/15 bg-white/[0.06] px-3.5 py-2 text-xs font-medium text-white hover:bg-white/[0.12] cursor-pointer"
               >
-                Keep HiFi ROSE
+                Keep External Playback
               </button>
               <button
                 type="button"
@@ -175,7 +175,7 @@ export const EngineSwitchPromptModal: React.FC = () => {
                 onClick={() => void engine.confirmRs130Takeover()}
                 className="rounded-xl bg-[#D4AF37] px-3.5 py-2 text-xs font-semibold text-black hover:bg-[#D4AF37]/90 cursor-pointer disabled:opacity-50"
               >
-                Take Over RS130 &amp; Play
+                Take Over Renderer &amp; Play
               </button>
             </>
           )}
