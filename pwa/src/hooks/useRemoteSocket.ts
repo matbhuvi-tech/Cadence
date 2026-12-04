@@ -1378,7 +1378,10 @@ export function useRemoteSocket() {
               t.releaseId === clean ||
               `core_rel_${t.album.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'album'}` === releaseId
           );
-          return matched.sort((a, b) => (a.trackNumber ?? 0) - (b.trackNumber ?? 0));
+          return matched.sort((a, b) =>
+            (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+            (a.trackNumber ?? 0) - (b.trackNumber ?? 0) ||
+            a.id.localeCompare(b.id));
         };
 
         const runCoreCommand = async (coreCmd: CoreClientCommand): Promise<CoreSnapshot | null> => {
@@ -1392,7 +1395,8 @@ export function useRemoteSocket() {
             if (coreClientRef.current !== client || manualDisconnectRef.current) return null;
             if (err instanceof CoreClientError && err.code === 'stale_revision' && err.snapshot) {
               confirmCoreCommand(err.snapshot, profile);
-              setConflictEvent(coreCmd.operation === 'queue.replace'
+              setConflictEvent(coreCmd.operation === 'queue.replace' ||
+                (coreCmd.operation === 'playback.control' && coreCmd.action === 'play_selection')
                 ? 'The queue changed. Review the updated queue and try again.'
                 : 'Playback changed. Try the action again.');
               return null;
@@ -1401,6 +1405,7 @@ export function useRemoteSocket() {
               err instanceof CoreClientError &&
               (err.code === 'takeover_required' ||
                 err.code === 'not_ready' ||
+                err.code === 'unsupported_capability' ||
                 err.code === 'invalid_payload')
             ) {
               setIsConnected(true);
@@ -1424,6 +1429,7 @@ export function useRemoteSocket() {
           if (relTracks.length === 0) return false;
           const targetTrackId =
             action === 'play_track_in_release' ? (cmd.track_id as string) : relTracks[0].id;
+          if (!relTracks.some((track) => track.id === targetTrackId)) return false;
           const startIdx = Math.max(
             0,
             relTracks.findIndex((t) => t.id === targetTrackId)
@@ -1433,19 +1439,12 @@ export function useRemoteSocket() {
             entryId: `qe_${Date.now().toString(36)}_${idx}`,
             trackId: t.id,
           }));
-          const afterQueue = await runCoreCommand({
-            operation: 'queue.replace',
+          const afterPlay = await runCoreCommand({
+            operation: 'playback.control',
+            action: 'play_selection',
             entries: newEntries,
             commandId: makeCmdId('qrel'),
             expectedRevision: snap.revision,
-          });
-          if (!afterQueue) return false;
-          const afterPlay = await runCoreCommand({
-            operation: 'playback.control',
-            action: 'play',
-            trackId: targetTrackId,
-            commandId: makeCmdId('play'),
-            expectedRevision: afterQueue.revision,
           });
           return Boolean(afterPlay);
         }
@@ -1663,13 +1662,13 @@ export function useRemoteSocket() {
     [sendCommand]
   );
   const playRelease = useCallback(
-    (releaseId: string) => sendCommand({ action: 'play_release', release_id: releaseId }),
-    [sendCommand]
+    (releaseId: string) => sendCommand({ action: 'play_release', release_id: releaseId, expected_revision: queue.revision }),
+    [sendCommand, queue.revision]
   );
   const playTrackInRelease = useCallback(
     (releaseId: string, trackId: string) =>
-      sendCommand({ action: 'play_track_in_release', release_id: releaseId, track_id: trackId }),
-    [sendCommand]
+      sendCommand({ action: 'play_track_in_release', release_id: releaseId, track_id: trackId, expected_revision: queue.revision }),
+    [sendCommand, queue.revision]
   );
   const queueTrack = useCallback(
     (filePath: string, playNext = false) =>

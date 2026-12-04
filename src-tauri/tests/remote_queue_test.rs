@@ -302,6 +302,7 @@ fn test_replace_queue_preserving_upcoming_keeps_future_items() {
         make_item("next1", "Next 1", "D:/Music/next1.flac"),
     ];
     q.current_index = 0;
+    q.current_queue_entry_id = Some(q.items[0].queue_entry_id.clone());
     q.revision = 1;
 
     let replacement = vec![
@@ -317,6 +318,26 @@ fn test_replace_queue_preserving_upcoming_keeps_future_items() {
     );
     assert_eq!(q.current_index, 0);
     assert_eq!(q.revision, 2);
+}
+
+#[test]
+fn album_play_keeps_all_queued_entries_when_no_current_entry_exists() {
+    for index in [-1, 0] {
+        let mut queue = RemoteQueue::default();
+        queue.current_index = index;
+        queue.items = vec![
+            make_item("blue1", "Blue Train", "D:/blue1.flac"),
+            make_item("blue2", "Moments Notice", "D:/blue2.flac"),
+        ];
+        let old_ids: Vec<_> = queue.items.iter().map(|item| item.queue_entry_id.clone()).collect();
+        replace_queue_preserving_upcoming(&mut queue, vec![
+            make_item("gold1", "Aria", "D:/gold1.flac"),
+            make_item("gold2", "Variation", "D:/gold2.flac"),
+        ]);
+        assert_eq!(queue.items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), vec!["gold1", "gold2", "blue1", "blue2"]);
+        assert_eq!(queue.items[2].queue_entry_id, old_ids[0]);
+        assert_eq!(queue.items[3].queue_entry_id, old_ids[1]);
+    }
 }
 
 

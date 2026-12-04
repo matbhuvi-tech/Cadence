@@ -124,3 +124,26 @@ it('removes a group of queue entries in one Core command and retains the current
   expect(client.execute).toHaveBeenCalledTimes(1)
   expect(client.execute.mock.calls[0][0]).toMatchObject({ operation: 'queue.replace', expectedRevision: 1, entries: [snapshot.queue.entries[0]] })
 })
+
+it('plays an album using one ordered selection command', async () => {
+  const { client, result } = setup()
+  const albumSnapshot: CoreSnapshot = {
+    ...snapshot,
+    catalog: { ...snapshot.catalog, tracks: [
+      { id: 'disc2', title: 'Second disc', artist: 'Artist', album: 'Album', durationSeconds: 60, releaseId: 'rel', discNumber: 2, trackNumber: 1 },
+      { id: 'disc1b', title: 'Second', artist: 'Artist', album: 'Album', durationSeconds: 60, releaseId: 'rel', discNumber: 1, trackNumber: 2 },
+      { id: 'disc1a', title: 'First', artist: 'Artist', album: 'Album', durationSeconds: 60, releaseId: 'rel', discNumber: 1, trackNumber: 1 },
+    ] },
+  }
+  client.prepare.mockResolvedValue({ descriptor, snapshot: albumSnapshot })
+  client.getSnapshot.mockResolvedValue(albumSnapshot)
+  client.execute.mockResolvedValue({ ...albumSnapshot, revision: 2 })
+  await act(async () => { await result.current.retryConnection() })
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+  await act(async () => { await result.current.playRelease('rel') })
+  expect(client.execute).toHaveBeenCalledTimes(1)
+  expect(client.execute.mock.calls[0][0]).toMatchObject({
+    operation: 'playback.control', action: 'play_selection', expectedRevision: 1,
+    entries: [{ trackId: 'disc1a' }, { trackId: 'disc1b' }, { trackId: 'disc2' }],
+  })
+})

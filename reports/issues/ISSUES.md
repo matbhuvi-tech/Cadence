@@ -1,5 +1,13 @@
 # Issue Log
 
+## GitHub #80 — Preserve upcoming queue entries when playing an album
+
+- [Issue #80](https://github.com/matbhuvi-tech/Cadence/issues/80)
+- **Branch:** `fix/80-preserve-upcoming-queue`
+- **Reported behavior:** Playing an album can discard previously queued tracks on Core and Desktop.
+- **Expected behavior:** The album plays in disc order followed by all previously upcoming entries.
+- **Status:** In progress.
+
 ## GitHub #78 — Mobile catalog, playback and queue experience
 
 - [Issue #78](https://github.com/matbhuvi-tech/Cadence/issues/78)

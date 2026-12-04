@@ -116,8 +116,8 @@ pub enum ClientCommand {
     NextTrack,
     PrevTrack,
     JumpToQueueIndex { index: usize },
-    PlayRelease { release_id: String },
-    PlayTrackInRelease { release_id: String, track_id: String },
+    PlayRelease { release_id: String, #[serde(default)] expected_revision: Option<u64> },
+    PlayTrackInRelease { release_id: String, track_id: String, #[serde(default)] expected_revision: Option<u64> },
     QueueTrack {
         file_path: String,
         #[serde(default)]
@@ -354,12 +354,10 @@ pub fn replace_queue_preserving_upcoming(
     if replacement_tracks.is_empty() {
         return None;
     }
-    let remaining_upcoming = usize::try_from(q.current_index)
-        .ok()
-        .and_then(|idx| idx.checked_add(1))
-        .filter(|&split_at| split_at < q.items.len())
-        .map(|split_at| q.items.split_off(split_at))
-        .unwrap_or_default();
+    let split_at = q.current_queue_entry_id.as_ref()
+        .and_then(|id| q.items.iter().position(|item| &item.queue_entry_id == id))
+        .map_or(0, |index| index + 1);
+    let remaining_upcoming = q.items.split_off(split_at);
 
     let mut new_items = replacement_tracks;
     new_items.extend(remaining_upcoming);
@@ -465,9 +463,9 @@ pub async fn handle_client_command(cmd: ClientCommand, state: &RemoteState) -> R
         ClientCommand::NextTrack => advance_queue(state, 1).await,
         ClientCommand::PrevTrack => advance_queue(state, -1).await,
         ClientCommand::JumpToQueueIndex { index } => jump_queue(state, index).await,
-        ClientCommand::PlayRelease { release_id } => play_release(state, &release_id).await,
-        ClientCommand::PlayTrackInRelease { release_id, track_id } => {
-            play_release_track(state, &release_id, &track_id).await
+        ClientCommand::PlayRelease { release_id, expected_revision } => play_release(state, &release_id, expected_revision).await,
+        ClientCommand::PlayTrackInRelease { release_id, track_id, expected_revision } => {
+            play_release_track(state, &release_id, &track_id, expected_revision).await
         }
         ClientCommand::QueueTrack { file_path, play_next, expected_revision } => {
             queue_track(state, &file_path, play_next.unwrap_or(false), expected_revision).await
@@ -629,7 +627,7 @@ fn query_release_tracks(state: &RemoteState, release_id: &str) -> Vec<crate::rem
                     dr_score, has_embedded_art, sidecar_status, sidecar_edits_json, is_online,
                     work_title, movement_number, movement_title, created_at
              FROM tracks WHERE release_id = ?1 AND is_online = 1
-             ORDER BY track_number ASC",
+             ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, id ASC",
         )?;
         let rows = stmt.query_map([release_id], |row| {
             let sr: Option<u32> = row.get(18)?;
@@ -660,22 +658,30 @@ fn query_release_tracks(state: &RemoteState, release_id: &str) -> Vec<crate::rem
     query.unwrap_or_default()
 }
 
-async fn play_release(state: &RemoteState, release_id: &str) -> Result<(), String> {
-    queue_release(state, release_id, false, true, None).await
+async fn play_release(state: &RemoteState, release_id: &str, expected_revision: Option<u64>) -> Result<(), String> {
+    queue_release(state, release_id, false, true, expected_revision).await
 }
 
-async fn play_release_track(state: &RemoteState, release_id: &str, track_id: &str) -> Result<(), String> {
+async fn play_release_track(state: &RemoteState, release_id: &str, track_id: &str, expected_revision: Option<u64>) -> Result<(), String> {
     let tracks = query_release_tracks(state, release_id);
     if tracks.is_empty() {
         return Err(format!("No online tracks found for release {}", release_id));
     }
 
-    let target_idx = tracks.iter().position(|t| t.id == track_id).unwrap_or(0);
+    let target_idx = tracks.iter().position(|t| t.id == track_id)
+        .ok_or_else(|| format!("Track not found in release {}", release_id))?;
     // Prune tracks preceding target_idx so past tracks are excluded from queue
     let remaining_tracks: Vec<crate::remote::state::RemoteTrackItem> =
         tracks.into_iter().skip(target_idx).collect();
     let target_path = {
         let mut q = state.queue.lock();
+        if expected_revision.is_some_and(|revision| revision != q.revision) {
+            drop(q);
+            if let Err(conflict) = check_revision(state, expected_revision) {
+                let _ = state.event_tx.send(conflict);
+            }
+            return Err("Queue revision conflict".to_string());
+        }
         replace_queue_preserving_upcoming(&mut q, remaining_tracks)
     };
 
@@ -770,6 +776,13 @@ async fn queue_release(
     if play_now {
         let first_path = {
             let mut q = state.queue.lock();
+            if expected_revision.is_some_and(|revision| revision != q.revision) {
+                drop(q);
+                if let Err(conflict) = check_revision(state, expected_revision) {
+                    let _ = state.event_tx.send(conflict);
+                }
+                return Err("Queue revision conflict".to_string());
+            }
             replace_queue_preserving_upcoming(&mut q, tracks)
         };
         if let Some(path) = first_path {
