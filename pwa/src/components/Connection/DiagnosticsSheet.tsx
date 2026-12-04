@@ -106,10 +106,18 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
         setDiagResult(res);
       }
     });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       cancelled = true;
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen, activeProfile?.baseUrl, activeProfile?.token, onRunDiagnostics]);
+  }, [isOpen, activeProfile?.baseUrl, activeProfile?.token, onRunDiagnostics, onClose]);
 
   if (!isOpen) return null;
 
@@ -236,7 +244,12 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     Boolean(activeProfile?.mDnsHost) || Boolean(activeProfile?.fallbackIps?.length);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col justify-end sm:justify-center sm:items-center">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Connection and Engine Status"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col justify-end sm:justify-center sm:items-center"
+    >
       <div className="w-full max-w-md bg-[#121418] border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-3xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl pb-safe">
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3.5 border-b border-zinc-800/80 shrink-0">
@@ -365,15 +378,20 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
                   </span>
                 </div>
               </div>
-              {activeProfile?.certFingerprint ? (
+              {activeProfile?.baseUrl.startsWith('http://') ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                  <ShieldAlert className="w-3 h-3" />
+                  <span>Local HTTP</span>
+                </span>
+              ) : activeProfile?.baseUrl.startsWith('https://') && activeProfile?.certFingerprint ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-mono text-emerald-300">
                   <ShieldCheck className="w-3 h-3" />
                   <span>Pinned TLS</span>
                 </span>
-              ) : activeProfile?.baseUrl.startsWith('http://') ? (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] font-mono text-amber-300">
-                  <ShieldAlert className="w-3 h-3" />
-                  <span>Local HTTP</span>
+              ) : activeProfile?.baseUrl.startsWith('https://') ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-300">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>HTTPS</span>
                 </span>
               ) : null}
             </div>

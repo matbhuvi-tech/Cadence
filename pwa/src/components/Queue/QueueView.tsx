@@ -8,6 +8,7 @@ interface QueueViewProps {
   conflictMessage?: string | null;
   pendingEntryId?: string | null;
   isLoadingTrack?: boolean;
+  onClose?: () => void;
   onClearConflict?: () => void;
   onResumePlayback?: () => void;
   onJumpToIndex: (index: number, queueEntryId?: string) => void;
@@ -29,6 +30,7 @@ export const QueueView: React.FC<QueueViewProps> = ({
   conflictMessage,
   pendingEntryId,
   isLoadingTrack,
+  onClose,
   onClearConflict,
   onResumePlayback,
   onJumpToIndex,
@@ -38,6 +40,17 @@ export const QueueView: React.FC<QueueViewProps> = ({
 }) => {
   const [removing, setRemoving] = useState<{ keys: string[]; revision: number } | null>(null);
   const [removeError, setRemoveError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!onClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
   useEffect(() => {
     if (!removing) return;
     if (conflictMessage || (queue.revision !== removing.revision && !queue.items.some(item => removing.keys.includes(item.queueEntryId || item.id)))) {
@@ -86,11 +99,22 @@ export const QueueView: React.FC<QueueViewProps> = ({
           <div className="flex items-center space-x-2">
             {queue.items.length > 0 && (
               <button
+                type="button"
                 onClick={onClearQueue}
-                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-rose-400 text-xs active:scale-95 transition-all"
+                className="min-h-[44px] flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-rose-400 text-xs active:scale-95 transition-all"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Clear</span>
+              </button>
+            )}
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close Up Next"
+                className="min-h-[44px] px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium"
+              >
+                Done
               </button>
             )}
           </div>

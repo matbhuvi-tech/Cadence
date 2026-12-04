@@ -148,4 +148,63 @@ describe('DiagnosticsSheet offline support export', () => {
 
     fetchSpy.mockRestore();
   });
+
+  it('shows Local HTTP for http:// profiles even with a stale certFingerprint and Pinned TLS only for https://', () => {
+    const baseProps = {
+      isOpen: true,
+      onClose: vi.fn(),
+      isConnected: true,
+      isConnecting: false,
+      connectionDiagnostic: null,
+      lockScreenControls: false,
+      onToggleLockScreenControls: vi.fn(),
+      onRunDiagnostics: vi.fn().mockResolvedValue({
+        network: { isWifi: true, isCellular: false, isVpn: false, localIpv4s: ['192.168.1.25'], isBatteryOptimized: false, notificationsEnabled: true },
+        probe: null,
+        diagnostic: null,
+      }),
+      onProbeAlternateEndpoints: vi.fn().mockResolvedValue(false),
+      onRetryConnection: vi.fn(),
+      onUpdatePin: vi.fn(),
+      onTrustFingerprint: vi.fn(),
+      onSwitchDesktop: vi.fn(),
+      onDisconnectDesktop: vi.fn(),
+    };
+
+    const { rerender } = render(
+      <DiagnosticsSheet
+        {...baseProps}
+        activeProfile={{
+          id: 'http-core',
+          label: 'Local Core',
+          baseUrl: 'http://192.168.1.50:9100',
+          port: 9100,
+          token: 'tok',
+          certFingerprint: 'abcdef123456',
+          engineKind: 'core',
+        }}
+      />
+    );
+
+    expect(screen.getByText('Local HTTP')).toBeInTheDocument();
+    expect(screen.queryByText('Pinned TLS')).not.toBeInTheDocument();
+
+    rerender(
+      <DiagnosticsSheet
+        {...baseProps}
+        activeProfile={{
+          id: 'https-desktop',
+          label: 'Studio Desktop',
+          baseUrl: 'https://192.168.1.20:4040',
+          port: 4040,
+          token: '1234',
+          certFingerprint: 'abcdef123456',
+          engineKind: 'local',
+        }}
+      />
+    );
+
+    expect(screen.getByText('Pinned TLS')).toBeInTheDocument();
+    expect(screen.queryByText('Local HTTP')).not.toBeInTheDocument();
+  });
 });

@@ -1,18 +1,16 @@
 # Issue Log
 
-## Mobile Catalog Completeness and Loading (`feat/mobile-catalog-completeness`)
+## Mobile Catalog Completeness, Navigation, Search, Home & Accessibility (`feat/mobile-catalog-completeness`)
 
 - **Branch:** `feat/mobile-catalog-completeness`
-- **Reported behavior:**
-  1. Core hydration stopped after 100 continuation pages and marked the catalog complete; `v1` pages carried a fixed `0` revision, preventing reliable detection of mid-load catalog mutations.
-  2. Desktop catalog loading accumulated pages privately and only rendered after completion, discarding partial results if a later page failed or switching engines left stale pages visible.
-  3. Disconnected, loading, incomplete, empty-library, and zero-match search states were not cleanly distinguished, and album-wide playback could be triggered on a partial Core catalog.
+- **Scope:** Completed remaining Cadence Mobile audit & execution plan phases (Phases 6–11).
 - **Changes:**
-  1. `pwa/src/services/coreRemoteClient.ts`: Negotiates Core protocol `v2` (`core.hello`, `session.snapshot`, `catalog.page`) with `v1` fallback, sequentially validates continuation pages (up to 1,000 pages, matching revision, non-empty/non-cyclic cursors, foreground/scope cancellation), and preserves the last complete `v2` catalog projection across `v1` command replies.
-  2. `pwa/src/hooks/useRemoteSocket.ts` & `pwa/src/App.tsx`: Exposes Core's first confirmed catalog page during loading, passes availability/incomplete/loading flags to `CatalogView`, and blocks album-wide actions (`play_release`, `play_track_in_release`, `queue_release`) until pagination completes.
-  3. `pwa/src/components/Catalog/CatalogView.tsx`: Streams Desktop pages into view as they arrive, preserves partial results with retry on error, cancels stale loads across engine switches, and distinguishes disconnected, loading, incomplete, empty-library, and no-match states.
-  4. `pwa/src/components/Catalog/CatalogView.test.tsx`, `pwa/src/hooks/useRemoteSocket.test.ts`, `pwa/src/services/coreRemoteClient.test.ts`, & `src-tauri/src/remote/dist/`: Added unit/UI regression coverage and rebuilt embedded PWA distribution assets.
-- **Status:** Implemented on `feat/mobile-catalog-completeness`; Vitest (12 files, 48 tests), `oxlint` (0 errors, 15 warnings), and `npm run --prefix pwa build` passed; Playwright E2E (`npm run test:e2e:core`) blocked by missing Python 3 (`resolvePythonBin`); awaiting user verification.
+  1. `pwa/src/services/coreRemoteClient.ts` & `pwa/src/types/remote.ts`: Core protocol `v2` negotiation with `v1` fallback, sequential validated continuation pages (up to 1,000 pages), `v2` projection retention across `v1` command replies, and `discNumber` mapping/sorting for multi-disc releases.
+  2. `pwa/src/hooks/useCatalogData.ts` & `pwa/src/hooks/useRemoteSocket.ts`: Shared single catalog projection across Home, Library, and Search with Desktop progressive paging, partial-result retry, engine-switch cancellation, Core partial-loading guard on album-wide actions, and per-profile `Recently Opened` history (max 12).
+  3. `pwa/src/components/Navigation/TabBar.tsx`, `TopHeader.tsx`, `Home/HomeView.tsx`, `Search/SearchView.tsx`, `Catalog/CatalogView.tsx`, `Catalog/AlbumModal.tsx`: Replaced 2-tab shell with **Home / Library / Search** (bottom bar on `< lg`, left rail on `>= lg`), persistent **Up Next** header button + `QueueView` overlay, data-backed Home shelves, multi-scope Search (`All / Songs / Albums / Artists` with `Play next`, `Add to end`, `Go to album`), Library `Albums / Artists / Composers / Performers` tabs, `>= lg` inline `AlbumDetailPane` master-detail layout, and multi-disc `Disc N` headings.
+  4. `pwa/src/components/Connection/DiagnosticsSheet.tsx`, `NowPlaying/NowPlayingView.tsx`, `Queue/QueueView.tsx`, `App.tsx`, & `tests/e2e/core-and-pwa.spec.ts`: Fixed `http://` profiles showing `Local HTTP` instead of `Pinned TLS`, added `Playback position` seek slider aria label, `Escape` key dismissal across dialogs/overlays, short-landscape Now Playing layout, and updated E2E Up Next selector.
+  5. `pwa/src/App.test.tsx` & component tests, `src-tauri/src/remote/dist/`, & `reports/mobile-redesign-verification.md`: Added round-trip, safety, security-badge, multi-disc, and accessibility regression tests; rebuilt embedded PWA assets.
+- **Status:** Implemented on `feat/mobile-catalog-completeness`; `npm run --prefix pwa build`, Vitest (13 files, 52 tests), and `oxlint` (0 errors, 16 warnings) passed; Playwright E2E (`npm run test:e2e:core`) blocked by missing Python 3 (`resolvePythonBin`); awaiting user verification.
 
 ## GitHub #80 — Preserve upcoming queue entries when playing an album
 

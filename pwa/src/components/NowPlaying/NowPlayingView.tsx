@@ -95,6 +95,22 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!onClose) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (window.history.state?.modal === 'now-playing') {
+          window.history.back();
+        } else {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   // Sync slider position with server updates when not scrubbing
   useEffect(() => {
     if (!isScrubbing) {
@@ -161,13 +177,19 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const outputNode = status.activeDevice ? status.activeDevice.replace(/^\[.*?\]\s*/, '') : 'WASAPI Shared';
 
   return (
-    <div className="flex-1 flex flex-col justify-between items-center px-6 py-3 overflow-y-auto no-scrollbar max-w-md mx-auto w-full select-none">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Now Playing"
+      className="flex-1 flex flex-col justify-between items-center px-4 sm:px-6 py-3 overflow-y-auto no-scrollbar max-w-md [@media(max-height:540px)_and_(orientation:landscape)]:max-w-4xl mx-auto w-full select-none"
+    >
       {/* Modal Dismiss Affordance (Apple HIG) */}
       {onClose && (
         <div className="w-full flex items-center justify-between pb-1 shrink-0">
           <button
+            type="button"
             onClick={handleDismiss}
-            className="w-10 h-10 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/60 active:scale-95 transition-all"
+            className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/60 active:scale-95 transition-all"
             aria-label="Dismiss Now Playing"
           >
             <ChevronDown className="w-6 h-6" />
@@ -198,10 +220,12 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         </span>
       </div>
 
+      {/* Main Content: stacked portrait, side-by-side in short landscape */}
+      <div className="w-full flex-1 flex flex-col items-center justify-between [@media(max-height:540px)_and_(orientation:landscape)]:grid [@media(max-height:540px)_and_(orientation:landscape)]:grid-cols-[auto_1fr] [@media(max-height:540px)_and_(orientation:landscape)]:gap-6 [@media(max-height:540px)_and_(orientation:landscape)]:items-center">
       {/* TIER 3: Artwork Section */}
       <div className="relative my-auto flex flex-col items-center">
         <div
-          className={`relative w-60 h-60 sm:w-68 sm:h-68 rounded-3xl overflow-hidden bg-zinc-900 border border-zinc-800 shadow-2xl transition-all duration-700 ${
+          className={`relative w-60 h-60 sm:w-68 sm:h-68 [@media(max-height:540px)_and_(orientation:landscape)]:w-40 [@media(max-height:540px)_and_(orientation:landscape)]:h-40 rounded-3xl overflow-hidden bg-zinc-900 border border-zinc-800 shadow-2xl transition-all duration-700 ${
             status.isPlaying ? 'shadow-[0_0_35px_rgba(212,175,55,0.18)]' : ''
           }`}
         >
@@ -227,6 +251,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         </div>
       </div>
 
+      <div className="w-full flex flex-col items-center min-w-0">
       {/* Track Metadata & Dynamic Range */}
       <div className="w-full text-center mt-3 mb-2">
         <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-zinc-100 truncate">
@@ -260,6 +285,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         <div className="relative flex items-center">
           <input
             type="range"
+            aria-label="Playback position"
+            aria-valuetext={`${formatTime(isScrubbing ? sliderPos : displayPosition)} of ${formatTime(status.durationSecs)}`}
             min="0"
             max={status.durationSecs > 0 ? status.durationSecs : 100}
             step="0.5"
@@ -358,6 +385,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           isBitPerfect={status.purityMode || status.isBitPerfect}
           onVolumeChange={onVolumeChange}
         />
+      </div>
+      </div>
       </div>
     </div>
   );

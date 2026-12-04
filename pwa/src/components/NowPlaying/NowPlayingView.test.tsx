@@ -76,6 +76,7 @@ describe('NowPlayingView', () => {
 
     await user.click(screen.getByRole('button', { name: 'Refresh output devices' }))
     expect(onRefreshOutputDevices).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('slider', { name: 'Playback position' })).toBeInTheDocument()
   })
 
   it('locks output switching while actively streaming to a UPnP renderer', () => {
@@ -103,6 +104,32 @@ describe('NowPlayingView', () => {
 
     expect(screen.queryByLabelText('Output device')).not.toBeInTheDocument()
     expect(screen.getByText(/Stop playback before switching UPnP renderers/i)).toBeInTheDocument()
+  })
+
+  it('closes NowPlayingView on Escape when onClose is provided', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    render(
+      <NowPlayingView
+        status={makeStatus()}
+        token="4829"
+        onClose={onClose}
+        onPlayPause={vi.fn()}
+        onNextTrack={vi.fn()}
+        onPrevTrack={vi.fn()}
+        onSeek={vi.fn()}
+        onVolumeChange={vi.fn()}
+        onTogglePurity={vi.fn()}
+        outputDevices={[]}
+        isLoadingDevices={false}
+        isChangingDevice={false}
+        deviceError={null}
+        onChangeOutputDevice={vi.fn()}
+        onRefreshOutputDevices={vi.fn()}
+      />,
+    )
+    await user.keyboard('{Escape}')
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 })
 

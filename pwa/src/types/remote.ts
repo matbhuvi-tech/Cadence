@@ -153,6 +153,7 @@ export interface DbTrack {
   artistCredit: string;
   albumTitle: string;
   releaseYear?: number | null;
+  discNumber?: number | null;
   trackNumber?: number | null;
   durationSecs: number;
   format: string;

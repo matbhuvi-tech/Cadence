@@ -3,16 +3,21 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import { RefreshCw, AlertTriangle, Speaker } from 'lucide-react';
 import { useRemoteSocket } from './hooks/useRemoteSocket';
 import { useMediaSession } from './hooks/useMediaSession';
+import { useCatalogData } from './hooks/useCatalogData';
 import { TopHeader } from './components/Navigation/TopHeader';
 import { TabBar, TabId } from './components/Navigation/TabBar';
 import { MiniPlayer } from './components/Navigation/MiniPlayer';
 import { NowPlayingView } from './components/NowPlaying/NowPlayingView';
+import { HomeView } from './components/Home/HomeView';
 import { CatalogView } from './components/Catalog/CatalogView';
+import { AlbumModal } from './components/Catalog/AlbumModal';
+import { SearchView, type SearchScope } from './components/Search/SearchView';
 import { projectCoreCatalogToReleases } from './services/coreRemoteClient';
 import { QueueView } from './components/Queue/QueueView';
 import { PairingView } from './components/Connection/PairingView';
 import { DiagnosticsSheet } from './components/Connection/DiagnosticsSheet';
 import { CapApp, isNativeAndroid } from './platform/cadenceBridge';
+import type { DbRelease } from './types/remote';
 
 interface ToastState {
   id: number;
@@ -21,22 +26,32 @@ interface ToastState {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('catalog');
+  const [activeTab, setActiveTab] = useState<TabId>('library');
+  const [isQueueOpen, setIsQueueOpen] = useState<boolean>(false);
   const [isNowPlayingOpen, setIsNowPlayingOpen] = useState<boolean>(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState<boolean>(false);
   const [showSwitchingPairing, setShowSwitchingPairing] = useState<boolean>(false);
   const [showLeaveCorePrompt, setShowLeaveCorePrompt] = useState<boolean>(false);
+  const [selectedRelease, setSelectedRelease] = useState<DbRelease | null>(null);
+  const [librarySelectedRelease, setLibrarySelectedRelease] = useState<DbRelease | null>(null);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchScope, setSearchScope] = useState<SearchScope>('all');
+  const [libraryArtistFilter, setLibraryArtistFilter] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const isNowPlayingOpenRef = useRef(isNowPlayingOpen);
   const isDiagnosticsOpenRef = useRef(isDiagnosticsOpen);
   const showSwitchingPairingRef = useRef(showSwitchingPairing);
+  const isQueueOpenRef = useRef(isQueueOpen);
+  const selectedReleaseRef = useRef(selectedRelease);
 
   useEffect(() => {
     isNowPlayingOpenRef.current = isNowPlayingOpen;
     isDiagnosticsOpenRef.current = isDiagnosticsOpen;
     showSwitchingPairingRef.current = showSwitchingPairing;
-  }, [isNowPlayingOpen, isDiagnosticsOpen, showSwitchingPairing]);
+    isQueueOpenRef.current = isQueueOpen;
+    selectedReleaseRef.current = selectedRelease;
+  }, [isNowPlayingOpen, isDiagnosticsOpen, showSwitchingPairing, isQueueOpen, selectedRelease]);
 
   const {
     activeProfile,
@@ -91,11 +106,30 @@ export function App() {
   } = useRemoteSocket();
   const isLoadingTrack = coreSnapshot?.playback.activity === 'loading';
 
-  // Project flat Core catalog tracks into Releases + per-release tracklists for full CatalogView parity
+  // Project flat Core catalog tracks into Releases + per-release tracklists for full Library/Search parity
   const coreCatalog = useMemo(
     () => projectCoreCatalogToReleases(coreCatalogTracks),
     [coreCatalogTracks]
   );
+
+  const sharedCatalog = useCatalogData({
+    enabled: Boolean(activeProfile),
+    token,
+    baseUrl,
+    engineKind: activeProfile?.engineKind,
+    coreReleases: activeProfile?.engineKind === 'core' ? coreCatalog.releases : undefined,
+    coreCatalogAvailable: activeProfile?.engineKind !== 'core' || coreSnapshot !== null,
+    coreCatalogIncomplete:
+      activeProfile?.engineKind === 'core' && Boolean(coreSnapshot?.catalog.nextCursor),
+    coreCatalogLoading: activeProfile?.engineKind === 'core' && isConnecting,
+    onRefreshCoreCatalog: activeProfile?.engineKind === 'core' ? retryConnection : undefined,
+  });
+
+  useEffect(() => {
+    setSelectedRelease(null);
+    setLibrarySelectedRelease(null);
+    setLibraryArtistFilter(null);
+  }, [sharedCatalog.cacheKey]);
 
   // Browser fallback MediaSession (no-op on native Android where CadenceMediaService handles lock screen)
   useMediaSession({
@@ -124,6 +158,10 @@ export function App() {
         } else {
           setIsNowPlayingOpen(false);
         }
+      } else if (isQueueOpenRef.current) {
+        setIsQueueOpen(false);
+      } else if (selectedReleaseRef.current) {
+        setSelectedRelease(null);
       } else if (canGoBack) {
         window.history.back();
       } else {
@@ -161,6 +199,17 @@ export function App() {
     });
   };
 
+  const handleOpenRelease = (release: DbRelease) => {
+    sharedCatalog.recordOpenedRelease(release.id);
+    setSelectedRelease(release);
+  };
+
+  const handleSelectTab = (tab: TabId) => {
+    setIsQueueOpen(false);
+    setSelectedRelease(null);
+    setActiveTab(tab);
+  };
+
   // Pairing / Engine Discovery Screen when unpaired or switching engines
   if (!activeProfile || showSwitchingPairing) {
     return (
@@ -184,9 +233,20 @@ export function App() {
     );
   }
 
+  const upcomingQueueCount =
+    (status.isPlaying || status.isPaused || isLoadingTrack) && queue.items.length > 0
+      ? Math.max(0, queue.items.length - 1)
+      : queue.items.length;
+
+  const activeTrackPath =
+    status.isPlaying || status.isPaused ? (status.currentFile ?? null) : null;
+  const isPlaybackPlaying = status.isPlaying && !status.isPaused;
+  const coreTracksByRelease =
+    activeProfile.engineKind === 'core' ? coreCatalog.tracksByRelease : undefined;
+
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[#0D0E11] text-zinc-100 select-none">
-      {/* Top Header */}
+      {/* Top Header with Up Next & Engine Status */}
       <TopHeader
         status={status}
         isConnected={isConnected}
@@ -194,6 +254,9 @@ export function App() {
         serverLabel={activeProfile.label}
         engineKind={activeProfile.engineKind}
         outputLabel={outputLabel}
+        queueCount={upcomingQueueCount}
+        isQueueOpen={isQueueOpen}
+        onToggleQueue={() => setIsQueueOpen((prev) => !prev)}
         onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
       />
 
@@ -231,52 +294,132 @@ export function App() {
         </div>
       )}
 
-      {/* Main Tab View (2-Tab Model: Catalog & Queue) */}
-      <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {activeTab === 'catalog' && (
-          <CatalogView
-            token={token}
-            baseUrl={baseUrl}
-            engineKind={activeProfile.engineKind}
-            coreReleases={activeProfile.engineKind === 'core' ? coreCatalog.releases : undefined}
-            coreCatalogAvailable={activeProfile.engineKind !== 'core' || coreSnapshot !== null}
-            coreCatalogIncomplete={activeProfile.engineKind === 'core' && Boolean(coreSnapshot?.catalog.nextCursor)}
-            coreCatalogLoading={activeProfile.engineKind === 'core' && isConnecting}
-            coreTracksByRelease={
-              activeProfile.engineKind === 'core' ? coreCatalog.tracksByRelease : undefined
-            }
-            onRefreshCoreCatalog={
-              activeProfile.engineKind === 'core' ? retryConnection : undefined
-            }
-            activeTrackPath={
-              status.isPlaying || status.isPaused ? (status.currentFile ?? null) : null
-            }
-            isPlaybackPlaying={status.isPlaying && !status.isPaused}
-            onPlayRelease={playRelease}
-            onQueueRelease={queueRelease}
-            onPlayTrack={playTrack}
-            onPlayTrackInRelease={playTrackInRelease}
-            onQueueTrack={queueTrack}
-            onTriggerToast={showToast}
-          />
-        )}
+      {/* Adaptive Workspace: Left Rail (Tablet/Desktop) + Main Destination */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <TabBar activeTab={activeTab} onSelectTab={handleSelectTab} variant="rail" />
 
-        {activeTab === 'queue' && (
-          <QueueView
-            queue={queue}
-            status={status}
-            conflictMessage={conflictEvent}
-            pendingEntryId={pendingCoreJump}
-            isLoadingTrack={isLoadingTrack}
-            onClearConflict={() => setConflictEvent(null)}
-            onResumePlayback={playPause}
-            onJumpToIndex={jumpToQueueIndex}
-            onRemoveFromQueue={removeFromQueue}
-            onRemoveAlbum={removeAlbum}
-            onClearQueue={clearQueue}
-          />
-        )}
-      </main>
+        <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className={activeTab === 'home' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+            <HomeView
+              releases={sharedCatalog.releases}
+              recentReleaseIds={sharedCatalog.recentReleaseIds}
+              status={status}
+              queue={queue}
+              token={token}
+              baseUrl={baseUrl}
+              engineKind={activeProfile.engineKind}
+              loading={sharedCatalog.loading}
+              loadError={sharedCatalog.loadError}
+              catalogAvailable={sharedCatalog.catalogAvailable}
+              catalogIncomplete={sharedCatalog.catalogIncomplete}
+              onRetry={() => sharedCatalog.refresh(true)}
+              onOpenRelease={handleOpenRelease}
+              onOpenNowPlaying={() => setIsNowPlayingOpen(true)}
+              onOpenQueue={() => setIsQueueOpen(true)}
+              onOpenLibrary={() => handleSelectTab('library')}
+            />
+          </div>
+
+          <div className={activeTab === 'library' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+            <CatalogView
+              token={token}
+              baseUrl={baseUrl}
+              engineKind={activeProfile.engineKind}
+              sharedCatalog={sharedCatalog}
+              coreTracksByRelease={coreTracksByRelease}
+              activeTrackPath={activeTrackPath}
+              isPlaybackPlaying={isPlaybackPlaying}
+              selectedRelease={activeTab === 'library' && !isQueueOpen ? librarySelectedRelease : null}
+              onSelectRelease={setLibrarySelectedRelease}
+              artistFilter={libraryArtistFilter}
+              onChangeArtistFilter={setLibraryArtistFilter}
+              onPlayRelease={playRelease}
+              onQueueRelease={queueRelease}
+              onPlayTrack={playTrack}
+              onPlayTrackInRelease={playTrackInRelease}
+              onQueueTrack={queueTrack}
+              onTriggerToast={showToast}
+            />
+          </div>
+
+          <div className={activeTab === 'search' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+            <SearchView
+              releases={sharedCatalog.releases}
+              coreTracksByRelease={coreTracksByRelease}
+              engineKind={activeProfile.engineKind}
+              token={token}
+              baseUrl={baseUrl}
+              loading={sharedCatalog.loading}
+              loadError={sharedCatalog.loadError}
+              catalogAvailable={sharedCatalog.catalogAvailable}
+              catalogIncomplete={sharedCatalog.catalogIncomplete}
+              query={searchQuery}
+              onChangeQuery={setSearchQuery}
+              scope={searchScope}
+              onChangeScope={setSearchScope}
+              onRetry={() => sharedCatalog.refresh(true)}
+              onOpenRelease={handleOpenRelease}
+              onOpenArtistInLibrary={(artist) => {
+                setLibraryArtistFilter(artist);
+                setSelectedRelease(null);
+                setLibrarySelectedRelease(null);
+                setIsQueueOpen(false);
+                setActiveTab('library');
+              }}
+              onPlayTrack={playTrack}
+              onQueueTrack={queueTrack}
+              onTriggerToast={showToast}
+            />
+          </div>
+
+          {/* Up Next Overlay preserving destination scroll/query state underneath */}
+          {isQueueOpen && (
+            <section
+              aria-label="Up Next"
+              className="absolute inset-0 z-20 flex flex-col bg-[#0D0E11]"
+            >
+              <QueueView
+                queue={queue}
+                status={status}
+                conflictMessage={conflictEvent}
+                pendingEntryId={pendingCoreJump}
+                isLoadingTrack={isLoadingTrack}
+                onClose={() => setIsQueueOpen(false)}
+                onClearConflict={() => setConflictEvent(null)}
+                onResumePlayback={playPause}
+                onJumpToIndex={jumpToQueueIndex}
+                onRemoveFromQueue={removeFromQueue}
+                onRemoveAlbum={removeAlbum}
+                onClearQueue={clearQueue}
+              />
+            </section>
+          )}
+        </main>
+      </div>
+
+      {/* Album Detail Modal when opened from Home or Search */}
+      {activeTab !== 'library' && !isQueueOpen && (
+        <AlbumModal
+          release={selectedRelease}
+          token={token}
+          baseUrl={baseUrl}
+          engineKind={activeProfile.engineKind}
+          preloadedTracks={
+            selectedRelease && coreTracksByRelease
+              ? coreTracksByRelease.get(selectedRelease.id)
+              : undefined
+          }
+          activeTrackPath={activeTrackPath}
+          isPlaybackPlaying={isPlaybackPlaying}
+          onClose={() => setSelectedRelease(null)}
+          onPlayRelease={playRelease}
+          onQueueRelease={queueRelease}
+          onPlayTrack={playTrack}
+          onPlayTrackInRelease={playTrackInRelease}
+          onQueueTrack={queueTrack}
+          onTriggerToast={showToast}
+        />
+      )}
 
       {/* Non-blocking Transient Action Toast with [Undo] */}
       {toast && (
@@ -284,6 +427,7 @@ export function App() {
           <span className="text-xs font-medium truncate">{toast.message}</span>
           {toast.onUndo && (
             <button
+              type="button"
               onClick={() => {
                 toast.onUndo?.();
                 setToast(null);
@@ -304,16 +448,8 @@ export function App() {
         onPlayPause={playPause}
       />
 
-      {/* Bottom Navigation Tab Bar (2 Tabs) */}
-      <TabBar
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        queueCount={
-          (status.isPlaying || status.isPaused || isLoadingTrack) && queue.items.length > 0
-            ? Math.max(0, queue.items.length - 1)
-            : queue.items.length
-        }
-      />
+      {/* Bottom Navigation Tab Bar (Phone / Compact viewports) */}
+      <TabBar activeTab={activeTab} onSelectTab={handleSelectTab} variant="bottom" />
 
       {/* Full Sheet NowPlaying Modal Overlay */}
       {isNowPlayingOpen && (
@@ -435,6 +571,7 @@ export function App() {
             <div className="flex flex-col gap-2">
               {deviceUnavailableEvent.availableDevices.length > 0 && (
                 <button
+                  type="button"
                   onClick={() => {
                     const fallback = deviceUnavailableEvent.availableDevices[0];
                     changeOutputDevice(fallback);
@@ -447,6 +584,7 @@ export function App() {
                 </button>
               )}
               <button
+                type="button"
                 onClick={() => {
                   refreshOutputDevices();
                   changeOutputDevice(deviceUnavailableEvent.deviceName);
@@ -454,13 +592,14 @@ export function App() {
                 }}
                 className="w-full py-2.5 px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium text-xs active:scale-95 transition-all"
               >
-                Reconnect & Retry
+                Reconnect &amp; Retry
               </button>
               <button
+                type="button"
                 onClick={() => setDeviceUnavailableEvent(null)}
                 className="w-full py-2 px-4 rounded-xl bg-transparent text-zinc-500 hover:text-zinc-300 text-xs active:scale-95 transition-all"
               >
-                Stop & Dismiss
+                Stop &amp; Dismiss
               </button>
             </div>
           </div>

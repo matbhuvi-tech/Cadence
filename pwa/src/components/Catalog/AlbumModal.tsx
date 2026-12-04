@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   X,
   Play,
@@ -14,21 +14,28 @@ import {
 import type { DbRelease, DbTrack, AlbumVersionSummary, EngineKind } from '../../types/remote';
 import { fetchTracks, getArtworkUrl } from '../../services/api';
 
-interface AlbumModalProps {
-  release: DbRelease | null;
+export interface AlbumDetailPaneProps {
+  release: DbRelease;
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
   preloadedTracks?: DbTrack[];
   activeTrackPath?: string | null;
   isPlaybackPlaying?: boolean;
-  onClose: () => void;
+  onClose?: () => void;
+  closeOnPlay?: boolean;
   onPlayRelease: (releaseId: string) => Promise<boolean> | boolean | void;
   onQueueRelease: (releaseId: string, playNext?: boolean) => Promise<boolean> | boolean | void;
   onPlayTrack: (filePath: string) => Promise<boolean> | boolean | void;
   onPlayTrackInRelease?: (releaseId: string, trackId: string) => Promise<boolean> | boolean | void;
   onQueueTrack: (filePath: string, playNext?: boolean) => Promise<boolean> | boolean | void;
   onTriggerToast?: (message: string, onUndo?: () => void) => void;
+  className?: string;
+}
+
+interface AlbumModalProps extends Omit<AlbumDetailPaneProps, 'release' | 'closeOnPlay'> {
+  release: DbRelease | null;
+  onClose: () => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -46,7 +53,7 @@ function formatVersionLabel(version: AlbumVersionSummary): string {
   return parts.length > 0 ? parts.join(' • ') : version.title;
 }
 
-export const AlbumModal: React.FC<AlbumModalProps> = ({
+export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
   release,
   token,
   baseUrl,
@@ -55,13 +62,15 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   activeTrackPath = null,
   isPlaybackPlaying = false,
   onClose,
+  closeOnPlay = false,
   onPlayRelease,
   onQueueRelease,
   onPlayTrack,
   onQueueTrack,
   onTriggerToast,
+  className = '',
 }) => {
-  const [activeReleaseId, setActiveReleaseId] = useState<string>(release?.id || '');
+  const [activeReleaseId, setActiveReleaseId] = useState<string>(release.id);
   const [tracks, setTracks] = useState<DbTrack[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -71,7 +80,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
   const queueFeedbackTimerRef = useRef<number | null>(null);
   const acceptNonceRef = useRef<number>(0);
 
-  const versions = release?.versions || [];
+  const versions = release.versions || [];
 
   useEffect(() => {
     return () => {
@@ -84,10 +93,9 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
     };
   }, []);
 
-  // Determine active release id upon initial mount or release change
+  // Determine active release id upon release change
   useEffect(() => {
-    if (!release) return;
-    const defaultVer = versions.find((v) => v.isDefault);
+    const defaultVer = (release.versions || []).find((v) => v.isDefault);
     setActiveReleaseId(defaultVer ? defaultVer.releaseId : release.id);
     setAcceptedTrack(null);
     setQueuedTrackId(null);
@@ -104,23 +112,40 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
       setQueuedTrackId(null);
       return;
     }
+    let cancelled = false;
     setLoading(true);
     setError(null);
     setAcceptedTrack(null);
     setQueuedTrackId(null);
     fetchTracks(token, activeReleaseId, baseUrl)
       .then((data) => {
+        if (cancelled) return;
         setTracks(data);
         setLoading(false);
       })
       .catch((err) => {
+        if (cancelled) return;
         setError('Failed to load tracklist.');
         setLoading(false);
         console.error(err);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [activeReleaseId, token, baseUrl, engineKind, preloadedTracks]);
 
-  if (!release) return null;
+  const sortedTracks = useMemo(() => {
+    return [...tracks].sort(
+      (a, b) =>
+        (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
+        (a.trackNumber ?? 0) - (b.trackNumber ?? 0)
+    );
+  }, [tracks]);
+
+  const hasMultipleDiscs = useMemo(() => {
+    const discs = new Set(sortedTracks.map((t) => t.discNumber ?? 1));
+    return discs.size > 1;
+  }, [sortedTracks]);
 
   const activeVersion = versions.find((v) => v.releaseId === activeReleaseId);
   const isSelectedOffline = activeVersion ? !activeVersion.isOnline : false;
@@ -192,18 +217,20 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
         if (onTriggerToast) {
           onTriggerToast(`▶ Playing ${release.title} • Previous queue preserved`);
         }
-        onClose();
+        if (closeOnPlay) {
+          onClose?.();
+        }
       }
     );
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col justify-end animate-in fade-in duration-200">
-      <div className="bg-[#121418] border-t border-zinc-800 rounded-t-3xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
-        {/* Header Bar */}
-        <div className="flex items-center justify-between p-4 border-b border-zinc-800/80">
-          <div className="flex items-center space-x-3 truncate">
-            <div className="w-12 h-12 rounded-lg bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0">
+    <div className={`bg-[#121418] flex flex-col overflow-hidden ${className}`}>
+      {/* Header Bar */}
+      <div className="flex items-center justify-between p-4 border-b border-zinc-800/80 shrink-0">
+        <div className="flex items-center space-x-3 min-w-0">
+          <div className="w-12 h-12 rounded-lg bg-zinc-900 border border-zinc-800 overflow-hidden shrink-0">
+            {artworkUrl ? (
               <img
                 src={artworkUrl}
                 alt={release.title}
@@ -212,132 +239,156 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                   (e.currentTarget as HTMLElement).style.display = 'none';
                 }}
               />
-            </div>
-            <div className="truncate">
-              <h3 className="font-semibold text-zinc-100 text-sm truncate">{release.title}</h3>
-              <p className="text-xs text-zinc-400 truncate">{release.artistCredit}</p>
-            </div>
+            ) : (
+              <div className="w-full h-full flex items-center justify-center text-zinc-700">
+                <Disc3 className="w-6 h-6" />
+              </div>
+            )}
           </div>
+          <div className="min-w-0">
+            <h3 className="font-semibold text-zinc-100 text-sm truncate">{release.title}</h3>
+            <p className="text-xs text-zinc-400 truncate">
+              {release.artistCredit}
+              {release.releaseYear ? ` • ${release.releaseYear}` : ''}
+            </p>
+          </div>
+        </div>
+        {onClose && (
           <button
             type="button"
             onClick={onClose}
             aria-label="Close album details"
-            className="w-8 h-8 rounded-full bg-zinc-800 flex items-center justify-center text-zinc-400 hover:text-white focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
+            className="min-w-[44px] min-h-[44px] -mr-1 rounded-full bg-zinc-800/80 flex items-center justify-center text-zinc-400 hover:text-white focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
-        </div>
-
-        {/* Segmented Version Carousel (if multiple versions exist) */}
-        {versions.length > 1 && (
-          <div className="px-4 py-2.5 bg-zinc-950/60 border-b border-zinc-800/50 flex flex-col gap-1.5 shrink-0">
-            <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
-              <span className="font-semibold text-zinc-300">Versions ({versions.length})</span>
-              <span className="text-[10px] text-zinc-500">Mastering Integrity</span>
-            </div>
-            <div className="flex items-center space-x-2 overflow-x-auto no-scrollbar py-1">
-              {versions.map((ver) => {
-                const isSelected = ver.releaseId === activeReleaseId;
-                return (
-                  <button
-                    key={ver.releaseId}
-                    onClick={() => setActiveReleaseId(ver.releaseId)}
-                    className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-mono shrink-0 transition-all ${
-                      isSelected
-                        ? 'bg-[#D4AF37]/20 border border-[#D4AF37] text-[#D4AF37] font-semibold shadow-sm'
-                        : 'bg-zinc-900/80 border border-zinc-800 text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {!ver.isOnline && (
-                      <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
-                    )}
-                    <span>{formatVersionLabel(ver)}</span>
-                    {ver.isDefault && (
-                      <span className="px-1 py-0.2 rounded bg-amber-500/30 text-[9px] font-bold text-amber-300">
-                        MASTER
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
         )}
+      </div>
 
-        {/* Offline Warning Banner */}
-        {isSelectedOffline && (
-          <div className="mx-4 my-2 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center space-x-2 text-rose-300 text-xs">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
-            <div className="flex-1">
-              <p className="font-semibold">Drive Offline</p>
-              <p className="text-[10px] text-rose-400">
-                Storage drive is disconnected. Select an available online edition above.
-              </p>
-            </div>
+      {/* Segmented Version Carousel (if multiple versions exist) */}
+      {versions.length > 1 && (
+        <div className="px-4 py-2.5 bg-zinc-950/60 border-b border-zinc-800/50 flex flex-col gap-1.5 shrink-0">
+          <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
+            <span className="font-semibold text-zinc-300">Editions ({versions.length})</span>
+            <span className="text-[10px] text-zinc-500">Mastering Integrity</span>
           </div>
-        )}
-
-        {/* Action Row */}
-        <div className="flex items-center space-x-2 px-4 py-3 bg-zinc-900/50 border-b border-zinc-800/50 shrink-0">
-          <button
-            onClick={handlePlayAlbum}
-            disabled={isSelectedOffline}
-            className="flex-1 flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl bg-[#D4AF37] text-zinc-950 font-semibold text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" />
-            <span>Play Album</span>
-          </button>
-          <button
-            onClick={() =>
-              void dispatchRemoteAction(
-                () => onQueueRelease(activeReleaseId, true),
-                'Unable to reach Cadence to queue album next.'
-              )
-            }
-            disabled={isSelectedOffline}
-            className="flex items-center justify-center space-x-1.5 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <ListPlus className="w-3.5 h-3.5" />
-            <span>Play Next</span>
-          </button>
-          <button
-            onClick={() =>
-              void dispatchRemoteAction(
-                () => onQueueRelease(activeReleaseId, false),
-                'Unable to reach Cadence to add album to queue.'
-              )
-            }
-            disabled={isSelectedOffline}
-            className="flex items-center justify-center space-x-1.5 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Queue</span>
-          </button>
-        </div>
-
-        {/* Track List */}
-        <div className="flex-1 overflow-y-auto p-2 divide-y divide-zinc-800/40">
-          {loading ? (
-            <div className="flex flex-col items-center justify-center py-12 text-zinc-500">
-              <Disc3 className="w-8 h-8 animate-spin-slow text-[#D4AF37]" />
-              <span className="text-xs mt-2">Loading tracks...</span>
-            </div>
-          ) : error ? (
-            <div className="p-6 text-center text-rose-400 text-xs">{error}</div>
-          ) : tracks.length === 0 ? (
-            <div className="p-6 text-center text-zinc-500 text-xs">No tracks in this release</div>
-          ) : (
-            tracks.map((track, idx) => {
-              const isAccepted = acceptedTrack?.trackId === track.id;
-              const isCurrentTrack = Boolean(
-                activeTrackPath && track.filePath === activeTrackPath
-              );
-              const isHighlighted = isAccepted || isCurrentTrack;
-              const isQueued = queuedTrackId === track.id;
-
+          <div className="flex items-center space-x-2 overflow-x-auto no-scrollbar py-1">
+            {versions.map((ver) => {
+              const isSelected = ver.releaseId === activeReleaseId;
               return (
+                <button
+                  type="button"
+                  key={ver.releaseId}
+                  onClick={() => setActiveReleaseId(ver.releaseId)}
+                  aria-pressed={isSelected}
+                  className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-mono shrink-0 transition-all ${
+                    isSelected
+                      ? 'bg-[#D4AF37]/20 border border-[#D4AF37] text-[#D4AF37] font-semibold shadow-sm'
+                      : 'bg-zinc-900/80 border border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {!ver.isOnline && (
+                    <AlertTriangle className="w-3 h-3 text-rose-400 shrink-0" />
+                  )}
+                  <span>{formatVersionLabel(ver)}</span>
+                  {ver.isDefault && (
+                    <span className="px-1 py-0.2 rounded bg-amber-500/30 text-[9px] font-bold text-amber-300">
+                      MASTER
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Offline Warning Banner */}
+      {isSelectedOffline && (
+        <div className="mx-4 my-2 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-center space-x-2 text-rose-300 text-xs shrink-0">
+          <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+          <div className="flex-1">
+            <p className="font-semibold">Drive Offline</p>
+            <p className="text-[10px] text-rose-400">
+              Storage drive is disconnected. Select an available online edition above.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Action Row */}
+      <div className="flex items-center space-x-2 px-4 py-3 bg-zinc-900/50 border-b border-zinc-800/50 shrink-0">
+        <button
+          type="button"
+          onClick={handlePlayAlbum}
+          disabled={isSelectedOffline}
+          className="flex-1 min-h-[44px] flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl bg-[#D4AF37] text-zinc-950 font-semibold text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <Play className="w-3.5 h-3.5 fill-current" />
+          <span>Play Album</span>
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            void dispatchRemoteAction(
+              () => onQueueRelease(activeReleaseId, true),
+              'Unable to reach Cadence to queue album next.'
+            )
+          }
+          disabled={isSelectedOffline}
+          className="min-h-[44px] flex items-center justify-center space-x-1.5 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <ListPlus className="w-3.5 h-3.5" />
+          <span>Play Next</span>
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            void dispatchRemoteAction(
+              () => onQueueRelease(activeReleaseId, false),
+              'Unable to reach Cadence to add album to queue.'
+            )
+          }
+          disabled={isSelectedOffline}
+          className="min-h-[44px] flex items-center justify-center space-x-1.5 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>Queue</span>
+        </button>
+      </div>
+
+      {/* Track List */}
+      <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+        {loading ? (
+          <div className="flex flex-col items-center justify-center py-12 text-zinc-500">
+            <Disc3 className="w-8 h-8 animate-spin text-[#D4AF37]" />
+            <span className="text-xs mt-2">Loading tracks...</span>
+          </div>
+        ) : error ? (
+          <div className="p-6 text-center text-rose-400 text-xs">{error}</div>
+        ) : sortedTracks.length === 0 ? (
+          <div className="p-6 text-center text-zinc-500 text-xs">No tracks in this release</div>
+        ) : (
+          sortedTracks.map((track, idx) => {
+            const discNumber = track.discNumber ?? 1;
+            const prevDiscNumber = idx > 0 ? (sortedTracks[idx - 1].discNumber ?? 1) : null;
+            const showDiscHeader = hasMultipleDiscs && discNumber !== prevDiscNumber;
+
+            const isAccepted = acceptedTrack?.trackId === track.id;
+            const isCurrentTrack = Boolean(
+              activeTrackPath && track.filePath === activeTrackPath
+            );
+            const isHighlighted = isAccepted || isCurrentTrack;
+            const isQueued = queuedTrackId === track.id;
+
+            return (
+              <React.Fragment key={track.id}>
+                {showDiscHeader && (
+                  <div className="px-3 pt-3 pb-1 text-[11px] font-mono font-semibold uppercase tracking-wider text-zinc-400 border-b border-zinc-800/50">
+                    Disc {discNumber}
+                  </div>
+                )}
                 <div
-                  key={track.id}
                   data-track-id={track.id}
                   data-track-accepted={isAccepted ? 'true' : 'false'}
                   data-track-active={isCurrentTrack ? 'true' : 'false'}
@@ -358,7 +409,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                   <button
                     type="button"
                     onClick={() => handlePlayTrack(track)}
-                    className="relative flex items-center space-x-3 flex-1 min-w-0 py-0.5 text-left cursor-pointer rounded-lg active:scale-[0.985] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
+                    className="relative flex items-center space-x-3 flex-1 min-w-0 min-h-[40px] py-0.5 text-left cursor-pointer rounded-lg active:scale-[0.985] transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
                   >
                     <span className="relative w-6 h-6 flex items-center justify-center shrink-0">
                       {isAccepted ? (
@@ -409,7 +460,7 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                     <button
                       type="button"
                       onClick={() => handleQueueTrack(track)}
-                      className="p-2 rounded-lg text-zinc-400 hover:text-[#D4AF37] hover:bg-zinc-800 active:scale-95 transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
+                      className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-zinc-400 hover:text-[#D4AF37] hover:bg-zinc-800 active:scale-95 transition-transform duration-150 focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
                       title="Add to Queue"
                       aria-label={`Add ${track.title} to queue`}
                     >
@@ -421,11 +472,48 @@ export const AlbumModal: React.FC<AlbumModalProps> = ({
                     </button>
                   </div>
                 </div>
-              );
-            })
-          )}
-        </div>
+              </React.Fragment>
+            );
+          })
+        )}
       </div>
+    </div>
+  );
+};
+
+export const AlbumModal: React.FC<AlbumModalProps> = ({
+  release,
+  onClose,
+  ...rest
+}) => {
+  useEffect(() => {
+    if (!release) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [release, onClose]);
+
+  if (!release) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={release.title}
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col justify-end sm:justify-center sm:items-center animate-in fade-in duration-200"
+    >
+      <AlbumDetailPane
+        release={release}
+        onClose={onClose}
+        closeOnPlay
+        className="w-full sm:max-w-xl border-t sm:border border-zinc-800 rounded-t-3xl sm:rounded-3xl max-h-[85vh] shadow-2xl"
+        {...rest}
+      />
     </div>
   );
 };

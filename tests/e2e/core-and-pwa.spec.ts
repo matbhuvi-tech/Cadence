@@ -235,8 +235,8 @@ test.describe.serial('Cadence Cross-Platform E2E: Desktop + PWA + cadence-headle
 
     await expect(pwaPage.locator('body')).toContainText('E2E Gate Core')
 
-    // Switch PWA to Queue tab and verify dual-controller queue parity & real audio format badges
-    await pwaPage.locator('nav button').filter({ hasText: 'Queue' }).click()
+    // Switch PWA to Up Next / Queue view and verify dual-controller queue parity & real audio format badges
+    await pwaPage.getByRole('button', { name: /Up Next/i }).click()
     await expect(pwaPage.locator('body')).toContainText('Playback Queue')
     await expect(pwaPage.locator('body')).toContainText('Goldberg Variations')
     await expect(pwaPage.locator('body')).toContainText('Variation 01')

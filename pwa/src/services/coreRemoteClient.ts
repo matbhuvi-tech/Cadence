@@ -517,6 +517,7 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
       artistCredit: ct.artist,
       albumTitle: ct.album,
       releaseYear: ct.releaseYear ?? null,
+      discNumber: ct.discNumber ?? null,
       trackNumber: ct.trackNumber ?? bucket.tracks.length + 1,
       durationSecs: ct.durationSeconds,
       format: displayFmt,
@@ -532,7 +533,9 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
   const tracksByRelease = new Map<string, DbTrack[]>();
   for (const [id, entry] of releaseMap.entries()) {
     entry.release.formats = Array.from(entry.formats);
-    entry.tracks.sort((a, b) => (a.trackNumber ?? 0) - (b.trackNumber ?? 0));
+    entry.tracks.sort(
+      (a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || (a.trackNumber ?? 0) - (b.trackNumber ?? 0)
+    );
     releases.push(entry.release);
     tracksByRelease.set(id, entry.tracks);
   }

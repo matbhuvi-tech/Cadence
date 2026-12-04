@@ -13,3 +13,17 @@ it('plays only the selected track when an album track is tapped', async () => {
   expect(playTrack).toHaveBeenCalledWith('t')
   expect(playAlbumTrack).not.toHaveBeenCalled()
 })
+
+it('groups multi-disc tracks under Disc headings and closes on Escape', async () => {
+  const onClose = vi.fn()
+  const release = { id: 'goldberg', title: 'Goldberg Variations', artistCredit: 'Glenn Gould', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true }
+  const tracks = [
+    { id: 't1', releaseId: 'goldberg', filePath: 't1', fileName: 'aria.flac', title: 'Aria', artistCredit: 'Glenn Gould', albumTitle: 'Goldberg Variations', discNumber: 1, trackNumber: 1, durationSecs: 210, format: 'FLAC', hasEmbeddedArt: false, isOnline: true },
+    { id: 't2', releaseId: 'goldberg', filePath: 't2', fileName: 'var02.flac', title: 'Variation 02', artistCredit: 'Glenn Gould', albumTitle: 'Goldberg Variations', discNumber: 2, trackNumber: 1, durationSecs: 210, format: 'FLAC', hasEmbeddedArt: false, isOnline: true },
+  ]
+  render(<AlbumModal release={release} token="x" engineKind="core" preloadedTracks={tracks} onClose={onClose} onPlayRelease={vi.fn()} onQueueRelease={vi.fn()} onPlayTrack={vi.fn()} onQueueTrack={vi.fn()} />)
+  expect(await screen.findByText('Disc 1')).toBeInTheDocument()
+  expect(screen.getByText('Disc 2')).toBeInTheDocument()
+  await userEvent.keyboard('{Escape}')
+  expect(onClose).toHaveBeenCalledTimes(1)
+})
