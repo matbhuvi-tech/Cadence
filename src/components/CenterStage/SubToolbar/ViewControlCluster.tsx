@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react'
-import { Filter, ArrowUpDown, LayoutGrid, SlidersHorizontal, Check } from 'lucide-react'
+import { ArrowUpDown, LayoutGrid, SlidersHorizontal, Check } from 'lucide-react'
 import { SubToolbarTier } from '../../../hooks/useContainerBreakpoint'
 
 export type SortBy = 'year_desc' | 'year_asc' | 'artist_asc' | 'title_asc'
@@ -8,7 +8,6 @@ export type CardSize = 'compact' | 'standard' | 'large'
 interface ViewControlClusterProps {
   tier: SubToolbarTier
   isFilterShelfOpen: boolean
-  onToggleFilterShelf: () => void
   activeFiltersCount: number
   sortBy: SortBy
   onSortChange: (sort: SortBy) => void
@@ -36,7 +35,6 @@ const SORT_LABELS: Record<SortBy, string> = {
 export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
   tier,
   isFilterShelfOpen,
-  onToggleFilterShelf,
   activeFiltersCount,
   sortBy,
   onSortChange,
@@ -100,28 +98,6 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
 
         {isPopoverOpen && (
           <div className="absolute right-0 top-full mt-2 w-64 p-3.5 rounded-2xl bg-[#16181E]/95 backdrop-blur-2xl border border-white/[0.12] shadow-2xl z-50 flex flex-col gap-3.5 text-xs">
-            {/* Filter Shelf Trigger */}
-            <div className="flex items-center justify-between pb-2 border-b border-white/[0.06]">
-              <span className="font-semibold text-white flex items-center gap-1.5">
-                <Filter className="w-3.5 h-3.5 text-[#D4AF37]" />
-                Filter Shelf
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  onToggleFilterShelf()
-                  setIsPopoverOpen(false)
-                }}
-                className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer ${
-                  isFilterShelfOpen
-                    ? 'bg-[#D4AF37] text-black font-bold'
-                    : 'bg-white/10 text-[#CBD5E1] hover:text-white'
-                }`}
-              >
-                {isFilterShelfOpen ? 'Active' : 'Show (Ctrl+Shift+F)'}
-              </button>
-            </div>
-
             {/* Sort Dropdown */}
             <div className="flex flex-col gap-1.5">
               <label htmlFor="popover-sort-select" className="text-[11px] font-mono text-[#8E8E93]">Sort Catalog</label>
@@ -170,26 +146,6 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
   if (tier === 'compact') {
     return (
       <div className="flex items-center gap-2 shrink-0 select-none">
-        {/* Compact Filter Shelf Icon Button */}
-        <button
-          type="button"
-          onClick={onToggleFilterShelf}
-          aria-expanded={isFilterShelfOpen}
-          title="Toggle Filter Shelf (Ctrl+Shift+F)"
-          className={`flex items-center justify-center w-7 h-7 rounded-lg text-xs transition-all cursor-pointer ${
-            isFilterShelfOpen || activeFiltersCount > 0
-              ? 'bg-[#D4AF37]/20 border border-[#D4AF37]/50 text-[#D4AF37]'
-              : 'bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-[#8E8E93] hover:text-[#F5F5F7]'
-          }`}
-        >
-          <Filter className="w-3.5 h-3.5" />
-          {activeFiltersCount > 0 && (
-            <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-[#D4AF37] text-black font-mono text-[9px] font-bold flex items-center justify-center">
-              {activeFiltersCount}
-            </span>
-          )}
-        </button>
-
         {/* Compact Sort Selector */}
         <div className="relative flex items-center" title={`Sort: ${SORT_LABELS[sortBy]}`}>
           <ArrowUpDown className="w-3.5 h-3.5 text-[#8E8E93] absolute left-2 pointer-events-none" />
@@ -232,28 +188,6 @@ export const ViewControlCluster: React.FC<ViewControlClusterProps> = ({
   // ==========================================
   return (
     <div className="flex items-center gap-3 shrink-0 select-none">
-      {/* Filter Shelf Toggle (Ctrl+Shift+F) */}
-      <button
-        type="button"
-        onClick={onToggleFilterShelf}
-          aria-expanded={isFilterShelfOpen}
-        title="Toggle catalog filters (Ctrl+Shift+F)"
-        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono transition-all cursor-pointer ${
-          isFilterShelfOpen || activeFiltersCount > 0
-            ? 'bg-[#D4AF37]/20 border border-[#D4AF37]/40 text-[#D4AF37] font-semibold'
-            : 'bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-[#8E8E93] hover:text-[#F5F5F7]'
-        }`}
-      >
-        <Filter className="w-3 h-3 text-[#D4AF37]" />
-        <span>Filter</span>
-        {activeFiltersCount > 0 && (
-          <span className="text-[10px] px-1 py-0.2 rounded-full bg-[#D4AF37] text-black font-bold">
-            {activeFiltersCount}
-          </span>
-        )}
-        <span className="text-[9px] text-[#636366] font-mono hidden sm:inline">Ctrl+Shift+F</span>
-      </button>
-
       {/* Sort By Dropdown */}
       <div className="flex items-center gap-1.5 text-xs text-[#8E8E93]">
         <span className="text-[11px] font-mono text-[#8E8E93]">Sort:</span>

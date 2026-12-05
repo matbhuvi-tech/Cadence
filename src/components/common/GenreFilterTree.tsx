@@ -102,6 +102,7 @@ export function GenreFilterTree({ options, selected, exact, onSelect, onExactCha
               <button
                 key={id}
                 type="button"
+                aria-label={'Browse ' + labels.get(id) + ' genre'}
                 aria-current={visiblePath[0] === id ? 'true' : undefined}
                 onClick={() => setPath([id])}
                 className={'flex min-h-12 shrink-0 items-center justify-between gap-2 rounded-lg px-3 text-left text-xs sm:min-h-8 ' + (visiblePath[0] === id ? 'bg-amber-400/15 text-amber-100' : 'text-zinc-300 hover:bg-white/10')}

@@ -30,7 +30,7 @@ import { VariantStackCard } from './VariantStackCard'
 import { VirtualDataTable } from './VirtualDataTable'
 import { SpreadsheetMultiEdit } from './SpreadsheetMultiEdit'
 import { FolderTreeExplorer } from './FolderTreeExplorer'
-import { FacetSelections } from '../LeftRail/FacetedFilters'
+import { FacetedFilters, FacetSelections } from '../LeftRail/FacetedFilters'
 import { splitMultiArtistCredits, detectLanguage, extractAlbumComposers } from '../../core/taxonomyUtils'
 import { groupAlbumReleases } from '../../services/albumGroupingService'
 import { deriveCanonicalArtistsFromCatalog } from '../../core/libraryProjection'
@@ -138,7 +138,6 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   activeEngineLabel = 'This PC',
   isCoreEngineActive = false,
   onSwitchToLocalEngine,
-  onResetFilters,
   activeTriageIssue,
   onClearTriageFilter,
   onRemediateTriageIssue,
@@ -159,6 +158,14 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   const [isMultiEditOpen, setIsMultiEditOpen] = useState(false)
   const [expandedReleaseIds, setExpandedReleaseIds] = useState<Set<string>>(new Set())
   const [isFilterShelfOpen, setIsFilterShelfOpen] = useState(false)
+  const [draftFacets, setDraftFacets] = useState<FacetSelections>({})
+  const [showMoreFilters, setShowMoreFilters] = useState(false)
+  const filterTriggerRef = useRef<HTMLButtonElement>(null)
+  const closeFilters = () => { setIsFilterShelfOpen(false); filterTriggerRef.current?.focus() }
+  const toggleFilters = () => {
+    if (isFilterShelfOpen) closeFilters()
+    else { setDraftFacets({ ...facets }); setShowMoreFilters(false); setIsFilterShelfOpen(true) }
+  }
 
   // Cover grid unified toolbar state (lifted or internal fallback)
   const [internalActiveCoverTab, setInternalActiveCoverTab] = useState<EntityTab>('albums')
@@ -241,6 +248,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   // Keyboard shortcut listener for Filter Shelf / Inline Filter (⌘F / Ctrl+F)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isFilterShelfOpen) { e.preventDefault(); closeFilters(); return }
       if (!e.defaultPrevented && !e.altKey && (e.metaKey || e.ctrlKey) && (e.key === 'f' || e.key === 'F')) {
         const tag = (e.target as HTMLElement)?.tagName?.toLowerCase()
         if (tag === 'input' || tag === 'textarea' || (e.target as HTMLElement)?.isContentEditable) {
@@ -248,7 +256,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
         }
         e.preventDefault()
         if (e.shiftKey) {
-          if (!e.repeat) setIsFilterShelfOpen(open => !open)
+          if (!e.repeat) toggleFilters()
         } else {
           inlineSearchInputRef.current?.focus()
         }
@@ -256,7 +264,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
+  }, [isFilterShelfOpen, facets])
 
   const handleToggleExpandAll = () => {
     if (isAllExpanded) {
@@ -448,12 +456,12 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
                 </span>
               ))}
 
-              {onResetFilters && (
+              {activeTokens.some(token => token.key !== 'search') && (
                 <button
-                  onClick={onResetFilters}
+                  onClick={() => onFacetChange?.({})}
                   className="text-[10px] font-mono text-[#D4AF37] hover:underline px-1.5 py-0.5 whitespace-nowrap cursor-pointer"
                 >
-                  Clear All
+                  Clear filters
                 </button>
               )}
             </div>
@@ -485,10 +493,12 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
               <span>Favorites</span>
             </button>
 
+            <button ref={filterTriggerRef} type="button" aria-expanded={isFilterShelfOpen} aria-controls="catalog-filter-editor" onClick={toggleFilters} className="flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-white">
+              <Filter aria-hidden="true" className="w-3.5 h-3.5" /> Filters
+            </button>
             <ViewControlCluster
               tier={tier}
               isFilterShelfOpen={isFilterShelfOpen}
-              onToggleFilterShelf={() => setIsFilterShelfOpen((prev) => !prev)}
               activeFiltersCount={activeTokens.length}
               sortBy={coverSortBy}
               onSortChange={setCoverSortBy}
@@ -599,7 +609,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
       {isFilterShelfOpen && (
-        <aside aria-label="Catalog filters" className="w-[min(18.75rem,42%)] shrink-0 space-y-4 overflow-y-auto border-r border-white/10 bg-[#16171D] p-3 pb-28 text-xs">
+        <aside id="catalog-filter-editor" aria-label="Catalog filters" className="w-[min(22rem,42%)] shrink-0 flex flex-col border-r border-white/10 bg-[#16171D] text-xs"><div className="flex-1 space-y-4 overflow-y-auto p-3">
           {/* Era Row */}
           <div className="space-y-1.5">
             <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
@@ -609,8 +619,10 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
               {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'].map((era) => (
                 <button
                   key={era}
-                  onClick={() => onFacetChange?.({ ...facets, era: facets.era === era ? undefined : era })}
-                  className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${facets.era === era
+                  autoFocus={era === '1960s'}
+                  aria-pressed={draftFacets.era === era}
+                  onClick={() => setDraftFacets({ ...draftFacets, era: draftFacets.era === era ? undefined : era })}
+                  className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${draftFacets.era === era
                     ? 'bg-[#D4AF37] text-black font-semibold shadow-sm'
                     : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
                     }`}
@@ -636,13 +648,14 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
                 { label: 'ALAC', val: 'ALAC' },
               ].map((f) => {
                 const isFormatActive =
-                  facets.format === f.val ||
-                  (f.val === 'DSD' && (facets.format === 'DSD256' || facets.format === 'Native DSD')) ||
-                  (f.val === '24-bit Hi-Res' && (facets.format === 'high_res_24bit' || facets.format === '24-bit Hi-Res'))
+                  draftFacets.format === f.val ||
+                  (f.val === 'DSD' && (draftFacets.format === 'DSD256' || draftFacets.format === 'Native DSD')) ||
+                  (f.val === '24-bit Hi-Res' && (draftFacets.format === 'high_res_24bit' || draftFacets.format === '24-bit Hi-Res'))
                 return (
                   <button
                     key={f.val}
-                    onClick={() => onFacetChange?.({ ...facets, format: isFormatActive ? undefined : f.val })}
+                    aria-pressed={isFormatActive}
+                    onClick={() => setDraftFacets({ ...draftFacets, format: isFormatActive ? undefined : f.val })}
                     className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isFormatActive
                       ? 'bg-white text-black font-semibold shadow-sm'
                       : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
@@ -663,11 +676,12 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
               </span>
               <div className="flex items-center gap-1 flex-wrap">
                 {availableLanguages.map((lang) => {
-                  const isLangActive = facets.language?.toLowerCase() === lang.toLowerCase()
+                  const isLangActive = draftFacets.language?.toLowerCase() === lang.toLowerCase()
                   return (
                     <button
                       key={lang}
-                      onClick={() => onFacetChange?.({ ...facets, language: isLangActive ? undefined : lang })}
+                      aria-pressed={isLangActive}
+                      onClick={() => setDraftFacets({ ...draftFacets, language: isLangActive ? undefined : lang })}
                       className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isLangActive
                         ? 'bg-[#10B981] text-black font-semibold shadow-sm'
                         : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
@@ -686,10 +700,10 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
               <span className="font-mono text-[10px] uppercase text-zinc-400">Genre</span>
               <GenreFilterTree
                 options={availableGenres}
-                selected={facets.genre}
-                exact={facets.genreExact}
-                onSelect={genre => onFacetChange?.({ ...facets, genre })}
-                onExactChange={genreExact => onFacetChange?.({ ...facets, genreExact })}
+                selected={draftFacets.genre}
+                exact={draftFacets.genreExact}
+                onSelect={genre => setDraftFacets({ ...draftFacets, genre })}
+                onExactChange={genreExact => setDraftFacets({ ...draftFacets, genreExact })}
               />
             </div>
           )}
@@ -702,18 +716,18 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
             <div className="flex items-center gap-1 flex-wrap">
               <button
                 onClick={() =>
-                  onFacetChange?.({
-                    ...facets,
-                    reviewStatus: facets.reviewStatus === 'staged' ? undefined : 'staged',
+                  setDraftFacets({
+                    ...draftFacets,
+                    reviewStatus: draftFacets.reviewStatus === 'staged' ? undefined : 'staged',
                   })
                 }
-                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${facets.reviewStatus === 'staged'
+                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${draftFacets.reviewStatus === 'staged'
                   ? 'bg-amber-400 text-black font-semibold shadow-sm'
                   : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
                   }`}
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${facets.reviewStatus === 'staged' ? 'bg-black' : 'bg-amber-400'
+                  className={`w-1.5 h-1.5 rounded-full ${draftFacets.reviewStatus === 'staged' ? 'bg-black' : 'bg-amber-400'
                     }`}
                 />
                 <span>Staged for Review ({stagedAlbumsCount})</span>
@@ -721,6 +735,13 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
 
 
             </div>
+          </div>
+          <details onToggle={event => setShowMoreFilters(event.currentTarget.open)}><summary className="cursor-pointer text-zinc-200">More filters</summary>
+            {showMoreFilters && <FacetedFilters facets={draftFacets} onFacetChange={setDraftFacets} onReset={() => setDraftFacets({})} tracks={mountAndFolderScopedTracks ?? tracks} releases={genreSourceReleases} />}
+          </details></div>
+          <div className="flex gap-2 border-t border-white/10 p-3">
+            <button type="button" onClick={closeFilters} className="rounded-lg px-3 py-2 text-white">Cancel</button>
+            <button type="button" onClick={() => { onFacetChange?.(draftFacets); closeFilters() }} className="rounded-lg bg-amber-400 px-3 py-2 font-semibold text-black">Show results</button>
           </div>
         </aside>
       )}
@@ -755,12 +776,10 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
                   )}
 
                   <div className="flex flex-wrap items-center justify-center gap-3">
-                    {onResetFilters && (
+                    {onFacetChange && activeTokens.some(token => token.key !== 'search') && (
                       <button
                         onClick={() => {
-                          onResetFilters()
-                          onSearchChange('')
-                          if (onFacetChange) onFacetChange({})
+                          onFacetChange?.({})
                         }}
                         className="px-6 py-2.5 rounded-xl bg-white text-black font-semibold text-xs shadow-xl transition-all flex items-center justify-center gap-2 cursor-pointer hover:bg-white/90"
                       >
