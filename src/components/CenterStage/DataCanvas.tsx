@@ -107,6 +107,158 @@ interface DataCanvasProps {
   onToggleReleaseSplit?: (releaseId: string) => void
 }
 
+function FilterEditor({ facets, onFacetChange, closeFilters, availableLanguages, availableGenres, stagedAlbumsCount, mountAndFolderScopedTracks, tracks, genreSourceReleases }: {
+  facets: FacetSelections
+  onFacetChange?: (facets: FacetSelections) => void
+  closeFilters: () => void
+  availableLanguages: string[]
+  availableGenres: ReturnType<typeof genreOptions>
+  stagedAlbumsCount: number
+  mountAndFolderScopedTracks?: Track[]
+  tracks: Track[]
+  genreSourceReleases: Release[]
+}) {
+  const [draftFacets, setDraftFacets] = useState<FacetSelections>(() => ({ ...facets }))
+  const [showMoreFilters, setShowMoreFilters] = useState(false)
+  return (
+<aside id="catalog-filter-editor" aria-label="Catalog filters" className="w-[min(22rem,42%)] shrink-0 flex flex-col border-r border-white/10 bg-[#16171D] text-xs"><div className="flex-1 space-y-4 overflow-y-auto p-3">
+          {/* Era Row */}
+          <div className="space-y-1.5">
+            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+              Era:
+            </span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'].map((era) => (
+                <button
+                  key={era}
+                  autoFocus={era === '1960s'}
+                  aria-pressed={draftFacets.era === era}
+                  onClick={() => setDraftFacets({ ...draftFacets, era: draftFacets.era === era ? undefined : era })}
+                  className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${draftFacets.era === era
+                    ? 'bg-[#D4AF37] text-black font-semibold shadow-sm'
+                    : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                    }`}
+                >
+                  {era}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Format Row */}
+          <div className="space-y-1.5">
+            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+              Format:
+            </span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {[
+                { label: '24-bit Hi-Res', val: '24-bit Hi-Res' },
+                { label: 'Native DSD', val: 'DSD' },
+                { label: 'WAV', val: 'WAV' },
+                { label: 'FLAC', val: 'FLAC' },
+                { label: 'AIFF', val: 'AIFF' },
+                { label: 'ALAC', val: 'ALAC' },
+              ].map((f) => {
+                const isFormatActive =
+                  draftFacets.format === f.val ||
+                  (f.val === 'DSD' && (draftFacets.format === 'DSD256' || draftFacets.format === 'Native DSD')) ||
+                  (f.val === '24-bit Hi-Res' && (draftFacets.format === 'high_res_24bit' || draftFacets.format === '24-bit Hi-Res'))
+                return (
+                  <button
+                    key={f.val}
+                    aria-pressed={isFormatActive}
+                    onClick={() => setDraftFacets({ ...draftFacets, format: isFormatActive ? undefined : f.val })}
+                    className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isFormatActive
+                      ? 'bg-white text-black font-semibold shadow-sm'
+                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                      }`}
+                  >
+                    {f.label}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Dynamic Language Row */}
+          {availableLanguages.length > 0 && (
+            <div className="space-y-1.5">
+              <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+                Language:
+              </span>
+              <div className="flex items-center gap-1 flex-wrap">
+                {availableLanguages.map((lang) => {
+                  const isLangActive = draftFacets.language?.toLowerCase() === lang.toLowerCase()
+                  return (
+                    <button
+                      key={lang}
+                      aria-pressed={isLangActive}
+                      onClick={() => setDraftFacets({ ...draftFacets, language: isLangActive ? undefined : lang })}
+                      className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isLangActive
+                        ? 'bg-[#10B981] text-black font-semibold shadow-sm'
+                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                        }`}
+                    >
+                      {lang}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {availableGenres.length > 0 && (
+            <div>
+              <span className="font-mono text-[10px] uppercase text-zinc-400">Genre</span>
+              <GenreFilterTree
+                options={availableGenres}
+                selected={draftFacets.genre}
+                exact={draftFacets.genreExact}
+                onSelect={genre => setDraftFacets({ ...draftFacets, genre })}
+                onExactChange={genreExact => setDraftFacets({ ...draftFacets, genreExact })}
+              />
+            </div>
+          )}
+
+          {/* Review Status Row */}
+          <div className="space-y-1.5">
+            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
+              Review:
+            </span>
+            <div className="flex items-center gap-1 flex-wrap">
+              <button
+                onClick={() =>
+                  setDraftFacets({
+                    ...draftFacets,
+                    reviewStatus: draftFacets.reviewStatus === 'staged' ? undefined : 'staged',
+                  })
+                }
+                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${draftFacets.reviewStatus === 'staged'
+                  ? 'bg-amber-400 text-black font-semibold shadow-sm'
+                  : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
+                  }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${draftFacets.reviewStatus === 'staged' ? 'bg-black' : 'bg-amber-400'
+                    }`}
+                />
+                <span>Staged for Review ({stagedAlbumsCount})</span>
+              </button>
+
+
+            </div>
+          </div>
+          <details onToggle={event => setShowMoreFilters(event.currentTarget.open)}><summary className="cursor-pointer text-zinc-200">More filters</summary>
+            {showMoreFilters && <FacetedFilters facets={draftFacets} onFacetChange={setDraftFacets} onReset={() => setDraftFacets({})} tracks={mountAndFolderScopedTracks ?? tracks} releases={genreSourceReleases} />}
+          </details></div>
+          <div className="flex gap-2 border-t border-white/10 p-3">
+            <button type="button" onClick={closeFilters} className="rounded-lg px-3 py-2 text-white">Cancel</button>
+            <button type="button" onClick={() => { onFacetChange?.(draftFacets); closeFilters() }} className="rounded-lg bg-amber-400 px-3 py-2 font-semibold text-black">Show results</button>
+          </div>
+        </aside>
+  )
+}
+
 export const DataCanvas: React.FC<DataCanvasProps> = ({
   viewMode,
   onViewModeChange,
@@ -158,13 +310,11 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   const [isMultiEditOpen, setIsMultiEditOpen] = useState(false)
   const [expandedReleaseIds, setExpandedReleaseIds] = useState<Set<string>>(new Set())
   const [isFilterShelfOpen, setIsFilterShelfOpen] = useState(false)
-  const [draftFacets, setDraftFacets] = useState<FacetSelections>({})
-  const [showMoreFilters, setShowMoreFilters] = useState(false)
   const filterTriggerRef = useRef<HTMLButtonElement>(null)
   const closeFilters = () => { setIsFilterShelfOpen(false); filterTriggerRef.current?.focus() }
   const toggleFilters = () => {
     if (isFilterShelfOpen) closeFilters()
-    else { setDraftFacets({ ...facets }); setShowMoreFilters(false); setIsFilterShelfOpen(true) }
+    else setIsFilterShelfOpen(true)
   }
 
   // Cover grid unified toolbar state (lifted or internal fallback)
@@ -608,143 +758,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
       )}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-      {isFilterShelfOpen && (
-        <aside id="catalog-filter-editor" aria-label="Catalog filters" className="w-[min(22rem,42%)] shrink-0 flex flex-col border-r border-white/10 bg-[#16171D] text-xs"><div className="flex-1 space-y-4 overflow-y-auto p-3">
-          {/* Era Row */}
-          <div className="space-y-1.5">
-            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Era:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'].map((era) => (
-                <button
-                  key={era}
-                  autoFocus={era === '1960s'}
-                  aria-pressed={draftFacets.era === era}
-                  onClick={() => setDraftFacets({ ...draftFacets, era: draftFacets.era === era ? undefined : era })}
-                  className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${draftFacets.era === era
-                    ? 'bg-[#D4AF37] text-black font-semibold shadow-sm'
-                    : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                    }`}
-                >
-                  {era}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Format Row */}
-          <div className="space-y-1.5">
-            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Format:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              {[
-                { label: '24-bit Hi-Res', val: '24-bit Hi-Res' },
-                { label: 'Native DSD', val: 'DSD' },
-                { label: 'WAV', val: 'WAV' },
-                { label: 'FLAC', val: 'FLAC' },
-                { label: 'AIFF', val: 'AIFF' },
-                { label: 'ALAC', val: 'ALAC' },
-              ].map((f) => {
-                const isFormatActive =
-                  draftFacets.format === f.val ||
-                  (f.val === 'DSD' && (draftFacets.format === 'DSD256' || draftFacets.format === 'Native DSD')) ||
-                  (f.val === '24-bit Hi-Res' && (draftFacets.format === 'high_res_24bit' || draftFacets.format === '24-bit Hi-Res'))
-                return (
-                  <button
-                    key={f.val}
-                    aria-pressed={isFormatActive}
-                    onClick={() => setDraftFacets({ ...draftFacets, format: isFormatActive ? undefined : f.val })}
-                    className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isFormatActive
-                      ? 'bg-white text-black font-semibold shadow-sm'
-                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                      }`}
-                  >
-                    {f.label}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          {/* Dynamic Language Row */}
-          {availableLanguages.length > 0 && (
-            <div className="space-y-1.5">
-              <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-                Language:
-              </span>
-              <div className="flex items-center gap-1 flex-wrap">
-                {availableLanguages.map((lang) => {
-                  const isLangActive = draftFacets.language?.toLowerCase() === lang.toLowerCase()
-                  return (
-                    <button
-                      key={lang}
-                      aria-pressed={isLangActive}
-                      onClick={() => setDraftFacets({ ...draftFacets, language: isLangActive ? undefined : lang })}
-                      className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isLangActive
-                        ? 'bg-[#10B981] text-black font-semibold shadow-sm'
-                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                        }`}
-                    >
-                      {lang}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          {availableGenres.length > 0 && (
-            <div>
-              <span className="font-mono text-[10px] uppercase text-zinc-400">Genre</span>
-              <GenreFilterTree
-                options={availableGenres}
-                selected={draftFacets.genre}
-                exact={draftFacets.genreExact}
-                onSelect={genre => setDraftFacets({ ...draftFacets, genre })}
-                onExactChange={genreExact => setDraftFacets({ ...draftFacets, genreExact })}
-              />
-            </div>
-          )}
-
-          {/* Review Status Row */}
-          <div className="space-y-1.5">
-            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Review:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              <button
-                onClick={() =>
-                  setDraftFacets({
-                    ...draftFacets,
-                    reviewStatus: draftFacets.reviewStatus === 'staged' ? undefined : 'staged',
-                  })
-                }
-                className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer flex items-center gap-1.5 ${draftFacets.reviewStatus === 'staged'
-                  ? 'bg-amber-400 text-black font-semibold shadow-sm'
-                  : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                  }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${draftFacets.reviewStatus === 'staged' ? 'bg-black' : 'bg-amber-400'
-                    }`}
-                />
-                <span>Staged for Review ({stagedAlbumsCount})</span>
-              </button>
-
-
-            </div>
-          </div>
-          <details onToggle={event => setShowMoreFilters(event.currentTarget.open)}><summary className="cursor-pointer text-zinc-200">More filters</summary>
-            {showMoreFilters && <FacetedFilters facets={draftFacets} onFacetChange={setDraftFacets} onReset={() => setDraftFacets({})} tracks={mountAndFolderScopedTracks ?? tracks} releases={genreSourceReleases} />}
-          </details></div>
-          <div className="flex gap-2 border-t border-white/10 p-3">
-            <button type="button" onClick={closeFilters} className="rounded-lg px-3 py-2 text-white">Cancel</button>
-            <button type="button" onClick={() => { onFacetChange?.(draftFacets); closeFilters() }} className="rounded-lg bg-amber-400 px-3 py-2 font-semibold text-black">Show results</button>
-          </div>
-        </aside>
-      )}
+      {isFilterShelfOpen && <FilterEditor facets={facets} onFacetChange={onFacetChange} closeFilters={closeFilters} availableLanguages={availableLanguages} availableGenres={availableGenres} stagedAlbumsCount={stagedAlbumsCount} mountAndFolderScopedTracks={mountAndFolderScopedTracks} tracks={tracks} genreSourceReleases={genreSourceReleases} />}
 
       {/* 4. Main Canvas Workspace */}
       <div className="flex-1 min-h-0 min-w-0 overflow-hidden relative pb-28">
