@@ -805,6 +805,9 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let _ = control_listener.set_nonblocking(true);
 
         // 8. Resolve manual override or persisted UDN target using general AVTransport discovery
+        let ssdp_interface_ip = super::renderer_discovery::resolve_ssdp_interface_ip(
+            config.advertised_ip.trim().parse::<std::net::Ipv4Addr>().ok(),
+        );
         let manual_override = resolve_explicit_desc_override(identity.pinned_rs130_udn.as_deref());
         let saved_udn = identity
             .selected_renderer_udn
@@ -815,7 +818,8 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let initial_device = if let Some(ref desc) = manual_override {
             Some(desc.clone())
         } else if !config.allow_loopback_for_tests {
-            let (_, endpoints) = SsdpRendererDiscovery::system(false).discover_with_endpoints();
+            let (_, endpoints) = SsdpRendererDiscovery::system_on_interface(false, ssdp_interface_ip)
+                .discover_with_endpoints();
             for ep in endpoints {
                 initial_discovered.insert(normalize_renderer_udn(&ep.renderer.udn), ep);
             }
@@ -903,7 +907,10 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         // Explicit, authenticated-on-request renderer discovery. Hermetic (loopback) test
         // nodes never emit LAN multicast.
         rt.set_renderer_discovery(Box::new(
-            super::renderer_discovery::SsdpRendererDiscovery::system(config.allow_loopback_for_tests),
+            super::renderer_discovery::SsdpRendererDiscovery::system_on_interface(
+                config.allow_loopback_for_tests,
+                ssdp_interface_ip,
+            ),
         ));
         let browse_roots = std::env::var_os("CADENCE_BROWSE_ROOTS")
             .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())

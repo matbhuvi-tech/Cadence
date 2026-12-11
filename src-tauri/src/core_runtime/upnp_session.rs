@@ -1642,7 +1642,8 @@ pub(crate) fn discover_rs130_device(
     if allow_loopback {
         return None;
     }
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let ssdp_iface = super::renderer_discovery::resolve_ssdp_interface_ip(None);
+    let socket = super::renderer_discovery::bind_ssdp_search_socket(ssdp_iface).ok()?;
     let _ = socket.set_read_timeout(Some(Duration::from_millis(300)));
     let msearch = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
     let _ = socket.send_to(msearch, "239.255.255.250:1900");

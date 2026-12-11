@@ -1,5 +1,13 @@
 # Issue Log
 
+## GitHub #84 — Multi-NIC Linux SSDP discovery sends M-SEARCH out default route instead of configured LAN interface
+
+- [Issue #84](https://github.com/matbhuvi-tech/Cadence/issues/84)
+- **Branch:** `fix/84-multi-nic-ssdp`
+- **Reported behavior:** On multi-NIC Linux / TrueNAS hosts, `UdpSsdpSource::search` (`renderer_discovery.rs`) and `discover_rs130_device` (`upnp_session.rs`) bound `0.0.0.0:0` without setting `IP_MULTICAST_IF`, causing SSDP `M-SEARCH` multicast packets to follow the OS default route instead of the renderer-facing LAN NIC.
+- **Expected behavior:** Bind/configure `IP_MULTICAST_IF` using `CADENCE_SSDP_INTERFACE_IP` or valid non-loopback/non-unspecified `CADENCE_ADVERTISED_IP` when assigned, falling back cleanly to `0.0.0.0:0` when unset or non-local (e.g., NAT/bridge). Physical dual-NIC routing remains pending verification on a dual-NIC Linux host.
+- **Status:** In progress on `fix/84-multi-nic-ssdp`.
+
 ## GitHub #83 — Linux Playback Engine Play failure when no UPnP renderer is bound & explicit renderer selection
 
 - [Issue #83](https://github.com/matbhuvi-tech/Cadence/issues/83)

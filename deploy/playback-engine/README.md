@@ -46,7 +46,7 @@ The wizard:
 
 Both templates store state in a persistent volume outside the container layer, grant `IPC_LOCK` with unlimited `memlock`, place a 4 GiB cgroup memory limit on the service (increase for larger tracks while accounting for host RAM and ZFS ARC, as locked memory is non-pageable), and configure a local HTTPS readiness probe every 60 seconds.
 
-Multiple mounted library roots can be listed in `CADENCE_BROWSE_ROOTS` separated by `:`. Each must be an actual mounted directory distinct from application data. Optional environment variables include `CADENCE_HEADROOM_MB`, `CADENCE_MIN_LOCKABLE_MB`, `CADENCE_UPNP_RENDERER_UDN`, and `CADENCE_UPNP_DESC_URL` (`CADENCE_ALLOW_LOOPBACK` is for tests only). Keep music paths stable across upgrades so catalog paths continue to resolve.
+Multiple mounted library roots can be listed in `CADENCE_BROWSE_ROOTS` separated by `:`. Each must be an actual mounted directory distinct from application data. Optional environment variables include `CADENCE_HEADROOM_MB`, `CADENCE_MIN_LOCKABLE_MB`, `CADENCE_UPNP_RENDERER_UDN`, `CADENCE_UPNP_DESC_URL`, and `CADENCE_SSDP_INTERFACE_IP` (`CADENCE_ALLOW_LOOPBACK` is for tests only). Keep music paths stable across upgrades so catalog paths continue to resolve.
 
 ## TrueNAS SCALE 24.10 and later (Manual Custom App YAML)
 

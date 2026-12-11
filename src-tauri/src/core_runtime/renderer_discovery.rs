@@ -285,12 +285,79 @@ pub trait SsdpSource: Send {
 /// Production SSDP source: one `M-SEARCH` for MediaRenderer:1 and a bounded listen window.
 pub struct UdpSsdpSource {
     enabled: bool,
+    interface_ip: Option<Ipv4Addr>,
+}
+
+pub(crate) fn is_valid_ssdp_interface_ip(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()
+}
+
+pub(crate) fn resolve_ssdp_interface_ip(advertised_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    if let Ok(raw) = std::env::var("CADENCE_SSDP_INTERFACE_IP") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+                if is_valid_ssdp_interface_ip(ip) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    advertised_ip.filter(|ip| is_valid_ssdp_interface_ip(*ip))
+}
+
+#[cfg(unix)]
+fn set_ipv4_multicast_if(socket: &UdpSocket, ip: Ipv4Addr) {
+    use std::os::unix::io::AsRawFd;
+    let addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(ip.octets()),
+    };
+    unsafe {
+        let _ = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            (&addr as *const libc::in_addr).cast(),
+            std::mem::size_of::<libc::in_addr>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn set_ipv4_multicast_if(_socket: &UdpSocket, _ip: Ipv4Addr) {}
+
+/// Binds an ephemeral UDP socket for SSDP `M-SEARCH`.
+/// When `interface_ip` is locally assigned, binds to `(ip, 0)` and sets `IP_MULTICAST_IF`
+/// on Unix so multi-NIC hosts send multicast out the renderer-facing interface; otherwise falls
+/// back cleanly to `0.0.0.0:0` (e.g. NAT/container bridge).
+pub(crate) fn bind_ssdp_search_socket(interface_ip: Option<Ipv4Addr>) -> std::io::Result<UdpSocket> {
+    let valid_ip = interface_ip.filter(|ip| is_valid_ssdp_interface_ip(*ip));
+    let (socket, bound_ip) = match valid_ip {
+        Some(ip) => match UdpSocket::bind((ip, 0)) {
+            Ok(sock) => (sock, Some(ip)),
+            Err(_) => (UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?, None),
+        },
+        None => (UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?, None),
+    };
+    if let Some(ip) = bound_ip {
+        set_ipv4_multicast_if(&socket, ip);
+    }
+    let _ = socket.set_multicast_ttl_v4(2);
+    Ok(socket)
 }
 
 impl UdpSsdpSource {
     /// `enabled == false` never emits multicast (hermetic tests).
     pub fn new(enabled: bool) -> Self {
-        Self { enabled }
+        Self::with_interface(enabled, None)
+    }
+
+    /// Binds SSDP `M-SEARCH` to `interface_ip` when locally assigned.
+    pub fn with_interface(enabled: bool, interface_ip: Option<Ipv4Addr>) -> Self {
+        Self {
+            enabled,
+            interface_ip,
+        }
     }
 }
 
@@ -299,10 +366,9 @@ impl SsdpSource for UdpSsdpSource {
         if !self.enabled {
             return Vec::new();
         }
-        let Ok(socket) = UdpSocket::bind(("0.0.0.0", 0)) else {
+        let Ok(socket) = bind_ssdp_search_socket(self.interface_ip) else {
             return Vec::new();
         };
-        let _ = socket.set_multicast_ttl_v4(2);
         let msearch = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
         if socket
             .send_to(msearch, (Ipv4Addr::new(239, 255, 255, 250), 1900))
@@ -852,8 +918,14 @@ pub struct SsdpRendererDiscovery<S: SsdpSource = UdpSsdpSource> {
 impl SsdpRendererDiscovery<UdpSsdpSource> {
     /// `hermetic == true` (loopback test mode) never emits LAN multicast.
     pub fn system(hermetic: bool) -> Self {
+        Self::system_on_interface(hermetic, None)
+    }
+
+    /// `hermetic == true` never emits LAN multicast; `interface_ip` selects the outbound
+    /// multicast interface on multi-NIC hosts when locally assigned.
+    pub fn system_on_interface(hermetic: bool, interface_ip: Option<Ipv4Addr>) -> Self {
         Self::new(
-            UdpSsdpSource::new(!hermetic),
+            UdpSsdpSource::with_interface(!hermetic, interface_ip),
             DestinationPolicy { allow_loopback: hermetic },
             DiscoveryLimits::default(),
         )
@@ -995,5 +1067,27 @@ mod tests {
         assert_eq!(decode_chunked(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
         assert!(decode_chunked(b"zz\r\nabc\r\n").is_none());
         assert!(decode_chunked(b"10\r\nabc\r\n").is_none());
+    }
+
+    #[test]
+    fn ssdp_interface_ip_validation_and_fallback_bind() {
+        assert!(!is_valid_ssdp_interface_ip(Ipv4Addr::UNSPECIFIED));
+        assert!(!is_valid_ssdp_interface_ip(Ipv4Addr::LOCALHOST));
+        assert!(!is_valid_ssdp_interface_ip(Ipv4Addr::new(239, 255, 255, 250)));
+        assert!(!is_valid_ssdp_interface_ip(Ipv4Addr::BROADCAST));
+        assert!(is_valid_ssdp_interface_ip(Ipv4Addr::new(192, 168, 1, 120)));
+
+        let sock_default = bind_ssdp_search_socket(None).expect("bind default ephemeral SSDP socket");
+        assert_eq!(
+            sock_default.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
+
+        let sock_fallback = bind_ssdp_search_socket(Some(Ipv4Addr::new(192, 0, 2, 1)))
+            .expect("unassigned TEST-NET-1 IP must fall back to 0.0.0.0:0");
+        assert_eq!(
+            sock_fallback.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
     }
 }
