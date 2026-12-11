@@ -14,6 +14,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Speaker,
   Wifi,
   WifiOff,
   X,
@@ -58,6 +59,13 @@ interface DiagnosticsSheetProps {
   onOpenLibraryFolders?: () => void;
   activeUpnpRendererId?: string | null;
   activeOutputLabel?: string | null;
+  outputDevices?: string[];
+  isLoadingDevices?: boolean;
+  isChangingDevice?: boolean;
+  deviceError?: string | null;
+  canRefreshOutputs?: boolean;
+  onChangeOutputDevice?: (device: string) => void;
+  onRefreshOutputDevices?: () => void;
   isPlaybackBusy?: boolean;
   onGetRendererPacing?: (rendererId: string) => Promise<CoreRendererPacingSettings>;
   onSaveRendererPacing?: (
@@ -86,6 +94,13 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
   onOpenLibraryFolders,
   activeUpnpRendererId = null,
   activeOutputLabel = null,
+  outputDevices = [],
+  isLoadingDevices = false,
+  isChangingDevice = false,
+  deviceError = null,
+  canRefreshOutputs = true,
+  onChangeOutputDevice,
+  onRefreshOutputDevices,
   isPlaybackBusy = false,
   onGetRendererPacing,
   onSaveRendererPacing,
@@ -542,6 +557,168 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
             </div>
           </div>
 
+          {/* Output Device Selector (UPnP Renderers / Local Outputs) */}
+          {isConnected && onChangeOutputDevice && (
+            <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800/90 p-3.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Speaker className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                  <span className="text-xs font-semibold text-zinc-100">Output Device</span>
+                </div>
+                {canRefreshOutputs && onRefreshOutputDevices && (
+                  <button
+                    type="button"
+                    onClick={onRefreshOutputDevices}
+                    disabled={isLoadingDevices || isChangingDevice || (isCoreEngine && isPlaybackBusy)}
+                    aria-label="Scan output devices"
+                    className="min-h-[36px] px-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] font-medium text-zinc-200 flex items-center gap-1.5 disabled:opacity-45"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingDevices ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingDevices ? 'Scanning...' : 'Scan'}</span>
+                  </button>
+                )}
+              </div>
+
+              <select
+                aria-label="Engine output device"
+                value={activeOutputLabel || outputDevices[0] || ''}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  if (next && next !== 'No UPnP Renderer Selected') {
+                    onChangeOutputDevice(next);
+                  }
+                }}
+                disabled={
+                  !canRefreshOutputs ||
+                  isLoadingDevices ||
+                  isChangingDevice ||
+                  outputDevices.length === 0 ||
+                  (isCoreEngine && isPlaybackBusy)
+                }
+                className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-700 px-3 text-xs text-zinc-100 focus:outline-none focus:border-[#D4AF37] disabled:opacity-50"
+              >
+                {outputDevices.length === 0 ? (
+                  <option value="">
+                    {isLoadingDevices ? 'Searching outputs…' : 'No output devices found'}
+                  </option>
+                ) : null}
+                {outputDevices.map((device) => (
+                  <option key={device} value={device}>
+                    {device}
+                  </option>
+                ))}
+              </select>
+
+              {isCoreEngine && isPlaybackBusy && (
+                <p className="text-[11px] text-zinc-500">
+                  Stop playback before switching UPnP renderers to keep the current stream uninterrupted.
+                </p>
+              )}
+
+              {deviceError && (
+                <p role="alert" className="text-[11px] text-rose-300 leading-relaxed">
+                  {deviceError}
+                </p>
+              )}
+            </div>
+          )}
+
+          {isCoreEngine && isConnected && activeUpnpRendererId && onGetRendererPacing && onSaveRendererPacing && (
+            <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800/90 p-3.5 flex flex-col gap-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-zinc-100">UPnP Stream Pacing</p>
+                  <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                    Match the network link between this engine and{' '}
+                    <span className="text-zinc-200 font-medium">
+                      {activeOutputLabel || 'your UPnP streamer'}
+                    </span>
+                    .
+                  </p>
+                </div>
+                {activePacingPreset && (
+                  <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-[10px] font-semibold uppercase tracking-wider text-[#D4AF37] shrink-0">
+                    {activePacingPreset === 'ethernet'
+                      ? 'Ethernet'
+                      : activePacingPreset === 'wifi'
+                      ? 'Wi-Fi'
+                      : 'Custom'}
+                  </span>
+                )}
+              </div>
+
+              {pacingLoading ? (
+                <p className="text-[11px] text-zinc-500">Loading streamer pacing preset…</p>
+              ) : pacingSettings ? (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={pacingSaving || isPlaybackBusy}
+                    onClick={() => void handleSelectPacingPreset('ethernet')}
+                    aria-pressed={activePacingPreset === 'ethernet'}
+                    className={`min-h-[44px] rounded-xl text-xs font-semibold border transition-colors disabled:opacity-45 ${
+                      activePacingPreset === 'ethernet'
+                        ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#D4AF37]'
+                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-200 hover:bg-zinc-800/70'
+                    }`}
+                  >
+                    Ethernet Link
+                  </button>
+                  <button
+                    type="button"
+                    disabled={pacingSaving || isPlaybackBusy}
+                    onClick={() => void handleSelectPacingPreset('wifi')}
+                    aria-pressed={activePacingPreset === 'wifi'}
+                    className={`min-h-[44px] rounded-xl text-xs font-semibold border transition-colors disabled:opacity-45 ${
+                      activePacingPreset === 'wifi'
+                        ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#D4AF37]'
+                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-200 hover:bg-zinc-800/70'
+                    }`}
+                  >
+                    Wi-Fi Link
+                  </button>
+                </div>
+              ) : null}
+
+              {isPlaybackBusy && pacingSettings && (
+                <p className="text-[11px] text-zinc-500">
+                  Stop playback and wait 30s to change pacing presets.
+                </p>
+              )}
+
+              {pacingNotice && (
+                <p role="status" className="text-[11px] text-emerald-300 leading-relaxed">
+                  {pacingNotice}
+                </p>
+              )}
+
+              {pacingError && (
+                <p role="alert" className="text-[11px] text-rose-300 leading-relaxed">
+                  {pacingError}
+                </p>
+              )}
+            </div>
+          )}
+
+          {canManageFolders && onOpenLibraryFolders && (
+            <button
+              type="button"
+              onClick={onOpenLibraryFolders}
+              className="w-full min-h-[48px] px-4 rounded-2xl bg-zinc-900/70 hover:bg-zinc-900 border border-zinc-800/90 flex items-center justify-between gap-3 text-left transition-colors"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Folder className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-zinc-100">Library Folders</p>
+                  <p className="text-[11px] text-zinc-400 truncate">
+                    Add, remove, or rescan watched music folders
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-[#D4AF37] shrink-0">Manage</span>
+            </button>
+          )}
+
           {/* Live Diagnostic Checks */}
           <div className="rounded-2xl bg-zinc-900/45 border border-zinc-800/90 p-3.5 flex flex-col gap-2.5">
             <div className="flex items-center justify-between">
@@ -810,102 +987,6 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
               </p>
             )}
           </div>
-
-          {isCoreEngine && isConnected && activeUpnpRendererId && onGetRendererPacing && onSaveRendererPacing && (
-            <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800/90 p-3.5 flex flex-col gap-2.5">
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-zinc-100">UPnP Stream Pacing</p>
-                  <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
-                    Match the network link between this engine and{' '}
-                    <span className="text-zinc-200 font-medium">
-                      {activeOutputLabel || 'your UPnP streamer'}
-                    </span>
-                    .
-                  </p>
-                </div>
-                {activePacingPreset && (
-                  <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-[10px] font-semibold uppercase tracking-wider text-[#D4AF37] shrink-0">
-                    {activePacingPreset === 'ethernet'
-                      ? 'Ethernet'
-                      : activePacingPreset === 'wifi'
-                      ? 'Wi-Fi'
-                      : 'Custom'}
-                  </span>
-                )}
-              </div>
-
-              {pacingLoading ? (
-                <p className="text-[11px] text-zinc-500">Loading streamer pacing preset…</p>
-              ) : pacingSettings ? (
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    disabled={pacingSaving || isPlaybackBusy}
-                    onClick={() => void handleSelectPacingPreset('ethernet')}
-                    aria-pressed={activePacingPreset === 'ethernet'}
-                    className={`min-h-[44px] rounded-xl text-xs font-semibold border transition-colors disabled:opacity-45 ${
-                      activePacingPreset === 'ethernet'
-                        ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#D4AF37]'
-                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-200 hover:bg-zinc-800/70'
-                    }`}
-                  >
-                    Ethernet Link
-                  </button>
-                  <button
-                    type="button"
-                    disabled={pacingSaving || isPlaybackBusy}
-                    onClick={() => void handleSelectPacingPreset('wifi')}
-                    aria-pressed={activePacingPreset === 'wifi'}
-                    className={`min-h-[44px] rounded-xl text-xs font-semibold border transition-colors disabled:opacity-45 ${
-                      activePacingPreset === 'wifi'
-                        ? 'bg-[#D4AF37]/20 border-[#D4AF37] text-[#D4AF37]'
-                        : 'bg-zinc-950/70 border-zinc-800 text-zinc-200 hover:bg-zinc-800/70'
-                    }`}
-                  >
-                    Wi-Fi Link
-                  </button>
-                </div>
-              ) : null}
-
-              {isPlaybackBusy && pacingSettings && (
-                <p className="text-[11px] text-zinc-500">
-                  Stop playback and wait 30s to change pacing presets.
-                </p>
-              )}
-
-              {pacingNotice && (
-                <p role="status" className="text-[11px] text-emerald-300 leading-relaxed">
-                  {pacingNotice}
-                </p>
-              )}
-
-              {pacingError && (
-                <p role="alert" className="text-[11px] text-rose-300 leading-relaxed">
-                  {pacingError}
-                </p>
-              )}
-            </div>
-          )}
-
-          {canManageFolders && onOpenLibraryFolders && (
-            <button
-              type="button"
-              onClick={onOpenLibraryFolders}
-              className="w-full min-h-[48px] px-4 rounded-2xl bg-zinc-900/70 hover:bg-zinc-900 border border-zinc-800/90 flex items-center justify-between gap-3 text-left transition-colors"
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Folder className="w-4 h-4 text-[#D4AF37] shrink-0" />
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-zinc-100">Library Folders</p>
-                  <p className="text-[11px] text-zinc-400 truncate">
-                    Add, remove, or rescan watched music folders
-                  </p>
-                </div>
-              </div>
-              <span className="text-xs font-semibold text-[#D4AF37] shrink-0">Manage</span>
-            </button>
-          )}
 
           {/* Switch / Disconnect Actions */}
           <div className="flex items-center gap-2">

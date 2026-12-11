@@ -533,6 +533,13 @@ export function App() {
         }}
         activeUpnpRendererId={activeUpnpRendererId}
         activeOutputLabel={outputLabel}
+        outputDevices={outputDevices}
+        isLoadingDevices={isLoadingDevices}
+        isChangingDevice={isChangingDevice}
+        deviceError={deviceError}
+        canRefreshOutputs={canRefreshOutputs}
+        onChangeOutputDevice={changeOutputDevice}
+        onRefreshOutputDevices={refreshOutputDevices}
         isPlaybackBusy={status.isPlaying || status.isPaused || isLoadingTrack}
         onGetRendererPacing={getCoreRendererPacing}
         onSaveRendererPacing={saveCoreRendererPacing}

@@ -2047,7 +2047,8 @@ export function useRemoteSocket() {
     activeUpnpRendererId:
       coreSnapshot?.output?.transport === 'upnp' &&
       coreSnapshot.output.id &&
-      coreSnapshot.output.id !== 'upnp-unselected'
+      coreSnapshot.output.id !== 'upnp-unselected' &&
+      coreSnapshot.output.label !== 'No UPnP Renderer Selected'
         ? coreSnapshot.output.id
         : null,
     getCoreRendererPacing,
