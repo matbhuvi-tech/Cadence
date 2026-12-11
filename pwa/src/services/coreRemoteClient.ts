@@ -14,6 +14,34 @@ export interface CoreOutputDevice {
   isActive?: boolean;
 }
 
+export interface CoreBrowseEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  readable: boolean;
+  isWatched: boolean;
+}
+
+export interface CoreWatchedFolder {
+  id: string;
+  path: string;
+  displayName: string;
+  scanMode: string;
+  lastScannedAt: string | null;
+  trackCount: number;
+  online: boolean;
+}
+
+export interface CoreFolderScanStatus {
+  status: string;
+  folderId: string | null;
+  path: string | null;
+  processed: number;
+  errorCount: number;
+  errors: string[];
+  deferred: boolean;
+}
+
 export const CORE_PROTOCOL_VERSION = 1;
 export const CORE_MAX_MESSAGE_BYTES = 1048576;
 const REQUIRED_CAPABILITIES = [
@@ -31,6 +59,7 @@ export type CoreErrorCode =
   | 'not_ready'
   | 'renderer_not_selected'
   | 'discovery_deferred'
+  | 'deferred_until_idle'
   | 'takeover_required'
   | 'invalid_payload'
   | 'stale_revision'
@@ -202,6 +231,8 @@ function defaultMessageForCode(code: CoreErrorCode): string {
       return 'No UPnP renderer is selected or available. Choose an output device first.';
     case 'discovery_deferred':
       return 'Output scan is temporarily deferred. Wait a moment and try again.';
+    case 'deferred_until_idle':
+      return 'Stop playback and wait for the cooldown before managing or scanning library folders.';
     case 'takeover_required':
       return 'The UPnP renderer is currently playing from an external controller. Confirm takeover before starting Core playback.';
     case 'stale_revision':
@@ -736,12 +767,15 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       code === 'not_ready' ||
       code === 'renderer_not_selected' ||
       code === 'discovery_deferred' ||
+      code === 'deferred_until_idle' ||
       code === 'takeover_required' ||
       code === 'invalid_payload'
     ) {
+      const rawMessage =
+        typeof errObj.message === 'string' ? errObj.message.trim() : '';
       const customMessage =
-        typeof errObj.message === 'string' && errObj.message.trim()
-          ? errObj.message.trim()
+        rawMessage && rawMessage !== code
+          ? rawMessage
           : code === 'discovery_deferred' && errObj.reason === 'playback_active'
           ? 'Stop playback before scanning for UPnP renderers.'
           : code === 'discovery_deferred' && errObj.reason === 'cooldown_active'
@@ -903,5 +937,114 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
       return typeof obj.purityMode === 'boolean' ? obj.purityMode : enabled;
     },
+
+    async browseDirectory(path: string | null = null): Promise<CoreBrowseEntry[]> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('fs.browse')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const raw = await requestCore({ protocolVersion: 2, operation: 'fs.browse', path });
+      const obj = assertRecord(raw);
+      if (!Array.isArray(obj.entries)) {
+        throw new CoreClientError('invalid_payload');
+      }
+      return obj.entries.map((item) => {
+        const entry = assertRecord(item);
+        return {
+          name: nonEmptyString(entry.name),
+          path: nonEmptyString(entry.path),
+          isDir: Boolean(entry.isDir),
+          readable: Boolean(entry.readable),
+          isWatched: Boolean(entry.isWatched),
+        };
+      });
+    },
+
+    async listFolders(): Promise<CoreWatchedFolder[]> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('folders.manage')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const raw = await requestCore({ protocolVersion: 2, operation: 'folders.list' });
+      const obj = assertRecord(raw);
+      if (!Array.isArray(obj.folders)) {
+        throw new CoreClientError('invalid_payload');
+      }
+      return obj.folders.map((item) => {
+        const f = assertRecord(item);
+        return {
+          id: nonEmptyString(f.id),
+          path: nonEmptyString(f.path),
+          displayName: typeof f.displayName === 'string' && f.displayName.trim() ? f.displayName.trim() : nonEmptyString(f.path),
+          scanMode: typeof f.scanMode === 'string' ? f.scanMode : 'manual',
+          lastScannedAt: typeof f.lastScannedAt === 'string' ? f.lastScannedAt : null,
+          trackCount: typeof f.trackCount === 'number' ? f.trackCount : 0,
+          online: f.online !== false,
+        };
+      });
+    },
+
+    async addFolder(
+      path: string,
+      scanMode: 'manual' | 'startup' = 'manual',
+      displayName?: string
+    ): Promise<string> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('folders.manage')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const raw = await requestCore({
+        protocolVersion: 2,
+        operation: 'folders.add',
+        path,
+        scanMode,
+        ...(displayName && displayName.trim() ? { displayName: displayName.trim() } : {}),
+      });
+      const obj = assertRecord(raw);
+      return nonEmptyString(obj.id);
+    },
+
+    async removeFolder(folderId: string): Promise<void> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('folders.manage')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      await requestCore({ protocolVersion: 2, operation: 'folders.remove', folderId });
+    },
+
+    async scanFolder(folderId?: string): Promise<CoreFolderScanStatus> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('folders.manage')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const raw = await requestCore({
+        protocolVersion: 2,
+        operation: 'folders.scan',
+        ...(folderId ? { folderId } : {}),
+      });
+      return parseCoreFolderScanStatus(raw);
+    },
+
+    async getFolderScanStatus(): Promise<CoreFolderScanStatus> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('folders.manage')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const raw = await requestCore({ protocolVersion: 2, operation: 'folders.scan.status' });
+      return parseCoreFolderScanStatus(raw);
+    },
+  };
+}
+
+function parseCoreFolderScanStatus(raw: unknown): CoreFolderScanStatus {
+  const obj = assertRecord(raw);
+  return {
+    status: typeof obj.status === 'string' ? obj.status : 'idle',
+    folderId: typeof obj.folderId === 'string' ? obj.folderId : null,
+    path: typeof obj.path === 'string' ? obj.path : null,
+    processed: typeof obj.processed === 'number' ? obj.processed : 0,
+    errorCount: typeof obj.errorCount === 'number' ? obj.errorCount : 0,
+    errors: Array.isArray(obj.errors) ? obj.errors.filter((e): e is string => typeof e === 'string') : [],
+    deferred: Boolean(obj.deferred),
   };
 }

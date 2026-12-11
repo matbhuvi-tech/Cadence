@@ -20,6 +20,7 @@ interface HomeViewProps {
   onOpenNowPlaying: () => void;
   onOpenQueue: () => void;
   onOpenLibrary: () => void;
+  onManageFolders?: () => void;
 }
 
 interface ShelfProps {
@@ -113,6 +114,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenNowPlaying,
   onOpenQueue,
   onOpenLibrary,
+  onManageFolders,
 }) => {
   const releaseById = useMemo(
     () => new Map(releases.map((rel) => [rel.id, rel])),
@@ -254,7 +256,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
         <div className="flex flex-col items-center justify-center py-16 text-center px-4">
           <Disc3 className="w-12 h-12 text-zinc-700 stroke-[1.2] mb-2" />
           <p className="text-sm font-medium text-zinc-400">This engine has no music yet</p>
-          <p className="text-xs text-zinc-600 mt-1">Add music from Cadence Desktop.</p>
+          {onManageFolders ? (
+            <>
+              <p className="text-xs text-zinc-500 mt-1">
+                Add a watched music folder on this core to scan your library.
+              </p>
+              <button
+                type="button"
+                onClick={onManageFolders}
+                className="mt-4 min-h-[44px] px-4 rounded-xl bg-[#D4AF37] text-zinc-950 text-xs font-bold hover:bg-[#e1be4c] transition-colors"
+              >
+                Add Music Folder
+              </button>
+            </>
+          ) : (
+            <p className="text-xs text-zinc-600 mt-1">Add music from Cadence Desktop.</p>
+          )}
         </div>
       ) : (
         <>

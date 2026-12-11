@@ -68,6 +68,14 @@ sudo systemctl enable --now cadence-playback-engine
 sudo -u cadence cadence-headless --doctor --data-dir /var/lib/cadence
 ```
 
+For headless setups without Cadence Desktop, you can also manage watched folders from the local host CLI (communicates with the running daemon over local pinned TLS):
+
+```sh
+sudo -u cadence cadence-headless --folders-list --data-dir /var/lib/cadence
+sudo -u cadence cadence-headless --folders-add /music --scan --data-dir /var/lib/cadence
+sudo -u cadence cadence-headless --folders-scan-status --data-dir /var/lib/cadence
+```
+
 For manual installations from `Cadence.PlaybackEngine_<ver>_linux_<arch>.tar.gz` (or building from source with `cargo build --locked --release --manifest-path src-tauri/Cargo.toml --no-default-features --features bundled-sqlite --bin cadence-headless`), install `cadence-headless` as `/usr/local/bin/cadence-headless`, create a non-root UID/GID `568` user, `/var/lib/cadence` writable by that identity, and a readable `/music` mount. Copy `playback-engine.env.example` to `/etc/cadence/playback-engine.env`, install `deploy/playback-engine/cadence-playback-engine.service` to `/etc/systemd/system/`, adjust `ReadWritePaths` and `MemoryMax`, run `systemctl daemon-reload`, and start with `systemctl enable --now cadence-playback-engine`. Both setups assume `systemd`, `cgroup v2`, and permission to grant `CAP_IPC_LOCK`.
 
 ## Persistence, upgrades and rollback

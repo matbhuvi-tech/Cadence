@@ -1420,3 +1420,136 @@ fn off_listener_discovery_keeps_healthz_responsive_and_persists_non_rs130_select
     soap_stop.store(true, std::sync::atomic::Ordering::Release);
     let _ = soap_handle.join();
 }
+
+#[test]
+fn cadence_headless_cli_folders_add_list_scan_and_remove_roundtrip() {
+    let dirs = DragonfishTestDirs::create("cli_folders_roundtrip");
+    let exe = env!("CARGO_BIN_EXE_cadence-headless");
+    let ctrl_port = free_loopback_port();
+    let media_port = free_loopback_port();
+
+    let mut child = Command::new(exe)
+        .arg("--dragonfish")
+        .env("CADENCE_APP_DATA_DIR", &dirs.app_data_dir)
+        .env("CADENCE_MUSIC_DIR", &dirs.music_dir)
+        .env("CADENCE_TMP_DIR", &dirs.tmp_dir)
+        .env("CADENCE_ADVERTISED_IP", "127.0.0.1")
+        .env("CADENCE_ALLOW_LOOPBACK", "true")
+        .env("CADENCE_CONTROL_PORT", ctrl_port.to_string())
+        .env("CADENCE_MEDIA_PORT", media_port.to_string())
+        .env("CADENCE_HEADROOM_MB", "16")
+        .env("CADENCE_MIN_LOCKABLE_MB", "16")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn cadence-headless --dragonfish");
+
+    let mut healthy = false;
+    for _ in 0..30 {
+        let hc = Command::new(exe)
+            .arg("--healthcheck")
+            .arg("--port")
+            .arg(ctrl_port.to_string())
+            .env("CADENCE_ALLOW_LOOPBACK", "true")
+            .env("CADENCE_APP_DATA_DIR", &dirs.app_data_dir)
+            .output()
+            .expect("run healthcheck");
+        if hc.status.success() {
+            healthy = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !healthy {
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("collect failed daemon output");
+        panic!(
+            "cadence-headless --healthcheck never succeeded: {}; stderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(exe)
+            .args(args)
+            .env("CADENCE_ALLOW_LOOPBACK", "true")
+            .output()
+            .expect("run cadence-headless folder CLI");
+        assert!(
+            out.status.success(),
+            "CLI {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse CLI JSON")
+    };
+
+    let data_dir_str = dirs.app_data_dir.to_string_lossy().to_string();
+    let music_dir_str = dirs.music_dir.to_string_lossy().to_string();
+    let port_str = ctrl_port.to_string();
+
+    let empty_list = run_cli(&["--folders-list", "--data-dir", &data_dir_str, "--port", &port_str]);
+    assert_eq!(empty_list["folders"], json!([]));
+
+    let added = run_cli(&[
+        "--folders-add",
+        &music_dir_str,
+        "--display-name",
+        "CLI Music",
+        "--scan",
+        "--data-dir",
+        &data_dir_str,
+        "--port",
+        &port_str,
+    ]);
+    let folder_id = added["folder"]["id"].as_str().expect("folder id").to_string();
+    assert_eq!(added["scan"]["path"], music_dir_str);
+
+    let list_after = run_cli(&["--folders-list", "--data-dir", &data_dir_str, "--port", &port_str]);
+    let folders = list_after["folders"].as_array().expect("folders array");
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0]["id"], folder_id);
+    assert_eq!(folders[0]["displayName"], "CLI Music");
+
+    let status = run_cli(&[
+        "--folders-scan-status",
+        "--data-dir",
+        &data_dir_str,
+        "--port",
+        &port_str,
+    ]);
+    assert!(matches!(
+        status["status"].as_str(),
+        Some("queued" | "running" | "completed" | "idle")
+    ));
+
+    // Wait briefly if scan is still active before removing.
+    for _ in 0..20 {
+        let st = run_cli(&[
+            "--folders-scan-status",
+            "--data-dir",
+            &data_dir_str,
+            "--port",
+            &port_str,
+        ]);
+        if matches!(st["status"].as_str(), Some("completed" | "idle")) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let removed = run_cli(&[
+        "--folders-remove",
+        &folder_id,
+        "--data-dir",
+        &data_dir_str,
+        "--port",
+        &port_str,
+    ]);
+    assert_eq!(removed["removed"], true);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

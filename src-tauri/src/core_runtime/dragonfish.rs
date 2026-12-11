@@ -1464,40 +1464,154 @@ fn create_versioned_backup_at(
     Ok(backup_dir)
 }
 
+fn resolve_local_data_dir(app_data_dir: Option<&Path>) -> PathBuf {
+    match app_data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => {
+            #[cfg(windows)]
+            let platform_default = std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| PathBuf::from(s).join("CadenceEngine"))
+                .unwrap_or_else(|| PathBuf::from(".cadence-engine"));
+            #[cfg(not(windows))]
+            let platform_default = PathBuf::from("/var/lib/cadence");
+            resolve_env_data_dir(platform_default)
+        }
+    }
+}
+
+fn open_local_control_stream(
+    app_data_dir: Option<&Path>,
+    control_port: u16,
+    timeout: Duration,
+) -> Result<(Box<dyn ControlIo>, PathBuf), String> {
+    let data_dir = resolve_local_data_dir(app_data_dir);
+    let addr = SocketAddr::from(([127, 0, 0, 1], control_port));
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let plain = std::env::var("CADENCE_ALLOW_LOOPBACK").as_deref() == Ok("true")
+        && std::env::var("CADENCE_TEST_TLS").as_deref() != Ok("true");
+    let stream: Box<dyn ControlIo> = if plain {
+        Box::new(tcp)
+    } else {
+        let pem = std::fs::read(data_dir.join("tls-cert.pem")).map_err(|e| e.to_string())?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+            roots
+                .add(cert.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        }
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("localhost")
+            .map_err(|e| e.to_string())?;
+        let conn = rustls::ClientConnection::new(Arc::new(cfg), name)
+            .map_err(|e| e.to_string())?;
+        Box::new(rustls::StreamOwned::new(conn, tcp))
+    };
+    Ok((stream, data_dir))
+}
+
+fn read_existing_pairing_token(data_dir: &Path) -> Result<String, String> {
+    if let Ok(value) = std::env::var("CADENCE_PAIRING_TOKEN") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let path = data_dir.join("pairing-token");
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read pairing token at {}: {}", path.display(), e))?;
+    let token = raw.trim().to_string();
+    if token.is_empty() {
+        return Err(format!("pairing token at {} is empty", path.display()));
+    }
+    Ok(token)
+}
+
+/// Sends an authenticated local `/v1/core` v2 operation against the running engine using the
+/// pinned `tls-cert.pem`, `node-identity.json`, and `pairing-token` inside `app_data_dir`.
+pub fn post_local_core_v2_operation(
+    app_data_dir: &Path,
+    control_port: u16,
+    operation: &str,
+    extra: Value,
+) -> Result<Value, String> {
+    let identity_path = app_data_dir.join("node-identity.json");
+    let identity_raw = std::fs::read_to_string(&identity_path)
+        .map_err(|e| format!("failed to read {}: {}", identity_path.display(), e))?;
+    let identity: PersistedNodeIdentity = serde_json::from_str(&identity_raw)
+        .map_err(|e| format!("invalid {}: {}", identity_path.display(), e))?;
+    let token = read_existing_pairing_token(app_data_dir)?;
+
+    let mut payload = serde_json::Map::new();
+    if let Value::Object(map) = extra {
+        payload.extend(map);
+    }
+    payload.insert("protocolVersion".into(), json!(2));
+    payload.insert("engineId".into(), json!(identity.engine_id));
+    payload.insert("libraryId".into(), json!(identity.library_id));
+    payload.insert("operation".into(), json!(operation));
+    let body = serde_json::to_string(&Value::Object(payload))
+        .map_err(|e| format!("failed to encode request: {}", e))?;
+
+    let (mut stream, _) =
+        open_local_control_stream(Some(app_data_dir), control_port, Duration::from_secs(10))?;
+    let req = format!(
+        "POST /v1/core HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        control_port,
+        token,
+        body.len(),
+        body
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("failed to write {} request: {}", operation, e))?;
+    let _ = stream.flush();
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed to read {} response: {}", operation, e))?;
+    let (hdr, resp_body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response".to_string())?;
+    if !hdr.starts_with("HTTP/1.1 200") {
+        return Err(format!(
+            "non-200 status for {}: {}",
+            operation,
+            hdr.lines().next().unwrap_or("")
+        ));
+    }
+    let parsed: Value = serde_json::from_str(resp_body)
+        .map_err(|e| format!("invalid JSON response for {}: {}", operation, e))?;
+    if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
+    } else {
+        let code = parsed["error"]["code"].as_str().unwrap_or("unknown");
+        let msg = parsed["error"]["message"].as_str().unwrap_or("");
+        if msg.is_empty() {
+            Err(format!("{} failed ({})", operation, code))
+        } else {
+            Err(format!("{} failed ({}): {}", operation, code, msg))
+        }
+    }
+}
+
 /// Performs a local HTTP/HTTPS `/healthz` readiness check against an explicit or env-resolved data dir.
 pub fn probe_healthcheck_with_data_dir(
     control_port: u16,
     app_data_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], control_port));
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e|e.to_string())?;
-    let _=tcp.set_read_timeout(Some(Duration::from_secs(2)));
-    let _=tcp.set_write_timeout(Some(Duration::from_secs(2)));
-    let plain=std::env::var("CADENCE_ALLOW_LOOPBACK").as_deref()==Ok("true") && std::env::var("CADENCE_TEST_TLS").as_deref()!=Ok("true");
-    let mut stream:Box<dyn ControlIo>=if plain{Box::new(tcp)}else{
-        let data_dir = match app_data_dir {
-            Some(dir) => dir.to_path_buf(),
-            None => {
-                #[cfg(windows)]
-                let platform_default = std::env::var("LOCALAPPDATA")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| PathBuf::from(s).join("CadenceEngine"))
-                    .unwrap_or_else(|| PathBuf::from(".cadence-engine"));
-                #[cfg(not(windows))]
-                let platform_default = PathBuf::from("/var/lib/cadence");
-                resolve_env_data_dir(platform_default)
-            }
-        };
-        let pem=std::fs::read(data_dir.join("tls-cert.pem")).map_err(|e|e.to_string())?;
-        let mut roots=rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut pem.as_slice()){roots.add(cert.map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;}
-        let cfg=rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().map_err(|e|e.to_string())?.with_root_certificates(roots).with_no_client_auth();
-        let name=rustls::pki_types::ServerName::try_from("localhost").map_err(|e|e.to_string())?;
-        let conn=rustls::ClientConnection::new(Arc::new(cfg),name).map_err(|e|e.to_string())?;
-        Box::new(rustls::StreamOwned::new(conn,tcp))
-    };
+    let (mut stream, _) =
+        open_local_control_stream(app_data_dir, control_port, Duration::from_secs(2))?;
     let req = format!(
         "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
         control_port

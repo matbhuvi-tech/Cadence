@@ -14,9 +14,9 @@ use cadence_core_lib::core_runtime::enrichment::forensics::{
     analyze_enrichment_and_genres, ForensicsQuery,
 };
 use cadence_core_lib::core_runtime::dragonfish::{
-    probe_healthcheck_with_data_dir, resolve_env_data_dir, validate_dragonfish_custom_app_yaml,
-    validate_dragonfish_dockerfile, DragonfishConfig, DragonfishNode, DEFAULT_CONTROL_PORT,
-    DEFAULT_MEDIA_PORT,
+    post_local_core_v2_operation, probe_healthcheck_with_data_dir, resolve_env_data_dir,
+    validate_dragonfish_custom_app_yaml, validate_dragonfish_dockerfile, DragonfishConfig,
+    DragonfishNode, DEFAULT_CONTROL_PORT, DEFAULT_MEDIA_PORT,
 };
 use cadence_core_lib::core_runtime::migration::{
     export_consistent_snapshot, import_snapshot_into_core, preview_snapshot_import,
@@ -115,6 +115,32 @@ enum CliMode {
         core_db_path: PathBuf,
         rollback_snapshot_path: PathBuf,
     },
+    FoldersList {
+        app_data_dir: PathBuf,
+        control_port: u16,
+    },
+    FoldersAdd {
+        app_data_dir: PathBuf,
+        control_port: u16,
+        path: String,
+        scan_mode: String,
+        display_name: Option<String>,
+        trigger_scan: bool,
+    },
+    FoldersRemove {
+        app_data_dir: PathBuf,
+        control_port: u16,
+        folder_id: String,
+    },
+    FoldersScan {
+        app_data_dir: PathBuf,
+        control_port: u16,
+        folder_id: Option<String>,
+    },
+    FoldersScanStatus {
+        app_data_dir: PathBuf,
+        control_port: u16,
+    },
 }
 
 fn env_u16(key: &str, default: u16) -> Result<u16, String> {
@@ -156,6 +182,11 @@ fn print_usage() {
          \tcadence-headless --dragonfish [--data-dir <path>] [--music-dir <path>] [--tmp-dir <path>] [--advertised-ip <ipv4>] [--port <u16>] [--media-port <u16>] [--label <name>] [--headroom-mb <mb>]\n\
          \tcadence-headless --healthcheck [--data-dir <path>] [--port <u16>]\n\
          \tcadence-headless --doctor [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --folders-list [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --folders-add <path> [--scan-mode manual|startup] [--display-name <name>] [--scan] [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --folders-remove <folder-id> [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --folders-scan [folder-id] [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --folders-scan-status [--data-dir <path>] [--port <u16>]\n\
          \tcadence-headless --analyze-db <cadence.db> [--album <query>] [--genre <query>] [--release-id <id>] [--limit <n>]\n\
          \tcadence-headless --backup <tag> [--data-dir <path>] | --restore <tag> [--data-dir <path>]\n\
          \tcadence-headless --export-snapshot <src.db> <dest.db> | --preview-import ... | --import-snapshot ... | --rollback-import ...\n\
@@ -194,6 +225,19 @@ fn parse_args() -> Result<CliMode, String> {
 
     if has_migration {
         return parse_migration_args(&args);
+    }
+
+    if args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--folders-list"
+                | "--folders-add"
+                | "--folders-remove"
+                | "--folders-scan"
+                | "--folders-scan-status"
+        )
+    }) {
+        return parse_folder_cli_args(&args);
     }
 
     if has_recipe {
@@ -756,6 +800,94 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        CliMode::FoldersList {
+            app_data_dir,
+            control_port,
+        } => {
+            run_local_folder_op(&app_data_dir, control_port, "folders.list", serde_json::json!({}));
+        }
+        CliMode::FoldersAdd {
+            app_data_dir,
+            control_port,
+            path,
+            scan_mode,
+            display_name,
+            trigger_scan,
+        } => {
+            let mut extra = serde_json::json!({
+                "path": path,
+                "scanMode": scan_mode,
+            });
+            if let Some(name) = display_name {
+                extra["displayName"] = serde_json::json!(name);
+            }
+            match post_local_core_v2_operation(&app_data_dir, control_port, "folders.add", extra) {
+                Ok(added) => {
+                    if trigger_scan {
+                        let folder_id = added["id"].as_str().map(str::to_string);
+                        let scan_extra = match folder_id {
+                            Some(id) => serde_json::json!({ "folderId": id }),
+                            None => serde_json::json!({}),
+                        };
+                        match post_local_core_v2_operation(
+                            &app_data_dir,
+                            control_port,
+                            "folders.scan",
+                            scan_extra,
+                        ) {
+                            Ok(scan) => print_json_and_exit(&serde_json::json!({
+                                "folder": added,
+                                "scan": scan,
+                            })),
+                            Err(err) => {
+                                eprintln!("[cadence-headless] folders.scan failed: {}", err);
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        print_json_and_exit(&added);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[cadence-headless] folders.add failed: {}", err);
+                    std::process::exit(1);
+                }
+            }
+        }
+        CliMode::FoldersRemove {
+            app_data_dir,
+            control_port,
+            folder_id,
+        } => {
+            run_local_folder_op(
+                &app_data_dir,
+                control_port,
+                "folders.remove",
+                serde_json::json!({ "folderId": folder_id }),
+            );
+        }
+        CliMode::FoldersScan {
+            app_data_dir,
+            control_port,
+            folder_id,
+        } => {
+            let extra = match folder_id {
+                Some(id) => serde_json::json!({ "folderId": id }),
+                None => serde_json::json!({}),
+            };
+            run_local_folder_op(&app_data_dir, control_port, "folders.scan", extra);
+        }
+        CliMode::FoldersScanStatus {
+            app_data_dir,
+            control_port,
+        } => {
+            run_local_folder_op(
+                &app_data_dir,
+                control_port,
+                "folders.scan.status",
+                serde_json::json!({}),
+            );
+        }
         CliMode::AnalyzeDb {
             db_path,
             album_query,
@@ -949,6 +1081,158 @@ fn main() {
                 eprintln!("[cadence-headless] shutdown error: {:?}", err);
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+fn default_cli_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    let fallback = std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(s).join("CadenceEngine"))
+        .unwrap_or_else(|| PathBuf::from(".cadence-engine"));
+    #[cfg(not(windows))]
+    let fallback = PathBuf::from("/var/lib/cadence");
+    resolve_env_data_dir(fallback)
+}
+
+fn parse_folder_cli_args(args: &[String]) -> Result<CliMode, String> {
+    let mut app_data_dir = default_cli_data_dir();
+    let mut control_port = env_u16("CADENCE_CONTROL_PORT", DEFAULT_CONTROL_PORT)?;
+    let mut mode: Option<&str> = None;
+    let mut add_path: Option<String> = None;
+    let mut remove_id: Option<String> = None;
+    let mut scan_id: Option<String> = None;
+    let mut scan_mode = String::from("manual");
+    let mut display_name: Option<String> = None;
+    let mut trigger_scan = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--folders-list" | "--folders-scan-status" => {
+                if mode.is_some() {
+                    return Err("conflicting folder subcommands".into());
+                }
+                mode = Some(args[i].as_str());
+            }
+            "--folders-add" => {
+                if mode.is_some() {
+                    return Err("conflicting folder subcommands".into());
+                }
+                mode = Some("--folders-add");
+                i += 1;
+                let val = args.get(i).ok_or("missing path for --folders-add")?;
+                add_path = Some(val.clone());
+            }
+            "--folders-remove" => {
+                if mode.is_some() {
+                    return Err("conflicting folder subcommands".into());
+                }
+                mode = Some("--folders-remove");
+                i += 1;
+                let val = args.get(i).ok_or("missing folder id for --folders-remove")?;
+                remove_id = Some(val.clone());
+            }
+            "--folders-scan" => {
+                if mode.is_some() {
+                    return Err("conflicting folder subcommands".into());
+                }
+                mode = Some("--folders-scan");
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with("--") {
+                        scan_id = Some(next.clone());
+                        i += 1;
+                    }
+                }
+            }
+            "--scan-mode" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --scan-mode")?;
+                if !matches!(val.as_str(), "manual" | "startup") {
+                    return Err("supported --scan-mode values: manual or startup".into());
+                }
+                scan_mode = val.clone();
+            }
+            "--display-name" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --display-name")?;
+                display_name = Some(val.clone());
+            }
+            "--scan" => {
+                trigger_scan = true;
+            }
+            "--app-data-dir" | "--data-dir" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --data-dir")?;
+                app_data_dir = PathBuf::from(val);
+            }
+            "--control-port" | "--port" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --port")?;
+                control_port = val
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --port value")?;
+            }
+            other => return Err(format!("unknown argument: {}", other)),
+        }
+        i += 1;
+    }
+
+    match mode {
+        Some("--folders-list") => Ok(CliMode::FoldersList {
+            app_data_dir,
+            control_port,
+        }),
+        Some("--folders-add") => Ok(CliMode::FoldersAdd {
+            app_data_dir,
+            control_port,
+            path: add_path.ok_or("missing path for --folders-add")?,
+            scan_mode,
+            display_name,
+            trigger_scan,
+        }),
+        Some("--folders-remove") => Ok(CliMode::FoldersRemove {
+            app_data_dir,
+            control_port,
+            folder_id: remove_id.ok_or("missing folder id for --folders-remove")?,
+        }),
+        Some("--folders-scan") => Ok(CliMode::FoldersScan {
+            app_data_dir,
+            control_port,
+            folder_id: scan_id,
+        }),
+        Some("--folders-scan-status") => Ok(CliMode::FoldersScanStatus {
+            app_data_dir,
+            control_port,
+        }),
+        _ => Err("missing folder command".into()),
+    }
+}
+
+fn print_json_and_exit(value: &serde_json::Value) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{}", text),
+        Err(err) => {
+            eprintln!("[cadence-headless] failed to serialize response: {}", err);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_local_folder_op(
+    app_data_dir: &PathBuf,
+    control_port: u16,
+    operation: &str,
+    extra: serde_json::Value,
+) {
+    match post_local_core_v2_operation(app_data_dir, control_port, operation, extra) {
+        Ok(data) => print_json_and_exit(&data),
+        Err(err) => {
+            eprintln!("[cadence-headless] {} failed: {}", operation, err);
+            std::process::exit(1);
         }
     }
 }

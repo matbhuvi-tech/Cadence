@@ -186,3 +186,131 @@ it('scans outputs and maps renderer_not_selected and discovery_deferred cleanly'
     operation: 'playback.control', action: 'play', trackId: 't1', commandId: 'c1', expectedRevision: 0,
   })).rejects.toMatchObject({ code: 'renderer_not_selected' })
 })
+
+it('browses directories, manages watched folders, and maps deferred_until_idle cleanly', async () => {
+  const requests: Record<string, unknown>[] = []
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body) as Record<string, unknown>
+    requests.push(req)
+    switch (req.operation) {
+      case 'core.hello':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              protocolVersion: 2,
+              engineId: 'engine',
+              libraryId: 'library',
+              label: 'Core',
+              capabilities: [
+                'catalog.read',
+                'session.read',
+                'playback.control',
+                'queue.write',
+                'folders.manage',
+                'fs.browse',
+              ],
+              ready: true,
+            },
+          }),
+        }
+      case 'fs.browse':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              entries: [{ name: 'tamil', path: '/mnt/tamil', isDir: true, readable: true, isWatched: false }],
+            },
+          }),
+        }
+      case 'folders.list':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              folders: [
+                {
+                  id: 'f1',
+                  path: '/mnt/tamil',
+                  displayName: 'tamil',
+                  scanMode: 'manual',
+                  lastScannedAt: null,
+                  trackCount: 0,
+                  online: true,
+                },
+              ],
+            },
+          }),
+        }
+      case 'folders.add':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: true,
+            data: { id: 'f1' },
+          }),
+        }
+      case 'folders.scan':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: false,
+            error: { code: 'deferred_until_idle', message: 'deferred_until_idle', retryAfterMs: 30000 },
+          }),
+        }
+      case 'folders.scan.status':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              status: 'running',
+              folderId: 'f1',
+              path: '/mnt/tamil',
+              processed: 42,
+              errorCount: 0,
+              errors: [],
+              deferred: false,
+            },
+          }),
+        }
+      case 'folders.remove':
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({ ok: true, data: { removed: true } }),
+        }
+      default:
+        throw new Error(`unexpected operation ${String(req.operation)}`)
+    }
+  }
+
+  const client = createPwaCoreClient(profile, post)
+  await expect(client.browseDirectory('/mnt')).resolves.toEqual([
+    { name: 'tamil', path: '/mnt/tamil', isDir: true, readable: true, isWatched: false },
+  ])
+  await expect(client.addFolder('/mnt/tamil', 'manual', 'tamil')).resolves.toBe('f1')
+  await expect(client.listFolders()).resolves.toEqual([
+    {
+      id: 'f1',
+      path: '/mnt/tamil',
+      displayName: 'tamil',
+      scanMode: 'manual',
+      lastScannedAt: null,
+      trackCount: 0,
+      online: true,
+    },
+  ])
+  await expect(client.getFolderScanStatus()).resolves.toMatchObject({
+    status: 'running',
+    folderId: 'f1',
+    processed: 42,
+  })
+  await expect(client.scanFolder('f1')).rejects.toMatchObject({
+    code: 'deferred_until_idle',
+  })
+  await expect(client.removeFolder('f1')).resolves.toBeUndefined()
+  expect(requests.some((r) => r.operation === 'folders.add' && r.path === '/mnt/tamil')).toBe(true)
+})

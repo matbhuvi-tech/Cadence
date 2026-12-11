@@ -16,6 +16,7 @@ import { projectCoreCatalogToReleases } from './services/coreRemoteClient';
 import { QueueView } from './components/Queue/QueueView';
 import { PairingView } from './components/Connection/PairingView';
 import { DiagnosticsSheet } from './components/Connection/DiagnosticsSheet';
+import { LibraryFoldersSheet } from './components/Connection/LibraryFoldersSheet';
 import { CapApp, isNativeAndroid } from './platform/cadenceBridge';
 import type { DbRelease } from './types/remote';
 
@@ -30,6 +31,7 @@ export function App() {
   const [isQueueOpen, setIsQueueOpen] = useState<boolean>(false);
   const [isNowPlayingOpen, setIsNowPlayingOpen] = useState<boolean>(false);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState<boolean>(false);
+  const [isFoldersOpen, setIsFoldersOpen] = useState<boolean>(false);
   const [showSwitchingPairing, setShowSwitchingPairing] = useState<boolean>(false);
   const [showLeaveCorePrompt, setShowLeaveCorePrompt] = useState<boolean>(false);
   const [selectedRelease, setSelectedRelease] = useState<DbRelease | null>(null);
@@ -41,6 +43,7 @@ export function App() {
 
   const isNowPlayingOpenRef = useRef(isNowPlayingOpen);
   const isDiagnosticsOpenRef = useRef(isDiagnosticsOpen);
+  const isFoldersOpenRef = useRef(isFoldersOpen);
   const showSwitchingPairingRef = useRef(showSwitchingPairing);
   const isQueueOpenRef = useRef(isQueueOpen);
   const selectedReleaseRef = useRef(selectedRelease);
@@ -48,10 +51,11 @@ export function App() {
   useEffect(() => {
     isNowPlayingOpenRef.current = isNowPlayingOpen;
     isDiagnosticsOpenRef.current = isDiagnosticsOpen;
+    isFoldersOpenRef.current = isFoldersOpen;
     showSwitchingPairingRef.current = showSwitchingPairing;
     isQueueOpenRef.current = isQueueOpen;
     selectedReleaseRef.current = selectedRelease;
-  }, [isNowPlayingOpen, isDiagnosticsOpen, showSwitchingPairing, isQueueOpen, selectedRelease]);
+  }, [isNowPlayingOpen, isDiagnosticsOpen, isFoldersOpen, showSwitchingPairing, isQueueOpen, selectedRelease]);
 
   const {
     activeProfile,
@@ -88,6 +92,13 @@ export function App() {
     setDeviceUnavailableEvent,
     refreshOutputDevices,
     changeOutputDevice,
+    canManageFolders,
+    browseCoreDirectory,
+    listCoreFolders,
+    addCoreFolder,
+    removeCoreFolder,
+    scanCoreFolder,
+    getCoreFolderScanStatus,
     getLastCommandError,
     playPause,
     nextTrack,
@@ -151,6 +162,8 @@ export function App() {
     void CapApp.addListener('backButton', ({ canGoBack }) => {
       if (showSwitchingPairingRef.current) {
         setShowSwitchingPairing(false);
+      } else if (isFoldersOpenRef.current) {
+        setIsFoldersOpen(false);
       } else if (isDiagnosticsOpenRef.current) {
         setIsDiagnosticsOpen(false);
       } else if (isNowPlayingOpenRef.current) {
@@ -318,6 +331,7 @@ export function App() {
               onOpenNowPlaying={() => setIsNowPlayingOpen(true)}
               onOpenQueue={() => setIsQueueOpen(true)}
               onOpenLibrary={() => handleSelectTab('library')}
+              onManageFolders={canManageFolders ? () => setIsFoldersOpen(true) : undefined}
             />
           </div>
 
@@ -507,6 +521,25 @@ export function App() {
             return;
           }
           clearServerProfile();
+        }}
+        canManageFolders={canManageFolders}
+        onOpenLibraryFolders={() => {
+          setIsDiagnosticsOpen(false);
+          setIsFoldersOpen(true);
+        }}
+      />
+
+      <LibraryFoldersSheet
+        isOpen={isFoldersOpen}
+        onClose={() => setIsFoldersOpen(false)}
+        onBrowseDirectory={browseCoreDirectory}
+        onListFolders={listCoreFolders}
+        onAddFolder={addCoreFolder}
+        onRemoveFolder={removeCoreFolder}
+        onScanFolder={scanCoreFolder}
+        onGetScanStatus={getCoreFolderScanStatus}
+        onScanCompleted={() => {
+          void sharedCatalog.refresh(true);
         }}
       />
 

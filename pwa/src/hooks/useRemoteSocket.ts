@@ -22,10 +22,13 @@ import {
   CoreClientError,
   createPwaCoreClient,
   mapCoreSnapshotToPwa,
+  type CoreBrowseEntry,
   type CoreCatalogTrack,
   type CoreClientCommand,
+  type CoreFolderScanStatus,
   type CoreOutputDevice,
   type CoreSnapshot,
+  type CoreWatchedFolder,
 } from '../services/coreRemoteClient';
 import {
   extractHostAndPort,
@@ -249,6 +252,7 @@ export function useRemoteSocket() {
   const [isChangingDevice, setIsChangingDevice] = useState(false);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [canRefreshOutputs, setCanRefreshOutputs] = useState(true);
+  const [canManageFolders, setCanManageFolders] = useState(false);
   const [conflictEvent, setConflictEvent] = useState<string | null>(null);
   const [pendingCoreJump, setPendingCoreJump] = useState<string | null>(null);
   const [deviceUnavailableEvent, setDeviceUnavailableEvent] = useState<{
@@ -640,6 +644,7 @@ export function useRemoteSocket() {
         coreOutputsRef.current = [];
         corePlayerOverridesRef.current = {};
         setCoreSnapshot(null);
+        setCanManageFolders(false);
         setStatus(INITIAL_STATUS);
         setQueue(INITIAL_QUEUE);
         setOutputDevices([]);
@@ -733,6 +738,7 @@ export function useRemoteSocket() {
     coreJumpTailRef.current = Promise.resolve(false);
     setPendingCoreJump(null);
     setCoreSnapshot(null);
+    setCanManageFolders(false);
     prevBaseUrlRef.current = '';
     setActiveProfileState(null);
     setStatus(INITIAL_STATUS);
@@ -826,6 +832,10 @@ export function useRemoteSocket() {
           setIsConnecting(false);
           setError(null);
           setConnectionDiagnostic(null);
+          setCanManageFolders(
+            prepared.descriptor.capabilities.includes('folders.manage') &&
+              prepared.descriptor.capabilities.includes('fs.browse')
+          );
           mobileDiagnostics.record('connect_success', `core url=${target.baseUrl}`);
           void loadOutputDevices(false);
           if (prepared.snapshot.playback.activity === 'loading') {
@@ -908,7 +918,8 @@ export function useRemoteSocket() {
           setIsConnecting(false);
           setError(null);
           setConnectionDiagnostic(null);
-          mobileDiagnostics.record('connect_success', `core url=${target.baseUrl}`);
+          setCanManageFolders(false);
+          mobileDiagnostics.record('connect_success', `url=${target.baseUrl}`);
           void loadOutputDevices(false);
           fetchQueue(target.token, target.baseUrl).then(applyRemoteQueue).catch(() => {});
         };
@@ -1440,6 +1451,7 @@ export function useRemoteSocket() {
               (err.code === 'takeover_required' ||
                 err.code === 'not_ready' ||
                 err.code === 'renderer_not_selected' ||
+                err.code === 'deferred_until_idle' ||
                 err.code === 'unsupported_capability' ||
                 err.code === 'invalid_payload')
             ) {
@@ -1822,6 +1834,69 @@ export function useRemoteSocket() {
     [sendCommand, queue.revision]
   );
 
+  const browseCoreDirectory = useCallback(async (path: string | null = null): Promise<CoreBrowseEntry[]> => {
+    const profile = activeProfileRef.current;
+    if (profile?.engineKind !== 'core') {
+      throw new CoreClientError('unsupported_capability');
+    }
+    const client = coreClientRef.current ?? createPwaCoreClient(profile);
+    coreClientRef.current = client;
+    return client.browseDirectory(path);
+  }, []);
+
+  const listCoreFolders = useCallback(async (): Promise<CoreWatchedFolder[]> => {
+    const profile = activeProfileRef.current;
+    if (profile?.engineKind !== 'core') {
+      throw new CoreClientError('unsupported_capability');
+    }
+    const client = coreClientRef.current ?? createPwaCoreClient(profile);
+    coreClientRef.current = client;
+    return client.listFolders();
+  }, []);
+
+  const addCoreFolder = useCallback(
+    async (path: string, scanMode: 'manual' | 'startup' = 'manual', displayName?: string): Promise<string> => {
+      const profile = activeProfileRef.current;
+      if (profile?.engineKind !== 'core') {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const client = coreClientRef.current ?? createPwaCoreClient(profile);
+      coreClientRef.current = client;
+      return client.addFolder(path, scanMode, displayName);
+    },
+    []
+  );
+
+  const removeCoreFolder = useCallback(async (folderId: string): Promise<void> => {
+    const profile = activeProfileRef.current;
+    if (profile?.engineKind !== 'core') {
+      throw new CoreClientError('unsupported_capability');
+    }
+    const client = coreClientRef.current ?? createPwaCoreClient(profile);
+    coreClientRef.current = client;
+    await client.removeFolder(folderId);
+  }, []);
+
+  const scanCoreFolder = useCallback(async (folderId?: string): Promise<CoreFolderScanStatus> => {
+    const profile = activeProfileRef.current;
+    if (profile?.engineKind !== 'core') {
+      throw new CoreClientError('unsupported_capability');
+    }
+    const client = coreClientRef.current ?? createPwaCoreClient(profile);
+    coreClientRef.current = client;
+    return client.scanFolder(folderId);
+  }, []);
+
+  const getCoreFolderScanStatus = useCallback(async (): Promise<CoreFolderScanStatus> => {
+    const profile = activeProfileRef.current;
+    if (profile?.engineKind !== 'core') {
+      throw new CoreClientError('unsupported_capability');
+    }
+    const client = coreClientRef.current ?? createPwaCoreClient(profile);
+    coreClientRef.current = client;
+    return client.getFolderScanStatus();
+  }, []);
+
   const retryConnection = useCallback(() => {
     reconnectAttemptRef.current = 0;
     autoFallbackAttemptedRef.current = false;
@@ -1859,6 +1934,13 @@ export function useRemoteSocket() {
     isChangingDevice,
     deviceError,
     canRefreshOutputs,
+    canManageFolders,
+    browseCoreDirectory,
+    listCoreFolders,
+    addCoreFolder,
+    removeCoreFolder,
+    scanCoreFolder,
+    getCoreFolderScanStatus,
     conflictEvent,
     setConflictEvent,
     pendingCoreJump,

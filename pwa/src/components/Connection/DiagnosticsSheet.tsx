@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Download,
+  Folder,
   KeyRound,
   Lock,
   RefreshCw,
@@ -47,6 +48,8 @@ interface DiagnosticsSheetProps {
   onTrustFingerprint: (fp: string) => void;
   onSwitchDesktop: () => void;
   onDisconnectDesktop: () => void;
+  canManageFolders?: boolean;
+  onOpenLibraryFolders?: () => void;
 }
 
 export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
@@ -65,6 +68,8 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
   onTrustFingerprint,
   onSwitchDesktop,
   onDisconnectDesktop,
+  canManageFolders = false,
+  onOpenLibraryFolders,
 }) => {
   const nativeAndroid = isNativeAndroid();
 
@@ -717,6 +722,25 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
               </p>
             )}
           </div>
+
+          {canManageFolders && onOpenLibraryFolders && (
+            <button
+              type="button"
+              onClick={onOpenLibraryFolders}
+              className="w-full min-h-[48px] px-4 rounded-2xl bg-zinc-900/70 hover:bg-zinc-900 border border-zinc-800/90 flex items-center justify-between gap-3 text-left transition-colors"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Folder className="w-4 h-4 text-[#D4AF37] shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-zinc-100">Library Folders</p>
+                  <p className="text-[11px] text-zinc-400 truncate">
+                    Add, remove, or rescan watched music folders
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-semibold text-[#D4AF37] shrink-0">Manage</span>
+            </button>
+          )}
 
           {/* Switch / Disconnect Actions */}
           <div className="flex items-center gap-2">
