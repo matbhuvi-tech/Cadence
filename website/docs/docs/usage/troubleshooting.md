@@ -60,6 +60,18 @@ Get-NetFirewallRule -DisplayName "Cadence Playback Engine (*)" | Format-Table Di
 
 Also verify the Windows network profile on your LAN adapter is set to **Private** (not *Public*).
 
+### Linux: Mobile Remote cannot connect or UPnP renderers are not found
+
+1. **Verify host networking & advertised IP:** On Docker/TrueNAS, `network_mode: host` is required so SSDP multicast (`239.255.255.250:1900`) and UPnP audio streams (`18890`) reach your LAN. Confirm `CADENCE_ADVERTISED_IP` matches the Linux NIC on the same subnet as your phone and UPnP streamer.
+2. **Multi-NIC Linux hosts:** Cadence binds SSDP `M-SEARCH` to `CADENCE_ADVERTISED_IP` via `IP_MULTICAST_IF`. If your streamer sits on a different local interface, set `CADENCE_SSDP_INTERFACE_IP=<renderer-facing-ipv4>`.
+3. **Allow private-LAN firewall traffic:** If `ufw` (Ubuntu/Debian) or `firewalld` (Fedora/RHEL) is enabled, open TCP `4040` (Mobile Remote / Web PWA), TCP `18890` (UPnP media stream pulled by the renderer), and UDP `1900` (SSDP) for your LAN subnet (e.g. `192.168.1.0/24`):
+   ```sh
+   # UFW
+   sudo ufw allow from 192.168.1.0/24 to any port 4040,18890 proto tcp
+   sudo ufw allow from 192.168.1.0/24 to any port 1900 proto udp
+   ```
+4. **Manual UPnP URL fallback (VLANs / multicast filtering):** If router IGMP snooping, Wi-Fi multicast filtering, or inter-VLAN routing blocks SSDP discovery, set `CADENCE_UPNP_DESC_URL=http://<streamer-ip>:<port>/description.xml` in `/etc/cadence/playback-engine.env` (or under `environment:` in `compose.yml`) and restart the engine.
+
 ### Linux / Docker: `openat2` / Kernel or Symlink Error
 Cadence Headless requires **Linux kernel 5.6+** for kernel-enforced `openat2(RESOLVE_BENEATH)` path containment and intentionally rejects symlinks underneath music library roots. Mount real directories (or bind mounts) instead of symlinks inside `/music`.
 

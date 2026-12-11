@@ -251,7 +251,7 @@ def truenas_music_picker(allow_skip=True):
         print('  s. Select this folder' if current != root else '  s. Select (unavailable at /mnt)')
         print('  u. Up one level')
         if allow_skip:
-            print('  0. Skip local folder (add SMB shares in Cadence later)')
+            print('  0. Skip local folder (Windows Desktop only — add SMB shares in Cadence Desktop later)')
         print('  m. Enter an absolute path manually')
         choice = input('Choose a number, s, u, or m: ').strip().lower()
         if choice == '0':
@@ -282,9 +282,9 @@ def prompt_music_folder(truenas, profile):
     if truenas:
         return truenas_music_picker(allow_skip=(profile == 'standard'))
     if profile == 'standard':
-        music = prompt('Existing local music folder (type - for none)', '-',
+        music = prompt('Existing local/mounted music folder (recommended for Mobile Remote; type - for Desktop-only SMB)', '-',
                        lambda value: value == '-' or (Path(value).is_absolute() and Path(value).is_dir()),
-                       'Enter an existing absolute folder path, or - for none.')
+                       'Enter an existing absolute folder path, or - for Desktop-only SMB.')
         return '' if music == '-' else music
     return prompt('Existing local music folder (required for Hardened Read-Only)', '',
                   lambda value: Path(value).is_absolute() and Path(value).is_dir(),
@@ -728,7 +728,8 @@ def main():
         print(f'Previous installer configuration: {backup_dir}')
     if staged_backup:
         print(f'Backup/restore helper: python3 "{staged_backup}" export <destination-folder>')
-    print(f'Engine address: https://{address}:4040')
+    print(f'Engine address (Desktop & Browser Web Remote): https://{address}:4040')
+    print(f'Android APK pairing: Manual IP -> Cadence Core -> HTTPS (Pinned) -> {address} : 4040')
     print('If startup fails, check Apps > Cadence > Logs. Do not chmod or chown your entire library.')
 
 

@@ -2,7 +2,7 @@
 
 > 🌐 **Online Documentation:** Formatted setup, configuration, and troubleshooting guides are available on the [Cadence Documentation Site](https://matbhuvi-tech.github.io/Cadence/docs/installation/) ([Docker](https://matbhuvi-tech.github.io/Cadence/docs/installation/docker), [TrueNAS SCALE](https://matbhuvi-tech.github.io/Cadence/docs/installation/truenas), [Linux Native `.deb`/`.rpm`](https://matbhuvi-tech.github.io/Cadence/docs/installation/linux)).
 
-This package runs the headless Playback Engine and its UPnP renderer (`cadence-headless --dragonfish`). The image supports `linux/amd64` and `linux/arm64`. Linux host networking is required for discovery and for a renderer to reach the advertised media address. The engine listens on TCP 4040 (TLS control), TCP 18890 (media), and UDP 1900 (SSDP); do not expose them to the internet. The host LAN IPv4 must be reachable from controllers and the renderer.
+This package runs the headless Playback Engine and its UPnP transport (`cadence-headless --dragonfish`). The image supports `linux/amd64` and `linux/arm64`. Linux host networking is required for discovery and for a renderer to reach the advertised media address. The engine listens on TCP 4040 (HTTPS control, SSE, and embedded **Mobile Remote Web PWA**), TCP 18890 (UPnP HTTP media), and UDP 1900 (SSDP); allow these on your private LAN firewall (`ufw` / `firewalld`) and never expose them to the public internet. The host LAN IPv4 must be reachable from controllers and the renderer.
 
 **Linux Host Requirements:** Requires Linux kernel **5.6+** (`openat2` path containment; unsupported kernels fail closed). Symlinks beneath library roots are rejected.
 
@@ -15,7 +15,7 @@ Cadence offers two Docker Compose profiles so you can choose between in-app SMB 
 | **Standard *(Default)*** | `compose.yml` | `user: 0:0`, `IPC_LOCK`, `SYS_ADMIN`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `apparmor:unconfined` | Read/Write (`CADENCE_MUSIC_READ_ONLY=false`); local folder optional | **Enabled** (add SMB shares directly inside Cadence UI) |
 | **Hardened Read-Only *(Optional)*** | `compose.hardened.yml` | `user: 568:568`, `IPC_LOCK` only, AppArmor enforced | Read-Only (`:ro`, `CADENCE_MUSIC_READ_ONLY=true`); local/NAS folder required | **Disabled** (mount host/NAS folders at `/music` externally) |
 
-> **Why does the default Standard profile run as root with `SYS_ADMIN`?** Linux kernel `mount.cifs` requires `SYS_ADMIN` and `DAC_READ_SEARCH` inside the container to mount remote SMB shares on demand from the Cadence UI. The engine still keeps app-data files accessible to UID/GID `568` (`cadence`) for compatibility. If you already mount your NAS/local music on the host and do not need runtime SMB mounting or Curate tag writes, choose **Hardened Read-Only** (`compose.hardened.yml`).
+> **Why does the default Standard profile run as root with `SYS_ADMIN`?** Linux kernel `mount.cifs` requires `SYS_ADMIN` and `DAC_READ_SEARCH` inside the container to mount remote SMB shares on demand from the Cadence Desktop UI. The engine still keeps app-data files accessible to UID/GID `568` (`cadence`) for compatibility. **Mobile-only users (controlling Cadence from a phone/tablet without Windows Desktop)** should mount local or NAS folders on the Linux host first and pass that directory into `/music` (do not skip the local music folder during `install.sh`). If you mount your NAS/local music on the host and do not need runtime SMB mounting or Curate tag writes, choose **Hardened Read-Only** (`compose.hardened.yml`).
 
 ## Guided setup (First Install & Repeatable Redeploy)
 
@@ -42,7 +42,16 @@ The wizard:
 2. Copy `.env.example` to `.env`, and copy either **`compose.yml`** (Standard SMB default) or **`compose.hardened.yml`** (Hardened Read-Only) into the deployment directory (renaming `compose.hardened.yml` to `compose.yml` if using default Compose discovery, or passing `-f compose.hardened.yml`). Set `CADENCE_IMAGE`, `CADENCE_ADVERTISED_IP`, and (if mounting local music) `CADENCE_HOST_MUSIC_DIR`. Internal engine data (`/var/lib/cadence`) is persisted automatically in the Docker-managed `cadence_data` volume.
    - In **Standard (`compose.yml`)**, if you want SMB-only mode without a host `/music` mount, remove the volume block between `# LOCAL_MUSIC_VOLUME_START` and `# LOCAL_MUSIC_VOLUME_END`.
    - Ensure UID/GID `568` has read/traverse access to `CADENCE_HOST_MUSIC_DIR` if mounted (use dataset ACLs on NAS shares rather than `chmod`/`chown` on shared libraries).
-3. Run `docker compose config` to review the configuration, then `docker compose pull` and `docker compose up -d`. Inspect `docker compose ps` and `docker compose logs playback-engine`. Connect from Cadence Desktop or Mobile Remote using auto-discovery or `https://<CADENCE_ADVERTISED_IP>:4040`.
+3. Run `docker compose config` to review the configuration, then `docker compose pull` and `docker compose up -d`. Inspect `docker compose ps` and `docker compose logs playback-engine`.
+   - **Mobile / Browser Web PWA (iOS & Android, zero install):** Open `https://<CADENCE_ADVERTISED_IP>:4040` in Safari or Chrome and accept the local self-signed TLS prompt once — Mobile Remote connects automatically.
+   - **Android Companion APK:** Install `Cadence.Remote_<ver>.apk`, tap **Manual IP / Hostname & PIN**, choose **Cadence Core** + **HTTPS (Pinned)**, enter `<CADENCE_ADVERTISED_IP>` and port `4040`, and confirm the engine's SHA-256 certificate fingerprint (shown by `--doctor`).
+   - **Headless CLI folder & UPnP pacing management (Docker):**
+     ```sh
+     docker compose exec playback-engine /usr/local/bin/cadence-headless --folders-add /music --scan
+     docker compose exec playback-engine /usr/local/bin/cadence-headless --folders-scan-status
+     docker compose exec playback-engine /usr/local/bin/cadence-headless --pacer-status
+     docker compose exec playback-engine /usr/local/bin/cadence-headless --pacer-preset wifi
+     ```
 
 Both templates store state in a persistent volume outside the container layer, grant `IPC_LOCK` with unlimited `memlock`, place a 4 GiB cgroup memory limit on the service (increase for larger tracks while accounting for host RAM and ZFS ARC, as locked memory is non-pageable), and configure a local HTTPS readiness probe every 60 seconds.
 
@@ -68,12 +77,14 @@ sudo systemctl enable --now cadence-playback-engine
 sudo -u cadence cadence-headless --doctor --data-dir /var/lib/cadence
 ```
 
-For headless setups without Cadence Desktop, you can also manage watched folders from the local host CLI (communicates with the running daemon over local pinned TLS):
+For headless setups without Cadence Desktop, you can manage watched folders and UPnP Ethernet/Wi-Fi pacing presets from Mobile Remote (`https://<CADENCE_ADVERTISED_IP>:4040` or the Android APK) or from the local host CLI (communicates with the running daemon over local pinned TLS):
 
 ```sh
 sudo -u cadence cadence-headless --folders-list --data-dir /var/lib/cadence
 sudo -u cadence cadence-headless --folders-add /music --scan --data-dir /var/lib/cadence
 sudo -u cadence cadence-headless --folders-scan-status --data-dir /var/lib/cadence
+sudo -u cadence cadence-headless --pacer-status --data-dir /var/lib/cadence
+sudo -u cadence cadence-headless --pacer-preset wifi --data-dir /var/lib/cadence
 ```
 
 For manual installations from `Cadence.PlaybackEngine_<ver>_linux_<arch>.tar.gz` (or building from source with `cargo build --locked --release --manifest-path src-tauri/Cargo.toml --no-default-features --features bundled-sqlite --bin cadence-headless`), install `cadence-headless` as `/usr/local/bin/cadence-headless`, create a non-root UID/GID `568` user, `/var/lib/cadence` writable by that identity, and a readable `/music` mount. Copy `playback-engine.env.example` to `/etc/cadence/playback-engine.env`, install `deploy/playback-engine/cadence-playback-engine.service` to `/etc/systemd/system/`, adjust `ReadWritePaths` and `MemoryMax`, run `systemctl daemon-reload`, and start with `systemctl enable --now cadence-playback-engine`. Both setups assume `systemd`, `cgroup v2`, and permission to grant `CAP_IPC_LOCK`.

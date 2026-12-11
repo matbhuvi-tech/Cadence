@@ -1045,6 +1045,15 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
                     return Some(json!({"ok": false, "error": {"code": "not_found", "message": "Select the active UPnP renderer first."}}));
                 }
                 if op == "renderer.pacing.save" {
+                    if !rt.output_selection_is_idle() || !rt.output_discovery_is_allowed() {
+                        return Some(json!({
+                            "ok": false,
+                            "error": {
+                                "code": "deferred_until_idle",
+                                "message": "Stop playback and wait for the 30s storage cooldown before saving UPnP pacing settings."
+                            }
+                        }));
+                    }
                     let Some(values) = req.get("config").cloned()
                         .and_then(|value| serde_json::from_value::<RendererPacingValues>(value).ok())
                         .filter(|values| values.is_valid()) else {
@@ -2138,7 +2147,7 @@ pub(crate) fn run_control_listener_loop_with_discovery<
                 let path = parts.next().unwrap_or("");
 
                 if method == "OPTIONS" {
-                    let header = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-cadence-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let header = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-cadence-token, X-Cadence-Client\r\nAccess-Control-Allow-Private-Network: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(header.as_bytes());
                     let _ = stream.flush();
                 } else if method == "GET" && (path == "/healthz" || path == "/readyz") {
@@ -2333,6 +2342,10 @@ pub(crate) fn run_control_listener_loop_with_discovery<
                         Err(_) => json!({ "ok": false, "error": { "code": "not_ready" } }),
                     };
                     write_json_response(&mut stream, 200, "OK", &resp_val);
+                } else if (method == "GET" || method == "HEAD")
+                    && try_write_embedded_pwa_response(&mut stream, method == "HEAD", path)
+                {
+                    // Served embedded Mobile Remote Web PWA asset
                 } else {
                     write_json_response(
                         &mut stream,
@@ -2516,10 +2529,53 @@ fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
     }
 }
 
+fn try_write_embedded_pwa_response(stream: &mut impl Write, head_only: bool, raw_target: &str) -> bool {
+    let clean_path = raw_target.split('?').next().unwrap_or("/");
+    if clean_path.starts_with("/v1/")
+        || clean_path == "/v1"
+        || clean_path.starts_with("/api/")
+        || clean_path == "/api"
+        || clean_path.contains("..")
+    {
+        return false;
+    }
+    let trimmed = clean_path.trim_start_matches('/');
+    let primary = if trimmed.is_empty() { "index.html" } else { trimmed };
+    let resolved = if let Some(file) = crate::pwa_assets::PwaAssets::get(primary) {
+        Some((primary, file))
+    } else if !primary.contains('.') {
+        crate::pwa_assets::PwaAssets::get("index.html").map(|file| ("index.html", file))
+    } else {
+        None
+    };
+    let Some((served_path, file)) = resolved else {
+        return false;
+    };
+    let mime = mime_guess::from_path(served_path).first_or_octet_stream();
+    let cache = if served_path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache, must-revalidate"
+    };
+    let bytes = file.data.as_ref();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        mime.as_ref(),
+        cache,
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if !head_only {
+        let _ = stream.write_all(bytes);
+    }
+    let _ = stream.flush();
+    true
+}
+
 fn write_json_response(stream: &mut impl Write, status: u16, reason: &str, body: &Value) {
     let bytes = serde_json::to_vec(body).unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-cadence-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-cadence-token, X-Cadence-Client\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         status,
         reason,
         bytes.len()

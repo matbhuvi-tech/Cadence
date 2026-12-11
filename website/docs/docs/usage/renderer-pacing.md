@@ -4,12 +4,28 @@ When you play music over UPnP, Cadence sends the track to a network player, call
 
 ## Choose a starting point
 
-Open **Settings → Playback Engine → Renderer pacing** and check the streamer name above the controls. Choose the recommendation for the connection **between the engine and the streamer**. A phone used only as a remote can be on Wi-Fi in either case.
+Choose the recommendation for the connection **between the engine and the streamer**. A phone used only as a remote can be on Wi-Fi in either case.
 
 - **Ethernet Recommended values** suit a fully wired path. A steady cable connection usually lets Cadence send one second of music each second after startup. Sending faster for long periods can fill the streamer's available space and force delivery to stop and start.
 - **Wi-Fi Recommended values** suit a path with a wireless hop. Other wireless traffic can briefly delay a delivery. At exactly playback speed, Cadence can maintain the remaining reserve but cannot rebuild what the streamer used during the delay. The Wi-Fi preset allows a little extra speed to build it back up.
 
-The buttons preview values in the form. Cadence keeps **one saved configuration per streamer**. Choose **Save pacing settings**, then stop playback and restart the **playback engine** to apply it. If you switch the streamer from cable to Wi-Fi, select and save the matching recommendation again.
+Cadence keeps **one saved configuration per streamer** (applied while playback is stopped and the 30-second cooldown has elapsed). You can switch presets from any controller, then restart the **playback engine** to apply it:
+
+- **Mobile Remote *(iOS/Android Web PWA or Android APK)*:** Tap the top connection status pill → **UPnP Stream Pacing**, tap **Ethernet Link** or **Wi-Fi Link**, then restart the playback engine when idle.
+- **Linux / Docker Headless CLI:**
+  ::: code-group
+  ```sh [Docker Compose]
+  docker compose exec playback-engine /usr/local/bin/cadence-headless --pacer-status
+  docker compose exec playback-engine /usr/local/bin/cadence-headless --pacer-preset wifi
+  docker compose restart playback-engine
+  ```
+  ```sh [Linux systemd]
+  sudo -u cadence cadence-headless --pacer-status --data-dir /var/lib/cadence
+  sudo -u cadence cadence-headless --pacer-preset wifi --data-dir /var/lib/cadence
+  sudo systemctl restart cadence-playback-engine
+  ```
+  :::
+- **Cadence Desktop *(Windows)*:** Open **Settings → Playback Engine → Renderer pacing**, check the streamer name above the controls, select **Ethernet Recommended values** or **Wi-Fi Recommended values** (or adjust individual fields), choose **Save pacing settings**, and restart the playback engine. If you switch the streamer from cable to Wi-Fi later, select and save the matching recommendation again.
 
 ## What each control does
 

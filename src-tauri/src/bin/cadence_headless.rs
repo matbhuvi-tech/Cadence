@@ -141,6 +141,17 @@ enum CliMode {
         app_data_dir: PathBuf,
         control_port: u16,
     },
+    PacerStatus {
+        app_data_dir: PathBuf,
+        control_port: u16,
+        renderer_id: Option<String>,
+    },
+    PacerPreset {
+        app_data_dir: PathBuf,
+        control_port: u16,
+        preset: String,
+        renderer_id: Option<String>,
+    },
 }
 
 fn env_u16(key: &str, default: u16) -> Result<u16, String> {
@@ -187,6 +198,8 @@ fn print_usage() {
          \tcadence-headless --folders-remove <folder-id> [--data-dir <path>] [--port <u16>]\n\
          \tcadence-headless --folders-scan [folder-id] [--data-dir <path>] [--port <u16>]\n\
          \tcadence-headless --folders-scan-status [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --pacer-status [--renderer-id <udn>] [--data-dir <path>] [--port <u16>]\n\
+         \tcadence-headless --pacer-preset <ethernet|wifi> [--renderer-id <udn>] [--data-dir <path>] [--port <u16>]\n\
          \tcadence-headless --analyze-db <cadence.db> [--album <query>] [--genre <query>] [--release-id <id>] [--limit <n>]\n\
          \tcadence-headless --backup <tag> [--data-dir <path>] | --restore <tag> [--data-dir <path>]\n\
          \tcadence-headless --export-snapshot <src.db> <dest.db> | --preview-import ... | --import-snapshot ... | --rollback-import ...\n\
@@ -238,6 +251,13 @@ fn parse_args() -> Result<CliMode, String> {
         )
     }) {
         return parse_folder_cli_args(&args);
+    }
+
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--pacer-status" | "--pacer-preset"))
+    {
+        return parse_pacer_cli_args(&args);
     }
 
     if has_recipe {
@@ -888,6 +908,29 @@ fn main() {
                 serde_json::json!({}),
             );
         }
+        CliMode::PacerStatus {
+            app_data_dir,
+            control_port,
+            renderer_id,
+        } => {
+            if let Err(err) = run_local_pacer_cli(&app_data_dir, control_port, renderer_id, None) {
+                eprintln!("[cadence-headless] pacer-status failed: {}", err);
+                std::process::exit(1);
+            }
+        }
+        CliMode::PacerPreset {
+            app_data_dir,
+            control_port,
+            preset,
+            renderer_id,
+        } => {
+            if let Err(err) =
+                run_local_pacer_cli(&app_data_dir, control_port, renderer_id, Some(&preset))
+            {
+                eprintln!("[cadence-headless] pacer-preset failed: {}", err);
+                std::process::exit(1);
+            }
+        }
         CliMode::AnalyzeDb {
             db_path,
             album_query,
@@ -1235,4 +1278,167 @@ fn run_local_folder_op(
             std::process::exit(1);
         }
     }
+}
+
+fn parse_pacer_cli_args(args: &[String]) -> Result<CliMode, String> {
+    let mut app_data_dir = default_cli_data_dir();
+    let mut control_port = env_u16("CADENCE_CONTROL_PORT", DEFAULT_CONTROL_PORT)?;
+    let mut mode: Option<&str> = None;
+    let mut preset: Option<String> = None;
+    let mut renderer_id: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pacer-status" => {
+                if mode.is_some() {
+                    return Err("conflicting pacer subcommands".into());
+                }
+                mode = Some("--pacer-status");
+            }
+            "--pacer-preset" => {
+                if mode.is_some() {
+                    return Err("conflicting pacer subcommands".into());
+                }
+                mode = Some("--pacer-preset");
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing preset for --pacer-preset (expected ethernet or wifi)")?
+                    .trim()
+                    .to_ascii_lowercase();
+                let normalized = match raw.as_str() {
+                    "ethernet" | "wired" => "ethernet",
+                    "wifi" | "wi-fi" | "wireless" => "wifi",
+                    _ => return Err("supported --pacer-preset values: ethernet or wifi".into()),
+                };
+                preset = Some(normalized.to_string());
+            }
+            "--renderer-id" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --renderer-id")?;
+                if val.trim().is_empty() {
+                    return Err("--renderer-id cannot be empty".into());
+                }
+                renderer_id = Some(val.trim().to_string());
+            }
+            "--app-data-dir" | "--data-dir" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --data-dir")?;
+                app_data_dir = PathBuf::from(val);
+            }
+            "--control-port" | "--port" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing value for --port")?;
+                control_port = val
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --port value")?;
+            }
+            other => return Err(format!("unknown argument: {}", other)),
+        }
+        i += 1;
+    }
+
+    match mode {
+        Some("--pacer-status") => Ok(CliMode::PacerStatus {
+            app_data_dir,
+            control_port,
+            renderer_id,
+        }),
+        Some("--pacer-preset") => Ok(CliMode::PacerPreset {
+            app_data_dir,
+            control_port,
+            preset: preset.ok_or("missing preset for --pacer-preset")?,
+            renderer_id,
+        }),
+        _ => Err("missing pacer command".into()),
+    }
+}
+
+fn resolve_active_upnp_renderer_id(
+    app_data_dir: &PathBuf,
+    control_port: u16,
+    explicit_id: Option<String>,
+) -> Result<String, String> {
+    if let Some(id) = explicit_id {
+        return Ok(id);
+    }
+    let snap = post_local_core_v2_operation(
+        app_data_dir,
+        control_port,
+        "session.snapshot",
+        serde_json::json!({}),
+    )?;
+    let output = &snap["output"];
+    let id = output["id"].as_str().unwrap_or_default().trim();
+    let transport = output["transport"].as_str().unwrap_or_default().trim();
+    if id.is_empty() || id == "upnp-unselected" || transport != "upnp" {
+        return Err(
+            "no active UPnP renderer is selected on this engine; select one in Mobile Remote or pass --renderer-id <udn>"
+                .into(),
+        );
+    }
+    Ok(id.to_string())
+}
+
+fn classify_pacing_preset(settings: &serde_json::Value) -> &'static str {
+    let saved = &settings["savedConfig"];
+    if saved == &settings["wiredRecommendation"] {
+        "ethernet"
+    } else if saved == &settings["wifiRecommendation"] {
+        "wifi"
+    } else {
+        "custom"
+    }
+}
+
+fn run_local_pacer_cli(
+    app_data_dir: &PathBuf,
+    control_port: u16,
+    explicit_renderer_id: Option<String>,
+    apply_preset: Option<&str>,
+) -> Result<(), String> {
+    let renderer_id =
+        resolve_active_upnp_renderer_id(app_data_dir, control_port, explicit_renderer_id)?;
+    let current = post_local_core_v2_operation(
+        app_data_dir,
+        control_port,
+        "renderer.pacing.get",
+        serde_json::json!({ "rendererId": renderer_id }),
+    )?;
+    if let Some(target_preset) = apply_preset {
+        let target_cfg = match target_preset {
+            "ethernet" => current["wiredRecommendation"].clone(),
+            "wifi" => current["wifiRecommendation"].clone(),
+            other => return Err(format!("unsupported preset '{}'", other)),
+        };
+        if target_cfg.is_null() {
+            return Err("engine did not return pacing recommendation values".into());
+        }
+        let saved = post_local_core_v2_operation(
+            app_data_dir,
+            control_port,
+            "renderer.pacing.save",
+            serde_json::json!({
+                "rendererId": renderer_id,
+                "config": target_cfg,
+            }),
+        )?;
+        print_json_and_exit(&serde_json::json!({
+            "rendererId": saved["rendererId"].as_str().unwrap_or(&renderer_id),
+            "activePreset": target_preset,
+            "savedConfig": saved["savedConfig"],
+            "applyStatus": saved["applyStatus"],
+        }));
+    } else {
+        let active_preset = classify_pacing_preset(&current);
+        print_json_and_exit(&serde_json::json!({
+            "rendererId": current["rendererId"],
+            "activePreset": active_preset,
+            "savedConfig": current["savedConfig"],
+            "wiredRecommendation": current["wiredRecommendation"],
+            "wifiRecommendation": current["wifiRecommendation"],
+        }));
+    }
+    Ok(())
 }

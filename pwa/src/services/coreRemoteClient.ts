@@ -57,6 +57,7 @@ export type CoreErrorCode =
   | 'untrusted_peer'
   | 'identity_mismatch'
   | 'not_ready'
+  | 'not_found'
   | 'renderer_not_selected'
   | 'discovery_deferred'
   | 'deferred_until_idle'
@@ -227,6 +228,8 @@ function defaultMessageForCode(code: CoreErrorCode): string {
       return 'The responder does not match the selected Core engine and library identity.';
     case 'not_ready':
       return 'Cadence Core is not ready yet.';
+    case 'not_found':
+      return 'Requested resource or active UPnP renderer was not found on this Core.';
     case 'renderer_not_selected':
       return 'No UPnP renderer is selected or available. Choose an output device first.';
     case 'discovery_deferred':
@@ -750,8 +753,11 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
 
     const errObj = assertRecord(obj.error);
     const code = typeof errObj.code === 'string' ? errObj.code : 'unavailable';
-    // Engines without the v2 output-list/scan operations reject these requests as invalid payloads.
-    if ((payload.operation === 'outputs.list' || payload.operation === 'outputs.scan') &&
+    // Engines without the v2 output-list/scan or pacing operations reject these requests as invalid payloads.
+    if ((payload.operation === 'outputs.list' ||
+      payload.operation === 'outputs.scan' ||
+      payload.operation === 'renderer.pacing.get' ||
+      payload.operation === 'renderer.pacing.save') &&
         (code === 'invalid_payload' || code === 'incompatible_protocol')) {
       throw new CoreClientError('unsupported_capability');
     }
@@ -765,6 +771,7 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       code === 'untrusted_peer' ||
       code === 'identity_mismatch' ||
       code === 'not_ready' ||
+      code === 'not_found' ||
       code === 'renderer_not_selected' ||
       code === 'discovery_deferred' ||
       code === 'deferred_until_idle' ||
@@ -1033,6 +1040,114 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       const raw = await requestCore({ protocolVersion: 2, operation: 'folders.scan.status' });
       return parseCoreFolderScanStatus(raw);
     },
+
+    async getRendererPacing(rendererId: string): Promise<CoreRendererPacingSettings> {
+      await ensureHello(false);
+      const raw = await requestCore({
+        protocolVersion: 2,
+        operation: 'renderer.pacing.get',
+        rendererId,
+      });
+      return parseCoreRendererPacingSettings(raw);
+    },
+
+    async saveRendererPacing(
+      rendererId: string,
+      config: CoreRendererPacingValues
+    ): Promise<{ savedConfig: CoreRendererPacingValues; applyStatus: 'restart_required' }> {
+      await ensureHello(false);
+      const raw = await requestCore({
+        protocolVersion: 2,
+        operation: 'renderer.pacing.save',
+        rendererId,
+        config,
+      });
+      const obj = assertRecord(raw);
+      if (obj.applyStatus !== 'restart_required') {
+        throw new CoreClientError('invalid_payload');
+      }
+      return {
+        savedConfig: parseCoreRendererPacingValues(obj.savedConfig),
+        applyStatus: 'restart_required',
+      };
+    },
+  };
+}
+
+export interface CoreRendererPacingValues {
+  initialOverfeedMultiplier: number;
+  maxOverfeedMultiplier: number;
+  lockCruiseOnFillOrBackoff: boolean;
+  retransOnlyBackoff: boolean;
+  relativeWndDipPct: number | null;
+  initialLeadTargetMs: number;
+  initialFillLeadMs: number;
+}
+
+export interface CoreRendererPacingSettings {
+  rendererId: string;
+  savedConfig: CoreRendererPacingValues;
+  wiredRecommendation: CoreRendererPacingValues;
+  wifiRecommendation: CoreRendererPacingValues;
+}
+
+export type CorePacingPresetId = 'ethernet' | 'wifi' | 'custom';
+
+export function classifyCorePacingPreset(settings: CoreRendererPacingSettings): CorePacingPresetId {
+  if (arePacingValuesEqual(settings.savedConfig, settings.wiredRecommendation)) {
+    return 'ethernet';
+  }
+  if (arePacingValuesEqual(settings.savedConfig, settings.wifiRecommendation)) {
+    return 'wifi';
+  }
+  return 'custom';
+}
+
+function arePacingValuesEqual(a: CoreRendererPacingValues, b: CoreRendererPacingValues): boolean {
+  return (
+    Math.abs(a.initialOverfeedMultiplier - b.initialOverfeedMultiplier) < 0.0005 &&
+    Math.abs(a.maxOverfeedMultiplier - b.maxOverfeedMultiplier) < 0.0005 &&
+    a.lockCruiseOnFillOrBackoff === b.lockCruiseOnFillOrBackoff &&
+    a.retransOnlyBackoff === b.retransOnlyBackoff &&
+    a.relativeWndDipPct === b.relativeWndDipPct &&
+    a.initialLeadTargetMs === b.initialLeadTargetMs &&
+    a.initialFillLeadMs === b.initialFillLeadMs
+  );
+}
+
+function parseCoreRendererPacingValues(raw: unknown): CoreRendererPacingValues {
+  const obj = assertRecord(raw);
+  if (
+    typeof obj.initialOverfeedMultiplier !== 'number' ||
+    typeof obj.maxOverfeedMultiplier !== 'number' ||
+    typeof obj.lockCruiseOnFillOrBackoff !== 'boolean' ||
+    typeof obj.retransOnlyBackoff !== 'boolean' ||
+    (obj.relativeWndDipPct !== null &&
+      obj.relativeWndDipPct !== undefined &&
+      typeof obj.relativeWndDipPct !== 'number') ||
+    typeof obj.initialLeadTargetMs !== 'number' ||
+    typeof obj.initialFillLeadMs !== 'number'
+  ) {
+    throw new CoreClientError('invalid_payload');
+  }
+  return {
+    initialOverfeedMultiplier: obj.initialOverfeedMultiplier,
+    maxOverfeedMultiplier: obj.maxOverfeedMultiplier,
+    lockCruiseOnFillOrBackoff: obj.lockCruiseOnFillOrBackoff,
+    retransOnlyBackoff: obj.retransOnlyBackoff,
+    relativeWndDipPct: typeof obj.relativeWndDipPct === 'number' ? obj.relativeWndDipPct : null,
+    initialLeadTargetMs: obj.initialLeadTargetMs,
+    initialFillLeadMs: obj.initialFillLeadMs,
+  };
+}
+
+function parseCoreRendererPacingSettings(raw: unknown): CoreRendererPacingSettings {
+  const obj = assertRecord(raw);
+  return {
+    rendererId: nonEmptyString(obj.rendererId),
+    savedConfig: parseCoreRendererPacingValues(obj.savedConfig),
+    wiredRecommendation: parseCoreRendererPacingValues(obj.wiredRecommendation),
+    wifiRecommendation: parseCoreRendererPacingValues(obj.wifiRecommendation),
   };
 }
 

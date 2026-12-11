@@ -1,5 +1,9 @@
 import { expect, it, vi } from 'vitest'
-import { createPwaCoreClient, type CorePostFn } from './coreRemoteClient'
+import {
+  classifyCorePacingPreset,
+  createPwaCoreClient,
+  type CorePostFn,
+} from './coreRemoteClient'
 
 const profile = {
   id: 'core', baseUrl: 'http://localhost:4040', port: 4040, token: '',
@@ -313,4 +317,109 @@ it('browses directories, manages watched folders, and maps deferred_until_idle c
   })
   await expect(client.removeFolder('f1')).resolves.toBeUndefined()
   expect(requests.some((r) => r.operation === 'folders.add' && r.path === '/mnt/tamil')).toBe(true)
+})
+
+it('loads and saves UPnP renderer pacing presets and classifies ethernet vs wifi vs custom', async () => {
+  const wired = {
+    initialOverfeedMultiplier: 1.0,
+    maxOverfeedMultiplier: 1.0,
+    lockCruiseOnFillOrBackoff: true,
+    retransOnlyBackoff: true,
+    relativeWndDipPct: 92,
+    initialLeadTargetMs: 1200,
+    initialFillLeadMs: 1200,
+  }
+  const wifi = {
+    initialOverfeedMultiplier: 1.08,
+    maxOverfeedMultiplier: 1.12,
+    lockCruiseOnFillOrBackoff: false,
+    retransOnlyBackoff: false,
+    relativeWndDipPct: null,
+    initialLeadTargetMs: 1200,
+    initialFillLeadMs: 1000,
+  }
+  let rejectSave = false
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body) as Record<string, unknown>
+    if (req.operation === 'core.hello') {
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            protocolVersion: 2,
+            engineId: 'engine',
+            libraryId: 'library',
+            label: 'Core',
+            capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'],
+            ready: true,
+          },
+        }),
+      }
+    }
+    if (req.operation === 'renderer.pacing.get') {
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            rendererId: 'upnp-renderer',
+            savedConfig: wired,
+            wiredRecommendation: wired,
+            wifiRecommendation: wifi,
+          },
+        }),
+      }
+    }
+    if (req.operation === 'renderer.pacing.save') {
+      if (rejectSave) {
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: false,
+            error: {
+              code: 'deferred_until_idle',
+              message: 'Stop playback and wait for the 30s storage cooldown before saving UPnP pacing settings.',
+            },
+          }),
+        }
+      }
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            rendererId: 'upnp-renderer',
+            savedConfig: req.config,
+            applyStatus: 'restart_required',
+          },
+        }),
+      }
+    }
+    throw new Error(`unexpected operation ${String(req.operation)}`)
+  }
+
+  const client = createPwaCoreClient(profile, post)
+  const settings = await client.getRendererPacing('upnp-renderer')
+  expect(classifyCorePacingPreset(settings)).toBe('ethernet')
+
+  const saved = await client.saveRendererPacing('upnp-renderer', wifi)
+  expect(saved.applyStatus).toBe('restart_required')
+  expect(
+    classifyCorePacingPreset({
+      ...settings,
+      savedConfig: saved.savedConfig,
+    })
+  ).toBe('wifi')
+  expect(
+    classifyCorePacingPreset({
+      ...settings,
+      savedConfig: { ...wifi, initialFillLeadMs: 750 },
+    })
+  ).toBe('custom')
+
+  rejectSave = true
+  await expect(client.saveRendererPacing('upnp-renderer', wired)).rejects.toMatchObject({
+    code: 'deferred_until_idle',
+  })
 })

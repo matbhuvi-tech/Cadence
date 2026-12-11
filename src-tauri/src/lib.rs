@@ -13,6 +13,7 @@ pub mod diagnostics;
 #[cfg(feature = "bundled-sqlite")]
 pub mod fingerprint;
 pub mod gemini;
+pub mod pwa_assets;
 pub mod support_bundle;
 #[cfg(feature = "desktop")]
 pub mod maintenance;

@@ -6,7 +6,7 @@ Cadence provides native **TrueNAS SCALE 25.10+** custom-app deployment via middl
 
 1. TrueNAS SCALE **25.10 or later** with an Apps pool configured in **Apps → Configuration**. *(TrueNAS 24.10 / 25.04 can use manual Custom App YAML below; Dragonfish 24.04 legacy Kubernetes users see [`deploy/truenas-dragonfish/README.md`](https://github.com/matbhuvi-tech/Cadence/blob/main/deploy/truenas-dragonfish/README.md).)*
 2. **Internal app data (`/var/lib/cadence`) requires no manual dataset or ACL setup:** Cadence automatically stores `cadence.db`, TLS certificates, identity, `pairing-token`, and internal backups inside a **Docker-managed persistent volume (`cadence_data`)** that handles permissions automatically and survives upgrades.
-3. **Music folder (optional in Standard SMB mode; required in Hardened Read-Only mode):** If mounting a local dataset (e.g., `/mnt/tank/music`), grant **UID/GID `568` (`apps`)** read + traverse ACLs via the TrueNAS Dataset ACL editor (never run recursive `chmod`/`chown` on shared NAS datasets).
+3. **Music folder (required for Mobile-only setups & Hardened Read-Only mode; optional only when mounting SMB shares from Windows Desktop):** Select your music dataset (e.g., `/mnt/tank/music`) and grant **UID/GID `568` (`apps`)** read + traverse ACLs via the TrueNAS Dataset ACL editor (never run recursive `chmod`/`chown` on shared NAS datasets).
 
 ## Option 1: Guided Setup (`midclt` Custom App — Recommended)
 
@@ -24,7 +24,7 @@ How the TrueNAS wizard behaves:
 - Configures `/var/lib/cadence` on the Docker-managed `cadence_data` volume automatically (migrating any legacy `CADENCE_HOST_DATA_DIR` install on redeploy while leaving the old folder untouched as a safety copy).
 - Probes your local music path (if selected) non-destructively as UID `568`, deploys the Custom App via `midclt call app.create` / `app.update`, and stores `.env`, `compose.yml`, and `backup.py` in `<pool>/cadence-installation`.
 
-After setup, monitor container status, readiness, and logs directly from the **TrueNAS Apps** UI. To export or restore backups to a custom host dataset, see [Backup, Restore & Upgrades](/docs/usage/backup-restore).
+After setup, monitor container status, readiness, and logs directly from the **TrueNAS Apps** UI. To control TrueNAS without a Windows PC, open `https://<truenas-lan-ip>:4040` in Safari (iOS) or Chrome (Android) — or pair the Android APK via **Manual IP → Cadence Core → HTTPS (Pinned)** — then add `/music` under **Library Folders** and select your UPnP streamer under **Now Playing → Output Device** (see [Mobile Remote Guide](/docs/installation/mobile)). To export or restore backups to a custom host dataset, see [Backup, Restore & Upgrades](/docs/usage/backup-restore).
 
 ## Option 2: Manual Custom App YAML (TrueNAS 24.10+)
 

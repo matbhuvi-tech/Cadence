@@ -762,6 +762,15 @@ impl WindowsEngineNode {
                     } }))
                 }
                 "renderer.pacing.save" => {
+                    if !rt.output_selection_is_idle() || !rt.output_discovery_is_allowed() {
+                        return Some(json!({
+                            "ok": false,
+                            "error": {
+                                "code": "deferred_until_idle",
+                                "message": "Stop playback and wait for the 30s storage cooldown before saving UPnP pacing settings."
+                            }
+                        }));
+                    }
                     let renderer_id = req.get("rendererId").and_then(Value::as_str).unwrap_or_default();
                     if rt.selected_output().map(|output| output.id.as_str()) != Some(renderer_id) {
                         return Some(json!({ "ok": false, "error": { "code": "not_found", "message": "The selected output is not this renderer." } }));
