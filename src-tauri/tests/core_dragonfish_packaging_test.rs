@@ -31,6 +31,10 @@ use cadence_core_lib::core_runtime::dragonfish::{
     DragonfishError, DragonfishNode, DEFAULT_CONTROL_PORT, DEFAULT_MEDIA_PORT,
     DRAGONFISH_SCHEMA_VERSION,
 };
+use cadence_core_lib::core_runtime::renderer_discovery::{
+    CapabilityEvidence, DiscoveredRenderer, DiscoveredRendererEndpoint, DiscoveryReport,
+    RendererDiscovery, Support,
+};
 use cadence_core_lib::core_runtime::{
     CgroupMemoryLimits, HostMemoryLimits, MemoryLocker, PlatformLimits, PlatformProbe,
 };
@@ -1065,4 +1069,354 @@ fn dragonfish_projects_track_formats_and_plays_multi_track_queue_with_navigation
     assert_eq!(prev_res["data"]["queue"]["currentEntryId"], "e-3");
 
     node.shutdown().unwrap();
+}
+
+#[test]
+fn missing_renderer_play_returns_renderer_not_selected_without_blocking_or_quarantining() {
+    let dirs = DragonfishTestDirs::create("missing_renderer_play");
+    let mut cfg = dirs.base_config();
+    cfg.headroom_bytes = 16 * 1024 * 1024;
+    cfg.min_lockable_bytes = 16 * 1024 * 1024;
+    cfg.pinned_rs130_udn = None;
+
+    let mut node = DragonfishNode::bootstrap_with_platform(
+        cfg,
+        generous_dragonfish_probe(),
+        FakeLocker::new(),
+    )
+    .expect("bootstrap node");
+    node.set_require_selected_renderer_for_test(true);
+
+    let file = dirs.music_dir.join("track_1.wav");
+    std::fs::write(&file, vec![0x52u8; 64 * 1024]).expect("write wav fixture");
+    node.seed_track_for_test("trk-1", "Track 1", &file, 180.0)
+        .expect("seed track");
+
+    let addr = node.control_listen_addr();
+    let engine_id = node.identity().engine_id.clone();
+    let library_id = node.identity().library_id.clone();
+
+    let started = std::time::Instant::now();
+    let (_, play_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 1,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "playback.control",
+            "action": "play",
+            "trackId": "trk-1",
+            "commandId": "cmd-no-renderer",
+            "expectedRevision": 0
+        }),
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "Play should fail immediately instead of blocking on SSDP discovery"
+    );
+    assert_eq!(play_res["ok"], false, "{play_res}");
+    assert_eq!(play_res["error"]["code"], "renderer_not_selected");
+
+    let (_, hello_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 1,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "core.hello"
+        }),
+    );
+    assert_eq!(hello_res["ok"], true, "{hello_res}");
+    assert_eq!(hello_res["data"]["ready"], true);
+
+    let (_, snap_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 1,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "session.snapshot"
+        }),
+    );
+    assert_eq!(snap_res["ok"], true, "{snap_res}");
+    assert_eq!(snap_res["data"]["playback"]["activity"], "idle");
+    assert_eq!(
+        snap_res["data"]["output"]["label"],
+        "No UPnP Renderer Selected"
+    );
+
+    node.shutdown().unwrap();
+}
+
+struct MockSlowEndpointDiscovery {
+    delay: std::time::Duration,
+    endpoints: Vec<DiscoveredRendererEndpoint>,
+}
+
+impl RendererDiscovery for MockSlowEndpointDiscovery {
+    fn discover(&mut self) -> DiscoveryReport {
+        self.discover_with_endpoints().0
+    }
+
+    fn discover_with_endpoints(&mut self) -> (DiscoveryReport, Vec<DiscoveredRendererEndpoint>) {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        let report = DiscoveryReport {
+            renderers: self.endpoints.iter().map(|e| e.renderer.clone()).collect(),
+            elapsed_ms: self.delay.as_millis() as u64,
+            ..DiscoveryReport::default()
+        };
+        (report, self.endpoints.clone())
+    }
+}
+
+fn wiim_endpoint(ip: &str, port: u16) -> DiscoveredRendererEndpoint {
+    DiscoveredRendererEndpoint {
+        renderer: DiscoveredRenderer {
+            udn: "uuid:wiim-pro-1".into(),
+            label: "WiiM Pro".into(),
+            manufacturer: Some("Linkplay".into()),
+            model: Some("WiiM Pro".into()),
+            rendering_control: true,
+            connection_manager: true,
+            capability: CapabilityEvidence {
+                from_sink_protocol_info: true,
+                pcm: Support::Supported,
+                dsd: Support::Unsupported,
+            },
+        },
+        model_description: Some("WiiM Pro Audio Receiver".into()),
+        description_url: format!("http://{ip}:{port}/description.xml"),
+        control_url: format!("http://{ip}:{port}/upnp/control/rendertransport1"),
+    }
+}
+
+fn spawn_mock_upnp_soap_server() -> (u16, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _ = listener.set_nonblocking(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:SetAVTransportURIResponse xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"/></s:Body></s:Envelope>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, stop, handle)
+}
+
+#[test]
+fn off_listener_discovery_keeps_healthz_responsive_and_persists_non_rs130_selection_across_ip_change() {
+    let dirs = DragonfishTestDirs::create("non_rs130_selection");
+    let mut cfg = dirs.base_config();
+    cfg.headroom_bytes = 16 * 1024 * 1024;
+    cfg.min_lockable_bytes = 16 * 1024 * 1024;
+    cfg.pinned_rs130_udn = None;
+
+    let mut node = DragonfishNode::bootstrap_with_platform(
+        cfg.clone(),
+        generous_dragonfish_probe(),
+        FakeLocker::new(),
+    )
+    .expect("bootstrap node");
+    node.set_require_selected_renderer_for_test(true);
+
+    let file = dirs.music_dir.join("track_1.wav");
+    std::fs::write(&file, vec![0x52u8; 64 * 1024]).expect("write wav fixture");
+    node.seed_track_for_test("trk-1", "Track 1", &file, 180.0)
+        .expect("seed track");
+
+    let addr = node.control_listen_addr();
+    let engine_id = node.identity().engine_id.clone();
+    let library_id = node.identity().library_id.clone();
+
+    node.set_renderer_discovery_for_test(Box::new(MockSlowEndpointDiscovery {
+        delay: std::time::Duration::from_millis(350),
+        endpoints: vec![wiim_endpoint("192.168.1.77", 49152)],
+    }));
+
+    let app_dir_scan = dirs.app_data_dir.clone();
+    let engine_scan = engine_id.clone();
+    let lib_scan = library_id.clone();
+    let scan_thread = std::thread::spawn(move || {
+        http_post_json(
+            &app_dir_scan,
+            addr,
+            "/v1/core",
+            &json!({
+                "protocolVersion": 2,
+                "engineId": engine_scan,
+                "libraryId": lib_scan,
+                "operation": "outputs.scan"
+            }),
+        )
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let health_start = std::time::Instant::now();
+    let (health_status, health_json) = http_get_json(addr, "/healthz");
+    assert_eq!(health_status, 200);
+    assert_eq!(health_json["ready"], true);
+    assert!(
+        health_start.elapsed() < std::time::Duration::from_millis(250),
+        "/healthz blocked behind discovery: {:?}",
+        health_start.elapsed()
+    );
+
+    // A second concurrent scan while one is already in progress is deferred immediately.
+    let (_, busy_scan) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 2,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "outputs.scan"
+        }),
+    );
+    assert_eq!(busy_scan["ok"], false);
+    assert_eq!(busy_scan["error"]["code"], "discovery_deferred");
+    assert_eq!(busy_scan["error"]["reason"], "in_progress");
+
+    let (scan_status, scan_res) = scan_thread.join().unwrap();
+    assert_eq!(scan_status, 200);
+    assert_eq!(scan_res["ok"], true, "{scan_res}");
+    let outputs = scan_res["data"]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0]["id"], "uuid:wiim-pro-1");
+    assert_eq!(outputs[0]["label"], "WiiM Pro");
+    assert_eq!(outputs[0]["isActive"], false);
+    // Controllers must never receive IP addresses or URLs in output projections.
+    let serialized = serde_json::to_string(&scan_res).unwrap();
+    assert!(!serialized.contains("192.168.1.77"));
+    assert!(!serialized.contains("http://"));
+
+    // Select WiiM Pro explicitly.
+    let (_, sel_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 2,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "output.select",
+            "outputId": "uuid:wiim-pro-1"
+        }),
+    );
+    assert_eq!(sel_res["ok"], true, "{sel_res}");
+    assert_eq!(sel_res["data"]["output"]["id"], "upnp-renderer");
+    assert_eq!(sel_res["data"]["output"]["label"], "WiiM Pro");
+
+    let (_, list_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 2,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "outputs.list"
+        }),
+    );
+    assert_eq!(list_res["ok"], true);
+    assert_eq!(list_res["data"]["outputs"][0]["isActive"], true);
+
+    // Persisted UDN survives restart and reconnects when the device IP changes.
+    node.shutdown().unwrap();
+    let mut restarted = DragonfishNode::bootstrap_with_platform(
+        cfg,
+        generous_dragonfish_probe(),
+        FakeLocker::new(),
+    )
+    .expect("restart node");
+    assert_eq!(
+        restarted.identity().selected_renderer_udn.as_deref(),
+        Some("uuid:wiim-pro-1")
+    );
+    assert_eq!(
+        restarted.identity().selected_renderer_label.as_deref(),
+        Some("WiiM Pro")
+    );
+    let (soap_port, soap_stop, soap_handle) = spawn_mock_upnp_soap_server();
+    restarted.seed_discovered_renderers_for_test(vec![wiim_endpoint("127.0.0.1", soap_port)]);
+    let restarted_addr = restarted.control_listen_addr();
+    let (_, restarted_list) = http_post_json(
+        &dirs.app_data_dir,
+        restarted_addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 2,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "outputs.list"
+        }),
+    );
+    assert_eq!(restarted_list["ok"], true, "{restarted_list}");
+    assert_eq!(restarted_list["data"]["outputs"][0]["id"], "uuid:wiim-pro-1");
+    assert_eq!(restarted_list["data"]["outputs"][0]["isActive"], true);
+
+    // Selection is hard-rejected while playback is active.
+    let (_, play_res) = http_post_json(
+        &dirs.app_data_dir,
+        restarted_addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 1,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "playback.control",
+            "action": "play",
+            "trackId": "trk-1",
+            "commandId": "cmd-play-active",
+            "expectedRevision": 1
+        }),
+    );
+    assert_eq!(play_res["ok"], true, "{play_res}");
+    let (_, busy_select) = http_post_json(
+        &dirs.app_data_dir,
+        restarted_addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 2,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "output.select",
+            "outputId": "uuid:wiim-pro-1"
+        }),
+    );
+    assert_eq!(busy_select["ok"], false, "{busy_select}");
+    assert_eq!(busy_select["error"]["code"], "not_ready");
+
+    restarted.shutdown().unwrap();
+    soap_stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = soap_handle.join();
 }

@@ -1,5 +1,23 @@
 # Issue Log
 
+## GitHub #83 — Linux Playback Engine Play failure when no UPnP renderer is bound & explicit renderer selection
+
+- [Issue #83](https://github.com/matbhuvi-tech/Cadence/issues/83)
+- **Branch:** `fix/83-linux-renderer-selection`
+- **Reported behavior:** Mobile Remote starts connected (`Audio output: UPnP Renderer`). A play attempt waits and fails (`Unable to reach cadence for playback`), UPnP renderers are missing, and Home shows `Cadence Core is not ready yet`. Restarting the Playback Engine restores the green status. Reinstalling did not prevent recurrence.
+- **Expected behavior:** The engine stays responsive and either plays through the selected renderer or reports `renderer_not_selected` without quarantining session readiness; Linux Playback Engine supports explicit UPnP renderer discovery and selection (`outputs.list`, `outputs.scan`, `output.select`) for any AVTransport MediaRenderer.
+- **Environment:** Native Linux `cadence-playback-engine` controlled by Mobile Remote with a WiiM Pro UPnP renderer.
+- **Root cause:** `DragonfishRenderer::apply` synchronously retried RS130-filtered SSDP discovery on Play, `SessionOwner::commit` set `ready = false` even when no transport command was sent, and Linux `dragonfish.rs` did not expose `outputs.list`/`outputs.scan`/`output.select` or persist non-RS130 UDNs. (Multi-NIC `IP_MULTICAST_IF` routing tracked as a separate follow-up.)
+- **Status:** In progress on `fix/83-linux-renderer-selection`.
+
+## GitHub #82 — Installer upgrade fails to start Cadence Playback Engine with os error 10048 (port 4040 in use)
+
+- [Issue #82](https://github.com/matbhuvi-tech/Cadence/issues/82)
+- **Branch:** `fix/82-engine-startup-port-bind-retry`
+- **Reported behavior:** Running `Cadence_0.1.0-rc.6_x64-setup` can fail at completion when starting `cadence-engine.exe` with `Failed to start Cadence Playback Engine: StatePersistence("Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)")`.
+- **Root cause:** `WindowsEngineNode::bootstrap` bound `control_bind_addr` (`0.0.0.0:4040`) once without retrying transient `AddrInUse` during teardown after `--stop`/`--restart`, mapped bind errors to `DragonfishError::StatePersistence`, and `cadence_engine.rs` displayed raw `{err:?}` in the error dialog.
+- **Status:** In progress.
+
 ## Spotlight Album Drill-Down & 1-Click Play (`feat/spotlight-open-and-play`)
 
 - **Branch:** `feat/spotlight-open-and-play` (branched from `fix/81-allow-underscore-capabilities`)

@@ -34,6 +34,7 @@ interface SearchViewProps {
   onPlayTrack: (filePath: string) => Promise<boolean> | boolean | void;
   onQueueTrack: (filePath: string, playNext?: boolean) => Promise<boolean> | boolean | void;
   onTriggerToast?: (message: string, onUndo?: () => void) => void;
+  getLastCommandError?: () => string | null;
 }
 
 interface SongHit {
@@ -66,6 +67,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onPlayTrack,
   onQueueTrack,
   onTriggerToast,
+  getLastCommandError,
 }) => {
   const [expandedSongId, setExpandedSongId] = useState<string | null>(null);
   const trimmedQuery = query.trim().toLowerCase();
@@ -151,7 +153,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
     if (ok !== false) {
       onTriggerToast?.(successMessage);
     } else {
-      onTriggerToast?.(failureMessage);
+      onTriggerToast?.(getLastCommandError?.() || failureMessage);
     }
   };
 

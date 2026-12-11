@@ -1634,6 +1634,7 @@ pub fn inspect_rs130_description(
 
 /// Discovers a HiFi ROSE RS130 / AVTransport MediaRenderer on the local subnet via SSDP.
 /// Returns `None` immediately when `allow_loopback` is true so hermetic tests never emit LAN multicast.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn discover_rs130_device(
     pinned_udn: Option<&str>,
     allow_loopback: bool,
@@ -2225,13 +2226,13 @@ impl Renderer for UpnpBridgeRenderer {
                     .lock()
                     .ok()
                     .and_then(|g| g.get(&entry.track_id).and_then(std::sync::Weak::upgrade))
-                    .ok_or(RendererError)?;
+                    .ok_or(RendererError::DispatchFailed)?;
                 let meta = self
                     .track_meta
                     .lock()
                     .ok()
                     .and_then(|g| g.get(&entry.track_id).cloned())
-                    .ok_or(RendererError)?;
+                    .ok_or(RendererError::DispatchFailed)?;
 
                 if !self.device.supports_extension(&meta.extension) {
                     crate::diag_flight!(
@@ -2242,7 +2243,7 @@ impl Renderer for UpnpBridgeRenderer {
                         meta.extension,
                         entry.track_id
                     );
-                    return Err(RendererError);
+                    return Err(RendererError::DispatchFailed);
                 }
 
                 // Cancel any previous session immediately so late requests never receive new track bytes
@@ -2343,7 +2344,7 @@ impl Renderer for UpnpBridgeRenderer {
                         meta.duration_secs,
                         err
                     );
-                    return Err(RendererError);
+                    return Err(RendererError::DispatchFailed);
                 }
                 crate::diag_flight!(
                     crate::diagnostics::DiagCategory::UpnpLifecycle,
@@ -2365,7 +2366,7 @@ impl Renderer for UpnpBridgeRenderer {
                 }
                 send_simple_avtransport_action(&self.device.control_url, "Pause", "")
                     .map(|_| ())
-                    .map_err(|_| RendererError)
+                    .map_err(|_| RendererError::DispatchFailed)
             }
             RendererAction::Resume { token } => {
                 if let Ok(guard) = self.active_session.lock() {
@@ -2384,7 +2385,7 @@ impl Renderer for UpnpBridgeRenderer {
                     "<Speed>1</Speed>",
                 )
                 .map(|_| ())
-                .map_err(|_| RendererError)
+                .map_err(|_| RendererError::DispatchFailed)
             }
             RendererAction::Seek {
                 position_seconds,
@@ -2404,7 +2405,7 @@ impl Renderer for UpnpBridgeRenderer {
                 let extra = format!("<Unit>REL_TIME</Unit><Target>{}</Target>", rel_time);
                 send_simple_avtransport_action(&self.device.control_url, "Seek", &extra)
                     .map(|_| ())
-                    .map_err(|_| RendererError)
+                    .map_err(|_| RendererError::DispatchFailed)
             }
             RendererAction::Stop => {
                 self.paused_flag.store(false, Ordering::Release);

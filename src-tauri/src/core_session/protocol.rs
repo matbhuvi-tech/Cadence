@@ -16,6 +16,7 @@ pub enum ErrorCode {
     IdentityMismatch,
     StaleRevision,
     NotReady,
+    RendererNotSelected,
     TakeoverRequired,
     Unavailable,
 }

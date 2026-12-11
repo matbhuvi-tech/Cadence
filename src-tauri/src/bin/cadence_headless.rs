@@ -385,9 +385,12 @@ fn parse_args() -> Result<CliMode, String> {
                 cfg.label = v;
             }
         }
-        if let Ok(v) = std::env::var("CADENCE_PINNED_RS130_UDN") {
-            if !v.trim().is_empty() {
-                cfg.pinned_rs130_udn = Some(v);
+        for key in ["CADENCE_UPNP_RENDERER_UDN", "CADENCE_PINNED_RS130_UDN"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    cfg.pinned_rs130_udn = Some(v);
+                    break;
+                }
             }
         }
         cfg.music_read_only = env_bool("CADENCE_MUSIC_READ_ONLY", true);
@@ -469,7 +472,7 @@ fn parse_args() -> Result<CliMode, String> {
     let mut engine_id = String::from("cadence-core");
     let mut library_id = String::from("default-library");
     let mut label = String::from("Cadence Headless Core");
-    let mut output_id = String::from("rs130-upnp");
+    let mut output_id = String::from("upnp-renderer");
     let mut output_label = String::from("UPnP Renderer");
     let mut headroom_bytes = DEFAULT_CONTAINER_HEADROOM_BYTES;
 

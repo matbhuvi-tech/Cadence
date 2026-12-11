@@ -35,6 +35,7 @@ function setup() {
     getSnapshot: vi.fn().mockResolvedValue(snapshot),
     execute: vi.fn(),
     listOutputs: vi.fn().mockResolvedValue(null),
+    scanOutputs: vi.fn().mockResolvedValue(null),
     setOutput: vi.fn(),
     setVolume: vi.fn(),
     setPurity: vi.fn(),
@@ -162,4 +163,44 @@ it('does not play a partial album while Core catalog pages are still loading', a
   expect(client.execute).not.toHaveBeenCalled()
   expect(result.current.conflictEvent).toMatch(/still loading/i)
   await act(async () => { finish({ descriptor, snapshot }) })
+})
+
+it('scans on explicit refresh without scanning on initial connect and selects non-RS130 outputs', async () => {
+  const { client, result } = setup()
+  client.listOutputs.mockResolvedValue([])
+  client.scanOutputs.mockResolvedValue([
+    { id: 'uuid:wiim-pro', label: 'WiiM Pro', transport: 'upnp', isActive: false },
+  ])
+  client.setOutput.mockResolvedValue(undefined)
+  client.getSnapshot.mockResolvedValue({
+    ...snapshot,
+    revision: 2,
+    output: { id: 'upnp-renderer', label: 'WiiM Pro', transport: 'upnp' },
+  })
+
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+  expect(client.listOutputs).toHaveBeenCalledTimes(1)
+  expect(client.scanOutputs).not.toHaveBeenCalled()
+
+  await act(async () => { await result.current.refreshOutputDevices() })
+  expect(client.scanOutputs).toHaveBeenCalledTimes(1)
+  expect(result.current.canRefreshOutputs).toBe(true)
+  expect(result.current.outputDevices).toContain('WiiM Pro')
+
+  await act(async () => { await result.current.changeOutputDevice('WiiM Pro') })
+  expect(client.setOutput).toHaveBeenCalledWith('uuid:wiim-pro')
+  expect(result.current.status.activeDevice).toBe('WiiM Pro')
+})
+
+it('keeps Core connected and shows an actionable error on renderer_not_selected', async () => {
+  const { client, result } = setup()
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+  client.execute.mockRejectedValueOnce(new CoreClientError('renderer_not_selected'))
+
+  await act(async () => {
+    expect(await result.current.playTrack('same-track')).toBe(false)
+  })
+  expect(result.current.isConnected).toBe(true)
+  expect(result.current.error).toMatch(/No UPnP renderer is selected/i)
+  expect(result.current.getLastCommandError()).toMatch(/No UPnP renderer is selected/i)
 })

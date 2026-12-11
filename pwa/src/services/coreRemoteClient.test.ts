@@ -139,3 +139,50 @@ it('falls back to v1 when an older engine rejects v2 hello', async () => {
   expect(result.descriptor.protocolVersion).toBe(1)
   expect(versions).toEqual([2, 1, 1])
 })
+
+it('scans outputs and maps renderer_not_selected and discovery_deferred cleanly', async () => {
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body)
+    if (req.operation === 'core.hello') {
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            protocolVersion: 2, engineId: 'engine', libraryId: 'library', label: 'Core',
+            capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'],
+            ready: true,
+          },
+        }),
+      }
+    }
+    if (req.operation === 'outputs.scan') {
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            outputs: [{ id: 'uuid:wiim-pro', displayName: 'WiiM Pro', transport: 'upnp', isActive: false, isAvailable: true }],
+          },
+        }),
+      }
+    }
+    if (req.operation === 'playback.control') {
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({ ok: false, error: { code: 'renderer_not_selected' } }),
+      }
+    }
+    return {
+      ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+      body: JSON.stringify({ ok: false, error: { code: 'discovery_deferred', reason: 'playback_active' } }),
+    }
+  }
+  const client = createPwaCoreClient(profile, post)
+  await expect(client.scanOutputs()).resolves.toEqual([
+    { id: 'uuid:wiim-pro', label: 'WiiM Pro', transport: 'upnp', isActive: false },
+  ])
+  await expect(client.execute({
+    operation: 'playback.control', action: 'play', trackId: 't1', commandId: 'c1', expectedRevision: 0,
+  })).rejects.toMatchObject({ code: 'renderer_not_selected' })
+})

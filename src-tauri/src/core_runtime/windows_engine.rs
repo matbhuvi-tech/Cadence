@@ -442,9 +442,9 @@ impl Renderer for WindowsEngineRenderer {
     fn apply(&mut self, action: &RendererAction) -> Result<(), RendererError> {
         match action {
             RendererAction::Play { entry, token } => {
-                let track = self.shared_buffers.lock().map_err(|_| RendererError)?
-                    .get(&entry.track_id).and_then(std::sync::Weak::upgrade).ok_or(RendererError)?;
-                self.audio.play_admitted_track(track).map_err(|_| RendererError)?;
+                let track = self.shared_buffers.lock().map_err(|_| RendererError::DispatchFailed)?
+                    .get(&entry.track_id).and_then(std::sync::Weak::upgrade).ok_or(RendererError::DispatchFailed)?;
+                self.audio.play_admitted_track(track).map_err(|_| RendererError::DispatchFailed)?;
                 if let Ok(mut guard) = self.run_state.lock() {
                     guard.token = Some(token.clone());
                     guard.saw_active = false;
@@ -452,9 +452,9 @@ impl Renderer for WindowsEngineRenderer {
                 }
                 Ok(())
             }
-            RendererAction::Pause => self.audio.pause().map_err(|_| RendererError),
+            RendererAction::Pause => self.audio.pause().map_err(|_| RendererError::DispatchFailed),
             RendererAction::Resume { token } => {
-                self.audio.resume().map_err(|_| RendererError)?;
+                self.audio.resume().map_err(|_| RendererError::DispatchFailed)?;
                 if let Ok(mut guard) = self.run_state.lock() {
                     guard.token = Some(token.clone());
                     guard.saw_active = false;
@@ -463,7 +463,7 @@ impl Renderer for WindowsEngineRenderer {
                 Ok(())
             }
             RendererAction::Seek { position_seconds, token } => {
-                self.audio.seek(*position_seconds).map_err(|_| RendererError)?;
+                self.audio.seek(*position_seconds).map_err(|_| RendererError::DispatchFailed)?;
                 if let Ok(mut guard) = self.run_state.lock() {
                     guard.token = Some(token.clone());
                     guard.saw_active = false;
@@ -498,6 +498,30 @@ pub struct WindowsEngineNode {
     curate_worker: Option<crate::core_runtime::curate::CurateJobWorker>,
 }
 
+fn bind_control_listener_with_retry(
+    addr: SocketAddr,
+    max_wait: Duration,
+) -> Result<TcpListener, DragonfishError> {
+    let start = std::time::Instant::now();
+    loop {
+        match TcpListener::bind(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse && start.elapsed() < max_wait =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(err) => {
+                return Err(DragonfishError::PortConflict {
+                    role: "control",
+                    addr,
+                    detail: err.to_string(),
+                });
+            }
+        }
+    }
+}
+
 impl WindowsEngineNode {
     pub fn bootstrap(config: WindowsEngineConfig) -> Result<Self, DragonfishError> {
         std::fs::create_dir_all(&config.app_data_dir)
@@ -521,8 +545,13 @@ impl WindowsEngineNode {
         let pairing_token = load_pairing_token(&config.app_data_dir)?;
         let tls_config = parse_tls(&tls_cert.cert_pem, Path::new(&tls_cert.key_pem_path))?;
 
-        let control_listener = TcpListener::bind(config.control_bind_addr)
-            .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
+        let bind_retry_window = if config.allow_loopback_for_tests {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(5)
+        };
+        let control_listener =
+            bind_control_listener_with_retry(config.control_bind_addr, bind_retry_window)?;
         control_listener
             .set_nonblocking(true)
             .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
@@ -1638,5 +1667,39 @@ mod tests {
                 PathBuf::from("C:\\ProgramData").join("CadenceEngine"),
             ]
         );
+    }
+
+    #[test]
+    fn bind_control_listener_returns_port_conflict_when_occupied() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = occupied.local_addr().expect("occupied local addr");
+        let err = bind_control_listener_with_retry(addr, Duration::from_millis(50))
+            .expect_err("occupied port should fail with PortConflict");
+        match err {
+            DragonfishError::PortConflict {
+                role,
+                addr: actual,
+                ..
+            } => {
+                assert_eq!(role, "control");
+                assert_eq!(actual, addr);
+            }
+            other => panic!("expected PortConflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bind_control_listener_retries_and_succeeds_after_port_releases() {
+        let occupied = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = occupied.local_addr().expect("occupied local addr");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(occupied);
+        });
+
+        let listener = bind_control_listener_with_retry(addr, Duration::from_secs(2))
+            .expect("retry should succeed once port is released");
+        assert_eq!(listener.local_addr().expect("listener local addr"), addr);
+        releaser.join().expect("releaser thread");
     }
 }

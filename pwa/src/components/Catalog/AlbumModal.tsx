@@ -30,6 +30,7 @@ export interface AlbumDetailPaneProps {
   onPlayTrackInRelease?: (releaseId: string, trackId: string) => Promise<boolean> | boolean | void;
   onQueueTrack: (filePath: string, playNext?: boolean) => Promise<boolean> | boolean | void;
   onTriggerToast?: (message: string, onUndo?: () => void) => void;
+  getLastCommandError?: () => string | null;
   className?: string;
 }
 
@@ -68,6 +69,7 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
   onPlayTrack,
   onQueueTrack,
   onTriggerToast,
+  getLastCommandError,
   className = '',
 }) => {
   const [activeReleaseId, setActiveReleaseId] = useState<string>(release.id);
@@ -162,7 +164,7 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
       return true;
     }
     if (onTriggerToast) {
-      onTriggerToast(failureMessage);
+      onTriggerToast(getLastCommandError?.() || failureMessage);
     }
     return false;
   };

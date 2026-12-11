@@ -40,6 +40,7 @@ interface CatalogViewProps {
   onPlayTrackInRelease?: (releaseId: string, trackId: string) => Promise<boolean> | boolean | void;
   onQueueTrack: (filePath: string, playNext?: boolean) => Promise<boolean> | boolean | void;
   onTriggerToast?: (message: string, onUndo?: () => void) => void;
+  getLastCommandError?: () => string | null;
 }
 
 function useIsWideLayout(): boolean {
@@ -90,6 +91,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onPlayTrackInRelease,
   onQueueTrack,
   onTriggerToast,
+  getLastCommandError,
 }) => {
   const isCoreMode = engineKind === 'core';
   const localCatalog = useCatalogData({
@@ -601,6 +603,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             onPlayTrackInRelease={onPlayTrackInRelease}
             onQueueTrack={onQueueTrack}
             onTriggerToast={onTriggerToast}
+            getLastCommandError={getLastCommandError}
             className="flex-1 min-h-0"
           />
         </aside>
@@ -627,6 +630,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           onPlayTrackInRelease={onPlayTrackInRelease}
           onQueueTrack={onQueueTrack}
           onTriggerToast={onTriggerToast}
+          getLastCommandError={getLastCommandError}
         />
       )}
     </div>

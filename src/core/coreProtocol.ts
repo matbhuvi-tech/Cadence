@@ -184,6 +184,7 @@ const errorMessages = {
   incompatible_protocol: 'Core protocol version is incompatible.',
   unsupported_capability: 'Core does not support the required operation.',
   not_ready: 'Core is not ready for activation.',
+  renderer_not_selected: 'No UPnP renderer is selected or available. Choose an output device first.',
   takeover_required: 'The UPnP renderer is currently playing from an external controller. Confirm takeover before starting Core playback.',
   invalid_payload: 'Core request or response is invalid or exceeds its limit.',
   identity_mismatch: 'Core or library identity does not match this session.',

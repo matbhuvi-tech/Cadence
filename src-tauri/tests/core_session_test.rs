@@ -9,7 +9,7 @@ use std::sync::{Arc, Barrier, Mutex};
 #[derive(Default)]
 struct FakeState {
     actions: Vec<RendererAction>,
-    fail_next: bool,
+    fail_next: Option<RendererError>,
 }
 
 struct FakeRenderer(Arc<Mutex<FakeState>>);
@@ -18,8 +18,8 @@ impl Renderer for FakeRenderer {
     fn apply(&mut self, action: &RendererAction) -> Result<(), RendererError> {
         let mut state = self.0.lock().unwrap();
         state.actions.push(action.clone());
-        if std::mem::take(&mut state.fail_next) {
-            Err(RendererError)
+        if let Some(err) = state.fail_next.take() {
+            Err(err)
         } else {
             Ok(())
         }
@@ -345,7 +345,7 @@ fn direct_catalog_play_creates_an_opaque_queue_entry_without_exposing_paths() {
 #[test]
 fn renderer_failure_is_quarantined_and_retry_never_replays_an_uncertain_effect() {
     let (owner, fake) = fixture(); queue(&owner);
-    fake.lock().unwrap().fail_next = true;
+    fake.lock().unwrap().fail_next = Some(RendererError::DispatchFailed);
     let command = json!({"operation":"playback.control","action":"play","trackId":"song-a","commandId":"failed-play","expectedRevision":1});
     assert_eq!(request(&owner, command.clone())["error"]["code"], "unavailable");
     assert_eq!(request(&owner, command)["error"]["code"], "unavailable");
@@ -355,6 +355,23 @@ fn renderer_failure_is_quarantined_and_retry_never_replays_an_uncertain_effect()
     assert_eq!(mutate(&owner, "stop", json!({"operation":"playback.control","action":"stop"}))["ok"], true);
     assert_eq!(request(&owner, json!({"operation":"core.hello"}))["data"]["ready"], true);
     assert_eq!(fake.lock().unwrap().actions.len(), 2);
+}
+
+#[test]
+fn missing_renderer_returns_renderer_not_selected_without_quarantining_session() {
+    let (owner, fake) = fixture(); queue(&owner);
+    fake.lock().unwrap().fail_next = Some(RendererError::NotSelected);
+    let before = snapshot(&owner);
+    let command = json!({"operation":"playback.control","action":"play","trackId":"song-a","commandId":"no-renderer-play","expectedRevision":1});
+    let res = request(&owner, command.clone());
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["error"]["code"], "renderer_not_selected");
+    assert_eq!(request(&owner, json!({"operation":"core.hello"}))["data"]["ready"], true);
+    assert_eq!(snapshot(&owner), before);
+    // Subsequent play succeeds once a renderer is bound, without restarting the engine.
+    let retry = mutate(&owner, "retry-after-select", json!({"operation":"playback.control","action":"play","trackId":"song-a"}));
+    assert_eq!(retry["ok"], true);
+    assert_eq!(retry["data"]["playback"]["activity"], "loading");
 }
 
 #[test]

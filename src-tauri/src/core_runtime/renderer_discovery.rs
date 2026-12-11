@@ -219,6 +219,14 @@ impl DiscoveredRenderer {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredRendererEndpoint {
+    pub renderer: DiscoveredRenderer,
+    pub model_description: Option<String>,
+    pub description_url: String,
+    pub control_url: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveryReport {
     pub renderers: Vec<DiscoveredRenderer>,
@@ -258,6 +266,9 @@ impl DiscoveryReport {
 /// Backend used by the Core runtime to discover renderers on request.
 pub trait RendererDiscovery: Send {
     fn discover(&mut self) -> DiscoveryReport;
+    fn discover_with_endpoints(&mut self) -> (DiscoveryReport, Vec<DiscoveredRendererEndpoint>) {
+        (self.discover(), Vec::new())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -604,6 +615,8 @@ struct ParsedDevice {
     label: String,
     manufacturer: Option<String>,
     model: Option<String>,
+    model_description: Option<String>,
+    av_transport_path: String,
     rendering_control: bool,
     connection_manager: Option<(String, String)>,
 }
@@ -631,7 +644,7 @@ fn parse_device_description(body: &[u8], ip: Ipv4Addr, port: u16) -> Result<Pars
         return Err(Reject::BadUdn);
     }
 
-    let mut av_transport = false;
+    let mut av_transport_path = None;
     let mut rendering_control = false;
     let mut connection_manager = None;
     let mut cursor = root;
@@ -648,7 +661,9 @@ fn parse_device_description(body: &[u8], ip: Ipv4Addr, port: u16) -> Result<Pars
             continue;
         };
         if valid_service_type(service_type, AVTRANSPORT_PREFIX) {
-            av_transport |= resolve_control_path(control, ip, port).is_some();
+            if av_transport_path.is_none() {
+                av_transport_path = resolve_control_path(control, ip, port);
+            }
         } else if valid_service_type(service_type, RENDERINGCONTROL_PREFIX) {
             rendering_control = true;
         } else if valid_service_type(service_type, CONNECTIONMANAGER_PREFIX) {
@@ -659,9 +674,7 @@ fn parse_device_description(body: &[u8], ip: Ipv4Addr, port: u16) -> Result<Pars
             }
         }
     }
-    if !av_transport {
-        return Err(Reject::MissingAvTransport);
-    }
+    let av_transport_path = av_transport_path.ok_or(Reject::MissingAvTransport)?;
 
     let label = tag_text(root, "friendlyName")
         .map(sanitize_label)
@@ -677,6 +690,8 @@ fn parse_device_description(body: &[u8], ip: Ipv4Addr, port: u16) -> Result<Pars
         label,
         manufacturer: opt("manufacturer"),
         model: opt("modelName"),
+        model_description: opt("modelDescription"),
+        av_transport_path,
         rendering_control,
         connection_manager,
     })
@@ -712,7 +727,7 @@ fn probe_candidate(
     policy: DestinationPolicy,
     limits: &DiscoveryLimits,
     deadline: Instant,
-) -> Result<DiscoveredRenderer, Reject> {
+) -> Result<DiscoveredRendererEndpoint, Reject> {
     let (ip, port, path) = validate_location(announcement, policy)?;
     let addr = SocketAddr::new(IpAddr::V4(ip), port);
     let request = format!(
@@ -731,27 +746,35 @@ fn probe_candidate(
         ),
         None => CapabilityEvidence::NONE,
     };
-    Ok(DiscoveredRenderer {
-        udn: device.udn,
-        label: device.label,
-        manufacturer: device.manufacturer,
-        model: device.model,
-        rendering_control: device.rendering_control,
-        connection_manager: device.connection_manager.is_some(),
-        capability,
+    let description_url = format!("http://{addr}{path}");
+    let control_url = format!("http://{addr}{}", device.av_transport_path);
+    Ok(DiscoveredRendererEndpoint {
+        renderer: DiscoveredRenderer {
+            udn: device.udn,
+            label: device.label,
+            manufacturer: device.manufacturer,
+            model: device.model,
+            rendering_control: device.rendering_control,
+            connection_manager: device.connection_manager.is_some(),
+            capability,
+        },
+        model_description: device.model_description,
+        description_url,
+        control_url,
     })
 }
 
-/// Runs one bounded discovery pass.
-pub fn discover_with<S: SsdpSource + ?Sized>(
+/// Runs one bounded discovery pass, returning both the public report and server-side endpoints.
+pub fn discover_with_endpoints_using<S: SsdpSource + ?Sized>(
     source: &mut S,
     policy: DestinationPolicy,
     limits: &DiscoveryLimits,
-) -> DiscoveryReport {
+) -> (DiscoveryReport, Vec<DiscoveredRendererEndpoint>) {
     let started = Instant::now();
     let deadline = started + limits.total_deadline;
     let announcements = source.search(limits.ssdp_window);
     let mut report = DiscoveryReport::default();
+    let mut endpoints = Vec::new();
     let mut seen_locations = HashSet::new();
     let mut seen_udns = HashSet::new();
     let mut considered = 0usize;
@@ -769,9 +792,10 @@ pub fn discover_with<S: SsdpSource + ?Sized>(
         }
         considered += 1;
         match probe_candidate(&announcement, policy, limits, deadline) {
-            Ok(renderer) => {
-                if seen_udns.insert(renderer.udn.to_ascii_lowercase()) {
-                    report.renderers.push(renderer);
+            Ok(endpoint) => {
+                if seen_udns.insert(endpoint.renderer.udn.to_ascii_lowercase()) {
+                    report.renderers.push(endpoint.renderer.clone());
+                    endpoints.push(endpoint);
                 } else {
                     report.duplicates_ignored += 1;
                 }
@@ -787,6 +811,12 @@ pub fn discover_with<S: SsdpSource + ?Sized>(
     report
         .renderers
         .sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.udn.cmp(&b.udn)));
+    endpoints.sort_by(|a, b| {
+        a.renderer
+            .label
+            .cmp(&b.renderer.label)
+            .then_with(|| a.renderer.udn.cmp(&b.renderer.udn))
+    });
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     crate::diag_log!(
         crate::diagnostics::DiagCategory::DeviceDiscovery,
@@ -800,7 +830,16 @@ pub fn discover_with<S: SsdpSource + ?Sized>(
         report.timed_out,
         report.truncated
     );
-    report
+    (report, endpoints)
+}
+
+/// Runs one bounded discovery pass.
+pub fn discover_with<S: SsdpSource + ?Sized>(
+    source: &mut S,
+    policy: DestinationPolicy,
+    limits: &DiscoveryLimits,
+) -> DiscoveryReport {
+    discover_with_endpoints_using(source, policy, limits).0
 }
 
 /// Production discovery backend: SSDP announcements validated and probed read-only.
@@ -830,6 +869,10 @@ impl<S: SsdpSource> SsdpRendererDiscovery<S> {
 impl<S: SsdpSource> RendererDiscovery for SsdpRendererDiscovery<S> {
     fn discover(&mut self) -> DiscoveryReport {
         discover_with(&mut self.source, self.policy, &self.limits)
+    }
+
+    fn discover_with_endpoints(&mut self) -> (DiscoveryReport, Vec<DiscoveredRendererEndpoint>) {
+        discover_with_endpoints_using(&mut self.source, self.policy, &self.limits)
     }
 }
 

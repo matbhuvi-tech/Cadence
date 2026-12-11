@@ -269,6 +269,8 @@ export function useRemoteSocket() {
   const coreJumpTailRef = useRef(Promise.resolve(false));
   const coreJumpRequestRef = useRef<object | null>(null);
   const corePlayerOverridesRef = useRef<{ volume?: number; purityMode?: boolean }>({});
+  const lastCommandErrorRef = useRef<string | null>(null);
+  const getLastCommandError = useCallback(() => lastCommandErrorRef.current, []);
   const lockScreenControlsRef = useRef<boolean>(lockScreenControls);
   const statusRef = useRef<PlaybackStatus>(status);
   const isConnectedRef = useRef<boolean>(isConnected);
@@ -523,7 +525,7 @@ export function useRemoteSocket() {
     }
   }, []);
 
-  const refreshOutputDevices = useCallback(async () => {
+  const loadOutputDevices = useCallback(async (scan: boolean) => {
     const profile = activeProfileRef.current;
     if (!profile?.baseUrl) return;
     if (profile.engineKind === 'core') {
@@ -533,7 +535,24 @@ export function useRemoteSocket() {
       setIsLoadingDevices(true);
       setDeviceError(null);
       try {
-        const outputs = await client.listOutputs();
+        let outputs: CoreOutputDevice[] | null = null;
+        if (scan && typeof client.scanOutputs === 'function') {
+          try {
+            outputs = await client.scanOutputs();
+            if (outputs === null) {
+              outputs = await client.listOutputs();
+            }
+          } catch (scanErr) {
+            if (scanErr instanceof CoreClientError && scanErr.code === 'discovery_deferred') {
+              outputs = await client.listOutputs();
+              if (isCurrent()) setDeviceError(scanErr.message);
+            } else {
+              throw scanErr;
+            }
+          }
+        } else {
+          outputs = await client.listOutputs();
+        }
         if (!isCurrent()) return;
         setCanRefreshOutputs(outputs !== null);
         coreOutputsRef.current = outputs ?? [];
@@ -561,6 +580,8 @@ export function useRemoteSocket() {
       setIsLoadingDevices(false);
     }
   }, []);
+
+  const refreshOutputDevices = useCallback(() => loadOutputDevices(true), [loadOutputDevices]);
 
   const changeOutputDevice = useCallback(
     async (deviceName: string) => {
@@ -596,12 +617,12 @@ export function useRemoteSocket() {
         await selectOutputDevice(profile.token, deviceName, profile.baseUrl);
       } catch (err) {
         setDeviceError(err instanceof Error ? err.message : 'Could not change output device.');
-        await refreshOutputDevices();
+        await loadOutputDevices(false);
       } finally {
         setIsChangingDevice(false);
       }
     },
-    [refreshCorePassiveSnapshot, refreshOutputDevices]
+    [loadOutputDevices, refreshCorePassiveSnapshot]
   );
 
   const selectServerProfile = useCallback(
@@ -806,7 +827,7 @@ export function useRemoteSocket() {
           setError(null);
           setConnectionDiagnostic(null);
           mobileDiagnostics.record('connect_success', `core url=${target.baseUrl}`);
-          void refreshOutputDevices();
+          void loadOutputDevices(false);
           if (prepared.snapshot.playback.activity === 'loading') {
             scheduleCoreLoadingSettleCheck();
           } else {
@@ -888,7 +909,7 @@ export function useRemoteSocket() {
           setError(null);
           setConnectionDiagnostic(null);
           mobileDiagnostics.record('connect_success', `core url=${target.baseUrl}`);
-          void refreshOutputDevices();
+          void loadOutputDevices(false);
           fetchQueue(target.token, target.baseUrl).then(applyRemoteQueue).catch(() => {});
         };
 
@@ -1078,7 +1099,7 @@ export function useRemoteSocket() {
 
         const profile = activeProfileRef.current;
         if (profile?.token && profile.baseUrl) {
-          void refreshOutputDevices();
+          void loadOutputDevices(false);
           fetchQueue(profile.token, profile.baseUrl).then(applyRemoteQueue).catch(() => {});
         }
       });
@@ -1338,6 +1359,7 @@ export function useRemoteSocket() {
   // Command dispatcher with full pinned HTTP REST fallback
   const sendCommand = useCallback(
     async (cmd: Record<string, unknown>): Promise<boolean> => {
+      lastCommandErrorRef.current = null;
       const profile = activeProfileRef.current;
 
       if (profile?.engineKind === 'core') {
@@ -1350,7 +1372,9 @@ export function useRemoteSocket() {
         }
         const action = typeof cmd.action === 'string' ? cmd.action : '';
         if (snap.catalog.nextCursor && ['play_release', 'play_track_in_release', 'queue_release'].includes(action)) {
-          setConflictEvent('The album is still loading. Wait for the library to finish loading and try again.');
+          const msg = 'The album is still loading. Wait for the library to finish loading and try again.';
+          lastCommandErrorRef.current = msg;
+          setConflictEvent(msg);
           return false;
         }
         const makeCmdId = (tag: string) =>
@@ -1403,25 +1427,31 @@ export function useRemoteSocket() {
             if (coreClientRef.current !== client || manualDisconnectRef.current) return null;
             if (err instanceof CoreClientError && err.code === 'stale_revision' && err.snapshot) {
               confirmCoreCommand(err.snapshot, profile);
-              setConflictEvent(coreCmd.operation === 'queue.replace' ||
+              const msg = coreCmd.operation === 'queue.replace' ||
                 (coreCmd.operation === 'playback.control' && coreCmd.action === 'play_selection')
                 ? 'The queue changed. Review the updated queue and try again.'
-                : 'Playback changed. Try the action again.');
+                : 'Playback changed. Try the action again.';
+              lastCommandErrorRef.current = msg;
+              setConflictEvent(msg);
               return null;
             }
             if (
               err instanceof CoreClientError &&
               (err.code === 'takeover_required' ||
                 err.code === 'not_ready' ||
+                err.code === 'renderer_not_selected' ||
                 err.code === 'unsupported_capability' ||
                 err.code === 'invalid_payload')
             ) {
+              lastCommandErrorRef.current = err.message;
               setIsConnected(true);
               setError(err.message);
               return null;
             }
+            const lostMsg = 'Connection lost. Playback may still be continuing.';
+            lastCommandErrorRef.current = lostMsg;
             setIsConnected(false);
-            setError('Connection lost. Playback may still be continuing.');
+            setError(lostMsg);
             return null;
           }
         };
@@ -1434,7 +1464,10 @@ export function useRemoteSocket() {
             typeof cmd.track_id === 'string')
         ) {
           const relTracks = resolveReleaseTracks(cmd.release_id as string);
-          if (relTracks.length === 0) return false;
+          if (relTracks.length === 0) {
+            lastCommandErrorRef.current = 'Album tracks are not loaded yet. Refresh the library and try again.';
+            return false;
+          }
           const targetTrackId =
             action === 'play_track_in_release' ? (cmd.track_id as string) : relTracks[0].id;
           if (!relTracks.some((track) => track.id === targetTrackId)) return false;
@@ -1459,7 +1492,10 @@ export function useRemoteSocket() {
 
         if (action === 'queue_release' && typeof cmd.release_id === 'string') {
           const relTracks = resolveReleaseTracks(cmd.release_id);
-          if (relTracks.length === 0) return false;
+          if (relTracks.length === 0) {
+            lastCommandErrorRef.current = 'Album tracks are not loaded yet. Refresh the library and try again.';
+            return false;
+          }
           const added = relTracks.map((t, idx) => ({
             entryId: `qe_${Date.now().toString(36)}_${idx}`,
             trackId: t.id,
@@ -1833,6 +1869,7 @@ export function useRemoteSocket() {
     connect,
     disconnect,
     sendCommand,
+    getLastCommandError,
     playPause,
     nextTrack,
     prevTrack,

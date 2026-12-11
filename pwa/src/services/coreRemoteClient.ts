@@ -29,6 +29,8 @@ export type CoreErrorCode =
   | 'untrusted_peer'
   | 'identity_mismatch'
   | 'not_ready'
+  | 'renderer_not_selected'
+  | 'discovery_deferred'
   | 'takeover_required'
   | 'invalid_payload'
   | 'stale_revision'
@@ -196,6 +198,10 @@ function defaultMessageForCode(code: CoreErrorCode): string {
       return 'The responder does not match the selected Core engine and library identity.';
     case 'not_ready':
       return 'Cadence Core is not ready yet.';
+    case 'renderer_not_selected':
+      return 'No UPnP renderer is selected or available. Choose an output device first.';
+    case 'discovery_deferred':
+      return 'Output scan is temporarily deferred. Wait a moment and try again.';
     case 'takeover_required':
       return 'The UPnP renderer is currently playing from an external controller. Confirm takeover before starting Core playback.';
     case 'stale_revision':
@@ -257,6 +263,34 @@ export function parseCoreDescriptor(
     capabilities,
     ready: true,
   };
+}
+
+function parseCoreOutputList(raw: unknown): CoreOutputDevice[] {
+  const obj = assertRecord(raw);
+  if (!Array.isArray(obj.outputs)) throw new CoreClientError('invalid_payload');
+  const out: CoreOutputDevice[] = [];
+  for (const item of obj.outputs) {
+    if (!item || typeof item !== 'object') continue;
+    const r = item as Record<string, unknown>;
+    if (r.isAvailable === false) continue;
+    const id = typeof r.id === 'string' ? r.id.trim() : '';
+    const label =
+      typeof r.displayName === 'string' && r.displayName.trim()
+        ? r.displayName.trim()
+        : typeof r.label === 'string' && r.label.trim()
+        ? r.label.trim()
+        : id;
+    const transport = typeof r.transport === 'string' ? r.transport : 'wasapi';
+    if (id) {
+      out.push({
+        id,
+        label,
+        transport,
+        isActive: Boolean(r.isActive),
+      });
+    }
+  }
+  return out;
 }
 
 function parseCoreCatalogTrack(item: unknown): CoreCatalogTrack {
@@ -685,8 +719,8 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
 
     const errObj = assertRecord(obj.error);
     const code = typeof errObj.code === 'string' ? errObj.code : 'unavailable';
-    // Engines without the v2 output-list operation reject this request as an invalid payload.
-    if (payload.operation === 'outputs.list' &&
+    // Engines without the v2 output-list/scan operations reject these requests as invalid payloads.
+    if ((payload.operation === 'outputs.list' || payload.operation === 'outputs.scan') &&
         (code === 'invalid_payload' || code === 'incompatible_protocol')) {
       throw new CoreClientError('unsupported_capability');
     }
@@ -700,10 +734,20 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       code === 'untrusted_peer' ||
       code === 'identity_mismatch' ||
       code === 'not_ready' ||
+      code === 'renderer_not_selected' ||
+      code === 'discovery_deferred' ||
       code === 'takeover_required' ||
       code === 'invalid_payload'
     ) {
-      throw new CoreClientError(code);
+      const customMessage =
+        typeof errObj.message === 'string' && errObj.message.trim()
+          ? errObj.message.trim()
+          : code === 'discovery_deferred' && errObj.reason === 'playback_active'
+          ? 'Stop playback before scanning for UPnP renderers.'
+          : code === 'discovery_deferred' && errObj.reason === 'cooldown_active'
+          ? 'Playback cooldown is active. Wait a few seconds before scanning.'
+          : undefined;
+      throw new CoreClientError(code, customMessage);
     }
     throw new CoreClientError('unavailable');
   }
@@ -826,31 +870,19 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
         if (err instanceof CoreClientError && err.code === 'unsupported_capability') return null;
         throw err;
       }
-      const obj = assertRecord(raw);
-      if (!Array.isArray(obj.outputs)) throw new CoreClientError('invalid_payload');
-      const out: CoreOutputDevice[] = [];
-      for (const item of obj.outputs) {
-        if (!item || typeof item !== 'object') continue;
-        const r = item as Record<string, unknown>;
-        if (r.isAvailable === false) continue;
-        const id = typeof r.id === 'string' ? r.id.trim() : '';
-        const label =
-          typeof r.displayName === 'string' && r.displayName.trim()
-            ? r.displayName.trim()
-            : typeof r.label === 'string' && r.label.trim()
-            ? r.label.trim()
-            : id;
-        const transport = typeof r.transport === 'string' ? r.transport : 'wasapi';
-        if (id) {
-          out.push({
-            id,
-            label,
-            transport,
-            isActive: Boolean(r.isActive),
-          });
-        }
+      return parseCoreOutputList(raw);
+    },
+
+    async scanOutputs(): Promise<CoreOutputDevice[] | null> {
+      await ensureHello(false);
+      let raw: unknown;
+      try {
+        raw = await requestCore({ protocolVersion: 2, operation: 'outputs.scan' });
+      } catch (err) {
+        if (err instanceof CoreClientError && err.code === 'unsupported_capability') return null;
+        throw err;
       }
-      return out;
+      return parseCoreOutputList(raw);
     },
 
     async setOutput(outputId: string): Promise<void> {

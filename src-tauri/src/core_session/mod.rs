@@ -59,8 +59,13 @@ impl RendererAction {
     }
 }
 
-#[derive(Debug)]
-pub struct RendererError;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RendererError {
+    /// No renderer was selected or bound before any transport command was sent.
+    NotSelected,
+    /// A transport command failed during or after dispatch; device state is uncertain.
+    DispatchFailed,
+}
 
 pub trait Renderer: Send {
     /// Exactly one bounded control submission; errors may mean an uncertain effect.
@@ -681,13 +686,21 @@ impl<R: Renderer> SessionOwner<R> {
         effect: Option<RendererAction>,
     ) -> Result<()> {
         if let Some(effect) = effect {
-            if session.renderer.apply(&effect).is_err() {
-                // Never replay an uncertain effect. Keep the attempted projection,
-                // quarantine authority and invalidate events until explicit Stop ACK.
-                next.ready = false;
-                next.run = None;
-                session.state = next;
-                return Err(ErrorCode::Unavailable);
+            match session.renderer.apply(&effect) {
+                Ok(()) => {}
+                Err(RendererError::NotSelected) => {
+                    // No transport command was dispatched; keep authoritative state intact
+                    // and ready = true so the remote stays usable without restarting.
+                    return Err(ErrorCode::RendererNotSelected);
+                }
+                Err(RendererError::DispatchFailed) => {
+                    // Never replay an uncertain effect. Keep the attempted projection,
+                    // quarantine authority and invalidate events until explicit Stop ACK.
+                    next.ready = false;
+                    next.run = None;
+                    session.state = next;
+                    return Err(ErrorCode::Unavailable);
+                }
             }
         }
         session.state = next;

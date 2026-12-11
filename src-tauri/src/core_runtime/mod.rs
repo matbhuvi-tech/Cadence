@@ -82,12 +82,12 @@ impl<R> Clone for SharedRenderer<R> {
 impl<R: Renderer> Renderer for SharedRenderer<R> {
     fn apply(&mut self, action: &RendererAction) -> Result<(), RendererError> {
         if let RendererAction::Play { entry, .. } = action {
-            let admitted = self.admitted_ids.lock().map_err(|_| RendererError)?;
+            let admitted = self.admitted_ids.lock().map_err(|_| RendererError::DispatchFailed)?;
             if !admitted.contains(&entry.track_id) {
-                return Err(RendererError);
+                return Err(RendererError::DispatchFailed);
             }
         }
-        let mut guard = self.inner.lock().map_err(|_| RendererError)?;
+        let mut guard = self.inner.lock().map_err(|_| RendererError::DispatchFailed)?;
         guard.apply(action)
     }
 }
@@ -130,6 +130,16 @@ impl DiagnosticsSnapshotOptions {
     }
 }
 
+pub(crate) enum DiscoveryRequestKind {
+    RendererDiscover { request_id: Option<Value> },
+    OutputsScan,
+}
+
+pub(crate) struct AsyncDiscoveryTask {
+    pub kind: DiscoveryRequestKind,
+    pub discovery: Box<dyn renderer_discovery::RendererDiscovery>,
+}
+
 pub struct HeadlessCoreRuntime<
     R: Renderer,
     P: PlatformProbe = SystemPlatformProbe,
@@ -150,6 +160,7 @@ pub struct HeadlessCoreRuntime<
     track_db_ids: HashMap<String,String>,
     public_track_ids: HashMap<String,String>,
     renderer_discovery: Option<Box<dyn renderer_discovery::RendererDiscovery>>,
+    discovery_in_flight: bool,
     last_discovery_at: Option<Instant>,
     idle_gate: Arc<enrichment::worker::EnrichmentIdleGate>,
     enrichment_gates: Arc<enrichment::gate::GateRegistry>,
@@ -228,6 +239,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             track_db_ids,
             public_track_ids,
             renderer_discovery: None,
+            discovery_in_flight: false,
             last_discovery_at: None,
             idle_gate,
             enrichment_gates,
@@ -293,6 +305,9 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         });
         if !well_formed {
             return fail("invalid_payload", json!({}));
+        }
+        if self.discovery_in_flight {
+            return fail("discovery_deferred", json!({ "reason": "in_progress" }));
         }
         if self.renderer_discovery.is_none() {
             return fail("discovery_unavailable", json!({}));
@@ -1726,6 +1741,113 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             _ => "Engine storage is unavailable.".into(),
         };
         json!({"ok": false, "error": {"code": code, "message": message}})
+    }
+
+    pub(crate) fn try_prepare_async_discovery(
+        &mut self,
+        body_bytes: &[u8],
+        now: Instant,
+    ) -> Option<Result<AsyncDiscoveryTask, Value>> {
+        if body_bytes.len() > MAX_MESSAGE_BYTES {
+            return None;
+        }
+        let parsed = serde_json::from_slice::<Value>(body_bytes).ok()?;
+        let op = parsed.get("operation").and_then(Value::as_str)?;
+        let fail = |code: &str, extra: Value| {
+            let mut error = json!({ "code": code });
+            if let (Some(e), Some(x)) = (error.as_object_mut(), extra.as_object()) {
+                e.extend(x.clone());
+            }
+            json!({ "ok": false, "error": error })
+        };
+
+        let kind = match op {
+            "renderer.discover" => {
+                if parsed.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
+                    return Some(Err(fail("incompatible_protocol", json!({}))));
+                }
+                let allowed = ["protocolVersion", "operation", "engineId", "libraryId", "requestId"];
+                let well_formed = parsed.as_object().is_some_and(|o| {
+                    o.keys().all(|k| allowed.contains(&k.as_str()))
+                        && o.get("requestId")
+                            .map_or(true, |v| v.as_str().is_some_and(|s| s.len() <= 64))
+                        && o.get("engineId")
+                            .map_or(true, |v| v.as_str() == Some(self.config.engine_id.as_str()))
+                        && o.get("libraryId")
+                            .map_or(true, |v| v.as_str() == Some(self.config.library_id.as_str()))
+                });
+                if !well_formed {
+                    return Some(Err(fail("invalid_payload", json!({}))));
+                }
+                DiscoveryRequestKind::RendererDiscover {
+                    request_id: parsed.get("requestId").cloned(),
+                }
+            }
+            "outputs.scan" => {
+                if !self.discovery_in_flight && self.renderer_discovery.is_none() {
+                    // Windows Engine handles outputs.scan synchronously via its own extra_op_handler.
+                    return None;
+                }
+                if parsed.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
+                    return Some(Err(fail("incompatible_protocol", json!({}))));
+                }
+                if parsed.get("engineId").and_then(Value::as_str) != Some(self.config.engine_id.as_str())
+                    || parsed.get("libraryId").and_then(Value::as_str)
+                        != Some(self.config.library_id.as_str())
+                {
+                    return Some(Err(fail("identity_mismatch", json!({}))));
+                }
+                DiscoveryRequestKind::OutputsScan
+            }
+            _ => return None,
+        };
+
+        if self.discovery_in_flight {
+            return Some(Err(fail("discovery_deferred", json!({ "reason": "in_progress" }))));
+        }
+        if self.renderer_discovery.is_none() {
+            return Some(Err(fail("discovery_unavailable", json!({}))));
+        }
+        match self.ensure_storage_idle_at(now) {
+            Ok(()) => {}
+            Err(RuntimeError::TransportNotIdle) => {
+                return Some(Err(fail(
+                    "discovery_deferred",
+                    json!({ "reason": "playback_active" }),
+                )))
+            }
+            Err(RuntimeError::CooldownActive { remaining_ms }) => {
+                return Some(Err(fail(
+                    "discovery_deferred",
+                    json!({ "reason": "cooldown_active", "retryAfterMs": remaining_ms }),
+                )))
+            }
+            Err(_) => return Some(Err(fail("not_ready", json!({})))),
+        }
+        if let Some(last) = self.last_discovery_at {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < renderer_discovery::MIN_DISCOVERY_INTERVAL {
+                let retry = (renderer_discovery::MIN_DISCOVERY_INTERVAL - elapsed).as_millis() as u64;
+                return Some(Err(fail(
+                    "discovery_deferred",
+                    json!({ "reason": "rate_limited", "retryAfterMs": retry.max(1) }),
+                )));
+            }
+        }
+        let Some(discovery) = self.renderer_discovery.take() else {
+            return Some(Err(fail("discovery_unavailable", json!({}))));
+        };
+        self.discovery_in_flight = true;
+        self.last_discovery_at = Some(now);
+        Some(Ok(AsyncDiscoveryTask { kind, discovery }))
+    }
+
+    pub(crate) fn finish_renderer_discovery(
+        &mut self,
+        discovery: Box<dyn renderer_discovery::RendererDiscovery>,
+    ) {
+        self.renderer_discovery = Some(discovery);
+        self.discovery_in_flight = false;
     }
 
     pub(crate) fn try_prepare_async_curate(

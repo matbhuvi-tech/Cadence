@@ -32,15 +32,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::renderer_discovery::{
+    DiscoveredRendererEndpoint, RendererDiscovery, SsdpRendererDiscovery,
+};
 use super::upnp_session::{
-    apply_reconcile_probe_to_runtime, discover_rs130_device, inspect_rs130_description,
-    load_or_seed_renderer_profiles, load_track_media_meta, query_renderer_state,
-    validate_advertised_lan_ip, ActiveMediaSession, CoreMediaServer, RendererPacerProfileFile,
-    RendererPacingValues, Rs130DeviceDescriptor, TrackMediaMeta, UpnpBridgeRenderer,
+    apply_reconcile_probe_to_runtime, inspect_rs130_description, load_or_seed_renderer_profiles,
+    load_track_media_meta, query_renderer_state, validate_advertised_lan_ip, ActiveMediaSession,
+    CoreMediaServer, CorePacerConfig, RendererPacerProfileFile, RendererPacingValues,
+    Rs130DeviceDescriptor, TrackMediaMeta, UpnpBridgeRenderer,
 };
 use super::{
-    HeadlessConfig, HeadlessCoreRuntime, MemoryLocker, PlatformProbe, RuntimeError,
-    SystemMemoryLocker, SystemPlatformProbe, DEFAULT_CONTAINER_HEADROOM_BYTES,
+    AsyncDiscoveryTask, DiscoveryRequestKind, HeadlessConfig, HeadlessCoreRuntime, MemoryLocker,
+    PlatformProbe, RuntimeError, SystemMemoryLocker, SystemPlatformProbe,
+    DEFAULT_CONTAINER_HEADROOM_BYTES,
 };
 use crate::core_session::{
     Output, Renderer, RendererAction, RendererError, MAX_MESSAGE_BYTES,
@@ -49,8 +53,11 @@ use crate::core_session::{
 /// Default HTTPS/WSS controller port for TrueNAS Dragonfish deployments.
 pub const DEFAULT_CONTROL_PORT: u16 = 4040;
 
-/// Default HTTP UPnP media port for HiFi ROSE RS130 delivery.
+/// Default HTTP UPnP media port for paced UPnP renderer delivery.
 pub const DEFAULT_MEDIA_PORT: u16 = 18890;
+
+/// Stable v1 output slot identifier for Linux UPnP renderer projections.
+const DEFAULT_UPNP_OUTPUT_ID: &str = "upnp-renderer";
 
 /// Current persistent Dragonfish state/schema version.
 pub const DRAGONFISH_SCHEMA_VERSION: u32 = 1;
@@ -109,6 +116,10 @@ pub struct PersistedNodeIdentity {
     pub library_id: String,
     pub label: String,
     pub pinned_rs130_udn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_renderer_udn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_renderer_label: Option<String>,
     pub schema_version: u32,
     pub app_version: String,
     pub created_at: String,
@@ -215,57 +226,14 @@ impl DragonfishError {
 }
 
 struct DragonfishRenderer {
-    bridge: Option<UpnpBridgeRenderer>,
-    renderer_profiles: RendererPacerProfileFile,
-    renderer_pacing_overrides: HashMap<String, RendererPacingValues>,
-    discovered_control_url: Arc<Mutex<Option<String>>>,
-    pinned_rs130_udn: Option<String>,
+    bridge: Arc<Mutex<Option<UpnpBridgeRenderer>>>,
     allow_loopback_for_tests: bool,
-    media_server_addr: SocketAddr,
-    advertised_ip: Ipv4Addr,
-    active_session: Arc<Mutex<Option<Arc<ActiveMediaSession>>>>,
-    paused_flag: Arc<AtomicBool>,
-    shared_buffers: SharedTrackBuffers,
+    require_selected_renderer: Arc<AtomicBool>,
     track_meta: Arc<Mutex<HashMap<String, TrackMediaMeta>>>,
     db_path: PathBuf,
 }
 
 impl DragonfishRenderer {
-    fn resolve_device_if_needed(&mut self) {
-        if self.bridge.is_some() {
-            return;
-        }
-        let has_explicit_desc = std::env::var("CADENCE_RS130_DESC_URL")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
-        if self.allow_loopback_for_tests && !has_explicit_desc {
-            return;
-        }
-        let desc = resolve_rs130_target(self.pinned_rs130_udn.as_deref(), self.allow_loopback_for_tests);
-        if let Some(device) = desc {
-            if let Ok(mut ctrl) = self.discovered_control_url.lock() {
-                *ctrl = Some(device.control_url.clone());
-            }
-            let (_profile_id, base_config) = self.renderer_profiles.resolve_for_device(&device);
-            let pacer_config = self.renderer_pacing_overrides
-                .get(&normalize_renderer_udn(&device.udn))
-                .copied()
-                .map(|values| values.apply_to(base_config))
-                .unwrap_or(base_config);
-            self.bridge = Some(UpnpBridgeRenderer {
-                device,
-                established_uri: None,
-                pacer_config,
-                media_server_addr: self.media_server_addr,
-                advertised_ip: self.advertised_ip,
-                active_session: Arc::clone(&self.active_session),
-                paused_flag: Arc::clone(&self.paused_flag),
-                shared_buffers: Arc::clone(&self.shared_buffers),
-                track_meta: Arc::clone(&self.track_meta),
-            });
-        }
-    }
-
     fn ensure_track_meta_loaded(&self, track_id: &str) {
         let missing = self
             .track_meta
@@ -280,6 +248,307 @@ impl DragonfishRenderer {
             }
         }
     }
+}
+
+struct LinuxRendererRegistry {
+    app_data_dir: PathBuf,
+    renderer_profiles: RendererPacerProfileFile,
+    renderer_pacing_overrides: HashMap<String, RendererPacingValues>,
+    media_server_addr: SocketAddr,
+    advertised_ip: Ipv4Addr,
+    active_session: Arc<Mutex<Option<Arc<ActiveMediaSession>>>>,
+    paused_flag: Arc<AtomicBool>,
+    shared_buffers: SharedTrackBuffers,
+    track_meta: Arc<Mutex<HashMap<String, TrackMediaMeta>>>,
+    discovered_control_url: Arc<Mutex<Option<String>>>,
+    bridge_slot: Arc<Mutex<Option<UpnpBridgeRenderer>>>,
+    selected_udn: Option<String>,
+    selected_label: Option<String>,
+    discovered: HashMap<String, DiscoveredRendererEndpoint>,
+    manual_override: Option<Rs130DeviceDescriptor>,
+}
+
+fn format_descriptor_label(desc: &Rs130DeviceDescriptor) -> String {
+    match desc
+        .model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        Some(model) if !desc.friendly_name.contains(model) => {
+            format!("{} ({})", desc.friendly_name, model)
+        }
+        _ => desc.friendly_name.clone(),
+    }
+}
+
+fn offline_renderer_label(saved_label: &Option<String>) -> String {
+    match saved_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(label) => {
+            if label.ends_with(" (Offline)") {
+                label.to_string()
+            } else {
+                format!("{label} (Offline)")
+            }
+        }
+        None => "UPnP Renderer (Offline)".into(),
+    }
+}
+
+impl LinuxRendererRegistry {
+    fn device_from_endpoint(ep: &DiscoveredRendererEndpoint) -> Rs130DeviceDescriptor {
+        Rs130DeviceDescriptor {
+            udn: ep.renderer.udn.clone(),
+            friendly_name: ep.renderer.label.clone(),
+            model_name: ep.renderer.model.clone(),
+            model_description: ep.model_description.clone(),
+            manufacturer: ep.renderer.manufacturer.clone(),
+            description_url: ep.description_url.clone(),
+            control_url: ep.control_url.clone(),
+        }
+    }
+
+    fn build_bridge(&self, device: Rs130DeviceDescriptor) -> UpnpBridgeRenderer {
+        let (_profile_id, base_config) = self.renderer_profiles.resolve_for_device(&device);
+        let pacer_config = self
+            .renderer_pacing_overrides
+            .get(&normalize_renderer_udn(&device.udn))
+            .copied()
+            .map(|values| values.apply_to(base_config))
+            .unwrap_or(base_config);
+        UpnpBridgeRenderer {
+            device,
+            established_uri: None,
+            pacer_config,
+            media_server_addr: self.media_server_addr,
+            advertised_ip: self.advertised_ip,
+            active_session: Arc::clone(&self.active_session),
+            paused_flag: Arc::clone(&self.paused_flag),
+            shared_buffers: Arc::clone(&self.shared_buffers),
+            track_meta: Arc::clone(&self.track_meta),
+        }
+    }
+
+    fn bind_device(&mut self, device: Rs130DeviceDescriptor, label: String) {
+        let norm_udn = normalize_renderer_udn(&device.udn);
+        if let Ok(mut ctrl) = self.discovered_control_url.lock() {
+            *ctrl = Some(device.control_url.clone());
+        }
+        let bridge = self.build_bridge(device);
+        if let Ok(mut guard) = self.bridge_slot.lock() {
+            *guard = Some(bridge);
+        }
+        self.selected_udn = Some(norm_udn);
+        self.selected_label = Some(label);
+    }
+
+    fn clear_active_bridge(&self) {
+        if let Ok(mut ctrl) = self.discovered_control_url.lock() {
+            *ctrl = None;
+        }
+        if let Ok(mut guard) = self.bridge_slot.lock() {
+            *guard = None;
+        }
+    }
+
+    fn active_bridge_udn(&self) -> Option<String> {
+        self.bridge_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| normalize_renderer_udn(&b.device.udn)))
+    }
+
+    fn list_outputs_json(&self) -> Vec<Value> {
+        let active_udn = self.active_bridge_udn().or_else(|| self.selected_udn.clone());
+        let mut items: Vec<(String, String, Value)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        for (norm_udn, ep) in &self.discovered {
+            seen.insert(norm_udn.clone());
+            let is_active = active_udn.as_deref() == Some(norm_udn.as_str());
+            items.push((
+                ep.renderer.label.clone(),
+                ep.renderer.udn.clone(),
+                json!({
+                    "id": ep.renderer.udn,
+                    "udn": ep.renderer.udn,
+                    "displayName": ep.renderer.label,
+                    "label": ep.renderer.label,
+                    "transport": "upnp",
+                    "isActive": is_active,
+                    "isAvailable": true,
+                    "manufacturer": ep.renderer.manufacturer,
+                    "model": ep.renderer.model,
+                    "capability": {
+                        "evidence": if ep.renderer.capability.from_sink_protocol_info { "sink_protocol_info" } else { "none" },
+                        "pcm": ep.renderer.capability.pcm.as_str(),
+                        "dsd": ep.renderer.capability.dsd.as_str(),
+                    }
+                }),
+            ));
+        }
+
+        if let Some(desc) = &self.manual_override {
+            let norm_udn = normalize_renderer_udn(&desc.udn);
+            if seen.insert(norm_udn.clone()) {
+                let label = format_descriptor_label(desc);
+                let is_active = active_udn.as_deref() == Some(norm_udn.as_str());
+                items.push((
+                    label.clone(),
+                    desc.udn.clone(),
+                    json!({
+                        "id": desc.udn,
+                        "udn": desc.udn,
+                        "displayName": label,
+                        "label": label,
+                        "transport": "upnp",
+                        "isActive": is_active,
+                        "isAvailable": true,
+                        "manufacturer": desc.manufacturer,
+                        "model": desc.model_name,
+                    }),
+                ));
+            }
+        }
+
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        items.into_iter().map(|(_, _, value)| value).collect()
+    }
+
+    fn apply_discovery_endpoints(
+        &mut self,
+        endpoints: Vec<DiscoveredRendererEndpoint>,
+        can_rebind_idle: bool,
+    ) -> Option<Output> {
+        self.discovered.clear();
+        for ep in endpoints {
+            self.discovered
+                .insert(normalize_renderer_udn(&ep.renderer.udn), ep);
+        }
+        if !can_rebind_idle || self.manual_override.is_some() {
+            return None;
+        }
+        let selected_norm = self.selected_udn.clone()?;
+        if let Some(ep) = self.discovered.get(&selected_norm).cloned() {
+            let label = ep.renderer.label.clone();
+            let device = Self::device_from_endpoint(&ep);
+            self.bind_device(device, label.clone());
+            Some(Output {
+                id: DEFAULT_UPNP_OUTPUT_ID.into(),
+                label,
+                transport: "upnp".into(),
+            })
+        } else {
+            self.clear_active_bridge();
+            Some(Output {
+                id: DEFAULT_UPNP_OUTPUT_ID.into(),
+                label: offline_renderer_label(&self.selected_label),
+                transport: "upnp".into(),
+            })
+        }
+    }
+
+    fn select_output(&mut self, target_id: &str) -> Result<Output, Value> {
+        let target_norm = normalize_renderer_udn(target_id);
+        if target_norm.is_empty() {
+            return Err(json!({
+                "ok": false,
+                "error": { "code": "invalid_payload", "message": "Output identifier is required." }
+            }));
+        }
+        let found = if let Some(ep) = self.discovered.get(&target_norm) {
+            Some((Self::device_from_endpoint(ep), ep.renderer.label.clone()))
+        } else if let Some(desc) = &self.manual_override {
+            if normalize_renderer_udn(&desc.udn) == target_norm
+                || target_id == DEFAULT_UPNP_OUTPUT_ID
+            {
+                Some((desc.clone(), format_descriptor_label(desc)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some((device, label)) = found else {
+            return Err(json!({
+                "ok": false,
+                "error": {
+                    "code": "not_found",
+                    "message": "Selected UPnP renderer is unavailable. Refresh devices and try again."
+                }
+            }));
+        };
+
+        let raw_udn = device.udn.clone();
+        if let Err(err) = persist_selected_renderer(&self.app_data_dir, Some(&raw_udn), Some(&label))
+        {
+            return Err(json!({
+                "ok": false,
+                "error": { "code": "unavailable", "message": err.user_message() }
+            }));
+        }
+        self.bind_device(device, label.clone());
+        Ok(Output {
+            id: DEFAULT_UPNP_OUTPUT_ID.into(),
+            label,
+            transport: "upnp".into(),
+        })
+    }
+
+    fn current_pacing_context(
+        &self,
+    ) -> Option<(
+        String,
+        RendererPacingValues,
+        RendererPacingValues,
+        CorePacerConfig,
+    )> {
+        let active_udn = self.active_bridge_udn().or_else(|| self.selected_udn.clone())?;
+        if let Ok(guard) = self.bridge_slot.lock() {
+            if let Some(bridge) = guard.as_ref() {
+                let (wired, wifi, base) =
+                    self.renderer_profiles.recommendations_for_device(&bridge.device);
+                return Some((active_udn, wired, wifi, base));
+            }
+        }
+        if let Some(ep) = self.discovered.get(&active_udn) {
+            let desc = Self::device_from_endpoint(ep);
+            let (wired, wifi, base) = self.renderer_profiles.recommendations_for_device(&desc);
+            return Some((active_udn, wired, wifi, base));
+        }
+        let (_, base) = self.renderer_profiles.resolve_generic();
+        Some((
+            active_udn,
+            RendererPacingValues::default(),
+            RendererPacingValues::default(),
+            base,
+        ))
+    }
+}
+
+fn persist_selected_renderer(
+    app_data_dir: &Path,
+    udn: Option<&str>,
+    label: Option<&str>,
+) -> Result<(), DragonfishError> {
+    let id_path = app_data_dir.join("node-identity.json");
+    if !id_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&id_path)
+        .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
+    let mut id: PersistedNodeIdentity = serde_json::from_str(&raw)
+        .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
+    id.selected_renderer_udn = udn.map(str::to_string);
+    id.selected_renderer_label = label.map(str::to_string);
+    let bytes = serde_json::to_vec_pretty(&id)
+        .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
+    write_atomic_file(&id_path, &bytes)
 }
 
 fn normalize_renderer_udn(udn: &str) -> String {
@@ -319,43 +588,44 @@ fn load_renderer_pacing_overrides(db_path: &Path) -> HashMap<String, RendererPac
 
 impl Renderer for DragonfishRenderer {
     fn apply(&mut self, action: &RendererAction) -> Result<(), RendererError> {
-        if let RendererAction::Play { entry, .. } = action {
-            self.ensure_track_meta_loaded(&entry.track_id);
-            self.resolve_device_if_needed();
-        }
-        if let Some(ref mut bridge) = self.bridge {
+        let mut guard = self
+            .bridge
+            .lock()
+            .map_err(|_| RendererError::DispatchFailed)?;
+        if let Some(ref mut bridge) = *guard {
+            if let RendererAction::Play { entry, .. } = action {
+                self.ensure_track_meta_loaded(&entry.track_id);
+            }
             bridge.apply(action)
-        } else if self.allow_loopback_for_tests {
-            Ok(())
         } else if matches!(action, RendererAction::Stop) {
             Ok(())
+        } else if self.allow_loopback_for_tests
+            && !self.require_selected_renderer.load(Ordering::Acquire)
+        {
+            Ok(())
         } else {
-            Err(RendererError)
+            Err(RendererError::NotSelected)
         }
     }
 }
 
-fn resolve_rs130_target(
-    pinned_udn: Option<&str>,
-    allow_loopback_for_tests: bool,
-) -> Option<Rs130DeviceDescriptor> {
-    if let Ok(url) = std::env::var("CADENCE_RS130_DESC_URL") {
-        let trimmed = url.trim();
-        if !trimmed.is_empty() {
-            if let Ok(desc) = inspect_rs130_description(trimmed, pinned_udn) {
-                return Some(desc);
+fn explicit_upnp_desc_url() -> Option<String> {
+    for key in ["CADENCE_UPNP_DESC_URL", "CADENCE_RS130_DESC_URL"] {
+        if let Ok(url) = std::env::var(key) {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
-    if allow_loopback_for_tests {
-        return None;
-    }
-    discover_rs130_device(pinned_udn, allow_loopback_for_tests)
+    None
 }
 
-/// Packaged TrueNAS SCALE Dragonfish 24.04 Core node managing persistent `/var/lib/cadence`
-/// identity, certificate metadata, WAL SQLite database, fixed control/media listeners,
-/// paced RS130 UPnP streaming, and versioned rollback snapshots.
+fn resolve_explicit_desc_override(pinned_udn: Option<&str>) -> Option<Rs130DeviceDescriptor> {
+    let url = explicit_upnp_desc_url()?;
+    inspect_rs130_description(&url, pinned_udn).ok()
+}
+
 pub struct DragonfishNode<
     P: PlatformProbe = SystemPlatformProbe,
     L: MemoryLocker = SystemMemoryLocker,
@@ -372,6 +642,8 @@ pub struct DragonfishNode<
     reconcile_join: Option<std::thread::JoinHandle<()>>,
     enrichment_worker: Option<super::enrichment::worker::EnrichmentWorker>,
     curate_worker: Option<super::curate::CurateJobWorker>,
+    renderer_registry: Arc<Mutex<LinuxRendererRegistry>>,
+    require_selected_renderer: Arc<AtomicBool>,
 }
 
 impl DragonfishNode<SystemPlatformProbe, SystemMemoryLocker> {
@@ -532,27 +804,48 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
         let _ = control_listener.set_nonblocking(true);
 
-        // 8. Resolve pinned/qualified RS130 target when not in loopback test mode
-        let initial_device = resolve_rs130_target(
-            identity.pinned_rs130_udn.as_deref(),
-            config.allow_loopback_for_tests,
-        );
-        let output_label = initial_device
-            .as_ref()
-            .map(|d| match d.model_name.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                Some(model) => format!("{} ({})", d.friendly_name, model),
-                None => d.friendly_name.clone(),
+        // 8. Resolve manual override or persisted UDN target using general AVTransport discovery
+        let manual_override = resolve_explicit_desc_override(identity.pinned_rs130_udn.as_deref());
+        let saved_udn = identity
+            .selected_renderer_udn
+            .as_deref()
+            .or(identity.pinned_rs130_udn.as_deref())
+            .map(normalize_renderer_udn);
+        let mut initial_discovered: HashMap<String, DiscoveredRendererEndpoint> = HashMap::new();
+        let initial_device = if let Some(ref desc) = manual_override {
+            Some(desc.clone())
+        } else if !config.allow_loopback_for_tests {
+            let (_, endpoints) = SsdpRendererDiscovery::system(false).discover_with_endpoints();
+            for ep in endpoints {
+                initial_discovered.insert(normalize_renderer_udn(&ep.renderer.udn), ep);
+            }
+            saved_udn.as_ref().and_then(|target_udn| {
+                initial_discovered
+                    .get(target_udn)
+                    .map(LinuxRendererRegistry::device_from_endpoint)
             })
-            .unwrap_or_else(|| "UPnP Renderer".into());
+        } else {
+            None
+        };
+        let initial_selected_udn = initial_device
+            .as_ref()
+            .map(|d| normalize_renderer_udn(&d.udn))
+            .or(saved_udn.clone());
+        let initial_selected_label = initial_device
+            .as_ref()
+            .map(format_descriptor_label)
+            .or_else(|| identity.selected_renderer_label.clone());
+        let output_label = if let Some(ref desc) = initial_device {
+            format_descriptor_label(desc)
+        } else if saved_udn.is_some() {
+            offline_renderer_label(&identity.selected_renderer_label)
+        } else {
+            "No UPnP Renderer Selected".into()
+        };
 
         // 9. Open persistent WAL SQLite database at `/var/lib/cadence/cadence.db`
         let db_path = config.app_data_dir.join("cadence.db");
         let renderer_pacing_overrides = load_renderer_pacing_overrides(&db_path);
-        let (settings_renderer_udn, settings_wired_recommendation, settings_wifi_recommendation, settings_base_config) =
-            initial_device.as_ref().map(|device| {
-                let (wired, wifi, base) = renderer_profiles.recommendations_for_device(device);
-                (Some(device.udn.clone()), wired, wifi, base)
-            }).unwrap_or((None, RendererPacingValues::default(), RendererPacingValues::default(), renderer_profiles.resolve_generic().1));
         let shared_buffers = Arc::new(Mutex::new(HashMap::new()));
         let track_meta = Arc::new(Mutex::new(HashMap::new()));
         let discovered_control_url = Arc::new(Mutex::new(
@@ -560,37 +853,34 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         ));
         let active_session = media_server.active_session_arc();
         let paused_flag = media_server.paused_flag_arc();
-        let bridge = initial_device.map(|device| {
-            let (_profile_id, base_config) = renderer_profiles.resolve_for_device(&device);
-            let pacer_config = renderer_pacing_overrides
-                .get(&normalize_renderer_udn(&device.udn))
-                .copied()
-                .map(|values| values.apply_to(base_config))
-                .unwrap_or(base_config);
-            UpnpBridgeRenderer {
-                device,
-                established_uri: None,
-                pacer_config,
-                media_server_addr: media_server.listen_addr(),
-                advertised_ip: media_server.advertised_ip_addr(),
-                active_session: Arc::clone(&active_session),
-                paused_flag: Arc::clone(&paused_flag),
-                shared_buffers: Arc::clone(&shared_buffers),
-                track_meta: Arc::clone(&track_meta),
-            }
-        });
-        let renderer = DragonfishRenderer {
-            bridge,
+        let bridge_slot = Arc::new(Mutex::new(None));
+        let require_selected_renderer = Arc::new(AtomicBool::new(false));
+        let mut registry = LinuxRendererRegistry {
+            app_data_dir: config.app_data_dir.clone(),
             renderer_profiles,
             renderer_pacing_overrides,
-            discovered_control_url: Arc::clone(&discovered_control_url),
-            pinned_rs130_udn: identity.pinned_rs130_udn.clone(),
-            allow_loopback_for_tests: config.allow_loopback_for_tests,
             media_server_addr: media_server.listen_addr(),
             advertised_ip: media_server.advertised_ip_addr(),
             active_session: Arc::clone(&active_session),
             paused_flag: Arc::clone(&paused_flag),
             shared_buffers: Arc::clone(&shared_buffers),
+            track_meta: Arc::clone(&track_meta),
+            discovered_control_url: Arc::clone(&discovered_control_url),
+            bridge_slot: Arc::clone(&bridge_slot),
+            selected_udn: initial_selected_udn,
+            selected_label: initial_selected_label,
+            discovered: initial_discovered,
+            manual_override,
+        };
+        if let Some(device) = initial_device {
+            let label = format_descriptor_label(&device);
+            registry.bind_device(device, label);
+        }
+        let renderer_registry = Arc::new(Mutex::new(registry));
+        let renderer = DragonfishRenderer {
+            bridge: Arc::clone(&bridge_slot),
+            allow_loopback_for_tests: config.allow_loopback_for_tests,
+            require_selected_renderer: Arc::clone(&require_selected_renderer),
             track_meta: Arc::clone(&track_meta),
             db_path: db_path.clone(),
         };
@@ -601,7 +891,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             library_id: identity.library_id.clone(),
             label: identity.label.clone(),
             output: Some(Output {
-                id: "rs130-upnp".into(),
+                id: DEFAULT_UPNP_OUTPUT_ID.into(),
                 label: output_label,
                 transport: "upnp".into(),
             }),
@@ -689,16 +979,59 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let pacing_metrics = media_server.pacing_metrics_arc();
         let expected_engine = identity.engine_id.clone();
         let expected_library = identity.library_id.clone();
-        let settings_renderer_id = settings_renderer_udn.map(|udn| normalize_renderer_udn(&udn));
+        let registry_for_ops = Arc::clone(&renderer_registry);
         let delivery_ops: ExtraV1OpHandler<_, _, _> = Arc::new(move |req, rt| {
             let op = req["operation"].as_str()?;
-            if !matches!(op, "player.upnp_delivery" | "player.upnp_pacer" | "renderer.pacing.get" | "renderer.pacing.save") { return None; }
+            if !matches!(
+                op,
+                "outputs.list"
+                    | "output.select"
+                    | "player.upnp_delivery"
+                    | "player.upnp_pacer"
+                    | "renderer.pacing.get"
+                    | "renderer.pacing.save"
+            ) {
+                return None;
+            }
             if req["engineId"].as_str() != Some(expected_engine.as_str()) ||
                 req["libraryId"].as_str() != Some(expected_library.as_str()) {
                 return Some(json!({"ok": false, "error": {"code": "identity_mismatch"}}));
             }
+            if op == "outputs.list" {
+                let Ok(reg) = registry_for_ops.lock() else {
+                    return Some(json!({"ok": false, "error": {"code": "unavailable"}}));
+                };
+                return Some(json!({"ok": true, "data": { "outputs": reg.list_outputs_json() }}));
+            }
+            if op == "output.select" {
+                if !rt.output_selection_is_idle() || !rt.output_discovery_is_allowed() {
+                    return Some(json!({"ok": false, "error": {"code": "not_ready", "message": "Stop playback and wait for the cooldown before switching UPnP renderers."}}));
+                }
+                let target_id = req
+                    .get("outputId")
+                    .or_else(|| req.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let Ok(mut reg) = registry_for_ops.lock() else {
+                    return Some(json!({"ok": false, "error": {"code": "unavailable"}}));
+                };
+                match reg.select_output(target_id) {
+                    Ok(output) => {
+                        if rt.set_output(output.clone()).is_err() {
+                            return Some(json!({"ok": false, "error": {"code": "not_ready"}}));
+                        }
+                        return Some(json!({"ok": true, "data": { "output": output }}));
+                    }
+                    Err(err_val) => return Some(err_val),
+                }
+            }
             if matches!(op, "renderer.pacing.get" | "renderer.pacing.save") {
-                let Some(renderer_id) = settings_renderer_id.as_deref() else {
+                let pacing_ctx = registry_for_ops
+                    .lock()
+                    .ok()
+                    .and_then(|reg| reg.current_pacing_context());
+                let Some((renderer_id, wired_rec, wifi_rec, base_cfg)) = pacing_ctx else {
                     return Some(json!({"ok": false, "error": {"code": "not_ready", "message": "Renderer identity is unavailable."}}));
                 };
                 if req["rendererId"].as_str() != rt.selected_output().map(|output| output.id.as_str()) {
@@ -725,6 +1058,9 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
                     if !saved {
                         return Some(json!({"ok": false, "error": {"code": "unavailable", "message": "Could not save renderer settings."}}));
                     }
+                    if let Ok(mut reg) = registry_for_ops.lock() {
+                        reg.renderer_pacing_overrides.insert(renderer_id.clone(), values);
+                    }
                     return Some(json!({"ok": true, "data": {
                         "rendererId": renderer_id,
                         "savedConfig": values,
@@ -738,12 +1074,12 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
                         |row| row.get::<_, String>(0),
                     ).ok()
                 }).and_then(|raw| serde_json::from_str::<RendererPacingValues>(&raw).ok());
-                let saved_config = stored.unwrap_or_else(|| RendererPacingValues::from_config(settings_base_config));
+                let saved_config = stored.unwrap_or_else(|| RendererPacingValues::from_config(base_cfg));
                 return Some(json!({"ok": true, "data": {
                     "rendererId": renderer_id,
                     "savedConfig": saved_config,
-                    "wiredRecommendation": settings_wired_recommendation,
-                    "wifiRecommendation": settings_wifi_recommendation
+                    "wiredRecommendation": wired_rec,
+                    "wifiRecommendation": wifi_rec
                 }}));
             }
             if op == "player.upnp_pacer" {
@@ -755,10 +1091,39 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             Some(json!({"ok": true, "data": pacing_metrics.delivery_snapshot(req)}))
         });
 
+        let registry_for_discovery = Arc::clone(&renderer_registry);
+        let discover_complete_handler: DiscoveryCompleteHandler<_, _, _> = Arc::new(
+            move |rt, kind, report, endpoints| {
+                let can_rebind_idle = rt.output_selection_is_idle();
+                let mut outputs_json = Vec::new();
+                if let Ok(mut reg) = registry_for_discovery.lock() {
+                    let updated_output = reg.apply_discovery_endpoints(endpoints, can_rebind_idle);
+                    if let Some(out) = updated_output {
+                        let _ = rt.set_output(out);
+                    }
+                    if matches!(kind, DiscoveryRequestKind::OutputsScan) {
+                        outputs_json = reg.list_outputs_json();
+                    }
+                }
+                match kind {
+                    DiscoveryRequestKind::OutputsScan => {
+                        json!({ "ok": true, "data": { "outputs": outputs_json } })
+                    }
+                    DiscoveryRequestKind::RendererDiscover { request_id } => {
+                        let mut data = report.to_json();
+                        if let (Some(d), Some(id)) = (data.as_object_mut(), request_id) {
+                            d.insert("requestId".into(), id);
+                        }
+                        json!({ "ok": true, "data": data })
+                    }
+                }
+            },
+        );
+
         let control_join = std::thread::Builder::new()
             .name("cadence-dragonfish-control".into())
             .spawn(move || {
-                run_control_listener_loop(
+                run_control_listener_loop_with_discovery(
                     control_listener,
                     rt_ref,
                     buffers_ctrl,
@@ -774,13 +1139,12 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
                     allow_plaintext_tests,
                     false,
                     Some(delivery_ops),
+                    Some(discover_complete_handler),
                 );
             })
             .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?;
 
-        let has_explicit_desc = std::env::var("CADENCE_RS130_DESC_URL")
-            .ok()
-            .is_some_and(|v| !v.trim().is_empty());
+        let has_explicit_desc = explicit_upnp_desc_url().is_some();
         let reconcile_join = if !config.allow_loopback_for_tests || has_explicit_desc {
             let rt_rec = Arc::clone(&runtime);
             let stop_rec = Arc::clone(&stop_control);
@@ -820,7 +1184,26 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             reconcile_join,
             enrichment_worker,
             curate_worker,
+            renderer_registry,
+            require_selected_renderer,
         })
+    }
+
+    /// Test seam: forces `DragonfishRenderer::apply` to require a bound renderer
+    /// even when `allow_loopback_for_tests` is true.
+    pub fn set_require_selected_renderer_for_test(&self, required: bool) {
+        self.require_selected_renderer
+            .store(required, Ordering::Release);
+    }
+
+    /// Test seam: seeds discovered renderer endpoints directly into the Linux registry.
+    pub fn seed_discovered_renderers_for_test(&self, endpoints: Vec<DiscoveredRendererEndpoint>) {
+        if let (Ok(mut rt), Ok(mut reg)) = (self.runtime.lock(), self.renderer_registry.lock()) {
+            let idle = rt.output_selection_is_idle();
+            if let Some(out) = reg.apply_discovery_endpoints(endpoints, idle) {
+                let _ = rt.set_output(out);
+            }
+        }
     }
 
     pub fn identity(&self) -> &PersistedNodeIdentity {
@@ -1297,6 +1680,8 @@ pub(crate) fn load_or_create_identity(
             config.label.trim().to_string()
         },
         pinned_rs130_udn: config.pinned_rs130_udn.clone(),
+        selected_renderer_udn: None,
+        selected_renderer_label: None,
         schema_version: config.schema_version,
         app_version: config.app_version.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -1372,7 +1757,84 @@ pub(crate) fn load_or_create_tls_certificate(
 pub(crate) type ExtraV1OpHandler<R, P, L> =
     Arc<dyn Fn(&Value, &mut HeadlessCoreRuntime<R, P, L>) -> Option<Value> + Send + Sync>;
 
-pub(crate) fn run_control_listener_loop<R: Renderer, P: PlatformProbe, L: MemoryLocker>(
+pub(crate) type DiscoveryCompleteHandler<R, P, L> = Arc<
+    dyn Fn(
+            &mut HeadlessCoreRuntime<R, P, L>,
+            DiscoveryRequestKind,
+            super::renderer_discovery::DiscoveryReport,
+            Vec<DiscoveredRendererEndpoint>,
+        ) -> Value
+        + Send
+        + Sync,
+>;
+
+fn default_discovery_response(
+    kind: DiscoveryRequestKind,
+    report: super::renderer_discovery::DiscoveryReport,
+) -> Value {
+    match kind {
+        DiscoveryRequestKind::OutputsScan => {
+            json!({ "ok": true, "data": { "outputs": [] } })
+        }
+        DiscoveryRequestKind::RendererDiscover { request_id } => {
+            let mut data = report.to_json();
+            if let (Some(d), Some(id)) = (data.as_object_mut(), request_id) {
+                d.insert("requestId".into(), id);
+            }
+            json!({ "ok": true, "data": data })
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "engine-audio"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_control_listener_loop<
+    R: Renderer + 'static,
+    P: PlatformProbe + 'static,
+    L: MemoryLocker + 'static,
+>(
+    listener: TcpListener,
+    runtime: Arc<Mutex<HeadlessCoreRuntime<R, P, L>>>,
+    shared_buffers: SharedTrackBuffers,
+    stop_flag: Arc<AtomicBool>,
+    identity: PersistedNodeIdentity,
+    tls_cert: PersistedTlsCertificate,
+    advertised_ip: String,
+    control_port: u16,
+    media_port: u16,
+    music_read_only: bool,
+    pairing_token: String,
+    tls_config: Arc<rustls::ServerConfig>,
+    allow_plaintext_tests: bool,
+    require_idle_admission: bool,
+    extra_op_handler: Option<ExtraV1OpHandler<R, P, L>>,
+) {
+    run_control_listener_loop_with_discovery(
+        listener,
+        runtime,
+        shared_buffers,
+        stop_flag,
+        identity,
+        tls_cert,
+        advertised_ip,
+        control_port,
+        media_port,
+        music_read_only,
+        pairing_token,
+        tls_config,
+        allow_plaintext_tests,
+        require_idle_admission,
+        extra_op_handler,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_control_listener_loop_with_discovery<
+    R: Renderer + 'static,
+    P: PlatformProbe + 'static,
+    L: MemoryLocker + 'static,
+>(
     listener: TcpListener,
     runtime: Arc<Mutex<HeadlessCoreRuntime<R, P, L>>>,
     shared_buffers: SharedTrackBuffers,
@@ -1388,9 +1850,38 @@ pub(crate) fn run_control_listener_loop<R: Renderer, P: PlatformProbe, L: Memory
     allow_plaintext_tests: bool,
     require_idle_admission: bool,
     extra_op_handler: Option<ExtraV1OpHandler<R, P, L>>,
+    discover_complete_handler: Option<DiscoveryCompleteHandler<R, P, L>>,
 ) {
     let mut event_clients:Vec<ControlConnection>=Vec::new();
     let mut last_heartbeat=std::time::Instant::now();
+    let (discover_tx, discover_rx) =
+        std::sync::mpsc::sync_channel::<(ControlConnection, AsyncDiscoveryTask)>(2);
+    let rt_for_discover = Arc::clone(&runtime);
+    let discover_handler_for_worker = discover_complete_handler.clone();
+    let discover_join = std::thread::Builder::new()
+        .name("cadence-renderer-discover".into())
+        .spawn(move || {
+            super::enrichment::worker::configure_background_thread();
+            while let Ok((mut stream, mut task)) = discover_rx.recv() {
+                // Run bounded SSDP/HTTP network probes outside runtime.lock() so
+                // /healthz, snapshots, and other control calls remain responsive.
+                let (report, endpoints) = task.discovery.discover_with_endpoints();
+                let resp_val = match rt_for_discover.lock() {
+                    Ok(mut rt) => {
+                        rt.finish_renderer_discovery(task.discovery);
+                        if let Some(handler) = &discover_handler_for_worker {
+                            handler(&mut rt, task.kind, report, endpoints)
+                        } else {
+                            default_discovery_response(task.kind, report)
+                        }
+                    }
+                    Err(_) => json!({ "ok": false, "error": { "code": "not_ready" } }),
+                };
+                write_json_response(&mut stream, 200, "OK", &resp_val);
+                stream.finish();
+            }
+        })
+        .ok();
     let (curate_prep_tx, curate_prep_rx) = std::sync::mpsc::sync_channel::<(
         ControlConnection,
         super::CurateAsyncPrepTask,
@@ -1545,6 +2036,7 @@ pub(crate) fn run_control_listener_loop<R: Renderer, P: PlatformProbe, L: Memory
                         "controlPort": control_port,
                         "mediaPort": media_port,
                         "tlsFingerprintSha256": tls_cert.sha256_fingerprint,
+                        "selectedRendererUdn": identity.selected_renderer_udn,
                         "pinnedRs130Udn": identity.pinned_rs130_udn,
                         "musicReadOnly": music_read_only,
                     });
@@ -1621,6 +2113,39 @@ pub(crate) fn run_control_listener_loop<R: Renderer, P: PlatformProbe, L: Memory
                     } else {
                         &[][..]
                     };
+                    let async_discovery = match runtime.lock() {
+                        Ok(mut rt) => rt.try_prepare_async_discovery(body_bytes, std::time::Instant::now()),
+                        Err(_) => Some(Err(json!({ "ok": false, "error": { "code": "not_ready" } }))),
+                    };
+                    if let Some(disc_res) = async_discovery {
+                        match disc_res {
+                            Ok(task) => match discover_tx.try_send((stream, task)) {
+                                Ok(()) => continue,
+                                Err(std::sync::mpsc::TrySendError::Full((mut stream, task)))
+                                | Err(std::sync::mpsc::TrySendError::Disconnected((
+                                    mut stream,
+                                    task,
+                                ))) => {
+                                    if let Ok(mut rt) = runtime.lock() {
+                                        rt.finish_renderer_discovery(task.discovery);
+                                    }
+                                    write_json_response(
+                                        &mut stream,
+                                        200,
+                                        "OK",
+                                        &json!({ "ok": false, "error": { "code": "discovery_deferred", "reason": "in_progress" } }),
+                                    );
+                                    stream.finish();
+                                    continue;
+                                }
+                            },
+                            Err(err_val) => {
+                                write_json_response(&mut stream, 200, "OK", &err_val);
+                                stream.finish();
+                                continue;
+                            }
+                        }
+                    }
                     let async_prep = match runtime.lock() {
                         Ok(rt) => rt.try_prepare_async_curate(body_bytes, std::time::Instant::now()),
                         Err(_) => Some(Err(json!({ "ok": false, "error": { "code": "not_ready" } }))),
@@ -1708,6 +2233,10 @@ pub(crate) fn run_control_listener_loop<R: Renderer, P: PlatformProbe, L: Memory
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+    }
+    drop(discover_tx);
+    if let Some(join) = discover_join {
+        let _ = join.join();
     }
     drop(curate_prep_tx);
     if let Some(join) = curate_prep_join {

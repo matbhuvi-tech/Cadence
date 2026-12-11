@@ -27,3 +27,55 @@ it('groups multi-disc tracks under Disc headings and closes on Escape', async ()
   await userEvent.keyboard('{Escape}')
   expect(onClose).toHaveBeenCalledTimes(1)
 })
+
+it('toasts the specific command error from getLastCommandError instead of the generic unreachable fallback', async () => {
+  const onTriggerToast = vi.fn()
+  const onPlayRelease = vi.fn().mockResolvedValue(false)
+  const getLastCommandError = vi
+    .fn()
+    .mockReturnValue('No UPnP renderer is selected or available. Choose an output device first.')
+  const release = {
+    id: 'r',
+    title: 'Album',
+    artistCredit: 'Artist',
+    folderPath: '',
+    folderName: '',
+    isCompilation: false,
+    hasDsd: false,
+    hasHighRes: false,
+    hasFlac: true,
+  }
+  const track = {
+    id: 't',
+    releaseId: 'r',
+    filePath: 't',
+    fileName: 'song.flac',
+    title: 'Song',
+    artistCredit: 'Artist',
+    albumTitle: 'Album',
+    durationSecs: 60,
+    format: 'FLAC',
+    hasEmbeddedArt: false,
+    isOnline: true,
+  }
+  render(
+    <AlbumModal
+      release={release}
+      token="x"
+      engineKind="core"
+      preloadedTracks={[track]}
+      onClose={vi.fn()}
+      onPlayRelease={onPlayRelease}
+      onQueueRelease={vi.fn()}
+      onPlayTrack={vi.fn()}
+      onQueueTrack={vi.fn()}
+      onTriggerToast={onTriggerToast}
+      getLastCommandError={getLastCommandError}
+    />
+  )
+  await userEvent.click(await screen.findByText('Play Album'))
+  expect(onPlayRelease).toHaveBeenCalledWith('r')
+  expect(onTriggerToast).toHaveBeenCalledWith(
+    'No UPnP renderer is selected or available. Choose an output device first.'
+  )
+})
