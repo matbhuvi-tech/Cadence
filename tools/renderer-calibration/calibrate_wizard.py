@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Guided, self-contained UPnP renderer pacer calibration wizard for TrueNAS SCALE & Linux.
+"""Guided, self-contained UPnP renderer pacer calibration wizard for TrueNAS SCALE, Linux Docker & Native Linux.
 
 Orchestrates:
-  1. Preflight (TrueNAS/Docker detection, engine health, idle check, initialized library)
+  1. Preflight (TrueNAS/Docker or native Linux systemd detection, engine health, idle check, initialized library)
   2. Renderer discovery (engine outputs + SSDP IPv4/UDN mapping + route/NIC auto-detection)
   3. Link type selection (Wi-Fi adaptive vs Wired 1.000x cruise lock)
   4. Deterministic quiet-tone track generation (gen_test_tracks.py) + checksum + library scan
-  5. Passive TShark capture (throwaway container or local tshark) + automated API test playback
+  5. Passive TShark capture (local tshark or throwaway Docker container) + automated API test playback
   6. Profile generation, sender telemetry cross-check, backup, and atomic registry merge
   7. Idle engine restart, optional track cleanup, and exact rollback command
 """
@@ -24,6 +24,7 @@ import shutil
 import shlex
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -42,11 +43,15 @@ import gen_test_tracks  # noqa: E402
 
 APP = "cadence-playback-engine"
 VOLUME_NAME = "cadence_data"
+DEFAULT_SERVICE_NAME = "cadence-playback-engine"
+DEFAULT_NATIVE_DATA_DIR = Path("/var/lib/cadence")
+DEFAULT_NATIVE_ENV_FILE = Path("/etc/cadence/playback-engine.env")
 DEFAULT_CONTROL_PORT = 4040
 DEFAULT_MEDIA_PORT = 18890
 DEFAULT_TSHARK_IMAGE = os.environ.get("CADENCE_CALIBRATION_IMAGE") or "nicolaka/netshoot:latest"
 CALIBRATION_SUBDIR = "cadence-calibration"
 COOLDOWN_SECONDS = 32
+PLAY_PRELOAD_TIMEOUT_SECONDS = 180
 SCAN_POLL_INTERVAL_SECONDS = 5
 SCAN_TIMEOUT_SECONDS = 30 * 60
 LINK_OPTIONS = (
@@ -66,13 +71,387 @@ def is_truenas():
     )
 
 
+def try_docker_prefix():
+    if not shutil.which("docker"):
+        return None
+    try:
+        if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return ["docker"]
+        if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+            if subprocess.run(["sudo", "docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return ["sudo", "docker"]
+    except OSError:
+        return None
+    return None
+
+
 def docker_prefix():
-    if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-        return ["docker"]
-    if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
-        if subprocess.run(["sudo", "docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            return ["sudo", "docker"]
+    prefix = try_docker_prefix()
+    if prefix:
+        return prefix
     raise WizardError("Docker is not running or is inaccessible.")
+
+
+def parse_env_file(env_path=DEFAULT_NATIVE_ENV_FILE):
+    """Parse KEY=VALUE pairs from a systemd EnvironmentFile (best-effort)."""
+    values = {}
+    path = Path(env_path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
+
+
+def is_systemd_service_active(service_name=DEFAULT_SERVICE_NAME):
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", service_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def resolve_native_data_dir(explicit_data_dir=None, env_file=DEFAULT_NATIVE_ENV_FILE):
+    if explicit_data_dir:
+        return Path(explicit_data_dir).expanduser().resolve()
+    env_vars = parse_env_file(env_file)
+    for key in ("CADENCE_APP_DATA_DIR", "CADENCE_DATA_DIR"):
+        if env_vars.get(key):
+            return Path(env_vars[key]).expanduser()
+    return DEFAULT_NATIVE_DATA_DIR
+
+
+def _resolve_unix_user_spec(service_user):
+    """Resolve a username or numeric UID string to (display_name, uid_or_name, gid_or_none)."""
+    raw = str(service_user).strip()
+    if not raw:
+        return None, None, None
+    if os.name == "nt":
+        return raw, raw, None
+    try:
+        import pwd
+        if raw.isdigit():
+            uid = int(raw)
+            try:
+                entry = pwd.getpwuid(uid)
+                return entry.pw_name, entry.pw_uid, entry.pw_gid
+            except KeyError:
+                return raw, uid, uid
+        try:
+            entry = pwd.getpwnam(raw)
+            return entry.pw_name, entry.pw_uid, entry.pw_gid
+        except KeyError:
+            return raw, raw, None
+    except ImportError:
+        return raw, (int(raw) if raw.isdigit() else raw), (int(raw) if raw.isdigit() else None)
+
+
+def detect_native_service_user(data_dir, service_name=DEFAULT_SERVICE_NAME):
+    """Determine the Linux user running the native Playback Engine service."""
+    if shutil.which("systemctl"):
+        try:
+            res = subprocess.run(
+                ["systemctl", "show", "-p", "User", "--value", service_name],
+                capture_output=True,
+                text=True,
+            )
+            user = (res.stdout or "").strip()
+            if res.returncode == 0 and user:
+                name, _, _ = _resolve_unix_user_spec(user)
+                return name or user
+        except OSError:
+            pass
+    if os.name != "nt":
+        try:
+            st = Path(data_dir).stat()
+            name, _, _ = _resolve_unix_user_spec(str(st.st_uid))
+            return name or str(st.st_uid)
+        except OSError:
+            pass
+    return "cadence"
+
+
+def read_native_file(path):
+    target = Path(path)
+    try:
+        return target.read_bytes()
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:
+        raise WizardError(
+            f"Permission denied reading {target}. Re-run with sudo "
+            "(e.g. 'sudo sh tools/renderer-calibration/calibrate-renderer.sh')."
+        ) from exc
+
+
+def _target_ownership(target_path, owner_from=None):
+    if os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    for candidate in (target_path, owner_from):
+        if candidate is None:
+            continue
+        try:
+            st = Path(candidate).stat()
+            return (st.st_uid, st.st_gid)
+        except OSError:
+            continue
+    return None
+
+
+def ensure_native_dir(dir_path, mode=0o700, owner_from=None):
+    path = Path(dir_path)
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        ownership = _target_ownership(None, owner_from=owner_from)
+        if ownership is not None:
+            try:
+                os.chown(path, ownership[0], ownership[1])
+            except OSError:
+                pass
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def write_native_file_atomic(target_path, content_bytes, owner_from=None):
+    target = Path(target_path)
+    mode = 0o644
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        pass
+    ownership = _target_ownership(target, owner_from=owner_from)
+    tmp_path = target.parent / f".{target.name}.tmp-{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp_path, "wb") as handle:
+            handle.write(content_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, mode)
+            if ownership is not None:
+                os.chown(tmp_path, ownership[0], ownership[1])
+        os.replace(tmp_path, target)
+    except PermissionError as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise WizardError(
+            f"Permission denied writing {target}. Re-run with sudo."
+        ) from exc
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def is_host_dir_writable(path):
+    candidate = Path(path)
+    if not candidate.is_dir():
+        return False
+    if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+        try:
+            if os.statvfs(candidate).f_flag & os.ST_RDONLY:
+                return False
+        except OSError:
+            return False
+    return os.access(candidate, os.R_OK | os.X_OK | os.W_OK)
+
+
+def writable_native_library_roots(folders):
+    """Return online configured library roots that exist on this host and are writable."""
+    writable = []
+    for folder in folders:
+        raw_path = folder.get("path")
+        if not folder.get("online", True) or not raw_path:
+            continue
+        root = Path(raw_path)
+        if not root.is_absolute():
+            continue
+        if is_host_dir_writable(root):
+            writable.append(folder)
+    return writable
+
+
+def choose_native_calibration_target(folders):
+    """Select a writable online configured library root for native Linux calibration."""
+    candidates = writable_native_library_roots(folders)
+    root = choose_container_library_root(candidates)
+    if not root:
+        return None, None, None, None, candidates
+    cal_dir = Path(root["path"]) / CALIBRATION_SUBDIR
+    return "native", cal_dir, PurePosixPath(str(cal_dir)), root, candidates
+
+
+def _is_posix():
+    return os.name != "nt"
+
+
+def ensure_native_calibration_access(cal_dir, service_user):
+    """Ensure the native engine service user can traverse cal_dir and read both test tracks."""
+    cal_path = Path(cal_dir)
+    wav_path = cal_path / gen_test_tracks.WAV_NAME
+    dsf_path = cal_path / gen_test_tracks.DSF_NAME
+    if _is_posix():
+        try:
+            os.chmod(cal_path, 0o755)
+            for track in (wav_path, dsf_path):
+                if track.exists():
+                    os.chmod(track, 0o644)
+        except OSError:
+            pass
+
+    if not service_user or not _is_posix():
+        return
+
+    display_user, user_spec, group_spec = _resolve_unix_user_spec(service_user)
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    use_direct_subprocess = is_root and isinstance(user_spec, int)
+    runner = None
+    if not use_direct_subprocess:
+        if is_root and shutil.which("runuser") and not str(display_user).isdigit():
+            runner = ["runuser", "-u", str(display_user), "--"]
+        elif shutil.which("sudo"):
+            sudo_target = f"#{user_spec}" if isinstance(user_spec, int) else str(display_user)
+            runner = ["sudo", "-n", "-u", sudo_target]
+        else:
+            return
+
+    checks = [
+        ("-r", str(cal_path), "list the calibration directory"),
+        ("-x", str(cal_path), "traverse the calibration directory"),
+        ("-r", str(wav_path), "read the WAV test track"),
+        ("-r", str(dsf_path), "read the DSF test track"),
+    ]
+    for flag, path, description in checks:
+        if use_direct_subprocess:
+            kwargs = {"user": user_spec}
+            if group_spec is not None:
+                kwargs["group"] = group_spec
+            result = subprocess.run(
+                ["test", flag, path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                **kwargs,
+            )
+        else:
+            result = subprocess.run(
+                [*runner, "test", flag, path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip()
+            suffix = f" ({detail})" if detail else ""
+            raise WizardError(
+                f"The engine service user '{display_user}' cannot {description} at {path}{suffix}. "
+                f"Check permissions/ACLs for {cal_path}."
+            )
+
+
+def restart_native_engine(service_name=DEFAULT_SERVICE_NAME):
+    cmd = ["systemctl", "restart", service_name]
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+        cmd = ["sudo", *cmd]
+    subprocess.run(cmd, check=True)
+
+
+def detect_deployment(args):
+    """Resolve whether to target TrueNAS SCALE, Linux Docker, or Native Linux (systemd)."""
+    mode_arg = getattr(args, "mode", "auto")
+    explicit_install_dir = getattr(args, "install_dir", None)
+    explicit_data_dir = getattr(args, "data_dir", None)
+    service_name = getattr(args, "service_name", DEFAULT_SERVICE_NAME) or DEFAULT_SERVICE_NAME
+
+    if mode_arg == "native" and explicit_install_dir:
+        raise WizardError("--mode native cannot be combined with --install-dir.")
+    if mode_arg == "docker" and explicit_data_dir:
+        raise WizardError("--mode docker cannot be combined with --data-dir.")
+
+    def _build_native():
+        data_dir = resolve_native_data_dir(explicit_data_dir)
+        service_active = is_systemd_service_active(service_name)
+        if not service_active and not (data_dir / "node-identity.json").is_file():
+            raise WizardError(
+                f"Native Linux Playback Engine service '{service_name}' is not active and "
+                f"{data_dir / 'node-identity.json'} was not found. Start it with "
+                f"'sudo systemctl start {service_name}' or pass --data-dir."
+            )
+        return {
+            "mode": "native",
+            "label": "Native Linux (systemd)",
+            "truenas": False,
+            "docker": try_docker_prefix(),
+            "data_dir": data_dir,
+            "backups_dir": data_dir / "backups",
+            "service_name": service_name,
+            "service_user": detect_native_service_user(data_dir, service_name),
+        }
+
+    def _build_docker(truenas, docker_cmd=None, cid=None):
+        docker_cmd = docker_cmd or docker_prefix()
+        install_dir = find_install_dir(explicit_install_dir, truenas=truenas)
+        cid = cid or find_engine_container(docker_cmd, truenas=truenas)
+        if not cid:
+            raise WizardError("Cadence Playback Engine container is not running. Start it first.")
+        return {
+            "mode": "truenas" if truenas else "docker",
+            "label": "TrueNAS SCALE" if truenas else "Linux Docker",
+            "truenas": truenas,
+            "docker": docker_cmd,
+            "install_dir": install_dir,
+            "backups_dir": install_dir / "backups",
+            "cid": cid,
+        }
+
+    if mode_arg == "native" or (mode_arg == "auto" and explicit_data_dir and not explicit_install_dir):
+        return _build_native()
+
+    if mode_arg == "docker" or (mode_arg == "auto" and explicit_install_dir):
+        return _build_docker(is_truenas())
+
+    # Auto-detection: TrueNAS -> running Docker container -> native Linux systemd
+    if is_truenas():
+        return _build_docker(True)
+
+    docker_cmd = try_docker_prefix()
+    if docker_cmd:
+        cid = find_engine_container(docker_cmd, truenas=False)
+        if cid:
+            return _build_docker(False, docker_cmd=docker_cmd, cid=cid)
+
+    native_data_dir = resolve_native_data_dir(None)
+    if is_systemd_service_active(service_name) or (native_data_dir / "node-identity.json").is_file():
+        return _build_native()
+
+    raise WizardError(
+        "Could not find a running Cadence Playback Engine (neither a native systemd service "
+        f"'{service_name}' nor a Docker container). Start the engine first, or pass "
+        "--mode native --data-dir <path> or --mode docker --install-dir <path>."
+    )
 
 
 def find_install_dir(explicit_dir=None, truenas=False):
@@ -381,14 +760,16 @@ def load_renderer_registry(raw_bytes, source):
     return registry
 
 
-def list_registry_backups(install_dir):
-    backups_dir = Path(install_dir) / "backups"
+def list_registry_backups(base_dir):
+    backups_dir = Path(base_dir)
+    if backups_dir.name != "backups":
+        backups_dir = backups_dir / "backups"
     return sorted(backups_dir.glob("renderer-profiles.json.bak-*"), reverse=True)
 
 
 def choose_registry_backup(backups):
     if not backups:
-        raise WizardError("No renderer-profiles.json backups were found in the installation backups directory.")
+        raise WizardError("No renderer-profiles.json backups were found in the backups directory.")
     print("Available renderer profile backups:")
     for index, backup in enumerate(backups, 1):
         marker = " (latest; default)" if index == 1 else ""
@@ -403,23 +784,29 @@ def choose_registry_backup(backups):
 
 
 def run_rollback(args):
-    """Restore a validated profile backup through the currently running engine container."""
-    truenas = is_truenas()
-    docker = docker_prefix()
-    install_dir = find_install_dir(args.install_dir, truenas=truenas)
-    cid = find_engine_container(docker, truenas=truenas)
-    if not cid:
-        raise WizardError("Cadence Playback Engine container is not running. Start it before restoring a profile.")
-
-    backups = list_registry_backups(install_dir)
+    """Restore a validated profile backup for Docker/TrueNAS or native Linux (systemd)."""
+    dep = detect_deployment(args)
+    native = dep["mode"] == "native"
+    backups_dir = dep["backups_dir"]
+    backups = list_registry_backups(backups_dir)
     selected = choose_registry_backup(backups)
     backup_bytes = selected.read_bytes()
     load_renderer_registry(backup_bytes, f"Backup {selected}")
 
-    identity_bytes = read_container_file(docker, cid, "/var/lib/cadence/node-identity.json")
-    token_bytes = read_container_file(docker, cid, "/var/lib/cadence/pairing-token")
+    if native:
+        data_dir = dep["data_dir"]
+        identity_bytes = read_native_file(data_dir / "node-identity.json")
+        token_bytes = read_native_file(data_dir / "pairing-token")
+        data_label = str(data_dir)
+    else:
+        docker = dep["docker"]
+        cid = dep["cid"]
+        identity_bytes = read_container_file(docker, cid, "/var/lib/cadence/node-identity.json")
+        token_bytes = read_container_file(docker, cid, "/var/lib/cadence/pairing-token")
+        data_label = "/var/lib/cadence"
+
     if not identity_bytes or not token_bytes:
-        raise WizardError("Could not read node-identity.json or pairing-token from /var/lib/cadence.")
+        raise WizardError(f"Could not read node-identity.json or pairing-token from {data_label}.")
     identity = json.loads(identity_bytes.decode("utf-8"))
     client = EngineClient(
         "127.0.0.1", args.control_port, identity["engineId"], identity["libraryId"],
@@ -432,23 +819,41 @@ def run_rollback(args):
         raise WizardError(f"Engine is currently '{activity}'. Stop playback and wait 30 seconds before restoring.")
 
     print(f"Restoring validated backup: {selected}")
-    existing = read_container_file(docker, cid, "/var/lib/cadence/renderer-profiles.json")
+    if native:
+        registry_path = dep["data_dir"] / "renderer-profiles.json"
+        existing = read_native_file(registry_path)
+    else:
+        existing = read_container_file(dep["docker"], dep["cid"], "/var/lib/cadence/renderer-profiles.json")
+
     if existing:
         load_renderer_registry(existing, "Current renderer profile registry")
-        backups_dir = install_dir / "backups"
+        if native:
+            ensure_native_dir(backups_dir, mode=0o700, owner_from=dep["data_dir"])
+        else:
+            backups_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         safety_copy = backups_dir / f"renderer-profiles.json.bak-before-rollback-{stamp}"
         suffix = 1
         while safety_copy.exists():
             safety_copy = backups_dir / f"renderer-profiles.json.bak-before-rollback-{stamp}-{suffix}"
             suffix += 1
-        safety_copy.write_bytes(existing)
+        if native:
+            write_native_file_atomic(safety_copy, existing, owner_from=dep["data_dir"])
+        else:
+            safety_copy.write_bytes(existing)
         print(f"Current registry saved to: {safety_copy}")
-    write_container_file_atomic(docker, cid, "/var/lib/cadence/renderer-profiles.json", backup_bytes)
+
+    if native:
+        write_native_file_atomic(dep["data_dir"] / "renderer-profiles.json", backup_bytes, owner_from=dep["data_dir"])
+    else:
+        write_container_file_atomic(dep["docker"], dep["cid"], "/var/lib/cadence/renderer-profiles.json", backup_bytes)
     print("  Profile registry restored atomically.")
 
     if prompt_yes_no("Restart Cadence Playback Engine now to activate the restored profile?", default=True):
-        restart_engine(docker, install_dir, truenas=truenas)
+        if native:
+            restart_native_engine(dep["service_name"])
+        else:
+            restart_engine(dep["docker"], dep["install_dir"], truenas=dep["truenas"])
         print("  Engine restarted. The restored profile is now active.")
     else:
         print("  Skipped restart. Restart Cadence Playback Engine while idle to activate the restored profile.")
@@ -512,6 +917,10 @@ class EngineClient:
                 err = (parsed or {}).get("error") if isinstance(parsed, dict) else {}
                 raise WizardError(f"{operation} error: {err}")
             return parsed.get("data")
+        except (TimeoutError, socket.timeout) as exc:
+            raise WizardError(
+                f"Engine API '{operation}' timed out after {timeout}s waiting for a response."
+            ) from exc
         finally:
             conn.close()
 
@@ -575,7 +984,7 @@ class EngineClient:
     def delivery_snapshot(self):
         return self.call("player.upnp_delivery", protocol_version=2) or {}
 
-    def play_track(self, track_id):
+    def play_track(self, track_id, timeout=PLAY_PRELOAD_TIMEOUT_SECONDS):
         snap = self.snapshot()
         rev = int(snap.get("revision", 0))
         entry_id = f"cal-{uuid.uuid4().hex[:8]}"
@@ -600,6 +1009,7 @@ class EngineClient:
                 "trackId": track_id,
                 "forceTakeover": True,
             },
+            timeout=timeout,
         )
 
     def stop_playback(self):
@@ -963,22 +1373,40 @@ def wait_for_scan_completion(client, timeout_seconds=SCAN_TIMEOUT_SECONDS):
 
 
 def run_wizard(args):
-    truenas = is_truenas()
-    print(f"\n[Step 1/7] Preflight checks ({'TrueNAS SCALE' if truenas else 'Linux Docker'})...")
-    docker = docker_prefix()
-    install_dir = find_install_dir(args.install_dir, truenas=truenas)
-    cid = find_engine_container(docker, truenas=truenas)
-    if not cid:
-        raise WizardError("Cadence Playback Engine container is not running. Start it first.")
+    dep = detect_deployment(args)
+    native = dep["mode"] == "native"
+    truenas = dep["truenas"]
+    docker = dep["docker"]
+    backups_dir = dep["backups_dir"]
+    print(f"\n[Step 1/7] Preflight checks ({dep['label']})...")
 
-    data_mount, music_host_dir, music_container_dir, music_ro = inspect_container_mounts(docker, cid)
-    if not data_mount:
-        raise WizardError("Could not inspect /var/lib/cadence mount on the engine container.")
+    local_tshark = shutil.which("tshark")
+    if not local_tshark and not docker and not args.dry_run:
+        raise WizardError(
+            "tshark is not installed and Docker is unavailable. Install tshark first "
+            "(Debian/Ubuntu: 'sudo apt install tshark'; Fedora/RHEL: 'sudo dnf install wireshark-cli'), "
+            "then re-run."
+        )
 
-    id_bytes = read_container_file(docker, cid, "/var/lib/cadence/node-identity.json")
-    token_bytes = read_container_file(docker, cid, "/var/lib/cadence/pairing-token")
-    if not id_bytes or not token_bytes:
-        raise WizardError("Could not read node-identity.json or pairing-token from /var/lib/cadence.")
+    if native:
+        data_dir = dep["data_dir"]
+        registry_display_path = str(data_dir / "renderer-profiles.json")
+        id_bytes = read_native_file(data_dir / "node-identity.json")
+        token_bytes = read_native_file(data_dir / "pairing-token")
+        if not id_bytes or not token_bytes:
+            raise WizardError(f"Could not read node-identity.json or pairing-token from {data_dir}.")
+    else:
+        install_dir = dep["install_dir"]
+        cid = dep["cid"]
+        registry_display_path = "/var/lib/cadence/renderer-profiles.json"
+        data_mount, music_host_dir, music_container_dir, music_ro = inspect_container_mounts(docker, cid)
+        if not data_mount:
+            raise WizardError("Could not inspect /var/lib/cadence mount on the engine container.")
+        id_bytes = read_container_file(docker, cid, "/var/lib/cadence/node-identity.json")
+        token_bytes = read_container_file(docker, cid, "/var/lib/cadence/pairing-token")
+        if not id_bytes or not token_bytes:
+            raise WizardError("Could not read node-identity.json or pairing-token from /var/lib/cadence.")
+
     identity = json.loads(id_bytes.decode("utf-8"))
     engine_id = identity["engineId"]
     library_id = identity["libraryId"]
@@ -998,9 +1426,12 @@ def run_wizard(args):
             "Open Cadence Desktop or Mobile Remote, add your music folder, run an initial scan, then re-run this script."
         )
     print(f"  OK: Engine {engine_id} is healthy, idle, and has {len(folders)} library folder(s).")
-    target_mode, cal_dir, container_cal_dir, scan_root, writable_roots = choose_calibration_target(
-        docker, cid, folders, music_host_dir, music_container_dir, music_ro
-    )
+    if native:
+        target_mode, cal_dir, container_cal_dir, scan_root, writable_roots = choose_native_calibration_target(folders)
+    else:
+        target_mode, cal_dir, container_cal_dir, scan_root, writable_roots = choose_calibration_target(
+            docker, cid, folders, music_host_dir, music_container_dir, music_ro
+        )
 
     print("\n[Step 2/7] Discovering UPnP renderers...")
     candidates = discover_renderers(client, snap)
@@ -1035,7 +1466,9 @@ def run_wizard(args):
 
     if args.dry_run:
         print("\n[DRY RUN] Preflight and discovery succeeded. No tracks were generated, played, or merged.")
-        if target_mode == "host":
+        if target_mode == "native":
+            print(f"  Would generate tracks in: {cal_dir} (native Linux library folder)")
+        elif target_mode == "host":
             print(f"  Would generate tracks in: {cal_dir} (host-mounted /music target)")
         elif target_mode == "container":
             print(f"  Would stage tracks locally and stream them into: {container_cal_dir}")
@@ -1043,31 +1476,45 @@ def run_wizard(args):
         else:
             roots = ", ".join(str(folder.get("path")) for folder in folders) or "(none)"
             print(f"  WARNING: no writable configured library folder is available for calibration. Roots: {roots}")
-        print(f"  Would capture {args.seconds}s DSD256 + {args.seconds}s Redbook on {interface} ({sender_ip} -> {renderer_ip}:{args.media_port})")
-        print(f"  Would merge '{link}' profile for UDN '{udn}' into /var/lib/cadence/renderer-profiles.json")
-        print(f"  Would save the existing registry backup to: {install_dir / 'backups' / 'renderer-profiles.json.bak-<UTC timestamp>'}")
+        if local_tshark:
+            print(f"  Would capture {args.seconds}s DSD256 + {args.seconds}s Redbook using local tshark ({local_tshark}) on {interface} ({sender_ip} -> {renderer_ip}:{args.media_port})")
+        elif docker:
+            print(f"  Would capture {args.seconds}s DSD256 + {args.seconds}s Redbook using Docker ({args.tshark_image}) on {interface} ({sender_ip} -> {renderer_ip}:{args.media_port})")
+        else:
+            print("  WARNING: tshark is not installed and Docker is unavailable. Install tshark before running calibration.")
+        print(f"  Would merge '{link}' profile for UDN '{udn}' into {registry_display_path}")
+        print(f"  Would save the existing registry backup to: {backups_dir / 'renderer-profiles.json.bak-<UTC timestamp>'}")
         if scan_root:
             print(f"  Would scan configured library folder: {scan_root.get('path')} (id={scan_root.get('id')})")
-            print(f"  Engine container path for tracks: {container_cal_dir}")
+            if not native:
+                print(f"  Engine container path for tracks: {container_cal_dir}")
         return 0
 
     print("\n[Step 4/7] Generating deterministic quiet-tone calibration tracks & scanning library...")
     if not scan_root or not container_cal_dir or not target_mode:
         roots = ", ".join(str(folder.get("path")) for folder in folders) or "(none)"
+        hint = (
+            "Ensure one configured library folder is mounted read-write and accessible, then retry."
+            if native else
+            "Ensure the engine container user can write to one configured library, then retry."
+        )
         raise WizardError(
             f"No writable online configured library folder is available for calibration. Roots: {roots}. "
-            "Ensure the engine container user can write to one configured library, then retry. No tracks were generated."
+            f"{hint} No tracks were generated."
         )
     print(f"  Calibration tracks will be indexed under configured folder {scan_root.get('path')}.")
     owned_tracks = []
-    if target_mode == "host":
+    if target_mode in ("host", "native"):
         names = (gen_test_tracks.WAV_NAME, gen_test_tracks.DSF_NAME)
         existing_before = {name for name in names if (cal_dir / name).exists()}
         rc = gen_test_tracks.main(["--out-dir", str(cal_dir), "--seconds", "120"])
         if rc != 0:
             raise WizardError("Failed to generate or verify calibration test tracks.")
         owned_tracks = [cal_dir / name for name in names if name not in existing_before]
-        ensure_container_calibration_access(docker, cid, container_cal_dir, cal_dir)
+        if target_mode == "native":
+            ensure_native_calibration_access(cal_dir, dep["service_user"])
+        else:
+            ensure_container_calibration_access(docker, cid, container_cal_dir, cal_dir)
     else:
         create_container_calibration_dir(docker, cid, container_cal_dir)
         with tempfile.TemporaryDirectory(prefix="cadence-calibration-stage-", dir=str(install_dir)) as stage:
@@ -1110,17 +1557,20 @@ def run_wizard(args):
         scan_hint = f" Scan ended with status={scan_result.get('status')}, errorCount={scan_result.get('errorCount', 0)}."
         if error_hint:
             scan_hint += f" First scan errors: {error_hint}"
+        target_label = str(cal_dir) if native else str(container_cal_dir)
+        actor_label = f"service user '{dep['service_user']}'" if native else "engine container"
         raise WizardError(
             f"Calibration tracks not found in library catalog after scan (found: {list(tracks.keys())})."
-            f"{scan_hint} Confirm the scan completed and the engine container can read {container_cal_dir}."
+            f"{scan_hint} Confirm the scan completed and the {actor_label} can read {target_label}."
         )
     if scan_result.get("status") == "failed":
         print(f"  Warning: scan completed with {scan_result.get('errorCount', 0)} error(s), but both calibration tracks were indexed.")
     print(f"  OK: Located calibration tracks in catalog (DSD256={tracks['dsd256']}, Redbook={tracks['redbook']}).")
 
     print("\n[Step 5/7] Running TShark capture + automated test playback (do not use Cadence while running)...")
-    local_tshark = shutil.which("tshark")
     if not local_tshark:
+        if not docker:
+            raise WizardError("tshark is required for capture when Docker is unavailable.")
         print(f"  Local tshark not installed; using throwaway Docker container ({args.tshark_image}).")
     if supports_select and output_id:
         client.select_output(output_id)
@@ -1131,16 +1581,19 @@ def run_wizard(args):
         for fmt, rate, label in [("dsd256", 2_822_400, "DSD256 quiet tone"),
                                  ("redbook", 176_400, "Redbook 44.1/16 WAV quiet tone")]:
             print(f"\n  --- Capturing {label} for {args.seconds}s ---")
+            capture_ceiling = args.seconds + PLAY_PRELOAD_TIMEOUT_SECONDS
             proc, pcap_path, cname = run_tshark_capture_and_extract(
                 docker, args.tshark_image, interface, sender_ip, renderer_ip,
-                args.media_port, args.seconds, tmp_dir, fmt, local_tshark=local_tshark,
+                args.media_port, capture_ceiling, tmp_dir, fmt, local_tshark=local_tshark,
             )
             capture_timeout = False
             try:
                 time.sleep(2)  # Ensure TShark is listening before first TCP SYN.
+                print("  Starting playback (preloading track into RAM; large DSD256 files may take up to 60s)...")
                 client.play_track(tracks[fmt])
+                print(f"  Playback started; capturing for {args.seconds}s...")
                 try:
-                    proc.wait(timeout=args.seconds + 5)
+                    proc.wait(timeout=args.seconds)
                 except subprocess.TimeoutExpired:
                     capture_timeout = True
             finally:
@@ -1157,7 +1610,7 @@ def run_wizard(args):
                     raise WizardError(
                         "TShark was killed with exit status 137 before the capture completed. "
                         "The capture container now has a 1 GB limit; this status can indicate host or container "
-                        "memory pressure. Check TrueNAS memory availability and retry, or install host TShark."
+                        "memory pressure. Check host memory availability and retry, or install host TShark."
                     )
                 raise WizardError(f"TShark capture exited with status {proc.returncode}.")
             if not pcap_path.is_file() or pcap_path.stat().st_size == 0:
@@ -1182,34 +1635,45 @@ def run_wizard(args):
         profile_id=f"{safe_name}-{link}",
         description=f"{display_name} ({link}): calibrated by Cadence wizard",
     )
-    backups_dir = install_dir / "backups"
-    backups_dir.mkdir(parents=True, exist_ok=True)
+    if native:
+        ensure_native_dir(backups_dir, mode=0o700, owner_from=dep["data_dir"])
+    else:
+        backups_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     host_backup = backups_dir / f"renderer-profiles.json.bak-{stamp}"
 
     with tempfile.TemporaryDirectory(prefix="cadence-reg-") as reg_tmp:
         reg_file = Path(reg_tmp) / "renderer-profiles.json"
-        existing_bytes = read_container_file(docker, cid, "/var/lib/cadence/renderer-profiles.json")
+        if native:
+            existing_bytes = read_native_file(dep["data_dir"] / "renderer-profiles.json")
+        else:
+            existing_bytes = read_container_file(docker, cid, "/var/lib/cadence/renderer-profiles.json")
         if existing_bytes:
             reg_file.write_bytes(existing_bytes)
-            host_backup.write_bytes(existing_bytes)
+            if native:
+                write_native_file_atomic(host_backup, existing_bytes, owner_from=dep["data_dir"])
+            else:
+                host_backup.write_bytes(existing_bytes)
         _, action = calibrate.merge_profile_into_registry(
             reg_file, candidate, replace_existing=args.replace_existing
         )
-        write_container_file_atomic(docker, cid, "/var/lib/cadence/renderer-profiles.json", reg_file.read_bytes())
-    print(f"  OK: Profile '{candidate['profiles'][0]['id']}' ({action}) written to /var/lib/cadence/renderer-profiles.json.")
+        if native:
+            write_native_file_atomic(dep["data_dir"] / "renderer-profiles.json", reg_file.read_bytes(), owner_from=dep["data_dir"])
+        else:
+            write_container_file_atomic(docker, cid, "/var/lib/cadence/renderer-profiles.json", reg_file.read_bytes())
+    print(f"  OK: Profile '{candidate['profiles'][0]['id']}' ({action}) written to {registry_display_path}.")
     if host_backup.exists():
         print(f"  Backup saved to: {host_backup}")
 
     print("\n[Step 7/7] Apply & cleanup...")
-    track_location = str(cal_dir) if target_mode == "host" else str(container_cal_dir)
+    track_location = str(cal_dir) if target_mode in ("host", "native") else str(container_cal_dir)
     cleanup_prompt = (
         f"Remove {len(owned_tracks)} calibration track(s) created by this run from {track_location}?"
         if owned_tracks else "No new calibration track files were created; keep the existing matching files?"
     )
     if owned_tracks and not args.keep_tracks and prompt_yes_no(cleanup_prompt, default=True):
         try:
-            if target_mode == "host":
+            if target_mode in ("host", "native"):
                 for track_path in owned_tracks:
                     track_path.unlink(missing_ok=True)
                 try:
@@ -1225,20 +1689,36 @@ def run_wizard(args):
         except (WizardError, OSError, subprocess.CalledProcessError) as exc:
             print(f"  Warning: could not fully clean up calibration tracks: {exc}")
     if prompt_yes_no("Restart Cadence Playback Engine now to activate the new profile?", default=True):
-        restart_engine(docker, install_dir, truenas=truenas)
+        if native:
+            restart_native_engine(dep["service_name"])
+        else:
+            restart_engine(docker, install_dir, truenas=truenas)
         print("  Engine restarted. The new profile is now active.")
     else:
         print("  Skipped restart. Restart Cadence Playback Engine while idle to activate the profile.")
 
     if host_backup.exists():
         print("\nRollback command (if needed):")
-        print(f"  sh ./calibrate-renderer.sh --rollback --install-dir '{install_dir}'")
+        if native:
+            if dep["data_dir"] == DEFAULT_NATIVE_DATA_DIR and dep["service_name"] == DEFAULT_SERVICE_NAME:
+                print("  sh ./calibrate-renderer.sh --rollback")
+            else:
+                print(
+                    f"  sh ./calibrate-renderer.sh --rollback --mode native "
+                    f"--data-dir '{dep['data_dir']}' --service-name '{dep['service_name']}'"
+                )
+        else:
+            print(f"  sh ./calibrate-renderer.sh --rollback --install-dir '{install_dir}'")
     return 0
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--install-dir", default=None, help="Cadence installation directory containing .env & compose.yml")
+    ap.add_argument("--mode", choices=("auto", "native", "docker"), default="auto",
+                    help="deployment mode: auto-detect, native Linux systemd, or Docker/TrueNAS")
+    ap.add_argument("--install-dir", default=None, help="Docker/TrueNAS installation directory containing .env & compose.yml")
+    ap.add_argument("--data-dir", default=None, help="native Linux engine data directory (default: CADENCE_APP_DATA_DIR or /var/lib/cadence)")
+    ap.add_argument("--service-name", default=DEFAULT_SERVICE_NAME, help="native Linux systemd service name")
     ap.add_argument("--control-port", type=int, default=DEFAULT_CONTROL_PORT)
     ap.add_argument("--media-port", type=int, default=DEFAULT_MEDIA_PORT)
     ap.add_argument("--seconds", type=int, default=90, help="capture duration per track (45-600s, default 90)")

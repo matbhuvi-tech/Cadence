@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Self-contained guided UPnP Renderer Calibration launcher for TrueNAS SCALE & Linux.
-# Modeled on deploy/playback-engine/install.sh: requests elevation once on TrueNAS,
+# Self-contained guided UPnP Renderer Calibration launcher for TrueNAS SCALE,
+# Linux Docker, and native Linux (systemd) Playback Engine installations.
+# Modeled on deploy/playback-engine/install.sh: requests elevation once when needed,
 # verifies local prerequisites, and runs calibrate_wizard.py step-by-step.
 
 echo 'Cadence UPnP Renderer Calibration'
@@ -19,11 +20,29 @@ if [ ! -f "$wizard" ]; then
   exit 1
 fi
 
-if command -v midclt >/dev/null 2>&1 && [ "$(id -u)" -ne 0 ]; then
-  echo 'TrueNAS SCALE detected; requesting administrator privileges once for Docker/App access...'
-  exec sudo env \
-    CADENCE_CALIBRATION_IMAGE="${CADENCE_CALIBRATION_IMAGE:-}" \
-    python3 "$wizard" "$@"
+is_help=0
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)
+      is_help=1
+      break
+      ;;
+  esac
+done
+
+if [ "$is_help" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+  if command -v midclt >/dev/null 2>&1; then
+    echo 'TrueNAS SCALE detected; requesting administrator privileges once for Docker/App access...'
+    exec sudo env \
+      CADENCE_CALIBRATION_IMAGE="${CADENCE_CALIBRATION_IMAGE:-}" \
+      python3 "$wizard" "$@"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet cadence-playback-engine 2>/dev/null; then
+    echo 'Native Linux systemd Playback Engine detected; requesting administrator privileges once for data, capture, and service access...'
+    exec sudo env \
+      CADENCE_CALIBRATION_IMAGE="${CADENCE_CALIBRATION_IMAGE:-}" \
+      python3 "$wizard" "$@"
+  fi
 fi
 
 exec python3 "$wizard" "$@"

@@ -352,6 +352,195 @@ class WizardHelperTests(unittest.TestCase):
         self.assertEqual(found[0]["ip"], "192.168.1.106")
         self.assertFalse(found[0]["supports_select"])
 
+    def test_parse_env_file_and_resolve_native_data_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "playback-engine.env"
+            env_file.write_text(
+                '# comment\nCADENCE_APP_DATA_DIR="/srv/cadence-data"\nCADENCE_LABEL=\'My Engine\'\n',
+                encoding="utf-8",
+            )
+            parsed = wizard.parse_env_file(env_file)
+            self.assertEqual(parsed["CADENCE_APP_DATA_DIR"], "/srv/cadence-data")
+            self.assertEqual(parsed["CADENCE_LABEL"], "My Engine")
+            self.assertEqual(wizard.resolve_native_data_dir(None, env_file=env_file), Path("/srv/cadence-data"))
+            self.assertEqual(
+                wizard.resolve_native_data_dir(tmp, env_file=env_file),
+                Path(tmp).resolve(),
+            )
+
+    def test_detect_deployment_auto_selects_native_when_docker_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "node-identity.json").write_text('{"engineId":"e1","libraryId":"l1"}', encoding="utf-8")
+            args = type("Args", (), {"mode": "auto", "install_dir": None, "data_dir": None, "service_name": "cadence-playback-engine"})()
+            with patch.object(wizard, "is_truenas", return_value=False), \
+                 patch.object(wizard, "try_docker_prefix", return_value=None), \
+                 patch.object(wizard, "resolve_native_data_dir", return_value=data_dir), \
+                 patch.object(wizard, "is_systemd_service_active", return_value=True), \
+                 patch.object(wizard, "detect_native_service_user", return_value="cadence"):
+                dep = wizard.detect_deployment(args)
+            self.assertEqual(dep["mode"], "native")
+            self.assertEqual(dep["data_dir"], data_dir)
+            self.assertEqual(dep["backups_dir"], data_dir / "backups")
+            self.assertEqual(dep["service_user"], "cadence")
+            self.assertIsNone(dep["docker"])
+
+    def test_detect_deployment_rejects_conflicting_mode_flags(self):
+        args1 = type("Args", (), {"mode": "native", "install_dir": "/tmp/install", "data_dir": None, "service_name": "cadence-playback-engine"})()
+        with self.assertRaisesRegex(wizard.WizardError, "--mode native cannot be combined with --install-dir"):
+            wizard.detect_deployment(args1)
+        args2 = type("Args", (), {"mode": "docker", "install_dir": None, "data_dir": "/var/lib/cadence", "service_name": "cadence-playback-engine"})()
+        with self.assertRaisesRegex(wizard.WizardError, "--mode docker cannot be combined with --data-dir"):
+            wizard.detect_deployment(args2)
+
+    def test_choose_native_calibration_target_selects_writable_online_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            music_dir = Path(tmp) / "music"
+            music_dir.mkdir()
+            folders = [
+                {"id": "off", "path": str(music_dir), "online": False},
+                {"id": "missing", "path": str(Path(tmp) / "does-not-exist"), "online": True},
+                {"id": "ok", "path": str(music_dir), "online": True},
+            ]
+            mode, cal_dir, container_cal_dir, scan_root, candidates = wizard.choose_native_calibration_target(folders)
+            self.assertEqual(mode, "native")
+            self.assertEqual(cal_dir, music_dir / wizard.CALIBRATION_SUBDIR)
+            self.assertEqual(scan_root["id"], "ok")
+            self.assertEqual(len(candidates), 1)
+
+    def test_write_native_file_atomic_writes_content_without_leftover_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "renderer-profiles.json"
+            payload = b'{"schema_version":1,"profiles":[]}'
+            wizard.write_native_file_atomic(target, payload, owner_from=Path(tmp))
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+    def test_native_dry_run_completes_without_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            music_dir = Path(tmp) / "music"
+            data_dir.mkdir()
+            music_dir.mkdir()
+            (data_dir / "node-identity.json").write_text('{"engineId":"eng1","libraryId":"lib1"}', encoding="utf-8")
+            (data_dir / "pairing-token").write_text("secret-token\n", encoding="utf-8")
+            args = type("Args", (), {
+                "mode": "native", "install_dir": None, "data_dir": str(data_dir),
+                "service_name": "cadence-playback-engine", "control_port": 4040, "media_port": 18890,
+                "seconds": 90, "tshark_image": "nicolaka/netshoot:latest", "replace_existing": False,
+                "keep_tracks": False, "http": True, "dry_run": True, "rollback": False,
+            })()
+            with patch.object(wizard, "try_docker_prefix", return_value=None), \
+                 patch.object(wizard, "is_systemd_service_active", return_value=True), \
+                 patch.object(wizard, "detect_native_service_user", return_value="cadence"), \
+                 patch.object(wizard.shutil, "which", side_effect=lambda name: "/usr/bin/tshark" if name == "tshark" else None), \
+                 patch.object(wizard, "EngineClient") as client_type, \
+                 patch.object(wizard, "discover_renderers", return_value=[{
+                     "output_id": "upnp_1", "display_name": "Streamer", "udn": "uuid:1234",
+                     "ip": "192.168.1.50", "supports_select": True,
+                 }]), \
+                 patch.object(wizard, "detect_route_to", return_value=("eth0", "192.168.1.10")), \
+                 patch.object(wizard, "prompt_choice", side_effect=[0, 0]):
+                client = client_type.return_value
+                client.snapshot.return_value = {"playback": {"activity": "idle"}}
+                client.list_folders.return_value = [{"id": "f1", "path": str(music_dir), "online": True}]
+                self.assertEqual(wizard.run_wizard(args), 0)
+
+    def test_native_real_run_requires_tshark_when_docker_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            (data_dir / "node-identity.json").write_text('{"engineId":"eng1","libraryId":"lib1"}', encoding="utf-8")
+            args = type("Args", (), {
+                "mode": "native", "install_dir": None, "data_dir": str(data_dir),
+                "service_name": "cadence-playback-engine", "control_port": 4040, "media_port": 18890,
+                "seconds": 90, "tshark_image": "nicolaka/netshoot:latest", "replace_existing": False,
+                "keep_tracks": False, "http": True, "dry_run": False, "rollback": False,
+            })()
+            with patch.object(wizard, "try_docker_prefix", return_value=None), \
+                 patch.object(wizard, "is_systemd_service_active", return_value=True), \
+                 patch.object(wizard, "detect_native_service_user", return_value="cadence"), \
+                 patch.object(wizard.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(wizard.WizardError, "tshark is not installed"):
+                    wizard.run_wizard(args)
+
+    def test_native_rollback_restores_backup_and_restarts_systemd_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            backups = data_dir / "backups"
+            backups.mkdir()
+            (data_dir / "node-identity.json").write_text('{"engineId":"eng","libraryId":"lib"}', encoding="utf-8")
+            (data_dir / "pairing-token").write_text("tok\n", encoding="utf-8")
+            current = b'{"schema_version":1,"profiles":[{"id":"new"}]}'
+            (data_dir / "renderer-profiles.json").write_bytes(current)
+            restored = b'{"schema_version":1,"profiles":[{"id":"old"}]}'
+            (backups / "renderer-profiles.json.bak-20260201T000000Z").write_bytes(restored)
+
+            args = type("Args", (), {
+                "mode": "native", "install_dir": None, "data_dir": str(data_dir),
+                "service_name": "cadence-playback-engine", "control_port": 4040, "http": True,
+            })()
+            with patch.object(wizard, "try_docker_prefix", return_value=None), \
+                 patch.object(wizard, "is_systemd_service_active", return_value=True), \
+                 patch.object(wizard, "detect_native_service_user", return_value="cadence"), \
+                 patch.object(wizard, "EngineClient") as client_type, \
+                 patch.object(wizard, "prompt_yes_no", return_value=True), \
+                 patch.object(wizard, "restart_native_engine") as restart_native, \
+                 patch("builtins.input", return_value=""):
+                client_type.return_value.snapshot.return_value = {"playback": {"activity": "idle"}}
+                self.assertEqual(wizard.run_rollback(args), 0)
+            self.assertEqual((data_dir / "renderer-profiles.json").read_bytes(), restored)
+            safety_backups = list(backups.glob("renderer-profiles.json.bak-before-rollback-*"))
+            self.assertEqual(len(safety_backups), 1)
+            self.assertEqual(safety_backups[0].read_bytes(), current)
+            restart_native.assert_called_once_with("cadence-playback-engine")
+
+    def test_ensure_native_calibration_access_handles_numeric_uid_as_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cal_dir = Path(tmp) / "cadence-calibration"
+            cal_dir.mkdir()
+            with patch.object(wizard, "_is_posix", return_value=True), \
+                 patch.object(wizard.os, "chmod"), \
+                 patch.object(wizard.os, "geteuid", return_value=0, create=True), \
+                 patch.object(wizard, "_resolve_unix_user_spec", return_value=("568", 568, 568)), \
+                 patch.object(wizard.subprocess, "run", return_value=Mock(returncode=0, stderr="")) as run:
+                wizard.ensure_native_calibration_access(cal_dir, "568")
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(run.call_args_list[0].args[0][:2], ["test", "-r"])
+            self.assertEqual(run.call_args_list[0].kwargs["user"], 568)
+            self.assertEqual(run.call_args_list[0].kwargs["group"], 568)
+
+    def test_ensure_native_calibration_access_prefixes_numeric_uid_for_sudo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cal_dir = Path(tmp) / "cadence-calibration"
+            cal_dir.mkdir()
+            with patch.object(wizard, "_is_posix", return_value=True), \
+                 patch.object(wizard.os, "chmod"), \
+                 patch.object(wizard.os, "geteuid", return_value=1000, create=True), \
+                 patch.object(wizard.shutil, "which", side_effect=lambda name: "/usr/bin/sudo" if name == "sudo" else None), \
+                 patch.object(wizard, "_resolve_unix_user_spec", return_value=("568", 568, 568)), \
+                 patch.object(wizard.subprocess, "run", return_value=Mock(returncode=0, stderr="")) as run:
+                wizard.ensure_native_calibration_access(cal_dir, "568")
+            self.assertEqual(run.call_count, 4)
+            self.assertEqual(run.call_args_list[0].args[0][:4], ["sudo", "-n", "-u", "#568"])
+
+    def test_play_track_uses_extended_preload_timeout(self):
+        client = wizard.EngineClient("127.0.0.1", 4040, "eng", "lib", "tok", use_tls=False)
+        with patch.object(client, "snapshot", side_effect=[{"revision": 1}, {"revision": 2}]), \
+             patch.object(client, "call", return_value={}) as call_api:
+            client.play_track("track_dsd256")
+        play_call = call_api.call_args_list[1]
+        self.assertEqual(play_call.args[0], "playback.control")
+        self.assertEqual(play_call.kwargs["timeout"], wizard.PLAY_PRELOAD_TIMEOUT_SECONDS)
+
+    def test_engine_client_call_reports_operation_on_timeout(self):
+        client = wizard.EngineClient("127.0.0.1", 4040, "eng", "lib", "tok", use_tls=False)
+        conn = Mock()
+        conn.getresponse.side_effect = TimeoutError("The read operation timed out")
+        with patch.object(client, "_connect", return_value=conn):
+            with self.assertRaisesRegex(wizard.WizardError, "Engine API 'playback.control' timed out after 180s"):
+                client.call("playback.control", timeout=180)
+        conn.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

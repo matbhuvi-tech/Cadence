@@ -4,14 +4,15 @@ Cadence reads per-link recommendations from `renderer-profiles.json` once at eng
 
 This directory provides three stdlib-only tools:
 
-1. **`calibrate-renderer.sh` + `calibrate_wizard.py` (Recommended for TrueNAS SCALE 25.10+ & Linux Docker):** Guided calibration workflow that auto-discovers your renderer, places test tracks in an online configured library, waits for the targeted scan to finish, runs passive TShark capture inside a throwaway Docker container, drives test playback over `/v1/core`, cross-checks engine telemetry, backs up and merges `renderer-profiles.json` atomically, and provides an interactive rollback command. It prefers a writable `/music` bind mount; for SMB libraries mounted only inside the engine container, it stages and streams the tracks into a selected writable configured root and verifies their remote SHA-256.
+1. **`calibrate-renderer.sh` + `calibrate_wizard.py` (Recommended for TrueNAS SCALE 25.10+, Linux Docker, & Native Linux systemd):** Guided calibration workflow that auto-detects your deployment (TrueNAS SCALE, Linux Docker, or native Linux `systemd`), auto-discovers your renderer, places test tracks in an online configured library, waits for the targeted scan to finish, runs passive TShark capture (local `tshark` on native Linux, or local `tshark` / throwaway Docker container on Docker hosts), drives test playback over `/v1/core`, cross-checks engine telemetry, backs up and merges `renderer-profiles.json` atomically, and provides an interactive rollback command. On Docker hosts it prefers a writable `/music` bind mount and falls back to staging/streaming into a writable SMB root; on native Linux it writes directly into a writable configured library root and verifies readability as the `cadence` service user.
 2. **`gen_test_tracks.py` + `checksums.txt`:** Generates two deterministic 120-second `-40 dBFS` quiet-tone files (`calibration-redbook-44k1-16.wav` and `calibration-dsd256.dsf`) with exact, header-verified formats.
 3. **`calibrate.py` (Standalone / Windows CLI):** Manual two-capture TShark CLI with `--link wifi|wired` and `--merge-into <renderer-profiles.json>`.
 
-## Guided Calibration (TrueNAS SCALE / Linux Docker)
+## Guided Calibration (TrueNAS SCALE / Linux Docker / Native Linux)
 
 Prerequisites:
-- Cadence Playback Engine is installed and running (`install.sh`).
+- Cadence Playback Engine is installed and running (`install.sh` for Docker/TrueNAS, or `cadence-playback-engine.service` on native Linux `.deb`/`.rpm`/`.tar.gz`).
+- On **Native Linux (without Docker)**, install `tshark` (`sudo apt install tshark` on Debian/Ubuntu, or `sudo dnf install wireshark-cli` on Fedora/RHEL).
 - Your music library is initialized (at least one folder configured and scanned).
 - Playback is **idle** (stopped for at least 30 seconds).
 
@@ -21,12 +22,17 @@ Run on the NAS / Linux host:
 sh tools/renderer-calibration/calibrate-renderer.sh
 ```
 
+On native Linux `systemd` installs, `calibrate-renderer.sh` requests `sudo` once to read `/var/lib/cadence`, run `tshark` capture, preserve `cadence` ownership on `renderer-profiles.json` and `/var/lib/cadence/backups/`, and restart `cadence-playback-engine`.
+
 Useful flags:
 - `--dry-run` — run preflight, renderer discovery, and route detection without writing tracks or changing `renderer-profiles.json`.
+- `--mode auto|native|docker` — override deployment auto-detection (default `auto`).
+- `--data-dir <path>` — native Linux engine data directory (default: `CADENCE_APP_DATA_DIR` from `/etc/cadence/playback-engine.env`, or `/var/lib/cadence`).
+- `--service-name <unit>` — native Linux `systemd` service name (default `cadence-playback-engine`).
 - `--seconds 90` — capture duration per track (`45`–`600`, default `90`).
 - `--replace-existing` — update an existing profile for the same renderer UDN.
 - `--keep-tracks` — keep the generated `cadence-calibration/` tracks after completion.
-- `--rollback` — list saved profile backups, validate the selected JSON, then atomically restore it through the currently running engine container. The engine must be idle; the current registry is saved as a safety backup before restore, and restart is optional.
+- `--rollback` — list saved profile backups, validate the selected JSON, then atomically restore it (to `/var/lib/cadence/renderer-profiles.json` on native Linux or through the running engine container on Docker/TrueNAS). The engine must be idle; the current registry is saved as a safety backup before restore, and restart is optional.
 
 Restore a previous profile on the NAS / Linux host:
 

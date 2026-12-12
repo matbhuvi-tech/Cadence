@@ -7,17 +7,18 @@ Most users never need to edit `renderer-profiles.json` — Cadence ships with sa
 | Platform | Path |
 |---|---|
 | **Windows (Desktop & Engine)** | `%LOCALAPPDATA%\CadenceEngine\renderer-profiles.json` |
-| **Linux / TrueNAS SCALE** | `/var/lib/cadence/renderer-profiles.json` (inside the `cadence_data` Docker volume) |
+| **Linux / TrueNAS SCALE** | `/var/lib/cadence/renderer-profiles.json` (native Linux host path, or inside the `cadence_data` Docker volume) |
 
 The engine reads recommendation templates from `renderer-profiles.json` **once at startup**. The active renderer configuration can be edited in Settings → Playback Engine and is stored in the engine's local `cadence.db`, scoped to that renderer. Saved values override the JSON profile after the next engine restart. Saving does not change an active stream or the pacing algorithm.
 
 The settings editor keeps one saved configuration per renderer. Ethernet and Wi-Fi buttons load link-specific templates into the form; only **Save** changes the stored renderer configuration. The initial fill multiplier is fixed at `1.18`.
 
-## Recommended Way: Guided Calibration Script (TrueNAS / Linux)
+## Recommended Way: Guided Calibration Script (TrueNAS / Linux Docker / Native Linux)
 
 Before starting:
 1. Initialize your music library in Cadence (add your music folder and complete an initial scan).
 2. Stop playback and wait 30 seconds so the engine is idle.
+3. On native Linux (`systemd`, without Docker), ensure `tshark` is installed (`sudo apt install tshark` or `sudo dnf install wireshark-cli`).
 
 Then run:
 
@@ -25,12 +26,12 @@ Then run:
 sh tools/renderer-calibration/calibrate-renderer.sh
 ```
 
-The wizard walks through 7 verified steps:
+The wizard auto-detects TrueNAS SCALE, Linux Docker, or native Linux (`systemd`) and walks through 7 verified steps:
 1. Preflight check (engine running, idle, library initialized).
 2. Renderer discovery (numbered picker; UDN, IP, and network interface are detected automatically).
 3. Link type (wired `1.000x` cruise lock recommended and selected by default; Wi-Fi adaptive overfeed remains available).
 4. Generates deterministic 120s quiet-tone Redbook WAV + DSD256 tracks (`gen_test_tracks.py`), verifies SHA-256 checksums, and scans them into the library.
-5. Runs passive TShark capture inside a throwaway Docker container while driving test playback via the engine API, then cross-checks against `player.upnp_delivery`.
+5. Runs passive TShark capture (using local `tshark` on native Linux, or local `tshark` / throwaway Docker container on Docker hosts) while driving test playback via the engine API, then cross-checks against `player.upnp_delivery`.
 6. Backs up your existing `renderer-profiles.json` and merges the measured link recommendation atomically without replacing the renderer's active configuration.
 7. Optionally restarts the engine, cleans up the test tracks, and prints the exact rollback command.
 

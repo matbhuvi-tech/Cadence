@@ -44,7 +44,7 @@ These are the built-in starting values. A recommendation calibrated for your str
 
 ## Calibrate for your own streamer
 
-Calibration helps when you want lead values based on how your streamer actually accepts music. Use the connection you normally listen over. On **TrueNAS or Linux with the Docker engine**, start with a running engine and a scanned, writable music library. Stop playback and wait at least 30 seconds. From the Cadence source directory on the host, run:
+Calibration helps when you want lead values based on how your streamer actually accepts music. Use the connection you normally listen over. On **TrueNAS, Linux Docker, or native Linux (`systemd`)**, start with a running engine and a scanned, writable music library (native Linux without Docker also requires `tshark`). Stop playback and wait at least 30 seconds. From the Cadence source directory on the host, run:
 
 ```sh
 sh tools/renderer-calibration/calibrate-renderer.sh
