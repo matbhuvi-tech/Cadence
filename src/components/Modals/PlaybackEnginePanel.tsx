@@ -218,6 +218,13 @@ export const PlaybackEnginePanel: React.FC<PlaybackEnginePanelProps> = ({ onEngi
               <span>Audio output: {activeOutputLabel}</span>
             </div>
 
+            {isCoreActive && isConnected && activeHealth?.latencyMs != null && (
+              <div className="flex items-center gap-2 text-xs text-white/75">
+                <Wifi className="h-3.5 w-3.5 text-[#D4AF37] shrink-0" aria-hidden="true" />
+                <span>Engine latency: <span className="font-mono text-emerald-200">{activeHealth.latencyMs} ms</span></span>
+              </div>
+            )}
+
             {isCoreActive && isConnected && catalogHealth && (
               <div className="flex items-center gap-2 text-xs text-white/75">
                 <HardDrive className="h-3.5 w-3.5 text-[#D4AF37] shrink-0" aria-hidden="true" />

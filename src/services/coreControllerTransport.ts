@@ -47,6 +47,7 @@ export interface SavedCoreProfile {
 }
 
 export interface CoreHealthMetadata {
+  latencyMs?: number
   ready?: boolean
   engineId?: string
   libraryId?: string
@@ -222,6 +223,14 @@ export interface HttpCoreTransportBridge {
     profile: Pick<SavedCoreProfile, 'baseUrl' | 'certFingerprint' | 'pairingToken' | 'trustInsecure'>,
     request: CoreRequest | Record<string, unknown>,
   ) => Promise<unknown>
+}
+
+export function withHealthLatency(probe: HttpCoreTransportBridge['probeHealth'], now = () => performance.now()): HttpCoreTransportBridge['probeHealth'] {
+  return async (profile) => {
+    const start = now()
+    const health = await probe(profile)
+    return { ...health, latencyMs: Math.max(0, Math.round(now() - start)) }
+  }
 }
 
 export function createFetchHttpCoreBridge(): HttpCoreTransportBridge {

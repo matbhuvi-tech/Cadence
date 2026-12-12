@@ -1,5 +1,7 @@
 # Issues
 
+- Desktop Playback Engine settings lacked the connection latency available in the mobile remote. Existing health probes now provide a latency reading in desktop settings.
+
 - [#86](https://github.com/matbhuvi-tech/Cadence/issues/86): Performer track actions lack visible play affordances and request feedback.
 
 - [#79](https://github.com/matbhuvi-tech/Cadence/issues/79): P1: Missing track artists are not tracked in Curate; assess enrichment gaps affecting future recommendations.

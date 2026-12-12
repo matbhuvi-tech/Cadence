@@ -7,6 +7,7 @@ import {
   createDesktopCoreControllerStore,
   createFetchHttpCoreBridge,
   probeCoreNodeAddress,
+  withHealthLatency,
   type CoreCommandInput,
   type CoreControllerState,
   type DesktopCoreControllerStore,
@@ -134,12 +135,10 @@ function createSafeLocalStorage(): StorageLike | null {
 function createDesktopHttpBridge(): HttpCoreTransportBridge {
   const fetchBridge = createFetchHttpCoreBridge()
   if (!tauriBridge.isTauri()) {
-    return fetchBridge
+    return { ...fetchBridge, probeHealth: withHealthLatency(fetchBridge.probeHealth) }
   }
   return {
-    async probeHealth(profile) {
-      return tauriBridge.coreProbeEndpoint(profile)
-    },
+    probeHealth: withHealthLatency((profile) => tauriBridge.coreProbeEndpoint(profile)),
     async postCoreRequest(profile, req) {
       return tauriBridge.coreControlRequest(profile, req)
     },
