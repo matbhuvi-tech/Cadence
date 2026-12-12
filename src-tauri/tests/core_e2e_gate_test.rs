@@ -1275,30 +1275,13 @@ fn stage_p1_bug_b_external_hifi_rose_takeover_and_paused_reltime_sync() {
     );
     assert!(has_external_owner, "Idle Core must expose external HiFi ROSE owner and takeoverRequired=true");
 
-    // Unconfirmed Play must be rejected with `takeover_required` and must NOT interrupt HiFi ROSE
+    // Stage P1 B.2: Explicit Play automatically takes over the external RS130 session (issue #85)
     rt.admit_tracks(&["trk_b1".into()]).unwrap();
-    let unconfirmed_play = rt.request(&wire(json!({
-        "operation": "playback.control",
-        "action": "play",
-        "trackId": "trk_b1",
-        "commandId": "cid_p1_b_unconfirmed_play",
-        "expectedRevision": snap_idle["data"]["revision"].as_u64().unwrap()
-    })));
-    assert_eq!(unconfirmed_play["ok"], false);
-    assert_eq!(unconfirmed_play["error"]["code"], "takeover_required");
-    assert_eq!(
-        rs130.state.lock().unwrap().current_uri,
-        "http://192.168.1.250:9000/hifi-rose/qobuz-stream.flac",
-        "Unconfirmed play must leave external HiFi ROSE playback undisturbed"
-    );
-
-    // Stage P1 B.2: Confirmed forceTakeover reclaims RS130 and syncs PAUSED_PLAYBACK + RelTime
     let play_resp = rt.request(&wire(json!({
         "operation": "playback.control",
         "action": "play",
         "trackId": "trk_b1",
-        "forceTakeover": true,
-        "commandId": "cid_p1_b_force_play",
+        "commandId": "cid_p1_b_takeover_play",
         "expectedRevision": snap_idle["data"]["revision"].as_u64().unwrap()
     })));
     assert_eq!(play_resp["ok"], true);
@@ -1324,7 +1307,7 @@ fn stage_p1_bug_b_external_hifi_rose_takeover_and_paused_reltime_sync() {
     assert_eq!(sync_pos, 81.0);
 
     // Stage P1 B.3: External takeover while Core was playing clears activity='idle', surfaces owner='external',
-    // and explicit forceTakeover=true can reclaim control cleanly without requiring Stop first.
+    // and explicit Play / PlaySelection reclaims control automatically without requiring Stop first.
     rs130.state.lock().unwrap().current_uri = "http://other:9000/external-takeover.flac".into();
     rs130.state.lock().unwrap().transport_state = "PLAYING".into();
     let takeover_report = rt.reconcile_renderer().unwrap();
@@ -1343,10 +1326,9 @@ fn stage_p1_bug_b_external_hifi_rose_takeover_and_paused_reltime_sync() {
 
     let reclaim_resp = rt.request(&wire(json!({
         "operation": "playback.control",
-        "action": "play",
-        "trackId": "trk_b1",
-        "forceTakeover": true,
-        "commandId": "cid_p1_b_reclaim",
+        "action": "play_selection",
+        "entries": [{ "entryId": "ent_reclaim_b1", "trackId": "trk_b1" }],
+        "commandId": "cid_p1_b_reclaim_selection",
         "expectedRevision": snap_after_takeover["data"]["revision"].as_u64().unwrap()
     })));
     assert_eq!(reclaim_resp["ok"], true);

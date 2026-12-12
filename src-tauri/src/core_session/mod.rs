@@ -489,28 +489,15 @@ impl<R: Renderer> SessionOwner<R> {
             .external_playback
             .as_ref()
             .is_some_and(|e| e.active);
-        let confirmed_takeover = matches!(
+        let explicit_play_takeover = matches!(
             command.action,
-            Action::Play {
-                force_takeover: true,
-                ..
-            }
+            Action::Play { .. } | Action::PlaySelection(_) | Action::Jump(_)
         );
         if !session.state.ready
             && !matches!(command.action, Action::Stop)
-            && !(confirmed_takeover && external_active)
+            && !(explicit_play_takeover && external_active)
         {
             return Err(ErrorCode::NotReady);
-        }
-        if matches!(
-            command.action,
-            Action::Play {
-                force_takeover: false,
-                ..
-            } | Action::PlaySelection(_)
-        ) && external_active
-        {
-            return Err(ErrorCode::TakeoverRequired);
         }
         ensure(session.state.revision < MAX_REVISION)?;
         let mut next = session.state.clone();
@@ -532,6 +519,8 @@ impl<R: Renderer> SessionOwner<R> {
                     ensure(self.durations.contains_key(&entry.track_id))?;
                     ensure(!next.entries.iter().any(|old| old.entry_id == entry.entry_id))?;
                 }
+                next.external_playback = None;
+                next.ready = true;
                 let start = next.current_index().map_or(0, |index| index + 1);
                 let upcoming = next.entries[start..].to_vec();
                 ensure(entries.len() + upcoming.len() <= MAX_QUEUE_ENTRIES)?;
@@ -619,14 +608,12 @@ impl<R: Renderer> SessionOwner<R> {
             }
             Action::Play {
                 track_id: track,
-                force_takeover,
+                ..
             } => {
                 self.require_output()?;
                 ensure(self.durations.contains_key(track))?;
-                if *force_takeover {
-                    next.external_playback = None;
-                    next.ready = true;
-                }
+                next.external_playback = None;
+                next.ready = true;
                 let index = match next.index_for_track(track) {
                     Some(index) => index,
                     None => {
@@ -643,6 +630,8 @@ impl<R: Renderer> SessionOwner<R> {
             }
             Action::Jump(id) => {
                 self.require_output()?;
+                next.external_playback = None;
+                next.ready = true;
                 let index = next
                     .entries
                     .iter()
@@ -879,14 +868,8 @@ impl<R: Renderer> SessionOwner<R> {
         }
     }
 
-    pub(crate) fn is_external_playback_blocking_play(&self, force_takeover: bool) -> bool {
-        if force_takeover {
-            return false;
-        }
-        self.session
-            .lock()
-            .map(|s| s.state.external_playback.as_ref().is_some_and(|e| e.active))
-            .unwrap_or(false)
+    pub(crate) fn is_external_playback_blocking_play(&self, _force_takeover: bool) -> bool {
+        false
     }
 
     pub(crate) fn current_track_id(&self) -> Option<String> {

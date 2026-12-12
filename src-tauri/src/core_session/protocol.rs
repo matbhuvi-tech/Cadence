@@ -110,6 +110,7 @@ pub(crate) struct Mutation {
 pub(crate) enum Action {
     Play {
         track_id: String,
+        #[allow(dead_code)]
         force_takeover: bool,
     },
     Pause,
