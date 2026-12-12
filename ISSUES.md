@@ -1,5 +1,7 @@
 # Issues
 
+- [#86](https://github.com/matbhuvi-tech/Cadence/issues/86): Performer track actions lack visible play affordances and request feedback.
+
 - [#79](https://github.com/matbhuvi-tech/Cadence/issues/79): P1: Missing track artists are not tracked in Curate; assess enrichment gaps affecting future recommendations.
 
 - [#75](https://github.com/matbhuvi-tech/Cadence/issues/75): TrueNAS renderer calibration exposed catalog protocol/page contract mismatches, configured-root placement and permission problems, queued scan polling, TShark timeout/memory-limit failures, and multiple media TCP sessions per capture. The wizard now resolves catalog titles and scan status, supports SMB-only configured roots with verified atomic copies, gracefully stops captures after the requested window, allocates 1 GB to the resource-capped TShark container, and aggregates matching media TCP session observations with expected-bitrate validation.

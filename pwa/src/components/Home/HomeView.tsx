@@ -59,7 +59,7 @@ const ReleaseShelf: React.FC<ShelfProps> = ({
               type="button"
               key={release.id}
               onClick={() => onOpenRelease(release)}
-              className="group w-36 sm:w-40 shrink-0 flex flex-col text-left bg-zinc-900/40 border border-zinc-800/60 rounded-2xl overflow-hidden hover:border-[#D4AF37]/40 active:scale-[0.98] transition-all focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
+              className="group w-36 sm:w-40 shrink-0 flex flex-col text-left rounded-xl overflow-hidden active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
             >
               <div className="aspect-square w-full bg-zinc-900 relative overflow-hidden">
                 {artUrl ? (
@@ -77,7 +77,7 @@ const ReleaseShelf: React.FC<ShelfProps> = ({
                   <Disc3 className="w-9 h-9 stroke-[1.2]" />
                 </div>
               </div>
-              <div className="p-2.5 flex flex-col">
+              <div className="py-2 flex flex-col w-full">
                 <h3 className="text-xs font-semibold text-zinc-200 truncate group-hover:text-[#D4AF37] transition-colors">
                   {release.title}
                 </h3>
@@ -184,8 +184,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
       {/* Session / Up Next Card */}
       {hasSessionCard && (
         <section className="px-4">
-          <div className="rounded-2xl bg-zinc-900/70 border border-zinc-800/80 p-3.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 flex-1">
+          <div className="rounded-2xl bg-zinc-900/70 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-[12rem] flex-1">
               <p className="text-[11px] font-mono uppercase tracking-wider text-[#D4AF37]">
                 {status.isPlaying && !status.isPaused
                   ? 'Now Playing'

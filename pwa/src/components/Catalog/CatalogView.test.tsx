@@ -5,6 +5,35 @@ import { CatalogView } from './CatalogView'
 import { fetchReleases } from '../../services/api'
 vi.mock('../../services/api', () => ({ fetchReleases: vi.fn(), fetchTracks: vi.fn(), getArtworkUrl: () => '' }))
 
+it('opens matching performer tracks and plays or queues the chosen track', async () => {
+  const user = userEvent.setup()
+  const play = vi.fn().mockResolvedValue(true)
+  const queue = vi.fn().mockResolvedValue(true)
+  const toast = vi.fn()
+  const release = { id: 'r', title: 'Soundtrack', artistCredit: 'Various', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true, trackFacets: [{ performer: 'Singer & Guest' }, { performer: 'Another' }] }
+  const track = (id: string, title: string, artistCredit: string) => ({ id, releaseId: 'r', filePath: id, fileName: id, title, artistCredit, albumTitle: 'Soundtrack', durationSecs: 120, format: 'FLAC', hasEmbeddedArt: false, isOnline: true })
+  render(<CatalogView token="performer-view" engineKind="core" coreReleases={[release]} coreTracksByRelease={new Map([['r', [track('t1', 'First Song', 'Singer & Guest'), track('t2', 'Other Song', 'Another')]]])} onPlayRelease={vi.fn()} onQueueRelease={vi.fn()} onPlayTrack={play} onQueueTrack={queue} onTriggerToast={toast} />)
+  await user.click(screen.getByRole('button', { name: 'Performers' }))
+  await user.click(screen.getByRole('button', { name: /Singer 1 album/ }))
+  expect(screen.getByText('First Song')).toBeInTheDocument()
+  expect(screen.queryByText('Other Song')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Play First Song' }))
+  expect(play).toHaveBeenCalledWith('t1')
+  await waitFor(() => expect(toast).toHaveBeenCalledWith('Play request accepted: First Song'))
+  expect(screen.queryByText('Play request accepted')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Add First Song to queue' }))
+  expect(queue).toHaveBeenCalledWith('t1', false)
+  await waitFor(() => expect(toast).toHaveBeenCalledWith('Added First Song to queue'))
+  play.mockResolvedValueOnce(false)
+  await user.click(screen.getByRole('button', { name: 'Play First Song' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Unable to play track.')
+  play.mockRejectedValueOnce(new Error('offline'))
+  await user.click(screen.getByRole('button', { name: 'Play First Song' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Unable to play track.')
+  await user.click(screen.getByRole('button', { name: '← Performers' }))
+  expect(screen.getByRole('button', { name: /Singer 1 album/ })).toBeInTheDocument()
+})
+
 it('loads and searches albums beyond the first 2,000 releases', async () => {
   const albums = Array.from({ length: 2051 }, (_, i) => ({ id: `${i}`, title: `Album ${i}`, artistCredit: 'Artist', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true }))
   vi.mocked(fetchReleases).mockImplementation(async (_token, limit = 150, offset = 0) => albums.slice(offset, offset + limit))

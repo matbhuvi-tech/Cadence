@@ -58,8 +58,12 @@ describe('NowPlayingView', () => {
 
     expect(screen.getByText('So What')).toBeInTheDocument()
     expect(screen.getByText('Miles Davis')).toBeInTheDocument()
-    expect(screen.getByText('PURITY (0dB)')).toBeInTheDocument()
-    expect(screen.getByText('Chord Hugo 2')).toBeInTheDocument()
+    expect(screen.getByText(/Chord Hugo 2 · Purity on/)).toBeVisible()
+    const details = screen.getByText('Playback details').closest('details')!
+    expect(details).not.toHaveAttribute('open')
+    await user.click(screen.getByText('Playback details'))
+    expect(details).toHaveAttribute('open')
+    expect(screen.getByText('PURITY (0dB)')).toBeVisible()
 
     await user.click(screen.getByRole('button', { name: 'Pause' }))
     await user.click(screen.getByRole('button', { name: 'Next Track' }))
@@ -79,7 +83,8 @@ describe('NowPlayingView', () => {
     expect(screen.getByRole('slider', { name: 'Playback position' })).toBeInTheDocument()
   })
 
-  it('locks output switching while actively streaming to a UPnP renderer', () => {
+  it('locks output switching while actively streaming to a UPnP renderer', async () => {
+    const user = userEvent.setup()
     render(
       <NowPlayingView
         status={makeStatus({
@@ -102,6 +107,7 @@ describe('NowPlayingView', () => {
       />,
     )
 
+    await user.click(screen.getByText('Playback details'))
     expect(screen.queryByLabelText('Output device')).not.toBeInTheDocument()
     expect(screen.getByText(/Stop playback before switching UPnP renderers/i)).toBeInTheDocument()
   })

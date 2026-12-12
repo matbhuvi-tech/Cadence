@@ -199,27 +199,6 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         </div>
       )}
 
-      {/* TIER 2: 3-Node Hardware Signal Chain */}
-      <div className="w-full my-2 px-3 py-1.5 rounded-2xl bg-zinc-900/80 border border-zinc-800/80 flex items-center justify-between text-[10px] font-mono text-zinc-400 gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
-        <span className="px-2 py-0.5 rounded-lg bg-zinc-800/90 text-amber-300 font-semibold truncate shrink-0">
-          {formatSignalSource(stream)}
-        </span>
-        <span className="text-zinc-600 font-bold shrink-0">➔</span>
-        <span
-          className={`px-2 py-0.5 rounded-lg font-semibold truncate shrink-0 ${
-            status.purityMode
-              ? 'bg-amber-500/10 text-[#D4AF37] border border-amber-500/30'
-              : 'bg-zinc-800 text-zinc-400'
-          }`}
-        >
-          {dspModeNode}
-        </span>
-        <span className="text-zinc-600 font-bold shrink-0">➔</span>
-        <span className="px-2 py-0.5 rounded-lg bg-zinc-800/90 text-zinc-200 truncate shrink-0">
-          {outputNode}
-        </span>
-      </div>
-
       {/* Main Content: stacked portrait, side-by-side in short landscape */}
       <div className="w-full flex-1 flex flex-col items-center justify-between [@media(max-height:540px)_and_(orientation:landscape)]:grid [@media(max-height:540px)_and_(orientation:landscape)]:grid-cols-[auto_1fr] [@media(max-height:540px)_and_(orientation:landscape)]:gap-6 [@media(max-height:540px)_and_(orientation:landscape)]:items-center">
       {/* TIER 3: Artwork Section */}
@@ -336,6 +315,19 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
         </button>
       </div>
 
+      <details className="group w-full max-w-sm mb-4 border-t border-zinc-800">
+        <summary className="min-h-14 flex cursor-pointer list-none items-center justify-between gap-3 py-3 text-left focus-visible:outline-2 focus-visible:outline-[#D4AF37] [&::-webkit-details-marker]:hidden">
+          <span className="min-w-0">
+            <span className="block text-sm font-medium text-zinc-200">Playback details</span>
+            <span className="block truncate text-xs text-zinc-400">{outputNode} · {status.purityMode ? 'Purity on' : status.isBitPerfect ? 'Raw stream' : 'OS mixer'}</span>
+          </span>
+          <ChevronDown aria-hidden="true" className="w-5 h-5 shrink-0 text-zinc-400 group-open:rotate-180" />
+        </summary>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pb-4 text-xs text-zinc-400" aria-label="Signal path">
+          <span>{formatSignalSource(stream)}</span><span aria-hidden="true">→</span>
+          <span className={status.purityMode ? 'text-[#D4AF37]' : ''}>{dspModeNode}</span><span aria-hidden="true">→</span>
+          <span>{outputNode}</span>
+        </div>
       {/* Interactive Output Device Selector */}
       <div className="w-full max-w-sm mx-auto bg-zinc-900/60 border border-zinc-800/80 rounded-2xl p-3 flex flex-col space-y-2 mb-2">
         <div className="flex items-center justify-between text-xs text-zinc-400">
@@ -386,6 +378,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           onVolumeChange={onVolumeChange}
         />
       </div>
+      </details>
       </div>
       </div>
     </div>

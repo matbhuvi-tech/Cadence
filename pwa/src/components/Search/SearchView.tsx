@@ -201,10 +201,10 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 key={item.id}
                 onClick={() => onChangeScope(item.id)}
                 aria-pressed={active}
-                className={`min-h-[36px] px-3.5 rounded-full text-xs font-medium transition-colors shrink-0 ${
+                className={`min-h-[48px] px-3 text-xs font-medium border-b-2 shrink-0 ${
                   active
-                    ? 'bg-[#D4AF37] text-zinc-950 font-semibold'
-                    : 'bg-zinc-900 border border-zinc-800 text-zinc-300 hover:text-white'
+                    ? 'border-[#D4AF37] text-[#D4AF37] font-semibold'
+                    : 'border-transparent text-zinc-400 hover:text-white'
                 }`}
               >
                 {item.label}

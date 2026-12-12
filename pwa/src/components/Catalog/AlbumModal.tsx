@@ -5,7 +5,6 @@ import {
   Plus,
   ListPlus,
   Disc3,
-  Clock,
   AlertTriangle,
   Volume2,
   Pause,
@@ -319,7 +318,7 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
       )}
 
       {/* Action Row */}
-      <div className="flex items-center space-x-2 px-4 py-3 bg-zinc-900/50 border-b border-zinc-800/50 shrink-0">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-b border-zinc-800/50 shrink-0">
         <button
           type="button"
           onClick={handlePlayAlbum}
@@ -355,7 +354,7 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
           className="min-h-[44px] flex items-center justify-center space-x-1.5 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>Queue</span>
+          <span>Add to Queue</span>
         </button>
       </div>
 
@@ -440,9 +439,9 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
                         </span>
                       )}
                     </span>
-                    <div className="truncate flex-1">
+                    <div className="min-w-0 flex-1">
                       <p
-                        className={`text-xs truncate transition-colors duration-200 ${
+                        className={`text-sm leading-snug line-clamp-2 break-words transition-colors duration-200 ${
                           isHighlighted
                             ? 'text-[#D4AF37] font-semibold'
                             : 'text-zinc-200 font-medium'
@@ -450,13 +449,12 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
                       >
                         {track.title}
                       </p>
-                      <p className="text-[10px] text-zinc-500 truncate">{track.artistCredit}</p>
+                      <p className="text-xs text-zinc-400 line-clamp-2 break-words mt-0.5">{track.artistCredit}</p>
                     </div>
                   </button>
 
                   <div className="relative flex items-center space-x-2 pl-2 shrink-0">
-                    <span className="text-[11px] font-mono text-zinc-500 flex items-center space-x-1">
-                      <Clock className="w-3 h-3 text-zinc-600" />
+                    <span className="text-[11px] font-mono text-zinc-400 flex items-center space-x-1">
                       <span>{formatDuration(track.durationSecs)}</span>
                     </span>
                     <button

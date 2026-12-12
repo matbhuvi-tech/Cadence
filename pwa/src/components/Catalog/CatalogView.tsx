@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Search, Disc3, RefreshCw, User, X } from 'lucide-react';
+import { Search, Disc3, RefreshCw, User, X, Play, Plus } from 'lucide-react';
 import type { DbRelease, DbTrack, EngineKind } from '../../types/remote';
 import { getArtworkUrl } from '../../services/api';
 import { useCatalogData, type SharedCatalogState } from '../../hooks/useCatalogData';
@@ -122,6 +122,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   } = catalog;
 
   const [browseBy, setBrowseBy] = useState<BrowseBy>('albums');
+  const [selectedPerformer, setSelectedPerformer] = useState<string | null>(null);
+  const [trackAction, setTrackAction] = useState<{ key: string; pending: boolean; message: string; error: boolean } | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [facets, setFacets] = useState<CatalogFacets>({});
   const [sortBy, setSortBy] = useState<SortBy>('year_desc');
@@ -155,6 +157,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   };
 
   useEffect(() => {
+    setSelectedPerformer(null);
     if (controlledSelectedRelease === undefined) {
       setInternalSelectedRelease(null);
     }
@@ -290,6 +293,35 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     return activeDirectory.filter((item) => item.name.toLowerCase().includes(q));
   }, [activeDirectory, searchQuery]);
 
+  const performerTracks = useMemo(() => {
+    if (!selectedPerformer || !coreTracksByRelease) return [];
+    const target = selectedPerformer.toLocaleLowerCase();
+    return Array.from(coreTracksByRelease.values()).flat().filter((track) =>
+      track.artistCredit.split(/\s*(?:;|\s&\s|\s feat\.?\s|\s featuring\s)\s*/i)
+        .some((name) => name.trim().toLocaleLowerCase() === target)
+    );
+  }, [selectedPerformer, coreTracksByRelease]);
+
+  const runTrackAction = async (track: DbTrack, action: 'play' | 'queue') => {
+    const key = `${track.releaseId}-${track.id}`;
+    setTrackAction({ key, pending: true, message: action === 'play' ? 'Sending play request…' : 'Adding to queue…', error: false });
+    try {
+      const result = await (action === 'play' ? onPlayTrack(track.filePath) : onQueueTrack(track.filePath, false));
+      const failed = result === false;
+      if (failed) {
+        setTrackAction((current) => current?.key === key ? {
+          key, pending: false, error: true,
+          message: getLastCommandError?.() || `Unable to ${action === 'play' ? 'play track' : 'add track to queue'}.`,
+        } : current);
+      } else {
+        setTrackAction((current) => current?.key === key ? null : current);
+        onTriggerToast?.(action === 'play' ? `Play request accepted: ${track.title}` : `Added ${track.title} to queue`);
+      }
+    } catch {
+      setTrackAction((current) => current?.key === key ? { key, pending: false, error: true, message: `Unable to ${action === 'play' ? 'play track' : 'add track to queue'}.` } : current);
+    }
+  };
+
   const showMasterDetail = isWideLayout && Boolean(selectedRelease);
 
   return (
@@ -347,7 +379,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 <button
                   type="button"
                   key={item.id}
-                  onClick={() => setBrowseBy(item.id)}
+                  onClick={() => { setSelectedPerformer(null); setBrowseBy(item.id); }}
                   aria-pressed={active}
                   className={`min-h-[34px] px-3 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
                     active
@@ -419,6 +451,25 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 Try again
               </button>
             </div>
+          ) : browseBy === 'performers' && selectedPerformer ? (
+            <section aria-label={`Tracks by ${selectedPerformer}`}>
+              <button type="button" onClick={() => setSelectedPerformer(null)} className="min-h-12 text-sm text-[#D4AF37]">← Performers</button>
+              <h1 className="text-xl font-semibold text-zinc-100 break-words">{selectedPerformer}</h1>
+              <p className="mt-1 mb-4 text-xs text-zinc-400">{performerTracks.length} {performerTracks.length === 1 ? 'track' : 'tracks'}{catalogIncomplete ? ' · Library may be incomplete' : ''}</p>
+              {performerTracks.length === 0 ? <p className="text-sm text-zinc-400">No matching tracks found in the loaded library.</p> : performerTracks.map((track) => (
+                <div key={`${track.releaseId}-${track.id}`} className="flex items-center gap-2 border-b border-zinc-800/60 py-2">
+                  <button type="button" aria-label={`Play ${track.title}`} disabled={Boolean(trackAction?.pending)} onClick={() => { void runTrackAction(track, 'play'); }} className="flex min-h-12 min-w-0 flex-1 items-center gap-3 rounded-lg px-2 text-left hover:bg-zinc-800/60 active:bg-zinc-700/60 focus-visible:outline-2 focus-visible:outline-[#D4AF37] disabled:opacity-60">
+                    <Play aria-hidden="true" className="h-4 w-4 shrink-0 fill-current text-[#D4AF37]" />
+                    <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-zinc-100 break-words">{track.title}</span>
+                    <span className="block text-xs text-zinc-400 break-words">{track.albumTitle} · {track.artistCredit}</span>
+                    {trackAction?.key === `${track.releaseId}-${track.id}` && <span role={trackAction.error ? 'alert' : 'status'} className={`block mt-1 text-xs ${trackAction.error ? 'text-rose-300' : 'text-[#D4AF37]'}`}>{trackAction.message}</span>}
+                    </span>
+                  </button>
+                  <button type="button" aria-label={`Add ${track.title} to queue`} disabled={Boolean(trackAction?.pending)} onClick={() => { void runTrackAction(track, 'queue'); }} className="flex min-h-12 min-w-12 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-800/60 hover:text-white active:bg-zinc-700/60 focus-visible:outline-2 focus-visible:outline-[#D4AF37] disabled:opacity-60"><Plus aria-hidden="true" className="h-5 w-5" /></button>
+                </div>
+              ))}
+            </section>
           ) : browseBy !== 'albums' ? (
             filteredDirectory.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-20 text-center px-4">
@@ -437,7 +488,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 )}
               </div>
             ) : (
-              <div className="space-y-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-x-5">
                 {filteredDirectory.slice(0, 200).map((item) => (
                   <button
                     type="button"
@@ -445,18 +496,25 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     onClick={() => {
                       if (browseBy === 'composers') {
                         setFacets((prev) => ({ ...prev, composer: item.name }));
+                      } else if (browseBy === 'performers' && isCoreMode && coreTracksByRelease) {
+                        setSelectedPerformer(item.name);
+                        return;
                       } else if (browseBy === 'performers') {
                         setFacets((prev) => ({ ...prev, performer: item.name }));
+                        onTriggerToast?.('Track browsing is unavailable for this engine; showing matching albums.');
                       } else {
                         setArtistFilter(item.name);
                       }
                       setBrowseBy('albums');
                     }}
-                    className="w-full min-h-[48px] flex items-center justify-between px-3 py-2 rounded-xl bg-zinc-900/45 border border-zinc-800/60 hover:border-[#D4AF37]/40 text-left"
+                    className="w-full min-h-[72px] flex items-center gap-3 border-b border-zinc-800/60 px-1 py-3 text-left hover:bg-zinc-900/50 focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2"
                   >
-                    <span className="text-xs font-medium text-zinc-100 truncate">{item.name}</span>
-                    <span className="text-[11px] font-mono text-zinc-400 shrink-0">
-                      {item.count} {item.count === 1 ? 'album' : 'albums'}
+                    <span aria-hidden="true" className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-zinc-800 text-base font-medium text-[#D4AF37]">
+                      {item.name.trim().charAt(0).toLocaleUpperCase()}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block break-words text-sm font-medium leading-snug text-zinc-100">{item.name}</span>
+                      <span className="mt-1 block text-xs text-zinc-400">{item.count} {item.count === 1 ? 'album' : 'albums'}</span>
                     </span>
                   </button>
                 ))}

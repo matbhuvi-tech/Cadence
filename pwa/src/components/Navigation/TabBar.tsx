@@ -24,7 +24,7 @@ export const TabBar: React.FC<TabBarProps> = ({
     return (
       <nav
         aria-label="Primary navigation"
-        className="hidden lg:flex lg:w-48 lg:flex-col lg:shrink-0 border-r border-zinc-800/60 bg-[#0D0E11] p-3 gap-1.5"
+        className="hidden lg:flex lg:w-20 lg:flex-col lg:shrink-0 border-r border-zinc-800/60 bg-[#0D0E11] px-2 py-3 gap-1.5"
       >
         {TABS.map(({ id, label, icon: Icon }) => {
           const isActive = activeTab === id;
@@ -34,7 +34,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               type="button"
               onClick={() => onSelectTab(id)}
               aria-current={isActive ? 'page' : undefined}
-              className={`flex items-center gap-3 px-3.5 min-h-[48px] rounded-xl text-sm font-medium transition-all text-left focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2 ${
+              className={`flex flex-col items-center justify-center gap-1 px-1 min-h-[64px] rounded-xl text-[11px] font-medium focus-visible:outline-2 focus-visible:outline-[#D4AF37] focus-visible:outline-offset-2 ${
                 isActive
                   ? 'bg-[#D4AF37]/15 text-[#D4AF37] border border-[#D4AF37]/30'
                   : 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900/70 border border-transparent'
