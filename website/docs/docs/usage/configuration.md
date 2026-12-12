@@ -6,10 +6,10 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 
 | Port | Protocol | Purpose | Exposure Recommendation |
 | :--- | :--- | :--- | :--- |
-| **`4040`** | TCP (`HTTPS` + SSE) | Control API v2, catalog paging, artwork serving, SSE events | Loopback & Private LAN only (`Configure-CadenceFirewall.ps1`) |
+| **`4040`** | TCP (`HTTPS` + SSE) | Control API v2, embedded **Mobile Remote Web PWA**, catalog paging, artwork serving, SSE events | Loopback & Private LAN only (`Configure-CadenceFirewall.ps1` / `ufw` / `firewalld`) |
 | **`18890`** | TCP (`HTTP`) | Adaptive paced UPnP / DLNA audio media stream | Private LAN only (reachable by UPnP renderers) |
 | **`1900`** | UDP (`SSDP`) | UPnP renderer discovery (`M-SEARCH` / `NOTIFY`) | Private LAN multicast/broadcast |
-| **`5353`** | UDP (`mDNS`) | Core engine advertisement (`_cadence-core._tcp.local.`) | Private LAN multicast |
+| **`5353`** | UDP (`mDNS`) | Engine & Desktop LAN advertisement (`_cadence-core._tcp.local.` on Windows) | Private LAN multicast |
 
 ## Data Directory Layout
 
@@ -28,7 +28,8 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 | `CADENCE_DATA_DIR` / `CADENCE_APP_DATA_DIR` | Platform default | Override the persistent engine data directory (`CADENCE_DATA_DIR` takes precedence). |
 | `CADENCE_BROWSE_ROOTS` | OS drive roots / `/music` | Path-separator-delimited list (`;` on Windows, `:` on Linux) of browsable music root directories. |
 | `CADENCE_PAIRING_TOKEN` | Auto-generated (64 hex chars) | Custom persistent pairing secret (`32–256` URL-safe characters). |
-| `CADENCE_RS130_DESC_URL` | Auto-discovered | Explicit UPnP device description XML URL override for RS130 endpoints. |
+| `CADENCE_UPNP_DESC_URL` | Auto-discovered via SSDP | Explicit UPnP `MediaRenderer` device description XML URL override (useful when VLANs or router IGMP settings block multicast SSDP; legacy alias `CADENCE_RS130_DESC_URL` is still accepted). |
+| `CADENCE_SSDP_INTERFACE_IP` | `CADENCE_ADVERTISED_IP` | Outbound local IPv4 interface bound via `IP_MULTICAST_IF` for SSDP `M-SEARCH` on multi-NIC Linux hosts. |
 | `CADENCE_DISABLE_ENRICHMENT` | Unset (`enabled`) | Set to `1` to disable the background enrichment worker. |
 | `CADENCE_DISABLE_ENRICHMENT_EXTERNAL` | Unset (`enabled`) | Set to `1` to keep enrichment strictly offline without external artwork lookups. |
 
@@ -45,7 +46,7 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 | `CADENCE_LABEL` | `Cadence Playback Engine` | Display name advertised to Desktop and Mobile controllers. |
 | `CADENCE_HEADROOM_MB` | `1024` | Memory headroom reserved for OS/container before admitting RAM-locked tracks. |
 | `CADENCE_MIN_LOCKABLE_MB` | *(Probe default)* | Minimum lockable `mlock` RAM threshold validated at startup. |
-| `CADENCE_PINNED_RS130_UDN` | Unset | Optional pinned RS130 UPnP device UDN. |
+| `CADENCE_UPNP_RENDERER_UDN` | Selected in UI / Unset | Optional pinned UPnP renderer UDN (`uuid:...`) across DHCP IP changes (legacy alias `CADENCE_PINNED_RS130_UDN` is still accepted). |
 
 ### Docker Compose Host Variables (`.env`)
 
@@ -74,6 +75,13 @@ cadence-engine --version | --help
 cadence-headless --dragonfish [--data-dir <path>] [--music-dir <path>] [--tmp-dir <path>] [--advertised-ip <ipv4>] [--port <u16>] [--media-port <u16>] [--label <name>] [--headroom-mb <mb>]
 cadence-headless --healthcheck [--data-dir <path>] [--port <u16>]
 cadence-headless --doctor [--data-dir <path>] [--port <u16>]
+cadence-headless --folders-list [--data-dir <path>] [--port <u16>]
+cadence-headless --folders-add <path> [--scan-mode manual|startup] [--display-name <name>] [--scan] [--data-dir <path>] [--port <u16>]
+cadence-headless --folders-remove <folder-id> [--data-dir <path>] [--port <u16>]
+cadence-headless --folders-scan [folder-id] [--data-dir <path>] [--port <u16>]
+cadence-headless --folders-scan-status [--data-dir <path>] [--port <u16>]
+cadence-headless --pacer-status [--renderer-id <udn>] [--data-dir <path>] [--port <u16>]
+cadence-headless --pacer-preset <ethernet|wifi> [--renderer-id <udn>] [--data-dir <path>] [--port <u16>]
 cadence-headless --backup <tag> [--data-dir <path>] | --restore <tag> [--data-dir <path>]
 cadence-headless --export-snapshot <src.db> <dest.db> | --preview-import ... | --import-snapshot ... | --rollback-import ...
 cadence-headless --validate-dragonfish-recipe <yaml> [--validate-dockerfile <dockerfile>]

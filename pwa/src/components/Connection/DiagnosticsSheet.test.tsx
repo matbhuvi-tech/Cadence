@@ -207,4 +207,64 @@ describe('DiagnosticsSheet offline support export', () => {
     expect(screen.getByText('Pinned TLS')).toBeInTheDocument();
     expect(screen.queryByText('Local HTTP')).not.toBeInTheDocument();
   });
+
+  it('lets users scan and select a UPnP output device directly from Connection & Engine Status', async () => {
+    const user = userEvent.setup();
+    const onChangeOutputDevice = vi.fn();
+    const onRefreshOutputDevices = vi.fn();
+
+    render(
+      <DiagnosticsSheet
+        isOpen
+        onClose={vi.fn()}
+        activeProfile={{
+          id: 'core-1',
+          label: 'Ubuntu Playback Engine',
+          baseUrl: 'https://192.168.1.120:4040',
+          port: 4040,
+          token: 'tok',
+          engineKind: 'core',
+        }}
+        isConnected
+        isConnecting={false}
+        connectionDiagnostic={null}
+        lockScreenControls={false}
+        onToggleLockScreenControls={vi.fn()}
+        onRunDiagnostics={vi.fn().mockResolvedValue({
+          network: {
+            isWifi: true,
+            isCellular: false,
+            isVpn: false,
+            localIpv4s: ['192.168.1.25'],
+            isBatteryOptimized: false,
+          },
+          probe: null,
+          diagnostic: null,
+        })}
+        onProbeAlternateEndpoints={vi.fn().mockResolvedValue(false)}
+        onRetryConnection={vi.fn()}
+        onUpdatePin={vi.fn()}
+        onTrustFingerprint={vi.fn()}
+        onSwitchDesktop={vi.fn()}
+        onDisconnectDesktop={vi.fn()}
+        activeUpnpRendererId={null}
+        activeOutputLabel="No UPnP Renderer Selected"
+        outputDevices={['No UPnP Renderer Selected', 'ROSE-67', '34" Odyssey OLED G8']}
+        canRefreshOutputs
+        onChangeOutputDevice={onChangeOutputDevice}
+        onRefreshOutputDevices={onRefreshOutputDevices}
+        onGetRendererPacing={vi.fn()}
+        onSaveRendererPacing={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByText('UPnP Stream Pacing')).not.toBeInTheDocument();
+
+    const select = screen.getByLabelText('Engine output device');
+    await user.selectOptions(select, 'ROSE-67');
+    expect(onChangeOutputDevice).toHaveBeenCalledWith('ROSE-67');
+
+    await user.click(screen.getByRole('button', { name: 'Scan output devices' }));
+    expect(onRefreshOutputDevices).toHaveBeenCalledTimes(1);
+  });
 });

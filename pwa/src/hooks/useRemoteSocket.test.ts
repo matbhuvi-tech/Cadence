@@ -204,3 +204,44 @@ it('keeps Core connected and shows an actionable error on renderer_not_selected'
   expect(result.current.error).toMatch(/No UPnP renderer is selected/i)
   expect(result.current.getLastCommandError()).toMatch(/No UPnP renderer is selected/i)
 })
+
+it('auto-bootstraps same-origin Cadence Core in browser mode when no saved profile exists', async () => {
+  localStorage.clear()
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({
+        ready: true,
+        engineId: 'engine',
+        libraryId: 'library',
+        label: 'Headless Linux Core',
+        tlsFingerprintSha256: 'abcd1234',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )
+  )
+  const client = {
+    prepare: vi.fn().mockResolvedValue({ descriptor, snapshot }),
+    getSnapshot: vi.fn().mockResolvedValue(snapshot),
+    execute: vi.fn(),
+    listOutputs: vi.fn().mockResolvedValue([]),
+    scanOutputs: vi.fn().mockResolvedValue([]),
+    setOutput: vi.fn(),
+    setVolume: vi.fn(),
+    setPurity: vi.fn(),
+  }
+  vi.mocked(createPwaCoreClient).mockReturnValue(client as unknown as ReturnType<typeof createPwaCoreClient>)
+
+  const { result } = renderHook(useRemoteSocket)
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+  expect(fetchSpy).toHaveBeenCalledWith(
+    `${window.location.origin}/healthz`,
+    expect.objectContaining({ method: 'GET' })
+  )
+  expect(result.current.activeProfile).toMatchObject({
+    baseUrl: window.location.origin,
+    engineKind: 'core',
+    engineId: 'engine',
+    libraryId: 'library',
+  })
+  fetchSpy.mockRestore()
+})

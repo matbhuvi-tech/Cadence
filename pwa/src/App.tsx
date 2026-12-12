@@ -99,6 +99,9 @@ export function App() {
     removeCoreFolder,
     scanCoreFolder,
     getCoreFolderScanStatus,
+    activeUpnpRendererId,
+    getCoreRendererPacing,
+    saveCoreRendererPacing,
     getLastCommandError,
     playPause,
     nextTrack,
@@ -355,6 +358,7 @@ export function App() {
               onQueueTrack={queueTrack}
               onTriggerToast={showToast}
               getLastCommandError={getLastCommandError}
+              onManageFolders={canManageFolders ? () => setIsFoldersOpen(true) : undefined}
             />
           </div>
 
@@ -527,6 +531,18 @@ export function App() {
           setIsDiagnosticsOpen(false);
           setIsFoldersOpen(true);
         }}
+        activeUpnpRendererId={activeUpnpRendererId}
+        activeOutputLabel={outputLabel}
+        outputDevices={outputDevices}
+        isLoadingDevices={isLoadingDevices}
+        isChangingDevice={isChangingDevice}
+        deviceError={deviceError}
+        canRefreshOutputs={canRefreshOutputs}
+        onChangeOutputDevice={changeOutputDevice}
+        onRefreshOutputDevices={refreshOutputDevices}
+        isPlaybackBusy={status.isPlaying || status.isPaused || isLoadingTrack}
+        onGetRendererPacing={getCoreRendererPacing}
+        onSaveRendererPacing={saveCoreRendererPacing}
       />
 
       <LibraryFoldersSheet

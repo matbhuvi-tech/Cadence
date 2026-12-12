@@ -123,23 +123,52 @@ export const PairingView: React.FC<PairingViewProps> = ({
       return;
     }
 
+    const isCoreTarget = candidate.engineKind === 'core';
     if (probe.errorKind === 'unauthorized') {
-      setFormError('Desktop rejected the pairing PIN.');
-      setFormHint('Check the 4-digit PIN shown in Cadence Desktop → Mobile Remote.');
-    } else if (probe.errorKind === 'timeout') {
-      setFormError('Connection to desktop timed out.');
+      setFormError(
+        isCoreTarget ? 'Cadence Core rejected the pairing token.' : 'Desktop rejected the pairing PIN.'
+      );
       setFormHint(
-        'Confirm Cadence Desktop is running on the same Wi-Fi network and AP/Client Isolation is disabled on your router.'
+        isCoreTarget
+          ? 'Leave Pairing Token blank unless your engine enforces a custom token.'
+          : 'Check the 4-digit PIN shown in Cadence Desktop → Mobile Remote.'
+      );
+    } else if (probe.errorKind === 'timeout') {
+      setFormError(
+        isCoreTarget ? 'Connection to Cadence Core timed out.' : 'Connection to desktop timed out.'
+      );
+      setFormHint(
+        isCoreTarget
+          ? 'Confirm the Linux/NAS or Windows engine is running on the same LAN, firewall allows TCP ' +
+            candidate.port +
+            ', and router AP/Client Isolation is disabled.'
+          : 'Confirm Cadence Desktop is running on the same Wi-Fi network and AP/Client Isolation is disabled on your router.'
       );
     } else if (probe.errorKind === 'connection_refused') {
-      setFormError('Desktop refused connection on port ' + candidate.port + '.');
-      setFormHint('Ensure Mobile Remote is enabled in Cadence Desktop and Windows Firewall allows Private networks.');
+      setFormError(
+        (isCoreTarget ? 'Cadence Core' : 'Desktop') +
+          ' refused connection on port ' +
+          candidate.port +
+          '.'
+      );
+      setFormHint(
+        isCoreTarget
+          ? 'Verify cadence-playback-engine is running and listening on port ' + candidate.port + '.'
+          : 'Ensure Mobile Remote is enabled in Cadence Desktop and Windows Firewall allows Private networks.'
+      );
     } else if (probe.errorKind === 'dns_error') {
       setFormError('Could not resolve hostname.');
-      setFormHint('Try selecting the discovered LAN desktop or entering the IPv4 address directly.');
+      setFormHint('Try entering the LAN IPv4 address directly.');
     } else {
-      setFormError(probe.errorMessage || 'Could not reach Cadence Desktop.');
-      setFormHint('Check Wi-Fi connectivity and desktop port settings.');
+      setFormError(
+        probe.errorMessage ||
+          (isCoreTarget ? 'Could not reach Cadence Core.' : 'Could not reach Cadence Desktop.')
+      );
+      setFormHint(
+        isCoreTarget
+          ? 'Check Wi-Fi connectivity, host firewall rules, and engine port settings.'
+          : 'Check Wi-Fi connectivity and desktop port settings.'
+      );
     }
   };
 
@@ -678,13 +707,19 @@ export const PairingView: React.FC<PairingViewProps> = ({
               <div className="grid grid-cols-3 gap-2">
                 <div className="col-span-2">
                   <label className="block text-[11px] font-medium text-zinc-400 mb-1">
-                    Desktop IP, .local Host, or Full QR URL
+                    {targetEngineKind === 'core'
+                      ? 'Engine IP, .local Host, or Pairing URL'
+                      : 'Desktop IP, .local Host, or Full QR URL'}
                   </label>
                   <input
                     type="text"
                     value={hostInput}
                     onChange={(e) => handleHostInputChange(e.target.value)}
-                    placeholder="192.168.1.42 or pc.local"
+                    placeholder={
+                      targetEngineKind === 'core'
+                        ? '192.168.1.50 or nas.local'
+                        : '192.168.1.42 or pc.local'
+                    }
                     autoCapitalize="none"
                     autoCorrect="off"
                     className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-800 px-3 text-sm font-mono text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-[#D4AF37]"
@@ -729,7 +764,11 @@ export const PairingView: React.FC<PairingViewProps> = ({
                 {isConnecting ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin" />
-                    <span>Verifying Desktop...</span>
+                    <span>
+                      {targetEngineKind === 'core'
+                        ? 'Connecting to Engine...'
+                        : 'Verifying Desktop...'}
+                    </span>
                   </>
                 ) : (
                   <span>Connect</span>
@@ -753,12 +792,20 @@ export const PairingView: React.FC<PairingViewProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-zinc-100">
                   {pendingCert.isMismatch
-                    ? 'Desktop Certificate Changed'
+                    ? pendingCert.profile.engineKind === 'core'
+                      ? 'Engine Certificate Changed'
+                      : 'Desktop Certificate Changed'
+                    : pendingCert.profile.engineKind === 'core'
+                    ? 'Confirm Engine TLS Certificate'
                     : 'Confirm Desktop TLS Certificate'}
                 </h3>
                 <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
                   {pendingCert.isMismatch
-                    ? 'The HTTPS certificate at this address differs from your saved pin. Verify that Cadence Desktop regenerated its key before trusting.'
+                    ? pendingCert.profile.engineKind === 'core'
+                      ? 'The HTTPS certificate at this address differs from your saved pin. Verify that the Playback Engine regenerated its key before trusting.'
+                      : 'The HTTPS certificate at this address differs from your saved pin. Verify that Cadence Desktop regenerated its key before trusting.'
+                    : pendingCert.profile.engineKind === 'core'
+                    ? 'Compare this SHA-256 fingerprint against cadence-headless --doctor (or engine startup logs) on your Linux/NAS host before pinning.'
                     : 'Verify that this SHA-256 fingerprint matches Cadence Desktop → Mobile Remote before pinning.'}
                 </p>
               </div>

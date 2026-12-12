@@ -41,6 +41,7 @@ interface CatalogViewProps {
   onQueueTrack: (filePath: string, playNext?: boolean) => Promise<boolean> | boolean | void;
   onTriggerToast?: (message: string, onUndo?: () => void) => void;
   getLastCommandError?: () => string | null;
+  onManageFolders?: () => void;
 }
 
 function useIsWideLayout(): boolean {
@@ -92,6 +93,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   onQueueTrack,
   onTriggerToast,
   getLastCommandError,
+  onManageFolders,
 }) => {
   const isCoreMode = engineKind === 'core';
   const localCatalog = useCatalogData({
@@ -424,6 +426,15 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 <p className="text-sm font-medium text-zinc-400">
                   {releases.length === 0 ? 'This engine has no music yet' : `No ${browseBy} found`}
                 </p>
+                {releases.length === 0 && onManageFolders && (
+                  <button
+                    type="button"
+                    onClick={onManageFolders}
+                    className="mt-4 min-h-[44px] px-4 rounded-xl bg-[#D4AF37] text-zinc-950 text-xs font-bold hover:bg-[#e1be4c] transition-colors"
+                  >
+                    Add Music Folder
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -464,11 +475,26 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   : 'No releases found'}
               </p>
               {!catalogLoading && !loadError && !catalogIncomplete && (
-                <p className="text-xs text-zinc-600 mt-1">
-                  {releases.length === 0
-                    ? 'Add music from Cadence Desktop.'
-                    : 'Try clearing your filters or search terms'}
-                </p>
+                releases.length === 0 && onManageFolders ? (
+                  <>
+                    <p className="text-xs text-zinc-500 mt-1">
+                      Add a watched music folder on this core to scan your library.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onManageFolders}
+                      className="mt-4 min-h-[44px] px-4 rounded-xl bg-[#D4AF37] text-zinc-950 text-xs font-bold hover:bg-[#e1be4c] transition-colors"
+                    >
+                      Add Music Folder
+                    </button>
+                  </>
+                ) : (
+                  <p className="text-xs text-zinc-600 mt-1">
+                    {releases.length === 0
+                      ? 'Add music from Cadence Desktop.'
+                      : 'Try clearing your filters or search terms'}
+                  </p>
+                )
               )}
             </div>
           ) : (

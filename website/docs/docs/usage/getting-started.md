@@ -1,42 +1,77 @@
 # First Steps & Pairing
 
-Once your Playback Engine is running (locally on Windows or on a Linux / TrueNAS server), follow these steps to connect and configure playback.
+Once your Playback Engine is running (on Linux, TrueNAS, or Windows), follow the path matching your controller: **Mobile Remote only** (phone or tablet, no Windows PC needed) or **Cadence Desktop** (Windows).
 
-## 1. Connect Cadence Desktop to Your Engine
+---
 
-1. Launch **Cadence Core**.
+## 1. Connect Your Controller to the Engine
+
+### Path A: Phone or Tablet Only *(Headless Linux / TrueNAS)*
+
+- **iOS & Android Web PWA *(Zero Install)*:** Open `https://<engine-lan-ip>:4040` in Safari or Chrome on the same Wi-Fi network, accept the local self-signed TLS prompt once, and Mobile Remote connects automatically to the engine.
+- **Android Native APK (`Cadence.Remote_<ver>.apk`):** Open the app → tap **Manual IP / Hostname & PIN** → switch the role toggle to **Cadence Core** → keep **HTTPS (Pinned)** → enter `<engine-lan-ip>` and port `4040` (leave **Pairing Token** blank) → tap **Connect** → verify the SHA-256 fingerprint (shown by `cadence-headless --doctor`) and tap **Trust & Pin Server**.
+
+See the [Mobile Remote Guide](/docs/installation/mobile) for full details.
+
+### Path B: Cadence Desktop *(Windows Controller)*
+
+1. Launch **Cadence Core** on Windows.
 2. **Local Windows Engine (Tray or Windows Service):** Desktop reads `localhost-pairing.json` automatically, pins the self-signed TLS certificate SHA-256 fingerprint, and connects to `https://127.0.0.1:4040`.
-3. **NAS / Linux Engine over LAN:** Wait for mDNS auto-discovery (`_cadence-core._tcp.local.`), or click **Add Engine by IP / Address** and enter `https://<engine-lan-ip>:4040` alongside the engine's `pairing-token` if manual verification is required.
+3. **NAS / Linux Engine over LAN:** Wait for mDNS auto-discovery or click **Add Engine by IP / Address** and enter `https://<engine-lan-ip>:4040`.
 
-::: warning Check versions before continuing
-In the Playback Engine panel, compare **Engine** and **Core UI**. Use the same Cadence release for both; **Connected** confirms a connection, not full feature compatibility. If you see **Different build** or an update warning, follow [version checks and recovery](/docs/usage/troubleshooting#core-ui-and-playback-engine-version-mismatch).
+::: warning Check versions when using Desktop + Remote Engine
+In Desktop's Playback Engine panel, compare **Engine** and **Core UI**. Install both from the same Cadence release; **Connected** confirms reachability, not full feature parity across mismatched builds. See [version checks and recovery](/docs/usage/troubleshooting#core-ui-and-playback-engine-version-mismatch).
 :::
 
-## 2. Add Your Music Library
+---
 
-1. Navigate to **Browse → Add Folder** in Cadence Desktop.
-2. Select local drives/folders (`D:\Music`), UNC shares on Windows, mounted `/music` directories on Linux/TrueNAS, or add SMB shares directly in the Standard Docker profile.
-3. Let the background scanner index tracks, ground-truth DSD/PCM formats, and cover artwork.
+## 2. Add & Scan Your Music Library
 
-## 3. Select Your Audio Endpoint & Purity Mode
+Mounting a directory on Linux/Docker (`CADENCE_MUSIC_DIR=/music` or `CADENCE_BROWSE_ROOTS`) makes that path *browsable* to the engine, but **tracks are indexed only after you add and scan the watched folder**:
+
+- **From Mobile Remote (Phone / Tablet):**
+  1. Tap **Add Music Folder** on the empty Home view — or tap the top connection status pill → **Library Folders → Manage → Add Folder**.
+  2. Browse your authorized roots (e.g. `/music`), drill into any subfolder if desired, and tap **Add & Scan This Folder**.
+  3. Watch live scan progress; your albums appear automatically on Home, Library, and Search as soon as scanning completes.
+  *(Note: Mobile Remote browses directories already mounted on the Linux/NAS host. Dynamic in-app SMB mounting requires Cadence Desktop.)*
+- **From the Linux Host CLI (SSH / Headless Automation):**
+  ::: code-group
+  ```sh [Docker Compose]
+  docker compose exec playback-engine /usr/local/bin/cadence-headless --folders-add /music --scan
+  docker compose exec playback-engine /usr/local/bin/cadence-headless --folders-scan-status
+  ```
+  ```sh [Linux systemd]
+  sudo -u cadence cadence-headless --folders-add /music --scan --data-dir /var/lib/cadence
+  sudo -u cadence cadence-headless --folders-scan-status --data-dir /var/lib/cadence
+  ```
+  :::
+- **From Cadence Desktop (Windows):** Navigate to **Browse → Add Folder** and choose local folders, mounted `/music` roots, or add SMB shares directly (when running the Standard Docker profile).
+
+---
+
+## 3. Select Your UPnP Audio Output & Link Preset
 
 ::: tip Recommended: UPnP network playback
-Use a compatible UPnP/DLNA renderer on the same LAN. This is the path used for Cadence's [recorded PCM and DSD256 measurements](/docs/architecture/audio-engine#upnp-measurements). The engine sends audio directly to the renderer; Desktop and Mobile Remote provide control.
+Use a UPnP/DLNA network streamer (e.g. WiiM, Eversolo, HiFi Rose, BubbleUPnP) on the same LAN. The engine streams RAM-pinned original audio bytes directly to the renderer; Mobile Remote and Desktop act purely as controllers.
 :::
 
-1. Open **Settings → Audio Output** (or the bottom endpoint selector):
-   - **Recommended — Network Streamers (e.g. HiFi Rose RS130):** Choose your **UPnP/DLNA** renderer so Cadence's 3-state adaptive pacer streams directly to the transport.
-   - **Alternative — Windows Local Audio:** Choose **WASAPI Exclusive** for local Windows audio output.
-2. Enable **Bit-Perfect Purity Mode** where available. For UPnP, also check the renderer's volume and DSP settings: unchanged delivery by Cadence does not prevent processing inside the renderer.
+1. **Discover & bind your renderer (while playback is stopped):**
+   - **Mobile Remote:** Open **Now Playing**, tap the **Output Device** dropdown (or refresh button) to run off-thread SSDP discovery, and select your UPnP streamer. Cadence persists the device's UPnP UDN so it stays bound even if DHCP changes the streamer's IP later.
+   - **Cadence Desktop:** Open **Settings → Audio Output** (or the bottom endpoint selector) and choose your **UPnP/DLNA** renderer (or **WASAPI Exclusive** on a local Windows PC).
+   *(If your streamer lives on a network where multicast SSDP is filtered, see [`CADENCE_UPNP_DESC_URL` and multi-NIC SSDP configuration](/docs/usage/configuration#environment-variables-cadence_).)*
+2. **Match your streamer's network connection (`Ethernet` vs. `Wi-Fi`):**
+   - If the hop between your engine and UPnP streamer uses Wi-Fi, switch pacing from the wired default to **Wi-Fi**:
+     - **Mobile Remote:** Tap the top connection status pill → **UPnP Stream Pacing → Wi-Fi Link**, then restart the engine when idle.
+     - **Linux CLI:** Run `cadence-headless --pacer-preset wifi` (see [UPnP renderer pacing](/docs/usage/renderer-pacing)) and restart the engine.
+     - **Cadence Desktop:** Open **Settings → Playback Engine → Renderer pacing**, select **Wi-Fi Recommended values**, save, and restart the engine.
+3. **Verify Bit-Perfect Purity Mode:** Enable **Purity Mode (0 dB)** in Now Playing and disable any volume leveling or DSP inside your streamer's own settings.
 
-## 4. Curate Metadata safely When Idle
+---
 
-When music is stopped, switch to the **Curate** tab to inspect track/album relationships (Composers, Lyricists, Vocalists, Film/Album Provenance), preview federated candidates, and review two-phase diffs (`Current` vs. `Proposed`) before writing tags to disk.
+## 4. Curate Metadata Safely When Idle *(Windows Desktop)*
 
-::: warning Curation Lockout During Playback
-Tag commits, folder scans, and online metadata enrichment are strictly paused/blocked whenever music is playing, paused, loading, or within the 30-second storage cooldown window.
+When playback is stopped (and the 30-second storage cooldown has elapsed), open the **Curate** tab in **Cadence Desktop** to inspect musical credits (Composers, Lyricists, Vocalists, Soundtrack Provenance), preview federated metadata candidates, and review diffs before writing tags to disk.
+
+::: warning Playback Storage Silence
+Tag commits, folder scans, UPnP renderer scans, pacing saves, and online metadata enrichment are strictly paused or deferred (`deferred_until_idle`) whenever music is playing, paused, loading, or within the 30-second post-playback cooldown window.
 :::
-
-## 5. Pair Mobile Remote *(Optional)*
-
-Click the **Remote** icon in Cadence Desktop's top bar and scan the QR code over the same Wi-Fi network — no accounts or internet relays required. See the [Mobile Remote Guide](/docs/installation/mobile).

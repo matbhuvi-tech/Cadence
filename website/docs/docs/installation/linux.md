@@ -9,6 +9,7 @@ For bare-metal Linux servers, the release workflow generates pre-built **`.deb`*
 - Linux kernel **5.6+** (`openat2` path containment).
 - `systemd` with `cgroup v2` and permission to grant `CAP_IPC_LOCK` (`LimitMEMLOCK=infinity`).
 - Architecture: `x86_64` (`amd64`) or `aarch64` (`arm64`).
+- Private-LAN firewall access on **TCP `4040`** (HTTPS control & embedded Mobile Remote Web PWA), **TCP `18890`** (UPnP HTTP audio delivery to your streamer), and **UDP `1900`** (SSDP discovery) — never expose these ports to the public internet.
 
 ## Option 1: Debian / Ubuntu (`.deb`) or Fedora / RHEL (`.rpm`)
 
@@ -51,6 +52,30 @@ CADENCE_LABEL="Cadence Playback Engine"
 sudo systemctl enable --now cadence-playback-engine
 sudo -u cadence cadence-headless --doctor --data-dir /var/lib/cadence
 ```
+
+4. *(If `ufw` or `firewalld` is enabled)* Allow your private LAN subnet (replace `192.168.1.0/24` with yours):
+
+```sh
+# Ubuntu / Debian (UFW)
+sudo ufw allow from 192.168.1.0/24 to any port 4040,18890 proto tcp
+sudo ufw allow from 192.168.1.0/24 to any port 1900 proto udp
+
+# Fedora / RHEL (firewalld)
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="4040" protocol="tcp" accept'
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="18890" protocol="tcp" accept'
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="1900" protocol="udp" accept'
+sudo firewall-cmd --reload
+```
+
+### Headless Setup with Mobile Remote Only *(No Windows PC)*
+
+1. **Open Mobile Remote:** Visit `https://<CADENCE_ADVERTISED_IP>:4040` in Safari (iOS) or Chrome (Android) and accept the local self-signed TLS prompt once — or install `Cadence.Remote_<ver>.apk` on Android and connect via **Manual IP → Cadence Core → HTTPS (Pinned)** (see [Mobile Remote Guide](/docs/installation/mobile)).
+2. **Add & scan your music directory:** Setting `CADENCE_MUSIC_DIR` / `CADENCE_BROWSE_ROOTS` authorizes the root; index it either in Mobile Remote (**Add Music Folder** / **Connection Status → Library Folders**) or from the Linux CLI:
+   ```sh
+   sudo -u cadence cadence-headless --folders-add /music --scan --data-dir /var/lib/cadence
+   sudo -u cadence cadence-headless --folders-scan-status --data-dir /var/lib/cadence
+   ```
+3. **Select your UPnP streamer & pacing preset:** In Mobile Remote, open **Now Playing → Output Device** to scan and bind your streamer. If the streamer uses Wi-Fi, select **Wi-Fi Link** under **Connection Status → UPnP Stream Pacing** (or run `sudo -u cadence cadence-headless --pacer-preset wifi --data-dir /var/lib/cadence` and `sudo systemctl restart cadence-playback-engine`).
 
 ## Option 2: Portable `.tar.gz` Archive
 

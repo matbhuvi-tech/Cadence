@@ -1,5 +1,14 @@
 # Issue Log
 
+## GitHub #85 — Play / Play Album fails with "Cadence Core is not ready yet" when UPnP renderer has external playback
+
+- [Issue #85](https://github.com/matbhuvi-tech/Cadence/issues/85)
+- **Branch:** `fix/85-upnp-play-takeover`
+- **Reported behavior:** When a UPnP renderer (e.g., HiFi Rose RS130) has an active or paused external stream (such as from another Cadence engine or third-party controller), clicking Play / Play Album fails with `Cadence Core is not ready yet.` instead of taking over playback.
+- **Expected behavior:** Explicit user Play, Play Album (`queue.play_selection`), and Jump commands automatically take over the UPnP renderer, clear external playback state, admit the requested track, and start playing immediately.
+- **Root cause:** `core_session/mod.rs` rejected `Action::Play { force_takeover: false }` and `Action::PlaySelection(_)` when `external_playback.active` was true (and returned `NotReady` before `TakeoverRequired` when `session.state.ready` was false), while `is_external_playback_blocking_play` skipped track admission.
+- **Status:** Verified and merged to `main`.
+
 ## GitHub #84 — Multi-NIC Linux SSDP discovery sends M-SEARCH out default route instead of configured LAN interface
 
 - [Issue #84](https://github.com/matbhuvi-tech/Cadence/issues/84)

@@ -1553,3 +1553,173 @@ fn cadence_headless_cli_folders_add_list_scan_and_remove_roundtrip() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn embedded_pwa_assets_and_idle_guarded_renderer_pacing_preset_cli_roundtrip() {
+    let dirs = DragonfishTestDirs::create("pwa_and_pacer_cli");
+    let mut cfg = dirs.base_config();
+    cfg.headroom_bytes = 16 * 1024 * 1024;
+    cfg.min_lockable_bytes = 16 * 1024 * 1024;
+    cfg.pinned_rs130_udn = None;
+    // Enable TLS on loopback so `cadence-headless --pacer-*` CLI exercises pinned local TLS
+    // against the embedded DragonfishNode while we also verify HTTP/TLS embedded Web PWA serving.
+    let mut node = DragonfishNode::bootstrap_with_platform(
+        cfg,
+        generous_dragonfish_probe(),
+        FakeLocker::new(),
+    )
+    .expect("bootstrap node");
+    node.set_require_selected_renderer_for_test(true);
+
+    let file = dirs.music_dir.join("track_pacer.wav");
+    std::fs::write(&file, vec![0x52u8; 64 * 1024]).expect("write wav fixture");
+    node.seed_track_for_test("trk-pacer", "Pacer Track", &file, 120.0)
+        .expect("seed track");
+
+    let (soap_port, soap_stop, soap_handle) = spawn_mock_upnp_soap_server();
+    node.seed_discovered_renderers_for_test(vec![wiim_endpoint("127.0.0.1", soap_port)]);
+
+    let addr = node.control_listen_addr();
+    let engine_id = node.identity().engine_id.clone();
+    let library_id = node.identity().library_id.clone();
+
+    // 1. Embedded Mobile Remote Web PWA is served directly on `/` and SPA extensionless routes,
+    //    while missing `.js` assets and unknown `/v1/*` paths still return 404.
+    let raw_get = |target: &str| -> (u16, String, String) {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!("GET {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (hdr, body) = raw.split_once("\r\n\r\n").expect("split response");
+        let status = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(500);
+        (status, hdr.to_string(), body.to_string())
+    };
+
+    let (root_status, root_hdr, root_body) = raw_get("/");
+    assert_eq!(root_status, 200);
+    assert!(root_hdr.to_ascii_lowercase().contains("content-type: text/html"));
+    assert!(root_body.contains("id=\"root\""));
+
+    let (spa_status, spa_hdr, spa_body) = raw_get("/library");
+    assert_eq!(spa_status, 200);
+    assert!(spa_hdr.to_ascii_lowercase().contains("content-type: text/html"));
+    assert!(spa_body.contains("id=\"root\""));
+
+    let (missing_asset_status, _, _) = raw_get("/assets/does-not-exist.js");
+    assert_eq!(missing_asset_status, 404);
+    let (missing_api_status, _) = http_get_json(addr, "/v1/unknown");
+    assert_eq!(missing_api_status, 404);
+
+    // 2. Select WiiM Pro and verify `cadence-headless --pacer-status` and `--pacer-preset wifi`.
+    let (_, sel_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 2,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "output.select",
+            "outputId": "uuid:wiim-pro-1"
+        }),
+    );
+    assert_eq!(sel_res["ok"], true, "{sel_res}");
+
+    let exe = env!("CARGO_BIN_EXE_cadence-headless");
+    let data_dir_str = dirs.app_data_dir.to_string_lossy().to_string();
+    let port_str = addr.port().to_string();
+
+    let status_out = Command::new(exe)
+        .args(["--pacer-status", "--data-dir", &data_dir_str, "--port", &port_str])
+        .env("CADENCE_ALLOW_LOOPBACK", "true")
+        .output()
+        .expect("run --pacer-status");
+    assert!(
+        status_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let initial_pacer: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(initial_pacer["rendererId"], "wiim-pro-1");
+
+    let save_wifi_out = Command::new(exe)
+        .args([
+            "--pacer-preset",
+            "wifi",
+            "--data-dir",
+            &data_dir_str,
+            "--port",
+            &port_str,
+        ])
+        .env("CADENCE_ALLOW_LOOPBACK", "true")
+        .output()
+        .expect("run --pacer-preset wifi");
+    assert!(
+        save_wifi_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&save_wifi_out.stderr)
+    );
+    let saved_wifi: Value = serde_json::from_slice(&save_wifi_out.stdout).unwrap();
+    assert_eq!(saved_wifi["activePreset"], "wifi");
+    assert_eq!(saved_wifi["applyStatus"], "restart_required");
+
+    let status_after_out = Command::new(exe)
+        .args(["--pacer-status", "--data-dir", &data_dir_str, "--port", &port_str])
+        .env("CADENCE_ALLOW_LOOPBACK", "true")
+        .output()
+        .expect("run --pacer-status after wifi save");
+    let status_after: Value = serde_json::from_slice(&status_after_out.stdout).unwrap();
+    assert_eq!(status_after["activePreset"], "wifi");
+
+    // 3. While playback is active, `renderer.pacing.save` must fail closed with `deferred_until_idle`
+    //    so zero SQLite disk writes occur during playback.
+    let (_, play_res) = http_post_json(
+        &dirs.app_data_dir,
+        addr,
+        "/v1/core",
+        &json!({
+            "protocolVersion": 1,
+            "engineId": engine_id,
+            "libraryId": library_id,
+            "operation": "playback.control",
+            "action": "play",
+            "trackId": "trk-pacer",
+            "commandId": "cmd-play-pacer",
+            "expectedRevision": 1
+        }),
+    );
+    assert_eq!(play_res["ok"], true, "{play_res}");
+
+    let busy_save_out = Command::new(exe)
+        .args([
+            "--pacer-preset",
+            "ethernet",
+            "--data-dir",
+            &data_dir_str,
+            "--port",
+            &port_str,
+        ])
+        .env("CADENCE_ALLOW_LOOPBACK", "true")
+        .output()
+        .expect("run --pacer-preset during playback");
+    assert!(
+        !busy_save_out.status.success(),
+        "expected --pacer-preset to fail during active playback"
+    );
+    assert!(
+        String::from_utf8_lossy(&busy_save_out.stderr).contains("deferred_until_idle"),
+        "expected deferred_until_idle in stderr, got: {}",
+        String::from_utf8_lossy(&busy_save_out.stderr)
+    );
+
+    node.shutdown().unwrap();
+    soap_stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = soap_handle.join();
+}

@@ -27,6 +27,8 @@ import {
   type CoreClientCommand,
   type CoreFolderScanStatus,
   type CoreOutputDevice,
+  type CoreRendererPacingSettings,
+  type CoreRendererPacingValues,
   type CoreSnapshot,
   type CoreWatchedFolder,
 } from '../services/coreRemoteClient';
@@ -290,6 +292,7 @@ export function useRemoteSocket() {
   const fallbackRunningRef = useRef<boolean>(false);
   const prevBaseUrlRef = useRef<string>(baseUrl);
   const connectRef = useRef<((profileOverride?: ServerProfile) => Promise<void>) | null>(null);
+  const sameOriginCheckedRef = useRef<boolean>(false);
 
   useEffect(() => {
     activeProfileRef.current = activeProfile;
@@ -1167,6 +1170,76 @@ export function useRemoteSocket() {
     connectRef.current = connect;
   }, [connect]);
 
+  // Same-origin zero-typing browser bootstrap when Mobile Remote is served directly by Cadence Core
+  useEffect(() => {
+    if (
+      nativeAndroid ||
+      sameOriginCheckedRef.current ||
+      activeProfileRef.current ||
+      typeof window === 'undefined' ||
+      typeof fetch !== 'function'
+    ) {
+      return;
+    }
+    const proto = window.location?.protocol;
+    if (proto !== 'http:' && proto !== 'https:') {
+      return;
+    }
+    sameOriginCheckedRef.current = true;
+    const origin = window.location.origin;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    let cancelled = false;
+
+    void fetch(`${origin}/healthz`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as Record<string, unknown>;
+      })
+      .then((data) => {
+        if (cancelled || activeProfileRef.current || !data) return;
+        const engineId = typeof data.engineId === 'string' ? data.engineId.trim() : '';
+        const libraryId = typeof data.libraryId === 'string' ? data.libraryId.trim() : '';
+        if (data.ready !== true || !engineId || !libraryId) return;
+        const { port, scheme } = extractHostAndPort(origin);
+        const label =
+          typeof data.label === 'string' && data.label.trim() ? data.label.trim() : 'Cadence Core';
+        const certFingerprint =
+          typeof data.tlsFingerprintSha256 === 'string' && data.tlsFingerprintSha256.trim()
+            ? data.tlsFingerprintSha256.trim().toLowerCase()
+            : undefined;
+        selectServerProfile({
+          id: origin,
+          label,
+          baseUrl: origin,
+          port,
+          token: '',
+          certFingerprint,
+          trustInsecure: scheme === 'http' ? true : undefined,
+          engineKind: 'core',
+          engineId,
+          libraryId,
+          lastConnectedAt: Date.now(),
+        });
+      })
+      .catch(() => {
+        // Not served directly from a Cadence Core origin; show standard PairingView
+      })
+      .finally(() => {
+        clearTimeout(timer);
+      });
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [nativeAndroid, selectServerProfile]);
+
   useEffect(() => {
     const profile = activeProfileRef.current;
     if (!profile?.baseUrl || (profile.engineKind !== 'core' && !profile.token)) {
@@ -1450,6 +1523,7 @@ export function useRemoteSocket() {
               err instanceof CoreClientError &&
               (err.code === 'takeover_required' ||
                 err.code === 'not_ready' ||
+                err.code === 'not_found' ||
                 err.code === 'renderer_not_selected' ||
                 err.code === 'deferred_until_idle' ||
                 err.code === 'unsupported_capability' ||
@@ -1897,6 +1971,35 @@ export function useRemoteSocket() {
     return client.getFolderScanStatus();
   }, []);
 
+  const getCoreRendererPacing = useCallback(
+    async (rendererId: string): Promise<CoreRendererPacingSettings> => {
+      const profile = activeProfileRef.current;
+      if (profile?.engineKind !== 'core') {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const client = coreClientRef.current ?? createPwaCoreClient(profile);
+      coreClientRef.current = client;
+      return client.getRendererPacing(rendererId);
+    },
+    []
+  );
+
+  const saveCoreRendererPacing = useCallback(
+    async (
+      rendererId: string,
+      config: CoreRendererPacingValues
+    ): Promise<{ savedConfig: CoreRendererPacingValues; applyStatus: 'restart_required' }> => {
+      const profile = activeProfileRef.current;
+      if (profile?.engineKind !== 'core') {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const client = coreClientRef.current ?? createPwaCoreClient(profile);
+      coreClientRef.current = client;
+      return client.saveRendererPacing(rendererId, config);
+    },
+    []
+  );
+
   const retryConnection = useCallback(() => {
     reconnectAttemptRef.current = 0;
     autoFallbackAttemptedRef.current = false;
@@ -1941,6 +2044,15 @@ export function useRemoteSocket() {
     removeCoreFolder,
     scanCoreFolder,
     getCoreFolderScanStatus,
+    activeUpnpRendererId:
+      coreSnapshot?.output?.transport === 'upnp' &&
+      coreSnapshot.output.id &&
+      coreSnapshot.output.id !== 'upnp-unselected' &&
+      coreSnapshot.output.label !== 'No UPnP Renderer Selected'
+        ? coreSnapshot.output.id
+        : null,
+    getCoreRendererPacing,
+    saveCoreRendererPacing,
     conflictEvent,
     setConflictEvent,
     pendingCoreJump,
