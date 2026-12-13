@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.MediaType;
@@ -320,6 +321,7 @@ public class CadenceRemotePlugin extends Plugin {
         String method = call.getString("method", "GET");
         String bodyStr = call.getString("body", null);
         JSObject headersObj = call.getObject("headers", new JSObject());
+        Integer timeoutMs = call.getInt("timeoutMs");
 
         if (url == null || url.trim().isEmpty()) {
             call.reject("url is required");
@@ -352,7 +354,14 @@ public class CadenceRemotePlugin extends Plugin {
             }
 
             JSObject out = new JSObject();
-            try (Response resp = CadencePinnedStore.getActiveClient().newCall(reqBuilder.build()).execute()) {
+            OkHttpClient baseClient = CadencePinnedStore.getActiveClient();
+            OkHttpClient client = (timeoutMs != null && timeoutMs > 0)
+                ? baseClient.newBuilder()
+                    .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .build()
+                : baseClient;
+            try (Response resp = client.newCall(reqBuilder.build()).execute()) {
                 out.put("ok", resp.isSuccessful());
                 out.put("status", resp.code());
                 out.put("statusText", resp.message());

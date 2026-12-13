@@ -41,6 +41,7 @@ interface CadenceRemoteNativePlugin {
     method?: string;
     headers?: Record<string, string>;
     body?: string;
+    timeoutMs?: number;
   }): Promise<NativeHttpResponse>;
   connectSocket(options: {
     baseUrl: string;
@@ -391,7 +392,7 @@ export async function probeCadenceServer(
 
 export async function nativeOrFetchHttp(
   url: string,
-  options: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string } = {}
+  options: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {}
 ): Promise<NativeHttpResponse> {
   if (isNativeAndroid()) {
     return CadenceRemote.httpRequest({
@@ -399,14 +400,22 @@ export async function nativeOrFetchHttp(
       method: options.method || 'GET',
       headers: options.headers,
       body: options.body,
+      timeoutMs: options.timeoutMs,
     });
   }
+
+  const controller = options.timeoutMs && options.timeoutMs > 0 ? new AbortController() : null;
+  const timer =
+    controller && options.timeoutMs
+      ? window.setTimeout(() => controller.abort(), options.timeoutMs)
+      : null;
 
   try {
     const res = await fetch(url, {
       method: options.method || 'GET',
       headers: options.headers,
       body: options.body,
+      signal: controller?.signal,
     });
     const text = await res.text();
     return {
@@ -417,14 +426,23 @@ export async function nativeOrFetchHttp(
       errorKind: res.ok ? 'ok' : res.status === 401 ? 'unauthorized' : 'http_error',
     };
   } catch (err) {
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
     return {
       ok: false,
       status: 0,
       statusText: '',
       body: '',
-      errorKind: 'network_error',
-      errorMessage: err instanceof Error ? err.message : 'Network error',
+      errorKind: isAbort ? 'timeout' : 'network_error',
+      errorMessage: isAbort
+        ? 'Connection timed out'
+        : err instanceof Error
+        ? err.message
+        : 'Network error',
     };
+  } finally {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+    }
   }
 }
 

@@ -75,7 +75,23 @@ export interface CoreHttpPostResult {
   errorMessage?: string;
 }
 
-export type CorePostFn = (url: string, body: string) => Promise<CoreHttpPostResult>;
+export type CorePostFn = (url: string, body: string, timeoutMs?: number) => Promise<CoreHttpPostResult>;
+
+export const CORE_DEFAULT_TIMEOUT_MS = 15_000;
+export const CORE_CURATE_TIMEOUT_MS = 90_000;
+export const CORE_ADMIT_TRACK_TIMEOUT_MS = 180_000;
+
+export function getCoreRequestTimeoutMs(payload: Record<string, unknown>): number {
+  const op = typeof payload.operation === 'string' ? payload.operation : '';
+  const action = typeof payload.action === 'string' ? payload.action : '';
+  const admitsTrack =
+    op === 'queue.replace' ||
+    (op === 'playback.control' && (action === 'play' || action === 'play_selection')) ||
+    (op === 'queue.control' && action !== 'modes');
+  if (admitsTrack) return CORE_ADMIT_TRACK_TIMEOUT_MS;
+  if (op.startsWith('curate.')) return CORE_CURATE_TIMEOUT_MS;
+  return CORE_DEFAULT_TIMEOUT_MS;
+}
 
 export interface CoreDescriptor {
   protocolVersion: number;
@@ -697,7 +713,7 @@ export function mapCoreSnapshotToPwa(
 export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostFn, shouldContinue: () => boolean = () => true) {
   const sendPost: CorePostFn =
     postJson ||
-    (async (url, body) => {
+    (async (url, body, timeoutMs) => {
       const { nativeOrFetchHttp } = await import('../platform/cadenceBridge');
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -709,6 +725,7 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
         method: 'POST',
         headers,
         body,
+        timeoutMs,
       });
     });
 
@@ -728,7 +745,7 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       throw new CoreClientError('invalid_payload');
     }
 
-    const res = await sendPost(endpoint, body);
+    const res = await sendPost(endpoint, body, getCoreRequestTimeoutMs(payload));
     if (res.status === 401 || res.status === 403 || res.errorKind === 'unauthorized' || res.errorKind === 'cert_mismatch' || res.errorKind === 'cert_untrusted') {
       throw new CoreClientError('untrusted_peer', res.errorMessage);
     }

@@ -1,7 +1,11 @@
 import { expect, it, vi } from 'vitest'
 import {
   classifyCorePacingPreset,
+  CORE_ADMIT_TRACK_TIMEOUT_MS,
+  CORE_CURATE_TIMEOUT_MS,
+  CORE_DEFAULT_TIMEOUT_MS,
   createPwaCoreClient,
+  getCoreRequestTimeoutMs,
   type CorePostFn,
 } from './coreRemoteClient'
 
@@ -422,4 +426,45 @@ it('loads and saves UPnP renderer pacing presets and classifies ethernet vs wifi
   await expect(client.saveRendererPacing('upnp-renderer', wired)).rejects.toMatchObject({
     code: 'deferred_until_idle',
   })
+})
+
+it('uses 180s timeout for track-admitting commands and forwards timeoutMs to postJson', async () => {
+  expect(getCoreRequestTimeoutMs({ operation: 'queue.replace', entries: [] })).toBe(CORE_ADMIT_TRACK_TIMEOUT_MS)
+  expect(getCoreRequestTimeoutMs({ operation: 'playback.control', action: 'play', trackId: 't1' })).toBe(CORE_ADMIT_TRACK_TIMEOUT_MS)
+  expect(getCoreRequestTimeoutMs({ operation: 'playback.control', action: 'play_selection', entries: [] })).toBe(CORE_ADMIT_TRACK_TIMEOUT_MS)
+  expect(getCoreRequestTimeoutMs({ operation: 'queue.control', action: 'next' })).toBe(CORE_ADMIT_TRACK_TIMEOUT_MS)
+  expect(getCoreRequestTimeoutMs({ operation: 'queue.control', action: 'modes' })).toBe(CORE_DEFAULT_TIMEOUT_MS)
+  expect(getCoreRequestTimeoutMs({ operation: 'playback.control', action: 'pause' })).toBe(CORE_DEFAULT_TIMEOUT_MS)
+  expect(getCoreRequestTimeoutMs({ operation: 'curate.inspect_album' })).toBe(CORE_CURATE_TIMEOUT_MS)
+
+  const seenTimeouts: Array<{ op: string; timeoutMs?: number }> = []
+  const post: CorePostFn = async (_url, body, timeoutMs) => {
+    const req = JSON.parse(body) as Record<string, unknown>
+    seenTimeouts.push({ op: String(req.operation), timeoutMs })
+    if (req.operation === 'core.hello') {
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({
+          ok: true,
+          data: {
+            protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core',
+            capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write', 'queue.coordinate', 'queue.play_selection'],
+            ready: true,
+          },
+        }),
+      }
+    }
+    return {
+      ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+      body: JSON.stringify({ ok: false, error: { code: 'not_ready' } }),
+    }
+  }
+  const client = createPwaCoreClient(profile, post)
+  await expect(client.execute({
+    operation: 'playback.control', action: 'play', trackId: 'dsd256', commandId: 'c1', expectedRevision: 0,
+  })).rejects.toMatchObject({ code: 'not_ready' })
+  expect(seenTimeouts).toEqual([
+    { op: 'core.hello', timeoutMs: CORE_DEFAULT_TIMEOUT_MS },
+    { op: 'playback.control', timeoutMs: CORE_ADMIT_TRACK_TIMEOUT_MS },
+  ])
 })

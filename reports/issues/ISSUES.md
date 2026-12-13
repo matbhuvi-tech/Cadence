@@ -1,5 +1,14 @@
 # Issue Log
 
+## GitHub #87 — Clicking Play on DSD256 track disconnects remote Ubuntu Playback Engine due to 15s `core_control_request` timeout
+
+- [Issue #87](https://github.com/matbhuvi-tech/Cadence/issues/87)
+- **Branch:** `fix/87-dsd-play-control-timeout`
+- **Reported behavior:** When connected from Cadence Desktop to the remote Ubuntu Playback Engine (`R2R-47 (R2R)`), clicking Play on a DSD256 album/track causes Desktop to disconnect and display `Ubuntu Playback Engine: Connection lost. Playback may still be continuing.`
+- **Expected behavior:** Cadence Desktop waits for synchronous DSD256 track admission (180s timeout, matching the fetch bridge) without disconnecting, and non-transport domain errors returned by the engine (`renderer_not_selected`, `deferred_until_idle`, `transport_busy`, `not_found`) preserve the connection state.
+- **Root cause:** `core_control_request` in `src-tauri/src/commands/remote.rs` (used by Tauri Desktop via `tauriBridge.coreControlRequest`) used a hardcoded 15,000 ms timeout for all non-`curate.*` commands, omitting the 180,000 ms track-admission timeout that had previously only been added to `createFetchHttpCoreBridge()` in `src/services/coreControllerTransport.ts`. In addition, `createFetchHttpCoreBridge()` omitted `play_selection` from `admitsTrack`, `runSerializedCoreCommand` dropped connection state on non-transport domain errors such as `renderer_not_selected`, and the Android/Mobile Remote bridge (`CadencePinnedStore.getActiveClient()` / `CadenceRemotePlugin.httpRequest`) used a hardcoded 8,000 ms OkHttp read timeout without per-command `timeoutMs` support.
+- **Status:** Fixed and verified on `fix/87-dsd-play-control-timeout`.
+
 ## GitHub #85 — Play / Play Album fails with "Cadence Core is not ready yet" when UPnP renderer has external playback
 
 - [Issue #85](https://github.com/matbhuvi-tech/Cadence/issues/85)

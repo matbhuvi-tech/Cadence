@@ -265,6 +265,25 @@ pub async fn core_probe_endpoint(target: CoreEndpointBridgeTarget) -> Result<Val
     })
 }
 
+const CORE_CONTROL_DEFAULT_TIMEOUT_MS: u64 = 15_000;
+const CORE_CONTROL_CURATE_TIMEOUT_MS: u64 = 90_000;
+const CORE_CONTROL_ADMIT_TRACK_TIMEOUT_MS: u64 = 180_000;
+
+fn core_control_request_timeout_ms(payload: &Value) -> u64 {
+    let op = payload.get("operation").and_then(Value::as_str).unwrap_or("");
+    let action = payload.get("action").and_then(Value::as_str);
+    let admits_track = op == "queue.replace"
+        || (op == "playback.control" && matches!(action, Some("play" | "play_selection")))
+        || (op == "queue.control" && action != Some("modes"));
+    if admits_track {
+        CORE_CONTROL_ADMIT_TRACK_TIMEOUT_MS
+    } else if op.starts_with("curate.") {
+        CORE_CONTROL_CURATE_TIMEOUT_MS
+    } else {
+        CORE_CONTROL_DEFAULT_TIMEOUT_MS
+    }
+}
+
 #[tauri::command]
 pub async fn core_control_request(
     target: CoreEndpointBridgeTarget,
@@ -276,15 +295,8 @@ pub async fn core_control_request(
         return Err("invalid_payload".to_string());
     }
     let url = base.join("v1/core").map_err(|_| "invalid_payload".to_string())?;
-    let timeout_ms = if payload
-        .get("operation")
-        .and_then(Value::as_str)
-        .is_some_and(|op| op.starts_with("curate."))
-    {
-        90_000
-    } else {
-        15_000
-    };
+    // Track-admitting commands can synchronously read and mlock large DSD256 files from NAS/disk.
+    let timeout_ms = core_control_request_timeout_ms(&payload);
     let client = build_core_http_client(
         target.cert_fingerprint.as_deref(),
         target.trust_insecure.unwrap_or(false),
@@ -847,5 +859,64 @@ mod tests {
         assert_eq!(candidates[1].engine_id, "core_b");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn core_control_request_timeout_grants_180s_for_track_admission_commands() {
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "queue.replace",
+                "entries": []
+            })),
+            CORE_CONTROL_ADMIT_TRACK_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "playback.control",
+                "action": "play",
+                "trackId": "trk_dsd256"
+            })),
+            CORE_CONTROL_ADMIT_TRACK_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "playback.control",
+                "action": "play_selection"
+            })),
+            CORE_CONTROL_ADMIT_TRACK_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "queue.control",
+                "action": "next"
+            })),
+            CORE_CONTROL_ADMIT_TRACK_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "queue.control",
+                "action": "modes"
+            })),
+            CORE_CONTROL_DEFAULT_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "playback.control",
+                "action": "pause"
+            })),
+            CORE_CONTROL_DEFAULT_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "curate.inspect_album"
+            })),
+            CORE_CONTROL_CURATE_TIMEOUT_MS
+        );
+        assert_eq!(
+            core_control_request_timeout_ms(&serde_json::json!({
+                "operation": "session.snapshot"
+            })),
+            CORE_CONTROL_DEFAULT_TIMEOUT_MS
+        );
     }
 }

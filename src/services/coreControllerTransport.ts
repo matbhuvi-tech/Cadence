@@ -298,10 +298,10 @@ export function createFetchHttpCoreBridge(): HttpCoreTransportBridge {
       const op = typeof req.operation === 'string' ? req.operation : ''
       const admitsTrack =
         req.operation === 'queue.replace' ||
-        (req.operation === 'playback.control' && req.action === 'play') ||
+        (req.operation === 'playback.control' && (req.action === 'play' || req.action === 'play_selection')) ||
         (req.operation === 'queue.control' && req.action !== 'modes')
       const timeoutMs = admitsTrack ? 180_000 : op.startsWith('curate.') ? 90_000 : 15_000
-      // The Windows engine can synchronously admit large DSD files from NAS while idle.
+      // Playback engines can synchronously read and lock large DSD256 files from NAS/disk while idle.
       const timer = setTimeout(() => controller.abort(), timeoutMs)
       try {
         const headers: Record<string, string> = {
@@ -1035,6 +1035,10 @@ export function createDesktopCoreControllerStore(options: DesktopCoreControllerS
       if (
         err instanceof CoreServiceError &&
         (err.code === 'not_ready' ||
+          err.code === 'renderer_not_selected' ||
+          err.code === 'deferred_until_idle' ||
+          err.code === 'transport_busy' ||
+          err.code === 'not_found' ||
           err.code === 'invalid_payload' ||
           err.code === 'unsupported_capability')
       ) {

@@ -846,6 +846,49 @@ test('Issues #38 and #39: mapCoreCatalogToUi maps WAV/DSD formats & executeCoreC
   store.dispose()
 })
 
+test('Issue #87: executeCoreCommand preserves connection on renderer_not_selected', async () => {
+  const { CoreServiceError } = await import('../core/coreProtocol')
+  const { createDesktopCoreControllerStore } = await import('../services/coreControllerTransport')
+  const core = createFakeCoreNode()
+  const store = createDesktopCoreControllerStore({
+    channelFactory: () => ({
+      ...core.channel,
+      async request(req) {
+        if (req.operation === 'playback.control' && req.action === 'play') {
+          throw new CoreServiceError('renderer_not_selected')
+        }
+        return core.channel.request(req)
+      },
+    }),
+    localOwner: {
+      getActivity: () => 'idle',
+      stopAndAcknowledge: async () => true,
+      request: async () => ({ ok: true, data: {} }),
+    },
+  })
+
+  await store.stageCandidate({
+    engineId: 'core_living_room',
+    libraryId: 'lib_nas_master',
+    label: 'Ubuntu Playback Engine',
+    baseUrl: 'https://192.168.1.50:4040',
+    musicRoots: [],
+  })
+  await store.activateStagedCore()
+  await assert.rejects(
+    () =>
+      store.executeCoreCommand({
+        operation: 'playback.control',
+        action: 'play',
+        trackId: 'trk_1',
+      }),
+    /renderer/i,
+  )
+  assert.equal(store.getState().view.session.connected, true)
+  assert.equal(store.getState().lastError?.includes('Connection lost'), false)
+  store.dispose()
+})
+
 test('Stage P1: mapCoreCatalogToUi separates editions by releaseId and serialized executeCoreCommand prevents stale_revision & gates external RS130 takeover', async () => {
   const { mapCoreCatalogToUi } = await import('../context/EngineControllerContext')
   const { CoreServiceError } = await import('../core/coreProtocol')
