@@ -103,6 +103,20 @@ fn generous_dragonfish_probe() -> ConfigurableProbe {
     }
 }
 
+fn normalize_test_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", rest));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 struct DragonfishTestDirs {
     root: PathBuf,
     app_data_dir: PathBuf,
@@ -112,12 +126,16 @@ struct DragonfishTestDirs {
 
 impl DragonfishTestDirs {
     fn create(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let raw_root = std::env::temp_dir().join(format!(
             "cadence_phase6_{}_{}_{}",
             label,
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
+        std::fs::create_dir_all(&raw_root).expect("create test root");
+        // Canonicalize + strip Windows \\?\ prefix so 8.3 short TEMP paths (e.g. RUNNER~1)
+        // match Library::open's canonicalized authorized roots.
+        let root = normalize_test_path(std::fs::canonicalize(&raw_root).unwrap_or(raw_root));
         let app_data_dir = root.join("var_lib_cadence");
         let music_dir = root.join("music_ro");
         let tmp_dir = root.join("tmp");

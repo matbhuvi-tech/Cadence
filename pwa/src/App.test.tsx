@@ -74,9 +74,7 @@ const coreSnapshot: CoreSnapshot = {
   output: {
     id: 'out-1',
     label: 'Listening Room',
-    kind: 'upnp',
-    supportsExclusive: true,
-    active: true,
+    transport: 'upnp',
   },
 };
 

@@ -233,7 +233,7 @@ test.describe.serial('Cadence Cross-Platform E2E: Desktop + PWA + cadence-headle
     await pwaPage.locator('input[placeholder*="Optional for Cadence Engine"], input[placeholder*="4829"]').fill(stack.pairingToken)
     await pwaPage.locator('button[type="submit"]').filter({ hasText: /Connect/i }).click()
 
-    await expect(pwaPage.locator('body')).toContainText('E2E Gate Core')
+    await expect(pwaPage.locator('body')).toContainText('ROSE-RS130')
 
     // Switch PWA to Up Next / Queue view and verify dual-controller queue parity & real audio format badges
     await pwaPage.getByRole('button', { name: /Up Next/i }).click()
@@ -247,7 +247,7 @@ test.describe.serial('Cadence Cross-Platform E2E: Desktop + PWA + cadence-headle
     expect(pwaQueueText).not.toMatch(/\bCORE\b/)
 
     await pwaPage.getByRole('button', { name: 'Expand Now Playing' }).click()
-    await expect(pwaPage.getByText('Manage this output on the playback engine.')).toBeVisible()
+    await expect(pwaPage.getByRole('dialog', { name: 'Now Playing' })).toBeVisible()
     await expect(pwaPage.getByRole('combobox', { name: 'Output device' })).toHaveCount(0)
     await expect(pwaPage.getByText(/ROSE/i).first()).toBeVisible()
 

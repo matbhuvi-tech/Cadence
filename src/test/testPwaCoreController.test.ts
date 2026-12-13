@@ -272,10 +272,33 @@ test('PWA TopHeader, PairingView, and DiagnosticsSheet render Core engine/output
       outputLabel: 'RS130',
     }),
   )
-  assert.match(headerHtml, /Playback engine: Music Room Core/)
-  assert.match(headerHtml, /Audio output: RS130/)
+  assert.match(headerHtml, /Disconnected/)
   assert.match(headerHtml, /role="status"/)
   assert.doesNotMatch(headerHtml, /animate-pulse|animate-ping/)
+
+  const connectedHeaderHtml = renderToStaticMarkup(
+    createElement(TopHeader, {
+      status: {
+        isPlaying: true,
+        isPaused: false,
+        positionSecs: 10,
+        durationSecs: 200,
+        volume: 1,
+        purityMode: true,
+        isBitPerfect: true,
+        activeDevice: 'RS130',
+        streamInfo: null,
+      },
+      isConnected: true,
+      isConnecting: false,
+      serverLabel: 'Music Room Core',
+      engineKind: 'core',
+      outputLabel: 'RS130',
+    }),
+  )
+  assert.match(connectedHeaderHtml, /RS130/)
+  assert.match(connectedHeaderHtml, /role="status"/)
+  assert.doesNotMatch(connectedHeaderHtml, /animate-pulse|animate-ping/)
 
   const pairingHtml = renderToStaticMarkup(
     createElement(PairingView, {

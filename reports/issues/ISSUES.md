@@ -1,5 +1,16 @@
 # Issue Log
 
+## GitHub #88 — CI build failures in main workflow (typecheck:tests, Windows 8.3 short-path Rust test, Playwright PWA header assertion)
+
+- [Issue #88](https://github.com/matbhuvi-tech/Cadence/issues/88)
+- **Branch:** `fix/88-ci-build-failures`
+- **Reported behavior:** GitHub Actions CI run [#48980114975](https://github.com/matbhuvi-tech/Cadence/actions/runs/48980114975) failed across 3 of 5 jobs:
+  1. `Frontend & PWA (Lint, Build, Tests)` failed `npm run typecheck:tests` (`tsc -p tsconfig.test.json --noEmit`) with 5 stale TypeScript mock/fixture errors across `pwa/src/App.test.tsx`, `pwa/src/components/Connection/LibraryFoldersSheet.test.tsx`, `pwa/src/hooks/useRemoteSocket.test.ts`, and `src/components/CommandBar/OmniCommandBar.test.tsx`.
+  2. `Rust Windows Desktop & Engine Tests` failed `cadence_headless_cli_folders_add_list_scan_and_remove_roundtrip` with `Path outside authorized roots` because Windows `std::env::temp_dir()` returns an 8.3 short path (`RUNNER~1`) while `Library::open` canonicalizes `CADENCE_MUSIC_DIR` to the long path.
+  3. `Cross-Platform E2E (Playwright + cadence-headless + PWA)` failed `tests/e2e/core-and-pwa.spec.ts` waiting for `body` to contain `E2E Gate Core` (line 236) and `Manage this output on the playback engine.` (line 250), and `src/test/testPwaCoreController.test.ts:275` failed matching `Playback engine: Music Room Core` — all due to stale assertions after the `TopHeader` / `NowPlayingView` / Issue #83 output-selection updates.
+- **Expected behavior:** All CI jobs pass cleanly without regressing runtime audiophile invariants.
+- **Status:** Fixed and verified locally on `fix/88-ci-build-failures` (awaiting user verification before merge).
+
 ## GitHub #87 — Clicking Play on DSD256 track disconnects remote Ubuntu Playback Engine due to 15s `core_control_request` timeout
 
 - [Issue #87](https://github.com/matbhuvi-tech/Cadence/issues/87)

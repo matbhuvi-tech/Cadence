@@ -39,6 +39,14 @@ function setup() {
     setOutput: vi.fn(),
     setVolume: vi.fn(),
     setPurity: vi.fn(),
+    browseDirectory: vi.fn().mockResolvedValue([]),
+    listFolders: vi.fn().mockResolvedValue([]),
+    addFolder: vi.fn(),
+    removeFolder: vi.fn(),
+    scanFolder: vi.fn(),
+    getFolderScanStatus: vi.fn(),
+    getRendererPacing: vi.fn(),
+    saveRendererPacing: vi.fn(),
   }
   vi.mocked(createPwaCoreClient).mockReturnValue(client)
   return { client, ...renderHook(useRemoteSocket) }
@@ -228,6 +236,14 @@ it('auto-bootstraps same-origin Cadence Core in browser mode when no saved profi
     setOutput: vi.fn(),
     setVolume: vi.fn(),
     setPurity: vi.fn(),
+    browseDirectory: vi.fn().mockResolvedValue([]),
+    listFolders: vi.fn().mockResolvedValue([]),
+    addFolder: vi.fn(),
+    removeFolder: vi.fn(),
+    scanFolder: vi.fn(),
+    getFolderScanStatus: vi.fn(),
+    getRendererPacing: vi.fn(),
+    saveRendererPacing: vi.fn(),
   }
   vi.mocked(createPwaCoreClient).mockReturnValue(client as unknown as ReturnType<typeof createPwaCoreClient>)
 

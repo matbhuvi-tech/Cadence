@@ -35,7 +35,7 @@ describe('LibraryFoldersSheet', () => {
     const user = userEvent.setup();
     const folders: CoreWatchedFolder[] = [];
     const onListFolders = vi.fn(async () => [...folders]);
-    const onBrowseDirectory = vi.fn(async (path?: string): Promise<CoreBrowseEntry[]> => {
+    const onBrowseDirectory = vi.fn(async (path: string | null): Promise<CoreBrowseEntry[]> => {
       if (!path) {
         return [{ name: 'mnt', path: '/mnt', isDir: true, readable: true, isWatched: false }];
       }
