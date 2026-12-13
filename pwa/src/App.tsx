@@ -504,6 +504,7 @@ export function App() {
         isOpen={isDiagnosticsOpen}
         onClose={() => setIsDiagnosticsOpen(false)}
         activeProfile={activeProfile}
+        output={coreSnapshot?.output ?? null}
         isConnected={isConnected}
         isConnecting={isConnecting}
         connectionDiagnostic={connectionDiagnostic}

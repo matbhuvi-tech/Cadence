@@ -7,6 +7,16 @@ import type {
   ServerProfile,
 } from '../types/remote';
 
+export interface RendererPacingValues {
+  initialOverfeedMultiplier: number; maxOverfeedMultiplier: number;
+  lockCruiseOnFillOrBackoff: boolean; retransOnlyBackoff: boolean;
+  relativeWndDipPct: number | null; initialLeadTargetMs: number; initialFillLeadMs: number;
+}
+export interface RendererPacingSettings {
+  rendererId: string; savedConfig: RendererPacingValues;
+  wiredRecommendation: RendererPacingValues; wifiRecommendation: RendererPacingValues;
+}
+
 export interface CoreOutputDevice {
   id: string;
   label: string;
@@ -919,6 +929,16 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       return hydrateCatalog(snapshot);
     },
 
+    async getUpnpPacer() {
+      const data = assertRecord(await requestCore({ protocolVersion: 2, operation: 'player.upnp_pacer' }));
+      if (typeof data.pacerEnabled !== 'boolean') throw new CoreClientError('invalid_payload');
+      return data.pacerEnabled;
+    },
+    async setUpnpPacer(enabled: boolean) {
+      const data = assertRecord(await requestCore({ protocolVersion: 2, operation: 'player.upnp_pacer', enabled }));
+      if (typeof data.pacerEnabled !== 'boolean') throw new CoreClientError('invalid_payload');
+      return data.pacerEnabled;
+    },
     async listOutputs(): Promise<CoreOutputDevice[] | null> {
       await ensureHello(false);
       let raw: unknown;

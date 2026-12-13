@@ -474,7 +474,7 @@ it('reads and updates the UPnP pacer and renderer configuration through Core', a
   const config = { initialOverfeedMultiplier: 1, maxOverfeedMultiplier: 1, lockCruiseOnFillOrBackoff: true, retransOnlyBackoff: true, relativeWndDipPct: 92, initialLeadTargetMs: 1200, initialFillLeadMs: 1200 }
   const post: CorePostFn = async (_url, body) => {
     const req = JSON.parse(body); requests.push(req)
-    const data = req.operation === 'renderer.pacing.get' ? { rendererId: 'speaker', savedConfig: config, wiredRecommendation: config, wifiRecommendation: config } : req.operation === 'renderer.pacing.save' ? { applyStatus: 'restart_required' } : { pacerEnabled: req.enabled ?? true }
+    const data = req.operation === 'renderer.pacing.get' ? { rendererId: 'speaker', savedConfig: config, wiredRecommendation: config, wifiRecommendation: config } : req.operation === 'renderer.pacing.save' ? { applyStatus: 'restart_required', savedConfig: config } : { pacerEnabled: req.enabled ?? true }
     return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
   }
   const client = createPwaCoreClient(profile, post)

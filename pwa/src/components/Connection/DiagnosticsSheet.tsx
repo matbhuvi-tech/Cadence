@@ -29,6 +29,7 @@ import {
 } from '../../services/coreRemoteClient';
 import { formatFingerprintBlocks } from '../../services/serverProfiles';
 import { CadenceRemote, isNativeAndroid } from '../../platform/cadenceBridge';
+import { PacingSettings } from './PacingSettings';
 import {
   buildMobileSupportReport,
   getMobileSupportWebhookUrl,
@@ -72,6 +73,7 @@ interface DiagnosticsSheetProps {
     rendererId: string,
     config: CoreRendererPacingValues
   ) => Promise<{ savedConfig: CoreRendererPacingValues; applyStatus: 'restart_required' }>;
+  output?: { id: string; label: string; transport: string } | null;
 }
 
 export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
@@ -104,6 +106,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
   isPlaybackBusy = false,
   onGetRendererPacing,
   onSaveRendererPacing,
+  output = null,
 }) => {
   const nativeAndroid = isNativeAndroid();
   const isCoreEngine = activeProfile?.engineKind === 'core';
@@ -390,6 +393,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
+          {activeProfile?.engineKind === 'core' && isConnected && <PacingSettings profile={activeProfile} output={output} />}
           {!isConnected && activeProfile?.engineKind === 'core' && (
             <div
               role="status"
