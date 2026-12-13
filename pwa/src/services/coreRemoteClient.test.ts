@@ -474,7 +474,7 @@ it('reads and updates the UPnP pacer and renderer configuration through Core', a
   const config = { initialOverfeedMultiplier: 1, maxOverfeedMultiplier: 1, lockCruiseOnFillOrBackoff: true, retransOnlyBackoff: true, relativeWndDipPct: 92, initialLeadTargetMs: 1200, initialFillLeadMs: 1200 }
   const post: CorePostFn = async (_url, body) => {
     const req = JSON.parse(body); requests.push(req)
-    const data = req.operation === 'renderer.pacing.get' ? { rendererId: 'speaker', savedConfig: config, wiredRecommendation: config, wifiRecommendation: config } : req.operation === 'renderer.pacing.save' ? { applyStatus: 'restart_required', savedConfig: config } : { pacerEnabled: req.enabled ?? true }
+    const data = req.operation === 'core.hello' ? { protocolVersion: 2, engineId: 'engine', libraryId: 'library', label: 'Core', capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'], ready: true } : req.operation === 'renderer.pacing.get' ? { rendererId: 'speaker', savedConfig: config, wiredRecommendation: config, wifiRecommendation: config } : req.operation === 'renderer.pacing.save' ? { applyStatus: 'restart_required', savedConfig: config } : { pacerEnabled: req.enabled ?? true }
     return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
   }
   const client = createPwaCoreClient(profile, post)
@@ -482,6 +482,6 @@ it('reads and updates the UPnP pacer and renderer configuration through Core', a
   expect(await client.setUpnpPacer(false)).toBe(false)
   expect((await client.getRendererPacing('speaker')).savedConfig).toEqual(config)
   await client.saveRendererPacing('speaker', config)
-  expect(requests.map(r => r.operation)).toEqual(['player.upnp_pacer', 'player.upnp_pacer', 'renderer.pacing.get', 'renderer.pacing.save'])
-  expect(requests[3]).toMatchObject({ rendererId: 'speaker', config, engineId: 'engine', libraryId: 'library', protocolVersion: 2 })
+  expect(requests.map(r => r.operation)).toEqual(['player.upnp_pacer', 'player.upnp_pacer', 'core.hello', 'renderer.pacing.get', 'renderer.pacing.save'])
+  expect(requests[4]).toMatchObject({ rendererId: 'speaker', config, engineId: 'engine', libraryId: 'library', protocolVersion: 2 })
 })
