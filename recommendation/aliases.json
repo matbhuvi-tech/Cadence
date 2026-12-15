@@ -1,0 +1,42 @@
+{
+  "composer": {
+    "Ilaiyaraaja": [
+      "Ilayaraja",
+      "Ilaiyaraja",
+      "இளையராஜா"
+    ],
+    "A.R. Rahman": [
+      "Rahman",
+      "ஏ.ஆர். ரஹ்மான்"
+    ],
+    "M.S. Viswanathan": [
+      "MSV"
+    ]
+  },
+  "singer": {
+    "S.P. Balasubrahmanyam": [
+      "SPB",
+      "S.P.B.",
+      "எஸ்.பி.பி"
+    ],
+    "K.J. Yesudas": [
+      "Yesudas"
+    ],
+    "S. Janaki": [
+      "Janaki",
+      "S Janaki",
+      "ஜானகி"
+    ],
+    "K.S. Chithra": [
+      "Chitra",
+      "Chithra",
+      "K.S. Chitra"
+    ],
+    "Chinmayi": [
+      "Chinmayi Sripaada"
+    ],
+    "P.B. Srinivas": [
+      "PBS"
+    ]
+  }
+}

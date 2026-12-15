@@ -1,5 +1,10 @@
 # Issue Log
 
+## Personal recommendation engine — offline fixture
+
+- Branch `feat/personal-recommendation-engine` covers milestone 1 of [the design](../../docs/designs/PERSONAL_RECOMMENDATION_ENGINE_PLAN.md).
+- Verify that an eighties duet search finds the 1984 recording once across reissues and excludes solos and unresolved singers.
+
 ## GitHub #88 — CI build failures in main workflow (typecheck:tests, Windows 8.3 short-path Rust test, Playwright PWA header assertion)
 
 - [Issue #88](https://github.com/matbhuvi-tech/Cadence/issues/88)
