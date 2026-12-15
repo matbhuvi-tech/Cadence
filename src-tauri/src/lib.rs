@@ -250,6 +250,7 @@ pub fn run() {
             core_probe_endpoint,
             core_control_request,
             core_fetch_artwork,
+            rec_proxy_request,
             desktop_artwork_get,
             desktop_artwork_put,
             desktop_artwork_mark_fresh,

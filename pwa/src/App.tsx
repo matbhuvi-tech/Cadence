@@ -9,6 +9,7 @@ import { TabBar, TabId } from './components/Navigation/TabBar';
 import { MiniPlayer } from './components/Navigation/MiniPlayer';
 import { NowPlayingView } from './components/NowPlaying/NowPlayingView';
 import { HomeView } from './components/Home/HomeView';
+import { MusicRequest } from './MusicRequest';
 import { CatalogView } from './components/Catalog/CatalogView';
 import { AlbumModal } from './components/Catalog/AlbumModal';
 import { SearchView, type SearchScope } from './components/Search/SearchView';
@@ -113,6 +114,7 @@ export function App() {
     playRelease,
     playTrackInRelease,
     queueTrack,
+    queuePreview,
     queueRelease,
     jumpToQueueIndex,
     removeFromQueue,
@@ -163,6 +165,8 @@ export function App() {
     let handle: PluginListenerHandle | null = null;
     let mounted = true;
     void CapApp.addListener('backButton', ({ canGoBack }) => {
+      const request = document.querySelector<HTMLDialogElement>('#music-request[open]');
+      if (request) { request.close(); return; }
       if (showSwitchingPairingRef.current) {
         setShowSwitchingPairing(false);
       } else if (isFoldersOpenRef.current) {
@@ -311,6 +315,9 @@ export function App() {
         </div>
       )}
 
+      {activeTab === 'home' && isConnected && coreSnapshot && activeProfile.engineKind === 'core' &&
+        <MusicRequest key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
+          snapshot={coreSnapshot} enqueue={queuePreview} />}
       {/* Adaptive Workspace: Left Rail (Tablet/Desktop) + Main Destination */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <TabBar activeTab={activeTab} onSelectTab={handleSelectTab} variant="rail" />

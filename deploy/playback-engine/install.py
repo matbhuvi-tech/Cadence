@@ -11,9 +11,11 @@ import shlex
 from datetime import datetime, timezone
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 REPOSITORY = 'matbhuvi-tech/Cadence'
@@ -99,7 +101,7 @@ def backup_deployment_files(destination):
         backup = destination / f'backup-before-redeploy-{stamp}-{index}'
         index += 1
     backup.mkdir(mode=0o700)
-    for name in ('.env', 'compose.yml'):
+    for name in ('.env', 'compose.yml', 'rec-server.pem'):
         if (destination / name).exists():
             shutil.copy2(destination / name, backup / name)
     print(f'Existing deployment configuration backed up to {backup}')
@@ -420,6 +422,111 @@ def migrate_legacy_host_data_to_volume(docker, image_ref, legacy_data_dir, truen
     print(f'Migration complete. Original host folder left untouched as a backup copy: {legacy_data_dir}')
 
 
+def normalize_rec_url(raw):
+    value = raw.strip().rstrip('/')
+    if not value:
+        return ''
+    if '://' not in value:
+        value = f'https://{value}' if ':' in value else f'https://{value}:8443'
+    parsed = urlsplit(value)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.path not in ('', '/'):
+        return ''
+    port = parsed.port or 8443
+    return f'https://{parsed.hostname}:{port}'
+
+
+def fetch_tls_cert_pem(url):
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    port = parsed.port or 8443
+    pem = ssl.get_server_certificate((host, port), timeout=5)
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    digest = hashlib.sha256(der).hexdigest().upper()
+    fingerprint = ':'.join(digest[i:i + 2] for i in range(0, len(digest), 2))
+    return pem, fingerprint
+
+
+def apply_rec_cert_volume(compose, cert_host_path):
+    if not cert_host_path:
+        return compose
+    mount_block = (
+        '      - type: bind\n'
+        f'        source: {cert_host_path}\n'
+        '        target: /etc/cadence/rec-server.pem\n'
+        '        read_only: true\n'
+        '        bind:\n'
+        '          create_host_path: false\n'
+    )
+    anchor = '        target: /var/lib/cadence\n'
+    if anchor in compose and '/etc/cadence/rec-server.pem' not in compose:
+        return compose.replace(anchor, anchor + mount_block, 1)
+    return compose
+
+
+def configure_recommendation_sync(destination, existing_env):
+    """Optionally pair the NAS engine with a Windows Recommendation PC (auto-pins TLS cert)."""
+    prev_url = existing_env.get('CADENCE_REC_URL', '').strip()
+    prev_token = existing_env.get('CADENCE_REC_INGEST_TOKEN', '').strip()
+    prev_cert = existing_env.get('CADENCE_REC_CERT', '').strip()
+    cert_file = destination / 'rec-server.pem'
+
+    if prev_url and prev_token:
+        keep = input(f'Keep existing Windows Recommendation PC ({prev_url})? [Y/n]: ').strip().lower()
+        if keep in ('', 'y', 'yes'):
+            return (
+                {
+                    'CADENCE_REC_URL': prev_url,
+                    'CADENCE_REC_INGEST_TOKEN': prev_token,
+                    'CADENCE_REC_CERT': prev_cert,
+                },
+                str(cert_file.resolve()) if prev_cert and cert_file.is_file() else '',
+            )
+
+    connect = input('Connect a Windows Recommendation PC for voice search & mixes? [y/N]: ').strip().lower()
+    if connect not in ('y', 'yes'):
+        return {}, ''
+
+    url = normalize_rec_url(prompt(
+        'Windows Recommendation PC address (IP or https://host:8443)',
+        prev_url or '',
+        lambda v: bool(normalize_rec_url(v)),
+        'Enter a LAN IP (e.g. 192.168.1.120) or https://host:8443.',
+    ))
+    token = prompt(
+        'Windows ingest token (from Windows setup)',
+        prev_token or '',
+        lambda v: len(v.strip()) >= 8 and '\n' not in v and '\r' not in v,
+        'Enter the ingest token printed by the Windows Recommendation service.',
+    )
+
+    cert_container_path = ''
+    cert_host_path = ''
+    try:
+        pem, fingerprint = fetch_tls_cert_pem(url)
+        print(f'Windows PC TLS certificate SHA-256:\n  {fingerprint}')
+        trust = input('Trust and pin this certificate? [Y/n]: ').strip().lower()
+        if trust not in ('', 'y', 'yes'):
+            raise InstallError('Windows certificate was not trusted; recommendation sync cancelled.')
+        destination.mkdir(parents=True, exist_ok=True)
+        cert_file.write_text(pem, encoding='utf-8')
+        cert_file.chmod(0o644)
+        cert_host_path = str(cert_file.resolve())
+        cert_container_path = '/etc/cadence/rec-server.pem'
+        print(f'Pinned Windows certificate to {cert_file}')
+    except OSError as exc:
+        print(f'Warning: Could not reach {url} to auto-pin its certificate ({exc}).')
+        print('If your Windows PC uses a CA-trusted cert, sync will still work; otherwise re-run installer while Windows is running.')
+
+    return (
+        {
+            'CADENCE_REC_URL': url,
+            'CADENCE_REC_INGEST_TOKEN': token,
+            'CADENCE_REC_CERT': cert_container_path,
+        },
+        cert_host_path,
+    )
+
+
 def apply_data_storage(compose):
     """Ensure /var/lib/cadence uses the Docker-managed cadence_data volume."""
     normalized = compose.replace('\r\n', '\n')
@@ -671,7 +778,8 @@ def main():
     if truenas and music and Path('/mnt') not in Path(music).resolve().parents:
         raise InstallError('On TrueNAS choose a music path beneath /mnt on persistent storage.')
     os.environ['CADENCE_ACTIVE_TAG'] = tag
-    compose = local_compose(music, profile)
+    rec_env, rec_cert_host_path = configure_recommendation_sync(destination, existing_env)
+    compose = apply_rec_cert_volume(local_compose(music, profile), rec_cert_host_path)
     ensure_docker(truenas)
     docker = docker_prefix(truenas)
     run([*docker, 'pull', f'{IMAGE}:{tag}'])
@@ -695,6 +803,7 @@ def main():
         'CADENCE_DATA_STORAGE': 'volume',
         'CADENCE_HOST_MUSIC_DIR': str(Path(music).resolve()) if music else '',
         'CADENCE_LABEL': 'Cadence Playback Engine',
+        **rec_env,
     }
     write_env(destination / '.env', env_values)
     staged_backup = stage_backup_script(destination)

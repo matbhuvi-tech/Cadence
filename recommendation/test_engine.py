@@ -54,7 +54,7 @@ class FixtureTests(unittest.TestCase):
 
     def test_invalid_requests(self):
         for fields in [dict(mode="similar"), dict(mode="mix", seconds=-1),
-                       dict(seed="missing"), dict(years=[1990, 1980]), dict(mood="sad")]:
+                       dict(seed="missing"), dict(years=[1990, 1980]), dict(mood=3)]:
             with self.assertRaises(ValueError):
                 self.query(**fields)
 

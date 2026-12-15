@@ -28,11 +28,11 @@ const snapshot: CoreSnapshot = {
   output: { id: 'renderer', label: 'Renderer', transport: 'upnp' },
 }
 
-function setup() {
+function setup(initial = snapshot) {
   saveActiveServerProfile({ ...profile, outputLabel: 'Renderer' })
   const client = {
-    prepare: vi.fn().mockResolvedValue({ descriptor, snapshot }),
-    getSnapshot: vi.fn().mockResolvedValue(snapshot),
+    prepare: vi.fn().mockResolvedValue({ descriptor, snapshot: initial }),
+    getSnapshot: vi.fn().mockResolvedValue(initial),
     execute: vi.fn(),
     listOutputs: vi.fn().mockResolvedValue(null),
     scanOutputs: vi.fn().mockResolvedValue(null),
@@ -260,4 +260,28 @@ it('auto-bootstraps same-origin Cadence Core in browser mode when no saved profi
     libraryId: 'library',
   })
   fetchSpy.mockRestore()
+})
+
+it('appends a verified preview once and refuses stale or foreign previews', async () => {
+  const tracks = ['x','y'].map(id => ({ id, title: id, album: '', artist: '', durationSeconds: 1 }))
+  const current = { ...snapshot, catalog: { ...snapshot.catalog, tracks } }
+  const { result, client } = setup(current)
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+  client.getSnapshot.mockResolvedValue(current)
+  client.execute.mockResolvedValue({ ...current, revision: 2 })
+  await act(async () => {
+    expect(await result.current.queuePreview({ ...current, libraryId: 'other' }, ['x'])).toBe(false)
+    expect(await result.current.queuePreview({ ...current, revision: 0 }, ['x'])).toBe(false)
+    expect(await result.current.queuePreview(current, ['unknown'])).toBe(false)
+  })
+  expect(client.execute).not.toHaveBeenCalled()
+  await act(async () => {
+    expect(await result.current.queuePreview(current, ['y', 'x'])).toBe(true)
+  })
+  expect(client.execute).toHaveBeenCalledTimes(1)
+  expect(client.execute).toHaveBeenCalledWith(expect.objectContaining({
+    operation: 'queue.replace', expectedRevision: 1,
+    entries: [...snapshot.queue.entries, expect.objectContaining({ trackId: 'y' }),
+      expect.objectContaining({ trackId: 'x' })],
+  }))
 })

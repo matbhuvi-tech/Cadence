@@ -1445,6 +1445,7 @@ export function useRemoteSocket() {
     async (cmd: Record<string, unknown>): Promise<boolean> => {
       lastCommandErrorRef.current = null;
       const profile = activeProfileRef.current;
+      if (cmd.action === 'queue_preview' && profile?.engineKind !== 'core') return false;
 
       if (profile?.engineKind === 'core') {
         const client = coreClientRef.current ?? createPwaCoreClient(profile);
@@ -1576,6 +1577,22 @@ export function useRemoteSocket() {
           return Boolean(afterPlay);
         }
 
+        if (action === 'queue_preview') {
+          if (cmd.engine !== snap.engineId || cmd.library !== snap.libraryId ||
+              cmd.revision !== snap.revision || !Array.isArray(cmd.ids) || !cmd.ids.length ||
+              new Set(cmd.ids).size !== cmd.ids.length) return false;
+          const available = new Set(snap.catalog.tracks.map(t => t.id));
+          for (const e of snap.queue.entries) available.delete(e.trackId);
+          if (!cmd.ids.every(id => available.has(id))) return false;
+          const commandId = makeCmdId('preview');
+          return Boolean(await runCoreCommand({
+            operation: 'queue.replace',
+            entries: [...snap.queue.entries, ...cmd.ids.map((trackId, i) => ({
+              entryId: commandId + '_' + i, trackId,
+            }))],
+            commandId, expectedRevision: snap.revision,
+          }));
+        }
         if (action === 'queue_release' && typeof cmd.release_id === 'string') {
           const relTracks = resolveReleaseTracks(cmd.release_id);
           if (relTracks.length === 0) {
@@ -2074,6 +2091,10 @@ export function useRemoteSocket() {
     playRelease,
     playTrackInRelease,
     queueTrack,
+    queuePreview: (snapshot: CoreSnapshot, ids: string[]) => sendCommand({
+      action: 'queue_preview', engine: snapshot.engineId, library: snapshot.libraryId,
+      revision: snapshot.revision, ids,
+    }),
     queueRelease,
     reorderQueue,
     jumpToQueueIndex,

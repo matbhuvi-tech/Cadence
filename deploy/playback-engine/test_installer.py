@@ -195,8 +195,8 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
             result = types.SimpleNamespace(stdout='', returncode=0)
-            # Tag default, IP default, Profile default (Enter -> Standard), Music '-' (no data prompt!)
-            answers = ['', '', '', '-']
+            # Tag default, IP default, Profile default (Enter -> Standard), Music '-', Skip Recommendation PC
+            answers = ['', '', '', '-', '']
             with mock.patch.object(installer.sys, 'platform', 'linux'), \
                  mock.patch.object(os, 'uname', return_value=types.SimpleNamespace(machine='x86_64'), create=True), \
                  mock.patch.object(installer.shutil, 'which', return_value=None), \
@@ -241,8 +241,8 @@ class InstallerTests(unittest.TestCase):
             root = pathlib.Path(d)
             (root / 'music').mkdir()
             result = types.SimpleNamespace(stdout='', returncode=0)
-            # Tag default, IP default, Profile '2' (hardened), '-' rejected then real music dir (no data prompt!)
-            answers = ['', '', '2', '-', str(root / 'music')]
+            # Tag default, IP default, Profile '2' (hardened), '-' rejected then real music dir, Skip Recommendation PC
+            answers = ['', '', '2', '-', str(root / 'music'), '']
             with mock.patch.object(installer.sys, 'platform', 'linux'), \
                  mock.patch.object(os, 'uname', return_value=types.SimpleNamespace(machine='x86_64'), create=True), \
                  mock.patch.object(installer.shutil, 'which', return_value=None), \
@@ -311,8 +311,8 @@ class InstallerTests(unittest.TestCase):
             })
             (install_dir / 'compose.yml').write_text('services: {}\n', encoding='utf-8')
             result = types.SimpleNamespace(stdout='', returncode=0)
-            # Confirm update, accept tag, accept IP, accept profile
-            answers = ['y', '', '', '']
+            # Confirm update, accept tag, accept IP, accept profile, skip Recommendation PC
+            answers = ['y', '', '', '', '']
             with mock.patch.object(installer.sys, 'platform', 'linux'), \
                  mock.patch.object(os, 'uname', return_value=types.SimpleNamespace(machine='x86_64'), create=True), \
                  mock.patch.object(installer.shutil, 'which', return_value=None), \
@@ -358,7 +358,7 @@ class InstallerTests(unittest.TestCase):
             })
             (install_dir / 'compose.yml').write_text('services: {}\n', encoding='utf-8')
             result = types.SimpleNamespace(stdout='', returncode=0)
-            answers = ['y', '', '', '']
+            answers = ['y', '', '', '', '']
             with mock.patch.object(installer.sys, 'platform', 'linux'), \
                  mock.patch.object(os, 'uname', return_value=types.SimpleNamespace(machine='x86_64'), create=True), \
                  mock.patch.object(installer.shutil, 'which', return_value=None), \
@@ -380,6 +380,33 @@ class InstallerTests(unittest.TestCase):
             self.assertIn('source: cadence_data', compose)
             self.assertIn('volumes:\n  cadence_data:', compose)
             mock_perm.assert_not_called()
+
+    def test_recommendation_pc_pairing_pins_cert_and_mounts_volume(self):
+        self.assertEqual(installer.normalize_rec_url('192.168.1.120'), 'https://192.168.1.120:8443')
+        self.assertEqual(installer.normalize_rec_url('https://music.home:9443/'), 'https://music.home:9443')
+        self.assertEqual(installer.normalize_rec_url('http://192.168.1.120:8443'), '')
+        with tempfile.TemporaryDirectory() as d:
+            dest = pathlib.Path(d)
+            fake_pem = '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n'
+            with mock.patch.object(installer, 'fetch_tls_cert_pem', return_value=(fake_pem, 'AA:BB:CC')), \
+                 mock.patch('builtins.input', side_effect=['y', '192.168.1.120', 'secret-ingest-token', 'y']):
+                rec_env, cert_host = installer.configure_recommendation_sync(dest, {})
+            self.assertEqual(rec_env['CADENCE_REC_URL'], 'https://192.168.1.120:8443')
+            self.assertEqual(rec_env['CADENCE_REC_INGEST_TOKEN'], 'secret-ingest-token')
+            self.assertEqual(rec_env['CADENCE_REC_CERT'], '/etc/cadence/rec-server.pem')
+            self.assertTrue((dest / 'rec-server.pem').is_file())
+            self.assertEqual(cert_host, str((dest / 'rec-server.pem').resolve()))
+            compose = installer.apply_rec_cert_volume(
+                '        target: /var/lib/cadence\n',
+                cert_host,
+            )
+            self.assertIn('target: /etc/cadence/rec-server.pem', compose)
+            self.assertIn('read_only: true', compose)
+            # Redeploy preserves existing pairing with a single Enter
+            with mock.patch('builtins.input', side_effect=['']):
+                kept_env, kept_cert = installer.configure_recommendation_sync(dest, rec_env)
+            self.assertEqual(kept_env, rec_env)
+            self.assertEqual(kept_cert, cert_host)
 
     def test_parse_checksums_handles_standard_and_binary_prefixes(self):
         manifest = (

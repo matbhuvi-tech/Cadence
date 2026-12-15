@@ -1,0 +1,265 @@
+"""Single-process interactive LAN preview. No NAS connections or audio files."""
+import argparse
+import asyncio
+import ctypes
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import ssl
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from engine import ROOT, validate
+from ingest import IngestConflictError, IngestStore
+from intent import preview
+from guided import GuidedTest, MAX_AUDIO
+
+MAX_QUERY = 128 * 1024
+MAX_INGEST = 2 * 1024 * 1024
+MUSIC_CONTEXT = (
+    "தமிழ் இசை, பாடல்கள், பாடகர், திரைப்படம். Tamil and English music requests. "
+    "Ilaiyaraaja, A.R. Rahman, S.P. Balasubrahmanyam, SPB, Yesudas, Janaki, Chitra, "
+    "Chinmayi, PBS, MSV, TMS. இளையராஜா, ரஹ்மான், எஸ்.பி.பி, ஜானகி, சித்ரா, டி.எம்.எஸ்."
+)
+
+
+def transcriber(model_path, device="cpu", music_context=False):
+    if device == "cuda" and os.name == "nt":
+        import sysconfig
+        root = Path(sysconfig.get_path("purelib")) / "nvidia"
+        bins = [str(root / lib / "bin") for lib in ("cublas", "cudnn", "cuda_nvrtc")
+                if (root / lib / "bin").is_dir()]
+        if bins:
+            os.environ["PATH"] = os.pathsep.join([*bins, os.environ["PATH"]])
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel(str(model_path), device=device,
+                         compute_type="float16" if device == "cuda" else "int8",
+                         cpu_threads=1, num_workers=1, local_files_only=True)
+    if not model.model.is_multilingual:
+        raise ValueError("Use a multilingual Whisper model")
+
+    def recognize(data, language):
+        if not data or len(data) % 2 or len(data) > MAX_AUDIO:
+            raise ValueError("Record up to 15 seconds")
+        samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
+        if not samples.any():
+            return ""
+        segments, _ = model.transcribe(samples, language=language, beam_size=3,
+                                       initial_prompt=MUSIC_CONTEXT if music_context else None,
+                                       condition_on_previous_text=False, max_new_tokens=128)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        # Whisper sometimes repeats a list from its prompt on uncertain audio.
+        if music_context and text.count(",") >= 2 and text.rstrip(".") in MUSIC_CONTEXT:
+            return ""
+        return text
+    return recognize
+
+
+def application(snapshot, origins, digest, recognize=None, guided=None,
+                ingest_digest=None, store=None):
+    validate(snapshot)
+    sessions = {"original": guided}
+
+    async def serve_ingest(request):
+        headers = {"Cache-Control": "no-store"}
+
+        def reply(_status=200, **body):
+            return web.json_response(body, status=_status, headers=headers)
+
+        auth = request.headers.get("Authorization", "")
+        if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
+                hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
+            return reply(401, error="Check your Windows ingest token")
+        if request.content_type != "application/json":
+            return reply(415, error="Unsupported format")
+        if request.content_length is None or request.content_length > MAX_INGEST:
+            return reply(413, error="Request too large")
+        try:
+            data = await asyncio.wait_for(request.read(), 15)
+            body = json.loads(data)
+            if request.path == "/v1/catalogue/batches":
+                return reply(**store.ingest_catalogue_batch(body))
+            if request.path == "/v1/history/batches":
+                return reply(**store.ingest_history_batch(body))
+            return reply(404, error="Unknown ingest route")
+        except IngestConflictError as exc:
+            return reply(409, error=str(exc), action="resync_snapshot",
+                         committed_revision=exc.committed_revision)
+        except (ValueError, TypeError, RecursionError, TimeoutError, web.HTTPRequestEntityTooLarge) as exc:
+            message = str(exc) if type(exc) is ValueError else "Check the ingest batch"
+            return reply(400, error=message)
+        except Exception:
+            return reply(500, error="Ingest failed")
+
+    async def serve(request):
+        origin = request.headers.get("Origin")
+        if origin not in origins:
+            raise web.HTTPForbidden()
+        headers = {"Access-Control-Allow-Origin": origin, "Vary": "Origin",
+                   "Cache-Control": "no-store"}
+
+        def reply(_status=200, **body):
+            return web.json_response(body, status=_status, headers=headers)
+
+        if request.method == "OPTIONS":
+            headers.update({"Access-Control-Allow-Methods": "POST",
+                            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Language",
+                            "Access-Control-Allow-Private-Network": "true"})
+            return reply()
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or not secrets.compare_digest(
+                hashlib.sha256(auth[7:].encode()).hexdigest(), digest):
+            return reply(401, error="Check your Windows query token")
+        if request.path == "/v1/pair":
+            active_lib = (store.committed_catalogue_state() or snapshot)["library"] if store else snapshot["library"]
+            return reply(library=active_lib, voice=bool(recognize), guided=bool(guided))
+        session = guided
+        if request.path.startswith("/v1/test"):
+            suite = request.query.get("suite", "original")
+            if suite not in ("original", "films", "personal"):
+                return reply(400, error="Unknown test")
+            if suite not in sessions:
+                personal = suite == "personal"
+                label = "Whisper large-v3 · Personal searches" if personal else "English commands · Tamil film titles"
+                sessions[suite] = GuidedTest(guided.folder / suite, label, films=not personal, personal=personal)
+            session = sessions[suite]
+        if request.path == "/v1/test":
+            return reply(**session.status(), filmTest=True, personalTest=True)
+        saving = request.path == "/v1/test/save"
+        voice = request.path == "/v1/transcribe"
+        binary = voice or saving
+        if request.content_type != ("application/octet-stream" if binary else "application/json"):
+            return reply(415, error="Unsupported format")
+        if request.content_length is None or request.content_length > (MAX_AUDIO if binary else MAX_QUERY):
+            return reply(413, error="Request too large")
+        try:
+            data = await asyncio.wait_for(request.read(), 10)
+            if request.path.startswith("/v1/test/"):
+                if request.query.get("version") != session.version:
+                    return reply(409, error="Prompts changed. Reopen the test.")
+                key = request.query.get("id")
+                if saving:
+                    session.save(key, data, request.query.get("replace") == "1")
+                    return reply(saved=True)
+                default_hint = "auto" if session.personal else "en"
+                return reply(**session.evaluate(key, recognize, request.query.get("hint", default_hint)))
+            if voice:
+                if not recognize:
+                    return reply(503, error="Voice unavailable. Type your request.")
+                language = request.headers.get("X-Language")
+                if language not in (None, "ta", "en"):
+                    return reply(400, error="Unknown language")
+                return reply(transcript=recognize(data, language))
+            body = json.loads(data)
+            active_snap = store.current_snapshot() if store else snapshot
+            result = preview(active_snap, body)
+            if store:
+                fresh = store.freshness()
+                result["freshness"] = fresh
+                if (result["interpretation"].get("min_days") or result["interpretation"].get("mode") == "rediscover"):
+                    status = fresh["history"]["coverage_status"]
+                    if status == "unknown_after_unclean_shutdown":
+                        result["notice"] = "History coverage is uncertain after an unclean NAS shutdown. Results are provisional."
+                    elif status != "complete":
+                        result["notice"] = "Listening history coverage is incomplete. Unobserved tracks are not treated as never played."
+            return reply(**result)
+        except (ValueError, TypeError, RecursionError, TimeoutError, web.HTTPRequestEntityTooLarge) as exc:
+            message = str(exc) if type(exc) is ValueError and not voice else "Check the request"
+            return reply(400, error=message)
+        except Exception:
+            return reply(500, error="Request failed. Try typing instead.")
+
+    app = web.Application(client_max_size=max(MAX_AUDIO, MAX_INGEST) + 1, handler_args={"auto_decompress": False})
+    routes = ["/v1/pair", "/v1/query", "/v1/transcribe"]
+    if guided:
+        routes.extend(["/v1/test", "/v1/test/save", "/v1/test/score"])
+    for path in routes:
+        app.router.add_options(path, serve)
+        app.router.add_post(path, serve)
+    if ingest_digest and store:
+        for path in ("/v1/catalogue/batches", "/v1/history/batches"):
+            app.router.add_post(path, serve_ingest)
+    return app
+
+
+def isolate(mask):
+    if mask < 4 or mask & 3:
+        raise ValueError("Reserve CPUs 0 and 1 and omit the streaming core")
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        process = ctypes.c_void_p(-1)
+        if not (kernel.SetProcessAffinityMask(process, ctypes.c_size_t(mask))
+                and kernel.SetPriorityClass(process, 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+                and kernel.SetThreadPriority(ctypes.c_void_p(-2), 0x10000)):  # THREAD_MODE_BACKGROUND_BEGIN
+            raise ctypes.WinError(ctypes.get_last_error())
+    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[var] = "1"
+    os.environ["HF_HUB_OFFLINE"] = "1"
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--issue", choices=["query", "ingest"])
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--origin", action="append")
+    parser.add_argument("--cert", type=Path)
+    parser.add_argument("--key", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--music-context", action="store_true")
+    parser.add_argument("--voice-test-dir", type=Path)
+    parser.add_argument("--snapshot", type=Path, default=ROOT / "fixture.json")
+    parser.add_argument("--store", type=Path)
+    parser.add_argument("--mask", type=lambda s: int(s, 0))
+    args = parser.parse_args()
+    if args.issue:
+        token = secrets.token_urlsafe(32)
+        (ROOT / (args.issue + ".key")).write_text(hashlib.sha256(token.encode()).hexdigest())
+        print(token)
+        return
+    if not all((args.mask, args.cert, args.key, args.origin)):
+        parser.error("Specify --mask, --cert, --key and at least one --origin")
+    host = ipaddress.IPv4Address(args.host)
+    if not any(host in ipaddress.ip_network(net) for net in
+               ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        parser.error("Bind to loopback or a private IPv4 address")
+    for origin in args.origin:
+        url = urlsplit(origin)
+        local_http = url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "tauri.localhost")
+        if not url.hostname or url.username or (origin != "https://" + url.netloc and not (local_http and origin == "http://" + url.netloc)):
+            parser.error("Supply an exact HTTPS origin (or local Tauri/localhost origin)")
+    isolate(args.mask)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(args.cert, args.key)
+    snapshot = json.loads(args.snapshot.read_text("utf8"))
+    guided = None
+    if args.voice_test_dir:
+        if not args.model or args.device != "cuda" or not args.music_context:
+            parser.error("Guided tests require --model, --device cuda and --music-context")
+        if "models--Systran--faster-whisper-large-v3" not in args.model.resolve().parts:
+            parser.error("Use the cached Systran Whisper large-v3 snapshot")
+        guided = GuidedTest(args.voice_test_dir, "Whisper large-v3 · CUDA FP16 · Tamil hint for mixed speech")
+        token = secrets.token_hex(8)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        print("Temporary voice test token (expires on stop):", token, flush=True)
+    else:
+        digest = (ROOT / "query.key").read_text().strip()
+    ingest_key_path = ROOT / "ingest.key"
+    ingest_digest = ingest_key_path.read_text().strip() if ingest_key_path.is_file() else None
+    store = None
+    if args.store or ingest_digest:
+        store = IngestStore(args.store or (ROOT / "ingest.sqlite3"), initial_snapshot=snapshot)
+    app = application(snapshot, args.origin, digest,
+                      transcriber(args.model, args.device, args.music_context) if args.model else None,
+                      guided, ingest_digest=ingest_digest, store=store)
+    web.run_app(app, host=args.host, port=8443, ssl_context=tls, access_log=None)
+
+
+if __name__ == "__main__":
+    main()

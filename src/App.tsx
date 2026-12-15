@@ -23,6 +23,7 @@ import {
   Settings,
   SlidersHorizontal,
   Activity,
+  Mic,
 } from 'lucide-react'
 import { Track, Release, Work, Credit, StorageMount, AuditIssue, AlbumDisplayMode, Playlist, ActiveEntityScope, NavigationAnchor } from './core/types'
 import { graphEngine, FacetFilterState } from './core/graphEngine'
@@ -43,6 +44,7 @@ import { UnifiedRightSidebar } from './components/RightPanel/UnifiedRightSidebar
 import { OmniCommandBar, CommandItem } from './components/CommandBar/OmniCommandBar'
 import { TwoPhaseCommitModal } from './components/Modals/TwoPhaseCommitModal'
 import { BatchRuleModal } from './components/Modals/BatchRuleModal'
+import { AskMusicModal } from './components/Modals/AskMusicModal'
 import { SidecarExportModal } from './components/Modals/SidecarExportModal'
 import { ImportLibraryModal } from './components/Modals/ImportLibraryModal'
 import { BatchDiffTracksModal } from './components/Modals/BatchDiffTracksModal'
@@ -407,6 +409,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   const [isBatchDiffModalOpen, setIsBatchDiffModalOpen] = useState(false)
   const [compilationModalRelease, setCompilationModalRelease] = useState<Release | null>(null)
   const [navigationAnchor, setNavigationAnchor] = useState<NavigationAnchor | null>(null)
+  const [isAskMusicOpen, setIsAskMusicOpen] = useState(false)
   const [sidecarTrackId, setSidecarTrackId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [isActivityPopoverOpen, setIsActivityPopoverOpen] = useState(false)
@@ -500,6 +503,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     rightSidebarTab,
     setRightSidebarTab,
     toggleRightSidebar,
+    addToQueue,
   } = useAudioPlayer()
 
   // Audiophile Transport Synchronization: Immediately notify background artwork service
@@ -926,6 +930,9 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     facets.composer ||
     facets.language ||
     facets.format ||
+    facets.encoding ||
+    facets.bitDepth ||
+    facets.sampleRate ||
     facets.genre ||
     facets.ensemble ||
     facets.mastering ||
@@ -970,6 +977,9 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     const filterState: FacetFilterState = {
       searchQuery,
       formatFilter: facets.format,
+      encodingFilter: facets.encoding,
+      bitDepthFilter: facets.bitDepth,
+      sampleRateFilter: facets.sampleRate,
       eraFilter: facets.era,
       composerFilter: facets.composer,
       languageFilter: facets.language,
@@ -1665,6 +1675,18 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
 
         {/* Right Toolbar Actions */}
         <div className="flex items-center gap-2">
+          {/* Ask for Music (Voice / Text Recommendation) Trigger */}
+          {isCoreActive && activeCoreSnapshot && (
+            <button
+              onClick={() => setIsAskMusicOpen(true)}
+              title="Ask for music (Voice or text search)"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-[#D4AF37]/10 hover:bg-[#D4AF37]/20 border border-[#D4AF37]/30 text-[11px] text-[#D4AF37] hover:text-[#F0CF65] transition-all cursor-pointer"
+            >
+              <Mic className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Ask</span>
+            </button>
+          )}
+
           {/* Unified Spotlight Search Trigger */}
           <button
             data-tutorial-id="btn-spotlight-cmd"
@@ -2633,6 +2655,22 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
         }}
         showToast={showToast}
       />
+
+      {isCoreActive && activeCoreSnapshot && (
+        <AskMusicModal
+          isOpen={isAskMusicOpen}
+          onClose={() => setIsAskMusicOpen(false)}
+          libraryId={activeCoreSnapshot.libraryId}
+          currentTrackId={
+            activeCoreSnapshot.queue.entries.find(
+              (e) => e.entryId === activeCoreSnapshot.queue.currentEntryId,
+            )?.trackId
+          }
+          queuedTrackIds={activeCoreSnapshot.queue.entries.map((e) => e.trackId)}
+          catalogTracks={coreCatalogTracks}
+          onAddToQueue={(tracksToQueue) => addToQueue(tracksToQueue)}
+        />
+      )}
 
       {/* Global Drag-and-Drop Ingestion Overlay */}
       {isWindowDragOver && (

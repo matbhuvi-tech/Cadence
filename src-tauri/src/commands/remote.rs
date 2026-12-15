@@ -444,6 +444,91 @@ pub async fn core_fetch_artwork(
     })
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecProxyRequest {
+    pub host: String,
+    pub path: String,
+    pub token: String,
+    pub language: Option<String>,
+    pub body_json: Option<String>,
+    pub body_base64: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct RecProxyResponse {
+    pub status: u16,
+    pub body: Value,
+}
+
+/// TLS-pinned proxy for Windows Desktop Control -> local Windows Recommendation service.
+/// Automatically pins `%USERPROFILE%\.cadence\voice-test\server.pem` when present so
+/// WebView2 does not reject the local self-signed certificate.
+#[tauri::command]
+pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse, String> {
+    let base = req.host.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(base).map_err(|_| "Enter a valid HTTPS address.".to_string())?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.path() != "/" {
+        return Err("Enter an exact HTTPS origin (e.g. https://192.168.1.120:8443).".to_string());
+    }
+    if !matches!(req.path.as_str(), "pair" | "query" | "transcribe") {
+        return Err("Unsupported recommendation endpoint.".to_string());
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(5));
+
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let cert_path = std::path::PathBuf::from(home)
+            .join(".cadence")
+            .join("voice-test")
+            .join("server.pem");
+        if let Ok(pem) = std::fs::read(&cert_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+
+    let client = builder.build().map_err(|e| format!("TLS client error: {e}"))?;
+    let url = format!("{base}/v1/{}", req.path);
+    let mut call = client
+        .post(&url)
+        .header("Origin", "https://tauri.localhost")
+        .bearer_auth(req.token.trim());
+
+    if let Some(lang) = req.language.as_deref().filter(|s| !s.is_empty()) {
+        call = call.header("X-Language", lang);
+    }
+
+    if let Some(b64) = req.body_base64 {
+        let bytes = BASE64_STANDARD
+            .decode(b64)
+            .map_err(|_| "Invalid audio payload.".to_string())?;
+        call = call
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+    } else if let Some(json_str) = req.body_json {
+        call = call
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json_str);
+    } else {
+        call = call.header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+    }
+
+    let res = call
+        .send()
+        .await
+        .map_err(|e| format!("Could not reach Windows Recommendation service ({e})."))?;
+    let status = res.status().as_u16();
+    let body = res
+        .json::<Value>()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({}));
+    Ok(RecProxyResponse { status, body })
+}
+
 fn dispatch_sse_block(app: &AppHandle, engine_id: &str, block: &str) {
     let mut event_name: Option<String> = None;
     let mut data_lines: Vec<&str> = Vec::new();

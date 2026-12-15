@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "dev:pwa": "npm run --prefix pwa dev",
+    "dev:voice": "npm run --prefix pwa dev -- --mode voice-test",
     "build:pwa": "npm run --prefix pwa build",
     "build": "npm run build:pwa && tsc -b && vite build",
     "build:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File deploy/windows-suite/build-windows-suite.ps1 -BuildComponents -RequireInstaller",

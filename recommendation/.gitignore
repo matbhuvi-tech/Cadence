@@ -1,2 +1,5 @@
 __pycache__/
-fixture.sqlite3*
+*.sqlite3*
+.venv/
+*.pem
+*.key

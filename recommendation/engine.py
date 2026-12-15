@@ -60,7 +60,7 @@ def validate(snapshot):
             n = t.get(field)
             if n is not None and (type(n) is not int or n < int(field != "days_since_play")):
                 raise ValueError(f"Invalid {field}")
-        for field in ("film", "album", "language", "composer"):
+        for field in ("film", "album", "language", "composer", "mood"):
             if t.get(field) is not None and not isinstance(t[field], str):
                 raise ValueError(f"Invalid {field}")
         singers = t.get("singers")
@@ -103,16 +103,18 @@ def interpret(request, index):
         else:
             q["title"] = text
     mode = q.setdefault("mode", "search")
-    if mode not in ("search", "similar", "rediscover", "mix") or set(q) - {
+    if mode not in ("search", "similar", "rediscover", "mix", "recommend") or set(q) - {
         "mode", "title", "film", "composer", "singers", "years", "duet",
-        "seconds", "seed", "exclude"
+        "seconds", "seed", "exclude", "min_days", "mood"
     }:
         raise ValueError("Unsupported intent or filter")
     for field in ("singers", "exclude"):
         values = q.setdefault(field, [])
         if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
             raise ValueError(f"Invalid {field}")
-    for field in ("title", "film", "composer", "seed"):
+    if "min_days" in q and (type(q["min_days"]) is not int or q["min_days"] < 1):
+        raise ValueError("Invalid history window")
+    for field in ("title", "film", "composer", "seed", "mood"):
         if field in q and (not isinstance(q[field], str) or not q[field].strip()):
             raise ValueError(f"Invalid {field}")
     years = q.get("years", [])
@@ -136,7 +138,12 @@ def interpret(request, index):
 
 def rank(t, q, seed):
     reasons = []
-    for field in ("title", "film", "composer"):
+    if "min_days" in q:
+        if (t.get("days_since_play") or 0) < q["min_days"]:
+            return
+        if q["mode"] != "rediscover":
+            reasons.append(f"Last heard {t['days_since_play']} days ago")
+    for field in ("title", "film", "composer", "mood"):
         if field in q:
             if key(t.get(field) or "") != key(q[field]):
                 return
@@ -149,10 +156,10 @@ def rank(t, q, seed):
         reasons.append(", ".join(sorted(t["singers"])))
     year = t["era_year"]
     if "years" in q:
-        if not year or not q["years"][0] <= year <= q["years"][1]:
+        if not t.get("year") or not q["years"][0] <= year <= q["years"][1]:
             return
-        reasons.append(("Film " if t.get("year") else "Release ") + str(year))
-    score = 0
+        reasons.append(f"Film {year}")
+    score = len(t["singers"]) + int(bool(t["composer"])) if q["mode"] == "recommend" else 0
     if seed:
         shared = sorted(t["singers"] & seed["singers"])
         if shared:
@@ -230,7 +237,11 @@ def main():
                 request = json.loads(args.value or sys.stdin.read()) if args.action == "query" else None
                 if args.action == "query" and not isinstance(request, dict):
                     raise ValueError("Expected request object")
-                response = handle(snapshot, request)
+                if request is None:
+                    response = handle(snapshot)
+                else:
+                    from intent import preview
+                    response = preview(snapshot, request)
         print(json.dumps(response, ensure_ascii=False, indent=2))
     except (ValueError, OSError, sqlite3.Error, TypeError, AttributeError) as exc:
         parser.error(str(exc))

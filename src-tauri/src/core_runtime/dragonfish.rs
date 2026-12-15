@@ -642,6 +642,7 @@ pub struct DragonfishNode<
     reconcile_join: Option<std::thread::JoinHandle<()>>,
     enrichment_worker: Option<super::enrichment::worker::EnrichmentWorker>,
     curate_worker: Option<super::curate::CurateJobWorker>,
+    rec_sync_worker: Option<super::rec_sync::RecSyncWorker>,
     renderer_registry: Arc<Mutex<LinuxRendererRegistry>>,
     require_selected_renderer: Arc<AtomicBool>,
 }
@@ -943,6 +944,25 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             None
         };
 
+        let rec_sync_worker = if let Some(rec_cfg) = super::rec_sync::RecSyncConfig::from_env(
+            identity.library_id.clone(),
+            identity.engine_id.clone(),
+        ) {
+            let unclean = rt.enrichment_idle_gate().cooldown_remaining_ms() > 0;
+            rt.db().and_then(|db_ref| {
+                super::rec_sync::RecSyncWorker::start(
+                    db_ref.clone(),
+                    rt.listening_events(),
+                    rt.enrichment_idle_gate(),
+                    rec_cfg,
+                    unclean,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+
         rt.set_curate_worker_active(true);
         if !config.allow_loopback_for_tests {
             crate::diagnostics::install_panic_hook("cadence-headless", config.app_data_dir.clone());
@@ -1200,6 +1220,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             reconcile_join,
             enrichment_worker,
             curate_worker,
+            rec_sync_worker,
             renderer_registry,
             require_selected_renderer,
         })
@@ -1336,6 +1357,7 @@ impl<P: PlatformProbe, L: MemoryLocker> DragonfishNode<P, L> {
         if let Some(mut cw) = self.curate_worker.take() {
             cw.shutdown();
         }
+        drop(self.rec_sync_worker.take());
         if let Some(join) = self.control_join.take() {
             let wake_addr = if self.control_listen_addr.ip().is_unspecified() {
                 SocketAddr::from(([127, 0, 0, 1], self.control_listen_addr.port()))

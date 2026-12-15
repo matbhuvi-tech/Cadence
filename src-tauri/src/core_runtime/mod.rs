@@ -9,6 +9,7 @@ pub mod enrichment;
 pub mod migration;
 pub mod library;
 pub mod platform;
+pub mod rec_sync;
 pub mod renderer_discovery;
 pub mod smb;
 pub mod upnp_session;
@@ -165,6 +166,7 @@ pub struct HeadlessCoreRuntime<
     idle_gate: Arc<enrichment::worker::EnrichmentIdleGate>,
     enrichment_gates: Arc<enrichment::gate::GateRegistry>,
     last_enrichment_dirty_version: u64,
+    listening_events: Arc<rec_sync::ListeningEventBuffer>,
     started_at: Instant,
 }
 
@@ -244,12 +246,17 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             idle_gate,
             enrichment_gates,
             last_enrichment_dirty_version: 0,
+            listening_events: Arc::new(rec_sync::ListeningEventBuffer::new()),
             started_at: Instant::now(),
         })
     }
 
     pub fn enrichment_idle_gate(&self) -> Arc<enrichment::worker::EnrichmentIdleGate> {
         Arc::clone(&self.idle_gate)
+    }
+
+    pub fn listening_events(&self) -> Arc<rec_sync::ListeningEventBuffer> {
+        Arc::clone(&self.listening_events)
     }
 
     pub fn enrichment_gate_registry(&self) -> Arc<enrichment::gate::GateRegistry> {
@@ -542,8 +549,30 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             }
         }
         let was_active = self.current_activity() != "idle";
+        let playback_action = serde_json::from_slice::<Value>(input)
+            .ok()
+            .filter(|v| v.get("operation").and_then(Value::as_str) == Some("playback.control"))
+            .and_then(|v| v.get("action").and_then(Value::as_str).map(ToString::to_string));
         let response = self.owner.request(input);
-        self.track_activity_change(was_active,now);
+        self.track_activity_change(was_active, now);
+        if response.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some(action) = playback_action.as_deref() {
+                match action {
+                    "play" | "play_selection" | "jump" | "next" | "previous" => {
+                        if let Some(tid) = self.owner.current_track_id() {
+                            self.listening_events
+                                .on_track_started(&tid, "remote", action, now);
+                        } else if matches!(action, "next" | "previous") {
+                            self.listening_events.on_stopped("remote", action, now);
+                        }
+                    }
+                    "pause" => self.listening_events.on_paused(now),
+                    "resume" => self.listening_events.on_resumed(now),
+                    "stop" => self.listening_events.on_stopped("remote", "stop", now),
+                    _ => {}
+                }
+            }
+        }
         response
     }
 
@@ -557,20 +586,46 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         now: Instant,
     ) -> Result<bool, ErrorCode> {
         let was_active = self.current_activity() != "idle";
+        let is_completed = matches!(event, RendererEvent::Completed(_));
+        let is_non_feedback_abort = matches!(
+            event,
+            RendererEvent::Failed(_) | RendererEvent::ExternalTakeover(_)
+        );
         let applied = self.owner.on_renderer_event(event)?;
-        if applied {self.track_activity_change(was_active,now);}
+        if applied {
+            self.track_activity_change(was_active, now);
+            if is_completed {
+                self.listening_events.on_completed(now);
+                if self.current_activity() != "idle" {
+                    if let Some(tid) = self.owner.current_track_id() {
+                        self.listening_events
+                            .on_track_started(&tid, "core", "auto_advance", now);
+                    }
+                }
+            } else if is_non_feedback_abort {
+                self.listening_events.on_non_feedback_abort();
+            }
+        }
         Ok(applied)
     }
 
     #[cfg(feature = "engine-audio")]
     fn on_windows_renderer_completed(&mut self, token: RunToken) -> Result<bool, ErrorCode> {
         let was_active = self.current_activity() != "idle";
+        let now = Instant::now();
         let applied = self.owner.on_renderer_event_with_admission(
             RendererEvent::Completed(token),
             |id| self.arena.is_admitted(id),
         )?;
         if applied {
-            self.track_activity_change(was_active, Instant::now());
+            self.track_activity_change(was_active, now);
+            self.listening_events.on_completed(now);
+            if self.current_activity() != "idle" {
+                if let Some(tid) = self.owner.current_track_id() {
+                    self.listening_events
+                        .on_track_started(&tid, "core", "auto_advance", now);
+                }
+            }
         }
         Ok(applied)
     }
@@ -594,7 +649,10 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         let applied = self
             .owner
             .on_renderer_external_takeover(token, transport_state, current_uri, position_seconds)?;
-        if applied {self.track_activity_change(was_active,now);}
+        if applied {
+            self.track_activity_change(was_active, now);
+            self.listening_events.on_non_feedback_abort();
+        }
         Ok(applied)
     }
 
