@@ -17,6 +17,7 @@ VALID_EVENT_TYPES = frozenset({
     "replay",
 })
 LISTEN_EVENT_TYPES = frozenset({"completed", "play_start", "replay"})
+VALID_PREFERENCES = frozenset({"favorite", "dislike", "neutral"})
 
 
 def utc_now_iso():
@@ -191,6 +192,16 @@ class IngestStore:
                     response_json TEXT NOT NULL,
                     PRIMARY KEY (library, generation, batch_id)
                 );
+                CREATE TABLE IF NOT EXISTS track_feedback (
+                    library TEXT NOT NULL,
+                    generation TEXT NOT NULL,
+                    track_id TEXT NOT NULL,
+                    preference TEXT NOT NULL,
+                    request_id TEXT,
+                    event_id TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (library, generation, track_id)
+                );
                 """
             )
 
@@ -285,23 +296,57 @@ class IngestStore:
                 "SELECT track_json FROM catalogue_tracks WHERE library = ? AND generation = ? ORDER BY track_id",
                 (library, generation),
             ).fetchall()
-            # Latest genuine listen timestamp per track from committed history
+            # Latest genuine listen timestamp & counts per track from committed history
             listen_rows = conn.execute(
-                "SELECT track_id, MAX(utc_ms) FROM history_events "
+                "SELECT track_id, "
+                "MAX(CASE WHEN event_type = 'completed' "
+                "    OR (event_type IN ('play_start', 'replay') AND (listened_seconds IS NULL OR listened_seconds >= 30)) "
+                "    THEN utc_ms END) AS last_ms, "
+                "SUM(CASE WHEN event_type = 'completed' "
+                "    OR (event_type IN ('play_start', 'replay') AND (listened_seconds IS NULL OR listened_seconds >= 30)) "
+                "    THEN 1 ELSE 0 END) AS play_count, "
+                "SUM(CASE WHEN event_type = 'replay' THEN 1 ELSE 0 END) AS replay_count, "
+                "SUM(CASE WHEN event_type IN ('play_start', 'replay') "
+                "    AND LOWER(COALESCE(source, '')) IN ('manual', 'remote', 'desktop', 'search', 'user') "
+                "    THEN 1 ELSE 0 END) AS manual_choice_count, "
+                "SUM(CASE WHEN event_type = 'explicit_skip' THEN 1 ELSE 0 END) AS skip_count "
+                "FROM history_events "
                 "WHERE library = ? AND generation = ? "
-                "AND (event_type = 'completed' OR (event_type IN ('play_start', 'replay') "
-                "     AND (listened_seconds IS NULL OR listened_seconds >= 30))) "
                 "GROUP BY track_id",
                 (library, generation),
             ).fetchall()
+            feedback_rows = conn.execute(
+                "SELECT track_id, preference FROM track_feedback WHERE library = ? AND generation = ?",
+                (library, generation),
+            ).fetchall()
 
-        last_played = {tid: ms for tid, ms in listen_rows if ms is not None}
+        history_stats = {
+            tid: (last_ms, int(plays or 0), int(replays or 0), int(manuals or 0), int(skips or 0))
+            for tid, last_ms, plays, replays, manuals, skips in listen_rows
+        }
+        prefs = {tid: pref for tid, pref in feedback_rows}
         tracks = []
         for (raw,) in track_rows:
             t = json.loads(raw)
-            if t["id"] in last_played:
-                delta_ms = max(0, now_ms - last_played[t["id"]])
-                t["days_since_play"] = int(delta_ms // 86_400_000)
+            tid = t["id"]
+            if tid in history_stats:
+                last_ms, plays, replays, manuals, skips = history_stats[tid]
+                if last_ms is not None:
+                    delta_ms = max(0, now_ms - last_ms)
+                    t["days_since_play"] = int(delta_ms // 86_400_000)
+                if plays > 0:
+                    t["play_count"] = plays
+                if replays > 0:
+                    t["replay_count"] = replays
+                if manuals > 0:
+                    t["manual_choice_count"] = manuals
+                if skips > 0:
+                    t["skip_count"] = skips
+            pref = prefs.get(tid)
+            if pref == "favorite":
+                t["favorite"] = True
+            elif pref == "dislike":
+                t["favorite"] = False
             tracks.append(t)
 
         return dict(
@@ -618,3 +663,53 @@ class IngestStore:
                 (library, generation, batch_id, json.dumps(response)),
             )
             return response
+
+    def record_feedback(self, payload):
+        """Store or reverse an explicit track preference ('favorite', 'dislike', or 'neutral')."""
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            raise ValueError("Expected a v1 feedback request")
+        state = self.committed_catalogue_state()
+        if not state:
+            raise ValueError("No committed catalogue snapshot")
+        track_id = _check_nonempty_str(payload.get("track_id"), "track_id")
+        preference = _check_nonempty_str(payload.get("preference"), "preference").lower()
+        if preference not in VALID_PREFERENCES:
+            raise ValueError("Preference must be favorite, dislike, or neutral")
+        request_id = payload.get("request_id")
+        if request_id is not None:
+            request_id = _check_nonempty_str(request_id, "request_id")
+        event_id = payload.get("event_id")
+        if event_id is not None:
+            event_id = _check_nonempty_str(event_id, "event_id")
+        library = state["library"]
+        generation = state["generation"]
+        now = utc_now_iso()
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM catalogue_tracks WHERE library = ? AND generation = ? AND track_id = ?",
+                (library, generation, track_id),
+            ).fetchone()
+            if not exists:
+                raise ValueError("Unknown track_id")
+            if preference == "neutral":
+                conn.execute(
+                    "DELETE FROM track_feedback WHERE library = ? AND generation = ? AND track_id = ?",
+                    (library, generation, track_id),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO track_feedback(library, generation, track_id, preference, request_id, event_id, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(library, generation, track_id) DO UPDATE SET "
+                    "preference=excluded.preference, request_id=excluded.request_id, "
+                    "event_id=excluded.event_id, updated_at=excluded.updated_at",
+                    (library, generation, track_id, preference, request_id, event_id, now),
+                )
+        return dict(
+            status="saved",
+            library=library,
+            track_id=track_id,
+            preference=preference,
+            reversible=True,
+            updated_at=now,
+        )

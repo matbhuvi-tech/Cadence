@@ -38,6 +38,14 @@ def strip_edition_suffix(value):
     return cleaned.strip() or value
 
 
+COUNT_WORDS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "twelve": 12, "fifteen": 15, "twenty": 20, "twenty five": 25, "thirty": 30,
+    "ஐந்து": 5, "பத்து": 10, "இருபது": 20,
+}
+
+
 def parse(text, snapshot, current=None, exclude=None):
     if not isinstance(text, str) or not text.strip() or len(text) > 512:
         raise ValueError("Enter a short request")
@@ -93,8 +101,24 @@ def parse(text, snapshot, current=None, exclude=None):
         q.setdefault("mode", "rediscover")
     if take("one hour|an hour|ஒரு மணி ?நேரம்"):
         q["seconds"] = 3600
+    elif take("two hours|இரண்டு மணி ?நேரம்"):
+        q["seconds"] = 7200
+    elif take("three hours|மூன்று மணி ?நேரம்"):
+        q["seconds"] = 10800
+    elif m := take(r"([1-6]) (?:hours?|hrs?)"):
+        q["seconds"] = int(m[1]) * 3600
     elif m := take(r"(\d{1,3}) (?:minutes?|mins?|நிமிடங்கள்)"):
         q["seconds"] = int(m[1]) * 60
+    if m := take(r"(\d{1,3}) (?:songs?|tracks?|duets?|பாடல்கள்|சாங்ஸ்)"):
+        count = int(m[1])
+        if 1 <= count <= 500:
+            q["limit"] = count
+            if "duet" in m[0]:
+                q["duet"] = True
+    elif m := take(r"(" + "|".join(sorted(COUNT_WORDS, key=len, reverse=True)) + r") (?:songs?|tracks?|duets?|பாடல்கள்|சாங்ஸ்)"):
+        q["limit"] = COUNT_WORDS[m[1]]
+        if "duet" in m[0]:
+            q["duet"] = True
     if take("eighties|எண்பதுகளில்"):
         q["years"] = [1980, 1989]
     elif m := take(r"([12]\d\d0)s"):
@@ -109,11 +133,11 @@ def parse(text, snapshot, current=None, exclude=None):
         if take(pattern):
             q["mood"] = mood
             break
-    if take("recommend|mix|பரிந்துரை"):
+    if take("recommend|mix|playlist|session|பரிந்துரை"):
         q.setdefault("mode", "mix" if "seconds" in q else "recommend")
-    while take("songs?|and|by|from|find|me|for|in|the|music|sung|composed|பாடல்கள்|சாங்ஸ்|சாங்க்ஸ்|இசையில்|பாடிய|மற்றும்"):
+    while take("songs?|tracks?|and|by|from|of|with|find|play|queue|give|me|some|a|for|in|the|music|sung|composed|please|பாடல்கள்|சாங்ஸ்|சாங்க்ஸ்|இசையில்|பாடிய|மற்றும்"):
         pass
-    index = aliases()
+    index = aliases(snapshot)
     tokens = words.split()
     while tokens:
         for size in range(min(5, len(tokens)), 0, -1):
@@ -127,6 +151,9 @@ def parse(text, snapshot, current=None, exclude=None):
             if len(q) == 2:
                 return dict(q, title=" ".join(tokens))
             raise ValueError("Unrecognized words. Edit the request to keep all filters.")
+        if len(matches) == 2 and {role for role, _ in matches} == {"composer", "singer"}:
+            preferred = "singer" if "composer" in q else "composer"
+            matches = {(role, person) for role, person in matches if role == preferred}
         if len(matches) != 1:
             raise ValueError("Ambiguous credit. Use a full name.")
         role, person = matches.pop()

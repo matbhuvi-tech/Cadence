@@ -77,6 +77,23 @@ const CORE_PASSIVE_SYNC_INTERVAL_MS = 5000;
 const CORE_LOADING_SETTLE_DELAY_MS = 700;
 const MAX_CORE_LOADING_SETTLE_ATTEMPTS = 8;
 
+export type QueueSessionMode = 'append' | 'replace';
+
+export type QueueSessionOptions = {
+  mode?: QueueSessionMode;
+  commandId?: string;
+};
+
+export type QueueSessionResult = {
+  ok: boolean;
+  mode: QueueSessionMode;
+  submittedCount: number;
+  staleTrackIds: string[];
+  duplicateTrackIds: string[];
+  commandId: string;
+  error?: string;
+};
+
 export function hasCoreSnapshotChanged(
   prev: CoreSnapshot | null,
   next: CoreSnapshot
@@ -1578,19 +1595,42 @@ export function useRemoteSocket() {
         }
 
         if (action === 'queue_preview') {
+          const mode: QueueSessionMode = cmd.mode === 'replace' ? 'replace' : 'append';
           if (cmd.engine !== snap.engineId || cmd.library !== snap.libraryId ||
               cmd.revision !== snap.revision || !Array.isArray(cmd.ids) || !cmd.ids.length ||
-              new Set(cmd.ids).size !== cmd.ids.length) return false;
-          const available = new Set(snap.catalog.tracks.map(t => t.id));
-          for (const e of snap.queue.entries) available.delete(e.trackId);
-          if (!cmd.ids.every(id => available.has(id))) return false;
-          const commandId = makeCmdId('preview');
+              new Set(cmd.ids).size !== cmd.ids.length) {
+            lastCommandErrorRef.current = 'Queue or library changed on NAS. Review and try again.';
+            return false;
+          }
+          const catalogIds = new Set(snap.catalog.tracks.map(t => t.id));
+          const staleIds = cmd.ids.filter((id): id is string => typeof id === 'string' && !catalogIds.has(id));
+          if (staleIds.length > 0) {
+            lastCommandErrorRef.current = `${staleIds.length} track(s) are no longer in the NAS library.`;
+            return false;
+          }
+          if (mode === 'append') {
+            const queuedIds = new Set(snap.queue.entries.map(e => e.trackId));
+            if (cmd.ids.some(id => queuedIds.has(id as string))) {
+              lastCommandErrorRef.current = 'Some tracks are already in the queue.';
+              return false;
+            }
+          }
+          const commandId =
+            typeof cmd.command_id === 'string' && cmd.command_id.trim()
+              ? cmd.command_id.trim()
+              : makeCmdId('preview');
+          const addedEntries = (cmd.ids as string[]).map((trackId, i) => ({
+            entryId: commandId + '_' + i,
+            trackId,
+          }));
+          const entries = mode === 'replace'
+            ? addedEntries
+            : [...snap.queue.entries, ...addedEntries];
           return Boolean(await runCoreCommand({
             operation: 'queue.replace',
-            entries: [...snap.queue.entries, ...cmd.ids.map((trackId, i) => ({
-              entryId: commandId + '_' + i, trackId,
-            }))],
-            commandId, expectedRevision: snap.revision,
+            entries,
+            commandId,
+            expectedRevision: snap.revision,
           }));
         }
         if (action === 'queue_release' && typeof cmd.release_id === 'string') {
@@ -2091,10 +2131,74 @@ export function useRemoteSocket() {
     playRelease,
     playTrackInRelease,
     queueTrack,
-    queuePreview: (snapshot: CoreSnapshot, ids: string[]) => sendCommand({
-      action: 'queue_preview', engine: snapshot.engineId, library: snapshot.libraryId,
-      revision: snapshot.revision, ids,
+    queuePreview: (
+      snapshot: CoreSnapshot,
+      ids: string[],
+      options?: QueueSessionOptions
+    ) => sendCommand({
+      action: 'queue_preview',
+      engine: snapshot.engineId,
+      library: snapshot.libraryId,
+      revision: snapshot.revision,
+      ids,
+      mode: options?.mode ?? 'append',
+      command_id: options?.commandId,
     }),
+    queueSession: async (
+      snapshot: CoreSnapshot,
+      ids: string[],
+      options?: QueueSessionOptions
+    ): Promise<QueueSessionResult> => {
+      const mode: QueueSessionMode = options?.mode ?? 'append';
+      const commandId = options?.commandId?.trim() || `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const snap = coreSnapshotRef.current;
+      if (!snap || snapshot.engineId !== snap.engineId || snapshot.libraryId !== snap.libraryId) {
+        return {
+          ok: false, mode, submittedCount: 0, staleTrackIds: [], duplicateTrackIds: [], commandId,
+          error: 'Library changed on NAS. Refresh and preview again.',
+        };
+      }
+      if (snapshot.revision !== snap.revision) {
+        return {
+          ok: false, mode, submittedCount: 0, staleTrackIds: [], duplicateTrackIds: [], commandId,
+          error: 'Queue changed on NAS. Review the updated queue and try again.',
+        };
+      }
+      const catalogIds = new Set(snap.catalog.tracks.map(t => t.id));
+      const staleTrackIds = ids.filter(id => !catalogIds.has(id));
+      const queuedIds = new Set(snap.queue.entries.map(e => e.trackId));
+      const duplicateTrackIds = mode === 'append' ? ids.filter(id => catalogIds.has(id) && queuedIds.has(id)) : [];
+      if (staleTrackIds.length > 0) {
+        return {
+          ok: false, mode, submittedCount: 0, staleTrackIds, duplicateTrackIds, commandId,
+          error: `${staleTrackIds.length} track(s) are stale and no longer on the NAS. Existing playback preserved.`,
+        };
+      }
+      if (duplicateTrackIds.length > 0) {
+        return {
+          ok: false, mode, submittedCount: 0, staleTrackIds: [], duplicateTrackIds, commandId,
+          error: `${duplicateTrackIds.length} track(s) are already in the queue.`,
+        };
+      }
+      const ok = await sendCommand({
+        action: 'queue_preview',
+        engine: snapshot.engineId,
+        library: snapshot.libraryId,
+        revision: snapshot.revision,
+        ids,
+        mode,
+        command_id: commandId,
+      });
+      return {
+        ok,
+        mode,
+        submittedCount: ok ? ids.length : 0,
+        staleTrackIds: [],
+        duplicateTrackIds: [],
+        commandId,
+        error: ok ? undefined : (lastCommandErrorRef.current || 'Queue submission failed. Existing playback preserved.'),
+      };
+    },
     queueRelease,
     reorderQueue,
     jumpToQueueIndex,

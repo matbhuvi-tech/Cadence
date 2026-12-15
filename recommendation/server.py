@@ -17,6 +17,7 @@ from engine import ROOT, validate
 from ingest import IngestConflictError, IngestStore
 from intent import preview
 from guided import GuidedTest, MAX_AUDIO
+from llm_intent import make_ollama_parser
 
 MAX_QUERY = 128 * 1024
 MAX_INGEST = 2 * 1024 * 1024
@@ -62,9 +63,10 @@ def transcriber(model_path, device="cpu", music_context=False):
 
 
 def application(snapshot, origins, digest, recognize=None, guided=None,
-                ingest_digest=None, store=None):
+                ingest_digest=None, store=None, llm_parser=None):
     validate(snapshot)
     sessions = {"original": guided}
+    memory_feedback = {}
 
     async def serve_ingest(request):
         headers = {"Cache-Control": "no-store"}
@@ -118,7 +120,7 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
             return reply(401, error="Check your Windows query token")
         if request.path == "/v1/pair":
             active_lib = (store.committed_catalogue_state() or snapshot)["library"] if store else snapshot["library"]
-            return reply(library=active_lib, voice=bool(recognize), guided=bool(guided))
+            return reply(library=active_lib, voice=bool(recognize), guided=bool(guided), llm=bool(llm_parser))
         session = guided
         if request.path.startswith("/v1/test"):
             suite = request.query.get("suite", "original")
@@ -157,8 +159,80 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
                     return reply(400, error="Unknown language")
                 return reply(transcript=recognize(data, language))
             body = json.loads(data)
-            active_snap = store.current_snapshot() if store else snapshot
-            result = preview(active_snap, body)
+            if request.path == "/v1/feedback":
+                if store:
+                    return reply(**store.record_feedback(body))
+                if not isinstance(body, dict) or body.get("version") != 1:
+                    raise ValueError("Expected a v1 feedback request")
+                tid = body.get("track_id")
+                pref = str(body.get("preference", "")).strip().lower()
+                if not isinstance(tid, str) or not tid.strip() or not any(t["id"] == tid for t in snapshot["tracks"]):
+                    raise ValueError("Unknown track_id")
+                if pref not in ("favorite", "dislike", "neutral"):
+                    raise ValueError("Preference must be favorite, dislike, or neutral")
+                if pref == "neutral":
+                    memory_feedback.pop(tid, None)
+                else:
+                    memory_feedback[tid] = pref
+                return reply(status="saved", library=snapshot["library"], track_id=tid,
+                             preference=pref, reversible=True)
+            if store:
+                active_snap = store.current_snapshot()
+            elif memory_feedback:
+                active_snap = dict(
+                    snapshot,
+                    tracks=[
+                        dict(t, favorite=True) if memory_feedback.get(t["id"]) == "favorite"
+                        else dict(t, favorite=False) if memory_feedback.get(t["id"]) == "dislike"
+                        else t
+                        for t in snapshot["tracks"]
+                    ],
+                )
+            else:
+                active_snap = snapshot
+            used_llm = False
+            rule_result = None
+            try:
+                rule_result = preview(active_snap, body)
+            except ValueError:
+                if not llm_parser or not isinstance(body, dict) or "text" not in body:
+                    raise
+            needs_llm = (
+                llm_parser is not None
+                and isinstance(body, dict)
+                and isinstance(body.get("text"), str)
+                and (
+                    rule_result is None
+                    or (
+                        not rule_result["results"]
+                        and bool(rule_result["interpretation"].get("title"))
+                        and len(body["text"].split()) >= 3
+                    )
+                )
+            )
+            if needs_llm:
+                try:
+                    structured = await asyncio.to_thread(
+                        llm_parser,
+                        body["text"],
+                        body.get("current"),
+                        body.get("exclude"),
+                        active_snap,
+                    )
+                    llm_result = preview(active_snap, structured)
+                    if rule_result is None or llm_result["results"] or not rule_result["results"]:
+                        result = llm_result
+                        used_llm = True
+                    else:
+                        result = rule_result
+                except Exception as exc:
+                    print(f"[llm] fallback skipped: {exc}", flush=True)
+                    if rule_result is None:
+                        raise
+                    result = rule_result
+            else:
+                result = rule_result
+            result["parser"] = "ollama" if used_llm else "rules"
             if store:
                 fresh = store.freshness()
                 result["freshness"] = fresh
@@ -176,7 +250,7 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
             return reply(500, error="Request failed. Try typing instead.")
 
     app = web.Application(client_max_size=max(MAX_AUDIO, MAX_INGEST) + 1, handler_args={"auto_decompress": False})
-    routes = ["/v1/pair", "/v1/query", "/v1/transcribe"]
+    routes = ["/v1/pair", "/v1/query", "/v1/transcribe", "/v1/feedback"]
     if guided:
         routes.extend(["/v1/test", "/v1/test/save", "/v1/test/score"])
     for path in routes:
@@ -216,6 +290,8 @@ def main():
     parser.add_argument("--voice-test-dir", type=Path)
     parser.add_argument("--snapshot", type=Path, default=ROOT / "fixture.json")
     parser.add_argument("--store", type=Path)
+    parser.add_argument("--llm-model", type=str)
+    parser.add_argument("--llm-url", type=str, default="http://127.0.0.1:11434")
     parser.add_argument("--mask", type=lambda s: int(s, 0))
     args = parser.parse_args()
     if args.issue:
@@ -255,9 +331,10 @@ def main():
     store = None
     if args.store or ingest_digest:
         store = IngestStore(args.store or (ROOT / "ingest.sqlite3"), initial_snapshot=snapshot)
+    llm_parser = make_ollama_parser(args.llm_model, args.llm_url) if args.llm_model else None
     app = application(snapshot, args.origin, digest,
                       transcriber(args.model, args.device, args.music_context) if args.model else None,
-                      guided, ingest_digest=ingest_digest, store=store)
+                      guided, ingest_digest=ingest_digest, store=store, llm_parser=llm_parser)
     web.run_app(app, host=args.host, port=8443, ssl_context=tls, access_log=None)
 
 

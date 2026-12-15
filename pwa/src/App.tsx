@@ -115,6 +115,7 @@ export function App() {
     playTrackInRelease,
     queueTrack,
     queuePreview,
+    queueSession,
     queueRelease,
     jumpToQueueIndex,
     removeFromQueue,
@@ -317,7 +318,7 @@ export function App() {
 
       {activeTab === 'home' && isConnected && coreSnapshot && activeProfile.engineKind === 'core' &&
         <MusicRequest key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
-          snapshot={coreSnapshot} enqueue={queuePreview} />}
+          snapshot={coreSnapshot} enqueue={queuePreview} submitSession={queueSession} />}
       {/* Adaptive Workspace: Left Rail (Tablet/Desktop) + Main Destination */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <TabBar activeTab={activeTab} onSelectTab={handleSelectTab} variant="rail" />

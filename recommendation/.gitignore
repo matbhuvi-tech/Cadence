@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 *.pem
 *.key
+aliases_auto.json

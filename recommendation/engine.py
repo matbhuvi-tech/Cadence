@@ -15,13 +15,41 @@ def key(value):
     return re.sub(r"[\s.]+", "", unicodedata.normalize("NFC", value).casefold())
 
 
-def aliases():
-    result = {}
-    for role, names in json.loads((ROOT / "aliases.json").read_text("utf8")).items():
-        result[role] = {}
-        for name, variants in names.items():
-            for variant in [name, *variants]:
-                result[role].setdefault(key(variant), set()).add(name)
+def _is_usable_credit(raw):
+    if not isinstance(raw, str):
+        return False
+    cleaned = raw.strip()
+    if not cleaned or "?" in cleaned:
+        return False
+    folded = key(cleaned)
+    if len(folded) < 2 or folded in ("unknown", "unknownartist", "various", "variousartists", "none", "na"):
+        return False
+    return True
+
+
+def aliases(snapshot=None):
+    result = {"composer": {}, "singer": {}}
+    for filename in ("aliases.json", "aliases_auto.json"):
+        path = ROOT / filename
+        if not path.is_file():
+            continue
+        for role, names in json.loads(path.read_text("utf8")).items():
+            table = result.setdefault(role, {})
+            for name, variants in names.items():
+                for variant in [name, *variants]:
+                    table.setdefault(key(variant), set()).add(name)
+    if snapshot and isinstance(snapshot.get("tracks"), list):
+        for t in snapshot["tracks"]:
+            comp = t.get("composer")
+            if _is_usable_credit(comp):
+                k = key(comp)
+                if k not in result["composer"]:
+                    result["composer"][k] = {comp.strip()}
+            for s in (t.get("singers") or []):
+                if _is_usable_credit(s):
+                    k = key(s)
+                    if k not in result["singer"]:
+                        result["singer"][k] = {s.strip()}
     return result
 
 
@@ -56,10 +84,14 @@ def validate(snapshot):
         if t["id"] in seen:
             raise ValueError("Duplicate track ID")
         seen.add(t["id"])
-        for field in ("seconds", "year", "release_year", "days_since_play"):
+        for field in ("seconds", "year", "release_year", "days_since_play",
+                      "play_count", "replay_count", "manual_choice_count", "skip_count"):
             n = t.get(field)
-            if n is not None and (type(n) is not int or n < int(field != "days_since_play")):
+            min_val = int(field in ("seconds", "year", "release_year"))
+            if n is not None and (type(n) is not int or n < min_val):
                 raise ValueError(f"Invalid {field}")
+        if t.get("favorite") is not None and type(t["favorite"]) is not bool:
+            raise ValueError("Invalid favorite")
         for field in ("film", "album", "language", "composer", "mood"):
             if t.get(field) is not None and not isinstance(t[field], str):
                 raise ValueError(f"Invalid {field}")
@@ -105,7 +137,7 @@ def interpret(request, index):
     mode = q.setdefault("mode", "search")
     if mode not in ("search", "similar", "rediscover", "mix", "recommend") or set(q) - {
         "mode", "title", "film", "composer", "singers", "years", "duet",
-        "seconds", "seed", "exclude", "min_days", "mood"
+        "seconds", "limit", "seed", "exclude", "min_days", "mood"
     }:
         raise ValueError("Unsupported intent or filter")
     for field in ("singers", "exclude"):
@@ -124,8 +156,12 @@ def interpret(request, index):
     if type(q.get("duet", False)) is not bool:
         raise ValueError("Expected boolean duet")
     if mode == "mix" or "seconds" in q:
-        if type(q.get("seconds")) is not int or q["seconds"] <= 0:
+        if "seconds" in q and (type(q.get("seconds")) is not int or q["seconds"] <= 0):
             raise ValueError("Expected positive target seconds")
+        if mode == "mix" and "seconds" not in q and "limit" not in q:
+            raise ValueError("Expected positive target seconds or track limit")
+    if "limit" in q and (type(q.get("limit")) is not int or not (1 <= q["limit"] <= 500)):
+        raise ValueError("Expected track limit between 1 and 500")
     if mode == "similar" and "seed" not in q:
         raise ValueError("Missing seed")
     if "composer" in q:
@@ -136,6 +172,54 @@ def interpret(request, index):
     return q
 
 
+def _passes_filters(t, q, reasons):
+    """Check explicit filter constraints (excluding history window) and append data-backed reasons."""
+    for field in ("title", "film", "composer", "mood"):
+        if field in q:
+            if key(t.get(field) or "") != key(q[field]):
+                return False
+            reasons.append(f"{field}: {t[field]}")
+    if not t["singers"].issuperset(q["singers"]):
+        return False
+    if q.get("duet") and (not t["complete"] or len(t["singers"]) != 2):
+        return False
+    if q.get("duet") or q["singers"]:
+        reasons.append(", ".join(sorted(t["singers"])))
+    year = t["era_year"]
+    if "years" in q:
+        if not year or not q["years"][0] <= year <= q["years"][1]:
+            return False
+        reasons.append(f"Film {year}" if t.get("year") else f"Release {year}")
+    return True
+
+
+def _personal_signal_score(t, reasons):
+    """Transparent scoring for explicit favourites, manual choices, replays, and skips."""
+    bonus = 0.0
+    if t.get("favorite") is True:
+        bonus += 2.5
+        reasons.append("Explicit favourite")
+    elif t.get("favorite") is False:
+        bonus -= 4.0
+        reasons.append("Marked less often")
+    manuals = t.get("manual_choice_count") or 0
+    if manuals > 0:
+        bonus += min(1.5, 0.5 * manuals)
+        reasons.append(f"Manually chosen ×{manuals}")
+    replays = t.get("replay_count") or 0
+    if replays > 0:
+        bonus += min(1.5, 0.75 * replays)
+        reasons.append(f"Replayed ×{replays}")
+    skips = t.get("skip_count") or 0
+    if skips == 1:
+        # One skip is weak evidence: gentle nudge without burying a strong match.
+        bonus -= 0.25
+    elif skips >= 2:
+        bonus -= min(2.5, 0.25 + 0.75 * (skips - 1))
+        reasons.append(f"Skipped ×{skips}")
+    return bonus
+
+
 def rank(t, q, seed):
     reasons = []
     if "min_days" in q:
@@ -143,60 +227,146 @@ def rank(t, q, seed):
             return
         if q["mode"] != "rediscover":
             reasons.append(f"Last heard {t['days_since_play']} days ago")
-    for field in ("title", "film", "composer", "mood"):
-        if field in q:
-            if key(t.get(field) or "") != key(q[field]):
-                return
-            reasons.append(f"{field}: {t[field]}")
-    if not t["singers"].issuperset(q["singers"]):
+    if not _passes_filters(t, q, reasons):
         return
-    if q.get("duet") and (not t["complete"] or len(t["singers"]) != 2):
-        return
-    if q.get("duet") or q["singers"]:
-        reasons.append(", ".join(sorted(t["singers"])))
     year = t["era_year"]
-    if "years" in q:
-        if not t.get("year") or not q["years"][0] <= year <= q["years"][1]:
-            return
-        reasons.append(f"Film {year}")
-    score = len(t["singers"]) + int(bool(t["composer"])) if q["mode"] == "recommend" else 0
+    score = float(len(t["singers"]) + int(bool(t["composer"]))) if q["mode"] == "recommend" else 0.0
     if seed:
-        shared = sorted(t["singers"] & seed["singers"])
-        if shared:
-            score += 2 * len(shared)
-            reasons.append("Shared vocals: " + ", ".join(shared))
-        if t["composer"] and t["composer"] == seed["composer"]:
-            score += 2
-            reasons.append("Shared composer: " + t["composer"])
-        if year and seed["era_year"] and year // 10 == seed["era_year"] // 10:
-            score += 1
-            reasons.append(f"Same decade ({year})")
-        if not score and q["mode"] == "similar":
+        earned = 0.0
+        known_weight = 0.0
+        core_match = False
+        if seed["singers"] and t["singers"]:
+            known_weight += 3.0
+            shared = sorted(t["singers"] & seed["singers"])
+            if len(seed["singers"]) >= 2 and t["singers"] == seed["singers"]:
+                earned += 3.0
+                core_match = True
+                reasons.append("Same singer pair: " + ", ".join(shared))
+            elif shared:
+                earned += min(2.0, 2.0 * len(shared))
+                core_match = True
+                reasons.append("Shared vocals: " + ", ".join(shared))
+        if seed["composer"] and t["composer"]:
+            known_weight += 2.0
+            if t["composer"] == seed["composer"]:
+                earned += 2.0
+                core_match = True
+                reasons.append("Shared composer: " + t["composer"])
+        if year and seed["era_year"]:
+            known_weight += 1.0
+            decade_diff = abs((year // 10) - (seed["era_year"] // 10))
+            if decade_diff == 0:
+                earned += 1.0
+                core_match = True
+                reasons.append(f"Same decade ({year})")
+            elif decade_diff == 1 and core_match:
+                earned += 0.4
+                reasons.append(f"Adjacent era ({year})")
+        if not core_match and q["mode"] == "similar":
             return
+        if known_weight > 0:
+            score += round(10.0 * earned / (known_weight + 2.0), 4)
     if q["mode"] == "rediscover":
-        score = t.get("days_since_play")
-        if score is None:
+        days = t.get("days_since_play")
+        if days is None:
             return
-        reasons.append(f"Last heard {score} days ago")
-    return score, reasons or [f"Catalogue match: {t['title']}"]
+        score = float(days) + _personal_signal_score(t, reasons) * 0.1
+        reasons.append(f"Last heard {days} days ago")
+    elif q["mode"] in ("similar", "recommend", "mix"):
+        score += _personal_signal_score(t, reasons)
+    return round(score, 4), reasons or [f"Catalogue match: {t['title']}"]
 
 
-def sequence(candidates, blocked, target):
+def _format_duration_short(seconds):
+    mins = round(seconds / 60)
+    if mins >= 60 and mins % 60 == 0:
+        hrs = mins // 60
+        return f"{hrs} hr"
+    if mins >= 60:
+        return f"{mins // 60} hr {mins % 60} min"
+    if mins >= 1:
+        return f"{mins} min"
+    return f"{seconds} sec"
+
+
+def sequence(candidates, blocked, target, q=None):
+    q = q or {}
+    mode = q.get("mode", "search")
+    limit = q.get("limit")
+    use_variety = (mode in ("mix", "recommend", "similar") or bool(target) or bool(limit)) and len(candidates) > 1
+    fixed_film = bool(q.get("film"))
+    fixed_composer = bool(q.get("composer"))
+
+    pool = sorted(candidates, key=lambda row: (-row[0], row[1]["id"]))
     selected = []
     total = 0
-    for score, t, reasons in sorted(candidates, key=lambda row: (-row[0], row[1]["id"])):
-        seconds = t.get("seconds")
-        if t["recording"] in blocked or (target and (not seconds or total + seconds > target)):
-            continue
-        blocked.add(t["recording"])
-        total += seconds or 0
-        selected.append(dict(id=t["id"], title=t["title"], album=t.get("album"),
-                             seconds=seconds, reasons=reasons))
-    return dict(results=selected, known_seconds=total)
+
+    if not use_variety:
+        for score, t, reasons in pool:
+            if limit and len(selected) >= limit:
+                break
+            seconds = t.get("seconds")
+            if t["recording"] in blocked or (target and (not seconds or total + seconds > target)):
+                continue
+            blocked.add(t["recording"])
+            total += seconds or 0
+            selected.append(dict(id=t["id"], title=t["title"], album=t.get("album"),
+                                 seconds=seconds, score=score, reasons=reasons))
+    else:
+        remaining = list(pool)
+        last_film = None
+        last_composer = None
+        while remaining:
+            if limit and len(selected) >= limit:
+                break
+            best_idx = None
+            best_key = None
+            for idx, (score, t, reasons) in enumerate(remaining):
+                seconds = t.get("seconds")
+                if t["recording"] in blocked:
+                    continue
+                if target and (not seconds or total + seconds > target):
+                    continue
+                penalty = 0.0
+                if not fixed_film and last_film and t.get("film") and key(t["film"]) == key(last_film):
+                    penalty += 1.5
+                if not fixed_composer and last_composer and t.get("composer") and t["composer"] == last_composer:
+                    penalty += 0.75
+                cand_key = (-(score - penalty), t["id"])
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_idx = idx
+            if best_idx is None:
+                break
+            score, t, reasons = remaining.pop(best_idx)
+            blocked.add(t["recording"])
+            seconds = t.get("seconds")
+            total += seconds or 0
+            last_film = t.get("film") or last_film
+            last_composer = t.get("composer") or last_composer
+            selected.append(dict(id=t["id"], title=t["title"], album=t.get("album"),
+                                 seconds=seconds, score=score, reasons=reasons))
+
+    out = dict(results=selected, known_seconds=total)
+    if target:
+        shortfall = max(0, target - total)
+        out["target_seconds"] = target
+        out["shortfall_seconds"] = shortfall
+        if shortfall > 0:
+            if total == 0:
+                out["duration_notice"] = (
+                    f"No tracks fit within the requested {_format_duration_short(target)}."
+                )
+            else:
+                out["duration_notice"] = (
+                    f"Achievable duration: {_format_duration_short(total)} of "
+                    f"{_format_duration_short(target)} requested under current filters."
+                )
+    return out
 
 
 def handle(snapshot, request=None):
-    index = aliases()
+    index = aliases(snapshot if request is not None else None)
     tracks = {t["id"]: normalize(t, index) for t in snapshot["tracks"]}
     meta = {k: snapshot[k] for k in ("version", "library", "generation", "revision", "as_of")}
     if request is None:
@@ -209,11 +379,29 @@ def handle(snapshot, request=None):
             raise ValueError("Unknown seed")
         blocked.add(seed["recording"])
     candidates = []
+    little_evidence_candidates = []
+    collect_little_evidence = q["mode"] in ("rediscover", "recommend", "mix") or "min_days" in q
     for t in tracks.values():
         result = rank(t, q, seed)
         if result:
             candidates.append((result[0], t, result[1]))
-    return dict(meta, interpretation=q, **sequence(candidates, blocked, q.get("seconds")))
+        elif collect_little_evidence and t.get("days_since_play") is None and (t.get("play_count") or 0) == 0:
+            ev_reasons = []
+            if _passes_filters(t, q, ev_reasons):
+                ev_reasons.append("Little listening history")
+                little_evidence_candidates.append((0.0, t, ev_reasons))
+    sequenced = sequence(candidates, blocked, q.get("seconds"), q)
+    if collect_little_evidence:
+        ev_blocked = set(blocked)
+        little = []
+        for _, t, reasons in sorted(little_evidence_candidates, key=lambda row: row[1]["id"]):
+            if t["recording"] in ev_blocked:
+                continue
+            ev_blocked.add(t["recording"])
+            little.append(dict(id=t["id"], title=t["title"], album=t.get("album"),
+                               seconds=t.get("seconds"), reasons=reasons))
+        sequenced["little_evidence"] = little
+    return dict(meta, interpretation=q, **sequenced)
 
 
 def main():
