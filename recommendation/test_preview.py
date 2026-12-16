@@ -143,3 +143,33 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             response = await client.post("/v1/transcribe", headers=headers, data=bytes(64000))
             self.assertEqual((await response.json())["transcript"], "Garden")
             self.assertEqual(calls, [(64000, None)])
+
+    async def test_tokenless_lan_requests(self):
+        origin = "https://localhost"
+        calls = []
+        app = application(fixture(), [origin], digest=None,
+                          recognize=lambda data, lang: calls.append((len(data), lang)) or "Garden")
+        async with TestClient(TestServer(app)) as client:
+            disallowed = await client.post("/v1/pair", headers={"Origin": "https://other"})
+            self.assertEqual(disallowed.status, 403)
+
+            headers = {"Origin": origin}
+            paired = await client.post("/v1/pair", headers=headers)
+            self.assertEqual(paired.status, 200)
+            self.assertEqual((await paired.json())["library"], "demo")
+
+            queried = await client.post("/v1/query", headers=headers, json=dict(version=1, text="Garden"))
+            self.assertEqual(queried.status, 200)
+            self.assertEqual((await queried.json())["results"][0]["id"], "f")
+
+            transcribed = await client.post("/v1/transcribe", headers=headers, data=bytes(64000))
+            self.assertEqual(transcribed.status, 200)
+            self.assertEqual((await transcribed.json())["transcript"], "Garden")
+
+            feedback = await client.post(
+                "/v1/feedback",
+                headers=headers,
+                json=dict(version=1, track_id="f", preference="favorite"),
+            )
+            self.assertEqual(feedback.status, 200)
+            self.assertEqual((await feedback.json())["status"], "saved")

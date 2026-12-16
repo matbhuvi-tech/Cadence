@@ -11,6 +11,11 @@ import {
   type CachedMixTrack,
 } from './services/cachedMixes';
 import { GuidedVoiceTest } from './GuidedVoiceTest';
+import {
+  formatRecommendationHostDisplay,
+  normalizeRecommendationHost,
+  readRecommendationHost,
+} from './services/recommendationSettings';
 
 type Track = CachedMixTrack & { score?: number };
 type Preview = {
@@ -39,6 +44,7 @@ type Props = {
   ) => Promise<QueueSessionResult>;
   initialHost?: string;
   libraryQuery?: string;
+  onOpenSettings?: () => void;
 };
 
 const DURATION_PRESETS = [
@@ -101,10 +107,21 @@ async function waitForMicReady(stream: MediaStream, signal: AbortSignal) {
   }
 }
 
-export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, initialHost = '' }: Props) {
+function resolveInitialRecommendationHost(initialHost: string): string {
+  const saved = readRecommendationHost();
+  if (saved) return saved;
+  if (!initialHost.trim()) return '';
+  try {
+    return normalizeRecommendationHost(initialHost);
+  } catch {
+    return '';
+  }
+}
+
+export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, initialHost = '', onOpenSettings }: Props) {
   const localTest = import.meta.env.DEV && import.meta.env.MODE === 'voice-test' && !snapshot;
   const dialog = useRef<HTMLDialogElement>(null);
-  const [host, setHost] = useState(initialHost);
+  const [host, setHost] = useState(() => resolveInitialRecommendationHost(initialHost));
   const [token, setToken] = useState('');
   const [pair, setPair] = useState<{ library: string; voice: boolean; guided?: boolean }>();
   const [testing, setTesting] = useState(false);
@@ -175,19 +192,25 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
     return active.current.signal;
   }
 
-  async function request(path: string, signal: AbortSignal, body?: string | ArrayBuffer) {
+  async function request(path: string, signal: AbortSignal, body?: string | ArrayBuffer, hostOverride?: string) {
     let base = '/voice-local';
     if (!localTest) {
-      const url = new URL(host.trim());
+      const targetHost = (hostOverride ?? host).trim();
+      const url = new URL(targetHost);
       if (url.protocol !== 'https:' || url.href !== url.origin + '/')
-        throw Error('Enter the HTTPS origin of your Windows PC.');
+        throw Error('Set your Recommendation Engine IP address in Settings.');
       base = url.origin;
+    }
+    const headers: Record<string, string> = {
+      ...(path === 'transcribe' && language ? { 'X-Language': language } : {}),
+      'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
+    };
+    if (localTest && token.trim()) {
+      headers.Authorization = 'Bearer ' + token.trim();
     }
     const response = await fetch(base + '/v1/' + path, {
       method: 'POST', body, signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-      headers: { Authorization: 'Bearer ' + token.trim(),
-        ...(path === 'transcribe' && language ? { 'X-Language': language } : {}),
-        'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream' },
+      headers,
     });
     if (localTest && response.status >= 500)
       throw Error('Check that Start-Voice-Test.cmd is running and the model has loaded.');
@@ -201,6 +224,20 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
     if (!signal.aborted) {
       setMessage(error instanceof Error ? error.message : 'Try typing your request.');
       cancel();
+    }
+  }
+
+  async function autoPair(targetHost: string) {
+    if (!targetHost) return;
+    const signal = begin('Connecting…');
+    try {
+      const connection = await request('pair', signal, undefined, targetHost);
+      if (!snapshot && !connection.guided) throw Error('Enable guided testing on Windows first.');
+      setPair(connection);
+      if (!snapshot) setTesting(true);
+      cancel();
+    } catch (error) {
+      fail(signal, error);
     }
   }
 
@@ -390,7 +427,12 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
       if (libraryQuery !== undefined) setText(libraryQuery);
       if (!snapshot && pair) setTesting(true);
       if (snapshot) setCachedMixes(loadCachedMixes(snapshot.libraryId));
+      const configuredHost = resolveInitialRecommendationHost(initialHost);
+      setHost(configuredHost);
       dialog.current?.showModal();
+      if (!localTest && configuredHost && !pair) {
+        void autoPair(configuredHost);
+      }
     }}>
       {libraryQuery !== undefined ? <Mic className="mx-auto h-5 w-5"/> : snapshot ? 'Ask for music · Voice or text' : 'Start or resume voice test'}
     </button>
@@ -401,6 +443,18 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
         <div className="flex items-center justify-between">
           <h2 className="text-lg font-semibold">{snapshot ? 'Ask for music' : 'Cadence'}</h2>
           <div className="flex items-center gap-2">
+            {!localTest && onOpenSettings && !testing && (
+              <button
+                type="button"
+                className={smallBtn}
+                onClick={() => {
+                  dialog.current?.close();
+                  onOpenSettings();
+                }}
+              >
+                Settings
+              </button>
+            )}
             {snapshot && cachedMixes.length > 0 && !testing && (
               <button className={smallBtn} onClick={() => { setShowSavedMixes(v => !v); setConfirmReplace(false); }}>
                 {showSavedMixes ? 'Back' : `Saved mixes (${cachedMixes.length})`}
@@ -505,20 +559,67 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
           exit={() => {
             setTesting(false); setMessage('');
             if (!snapshot) { setPair(undefined); setToken(''); }
-          }} /> : !pair ? <>
-          {localTest ? <p>Run Start-Voice-Test.cmd on this PC. Paste the temporary voice test token from that window.</p> : <>
-          <p>Connect directly to your Windows PC. Use a separate query token.</p>
-          <input className={field} aria-label="Windows HTTPS address" placeholder="https://music.home:8443"
-            disabled={!!busy} value={host} onChange={e => setHost(e.target.value)} />
-          </>}
-          <input className={field} type="password" autoComplete="off" placeholder={localTest ? 'Temporary voice test token' : 'Windows query token'}
-            aria-label={localTest ? 'Temporary voice test token' : 'Windows query token'} disabled={!!busy} value={token} onChange={e => setToken(e.target.value)} />
-        </> : <>
+          }} /> : !pair ? (
+          localTest ? <>
+            <p>Run Start-Voice-Test.cmd on this PC. Paste the temporary voice test token from that window.</p>
+            <input className={field} type="password" autoComplete="off" placeholder="Temporary voice test token"
+              aria-label="Temporary voice test token" disabled={!!busy} value={token} onChange={e => setToken(e.target.value)} />
+          </> : !host ? (
+            <div className="rounded-xl border border-zinc-800 p-3 flex flex-col gap-2">
+              <p className="text-sm text-zinc-200">Set your Recommendation Engine IP address in Settings.</p>
+              <p className="text-xs text-zinc-400">Open Settings and enter your Windows Recommendation PC IP address to search by text or voice.</p>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  className={button}
+                  onClick={() => {
+                    dialog.current?.close();
+                    onOpenSettings();
+                  }}
+                >
+                  Open Settings
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-zinc-800 p-3 flex flex-col gap-2">
+              <p className="text-xs text-zinc-400">
+                Recommendation PC: {formatRecommendationHostDisplay(host)}
+              </p>
+              {!busy && (
+                <div className="flex gap-2">
+                  <button type="button" className={button} onClick={() => void autoPair(host)}>
+                    Retry
+                  </button>
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      className={button}
+                      onClick={() => {
+                        dialog.current?.close();
+                        onOpenSettings();
+                      }}
+                    >
+                      Open Settings
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        ) : <>
           <div className="flex items-center justify-between gap-2 text-sm">
             {same ? pair.library : 'Different library · Preview only'}
-            <button className={button} disabled={!!busy} onClick={() => {
-              setPair(undefined); setToken(''); setResult(undefined); setText(''); setMessage('');
-            }}>Disconnect</button>
+            {localTest ? (
+              <button className={button} disabled={!!busy} onClick={() => {
+                setPair(undefined); setToken(''); setResult(undefined); setText(''); setMessage('');
+              }}>Disconnect</button>
+            ) : onOpenSettings ? (
+              <button className={smallBtn} disabled={!!busy} onClick={() => {
+                dialog.current?.close();
+                onOpenSettings();
+              }}>Change IP</button>
+            ) : null}
           </div>
           <textarea className={field} aria-label="Music request" placeholder="Try “eighties duet” or “Rahman mix 2 hours”"
             value={text} maxLength={512} disabled={!!busy}
@@ -555,7 +656,7 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
             if (recorder.current?.state === 'recording') recorder.current.stop();
           }}>Finish</button>}
           {busy !== 'Adding…' && busy !== 'Replacing…' && <button className={button} onClick={cancel}>Cancel</button>}
-        </div> : !testing && <button className={button} disabled={pair ? !text.trim() : (!localTest && !host) || !token.trim()}
+        </div> : !testing && (pair || localTest) && <button className={button} disabled={pair ? !text.trim() : !token.trim()}
           onClick={preview}>{pair ? 'Preview' : 'Pair with Windows'}</button>)}
 
         {!showSavedMixes && <p role="status" className="text-sm">{message}</p>}

@@ -449,7 +449,8 @@ pub async fn core_fetch_artwork(
 pub struct RecProxyRequest {
     pub host: String,
     pub path: String,
-    pub token: String,
+    #[serde(default)]
+    pub token: Option<String>,
     pub language: Option<String>,
     pub body_json: Option<String>,
     pub body_base64: Option<String>,
@@ -471,7 +472,7 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.path() != "/" {
         return Err("Enter an exact HTTPS origin (e.g. https://192.168.1.120:8443).".to_string());
     }
-    if !matches!(req.path.as_str(), "pair" | "query" | "transcribe") {
+    if !matches!(req.path.as_str(), "pair" | "query" | "transcribe" | "feedback") {
         return Err("Unsupported recommendation endpoint.".to_string());
     }
 
@@ -495,8 +496,11 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
     let url = format!("{base}/v1/{}", req.path);
     let mut call = client
         .post(&url)
-        .header("Origin", "https://tauri.localhost")
-        .bearer_auth(req.token.trim());
+        .header("Origin", "https://tauri.localhost");
+
+    if let Some(token) = req.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        call = call.bearer_auth(token);
+    }
 
     if let Some(lang) = req.language.as_deref().filter(|s| !s.is_empty()) {
         call = call.header("X-Language", lang);

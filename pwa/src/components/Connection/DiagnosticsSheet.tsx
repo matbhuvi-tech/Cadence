@@ -14,6 +14,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Speaker,
   Wifi,
   WifiOff,
@@ -30,6 +31,11 @@ import {
 import { formatFingerprintBlocks } from '../../services/serverProfiles';
 import { CadenceRemote, isNativeAndroid } from '../../platform/cadenceBridge';
 import { PacingSettings } from './PacingSettings';
+import {
+  formatRecommendationHostDisplay,
+  readRecommendationHost,
+  writeRecommendationHost,
+} from '../../services/recommendationSettings';
 import {
   buildMobileSupportReport,
   getMobileSupportWebhookUrl,
@@ -131,6 +137,12 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
   const [pacingSaving, setPacingSaving] = useState(false);
   const [pacingError, setPacingError] = useState<string | null>(null);
   const [pacingNotice, setPacingNotice] = useState<string | null>(null);
+  const [recSavedOrigin, setRecSavedOrigin] = useState<string>(() => readRecommendationHost());
+  const [recHostInput, setRecHostInput] = useState<string>(() =>
+    formatRecommendationHostDisplay(readRecommendationHost())
+  );
+  const [recTesting, setRecTesting] = useState(false);
+  const [recStatus, setRecStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   const runChecks = useCallback(async () => {
     setIsChecking(true);
@@ -148,6 +160,10 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    const savedRec = readRecommendationHost();
+    setRecSavedOrigin(savedRec);
+    setRecHostInput(formatRecommendationHostDisplay(savedRec));
+    setRecStatus(null);
     let cancelled = false;
     void onRunDiagnostics().then((res) => {
       if (!cancelled) {
@@ -267,6 +283,62 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     if (!cleaned) return;
     onUpdatePin(cleaned);
     setEditingPin(false);
+  };
+
+  const handleSaveAndTestRecommendation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!recHostInput.trim()) {
+      setRecStatus({ kind: 'error', text: 'Enter an IP address or host first.' });
+      return;
+    }
+    let origin = '';
+    try {
+      origin = writeRecommendationHost(recHostInput);
+    } catch (err) {
+      setRecStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Invalid IP address or host.',
+      });
+      return;
+    }
+    setRecSavedOrigin(origin);
+    setRecHostInput(formatRecommendationHostDisplay(origin));
+    setRecTesting(true);
+    setRecStatus(null);
+    try {
+      const response = await fetch(`${origin}/v1/pair`, {
+        method: 'POST',
+        credentials: 'omit',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        library?: string;
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(data.error || `HTTP ${response.status}`);
+      }
+      setRecStatus({
+        kind: 'success',
+        text: `Connected · Library: ${data.library || 'ready'} (${origin})`,
+      });
+    } catch (err) {
+      setRecStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not reach Recommendation Engine.',
+      });
+    } finally {
+      setRecTesting(false);
+    }
+  };
+
+  const handleClearRecommendation = () => {
+    writeRecommendationHost('');
+    setRecSavedOrigin('');
+    setRecHostInput('');
+    setRecStatus(null);
   };
 
   const handleExportSupport = async (mode: 'submit' | 'download') => {
@@ -819,6 +891,66 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
             {fallbackMessage && (
               <p className="text-[11px] text-zinc-400 text-center">{fallbackMessage}</p>
             )}
+          </div>
+
+          {/* Recommendation Engine Settings */}
+          <div className="rounded-2xl bg-zinc-900/45 border border-zinc-800/90 p-3.5 flex flex-col gap-2.5">
+            <div className="flex items-start gap-2.5">
+              <Sparkles className="w-4 h-4 text-[#D4AF37] shrink-0 mt-0.5" />
+              <div>
+                <p className="text-xs font-semibold text-zinc-100">Recommendation Engine</p>
+                <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                  Connect by LAN IP address (defaults to https://&lt;ip&gt;:8443).
+                </p>
+              </div>
+            </div>
+            <form onSubmit={(e) => void handleSaveAndTestRecommendation(e)} className="flex flex-col gap-2">
+              <input
+                type="text"
+                aria-label="Recommendation Engine IP address"
+                value={recHostInput}
+                disabled={recTesting}
+                onChange={(e) => {
+                  setRecHostInput(e.target.value);
+                  setRecStatus(null);
+                }}
+                placeholder="192.168.1.120"
+                className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-700 px-3 text-xs font-mono text-zinc-100 focus:outline-none focus:border-[#D4AF37]"
+              />
+              {recSavedOrigin && (
+                <p className="text-[11px] font-mono text-zinc-400 break-all">
+                  Saved: {recSavedOrigin}
+                </p>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={recTesting || !recHostInput.trim()}
+                  className="flex-1 min-h-[44px] rounded-xl bg-[#D4AF37] text-zinc-950 font-bold text-xs disabled:opacity-40"
+                >
+                  {recTesting ? 'Testing…' : 'Save & Test'}
+                </button>
+                {recSavedOrigin && (
+                  <button
+                    type="button"
+                    disabled={recTesting}
+                    onClick={handleClearRecommendation}
+                    className="min-h-[44px] px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              {recStatus && (
+                <p
+                  className={`text-[11px] ${
+                    recStatus.kind === 'success' ? 'text-emerald-400' : 'text-amber-300'
+                  }`}
+                >
+                  {recStatus.text}
+                </p>
+              )}
+            </form>
           </div>
 
           {/* Android Lock-Screen & Battery Controls */}

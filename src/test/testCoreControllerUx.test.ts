@@ -608,8 +608,8 @@ test('Phase 7 Settings modal includes Playback Engine tab with keyboard-accessib
     }),
   )
 
-  assert.equal(html.match(/role="tab"/g)?.length, 4)
-  assert.equal(html.match(/role="tabpanel"/g)?.length, 4)
+  assert.equal(html.match(/role="tab"/g)?.length, 5)
+  assert.equal(html.match(/role="tabpanel"/g)?.length, 5)
   assert.match(html, /Playback Engine/)
   assert.match(html, /Connect to Cadence Core/)
   assert.match(html, /This PC/)

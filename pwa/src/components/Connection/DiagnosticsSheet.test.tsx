@@ -267,4 +267,60 @@ describe('DiagnosticsSheet offline support export', () => {
     await user.click(screen.getByRole('button', { name: 'Scan output devices' }));
     expect(onRefreshOutputDevices).toHaveBeenCalledTimes(1);
   });
+
+  it('saves Recommendation Engine IP address in Settings and tests connection without a token', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ library: 'lib-tamil', voice: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    render(
+      <DiagnosticsSheet
+        isOpen
+        onClose={vi.fn()}
+        activeProfile={null}
+        isConnected={false}
+        isConnecting={false}
+        connectionDiagnostic={null}
+        lockScreenControls={false}
+        onToggleLockScreenControls={vi.fn()}
+        onRunDiagnostics={vi.fn().mockResolvedValue({
+          network: {
+            isWifi: true,
+            isCellular: false,
+            isVpn: false,
+            localIpv4s: ['192.168.1.25'],
+            isBatteryOptimized: false,
+          },
+          probe: null,
+          diagnostic: null,
+        })}
+        onProbeAlternateEndpoints={vi.fn().mockResolvedValue(false)}
+        onRetryConnection={vi.fn()}
+        onUpdatePin={vi.fn()}
+        onTrustFingerprint={vi.fn()}
+        onSwitchDesktop={vi.fn()}
+        onDisconnectDesktop={vi.fn()}
+      />
+    );
+
+    const ipInput = screen.getByRole('textbox', { name: /Recommendation Engine IP address/i });
+    await user.type(ipInput, '192.168.1.120');
+    await user.click(screen.getByRole('button', { name: /Save & Test/i }));
+
+    expect(window.localStorage.getItem('cadence.recommendation.host.v1')).toBe('https://192.168.1.120:8443');
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://192.168.1.120:8443/v1/pair',
+      expect.objectContaining({ method: 'POST' })
+    );
+    const headers = (fetchSpy.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(headers.Authorization).toBeUndefined();
+    expect(await screen.findByText(/Connected · Library: lib-tamil/i)).toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+  });
 });

@@ -1,12 +1,18 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { Activity, KeyRound, Server, Settings, SlidersHorizontal, X } from 'lucide-react'
+import { Activity, KeyRound, Server, Settings, SlidersHorizontal, Sparkles, X } from 'lucide-react'
 import type { CatalogProblemSummary, PrioritySettings } from '../../core/curatePriorities'
 import { DebugDiagnosticsPanel } from '../CommandBar/DebugDiagnosticsPanel'
 import { CuratePrioritySettingsForm } from '../Curate/CuratePriorityPopover'
 import { GeminiConfigForm } from '../GeminiSetupScreen'
 import { PlaybackEnginePanel } from './PlaybackEnginePanel'
 import { useOptionalEngineController } from '../../context/EngineControllerContext'
+import {
+  formatRecommendationHostDisplay,
+  postRecommendationService,
+  readRecommendationHost,
+  writeRecommendationHost,
+} from '../../services/recommendationSettings'
 import {
   DEFAULT_ARTWORK_MEMORY_ENTRIES,
   MAX_ARTWORK_MEMORY_ENTRIES,
@@ -16,7 +22,7 @@ import {
   writeStoredArtworkMemoryEntries,
 } from '../../services/engineClient'
 
-export type CadenceSettingsTab = 'diagnostics' | 'engine' | 'priorities' | 'gemini'
+export type CadenceSettingsTab = 'diagnostics' | 'engine' | 'recommendation' | 'priorities' | 'gemini'
 
 interface CadenceSettingsModalProps {
   isOpen: boolean
@@ -32,6 +38,7 @@ interface CadenceSettingsModalProps {
 const TABS: Array<{ id: CadenceSettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'diagnostics', label: 'Diagnostics & Debug Logs', icon: Activity },
   { id: 'engine', label: 'Playback Engine', icon: Server },
+  { id: 'recommendation', label: 'Recommendation Engine', icon: Sparkles },
   { id: 'priorities', label: 'Priority Settings', icon: SlidersHorizontal },
   { id: 'gemini', label: 'Gemini API Key', icon: KeyRound },
 ]
@@ -55,6 +62,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
   const tabRefs = useRef<Record<CadenceSettingsTab, HTMLButtonElement | null>>({
     diagnostics: null,
     engine: null,
+    recommendation: null,
     priorities: null,
     gemini: null,
   })
@@ -64,12 +72,65 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
   const [artworkCapacityInput, setArtworkCapacityInput] = useState<number>(() =>
     engine?.artworkMemoryCapacity ?? readStoredArtworkMemoryEntries(),
   )
+  const [recSavedOrigin, setRecSavedOrigin] = useState<string>(() => readRecommendationHost())
+  const [recHostInput, setRecHostInput] = useState<string>(() =>
+    formatRecommendationHostDisplay(readRecommendationHost()),
+  )
+  const [recTesting, setRecTesting] = useState(false)
+  const [recStatus, setRecStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
     if (isOpen) {
       setArtworkCapacityInput(engine?.artworkMemoryCapacity ?? readStoredArtworkMemoryEntries())
+      const saved = readRecommendationHost()
+      setRecSavedOrigin(saved)
+      setRecHostInput(formatRecommendationHostDisplay(saved))
+      setRecStatus(null)
     }
   }, [isOpen, engine?.artworkMemoryCapacity])
+
+  const handleSaveAndTestRecommendation = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!recHostInput.trim()) {
+      setRecStatus({ kind: 'error', text: 'Enter an IP address or host first.' })
+      return
+    }
+    let origin = ''
+    try {
+      origin = writeRecommendationHost(recHostInput)
+    } catch (err) {
+      setRecStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Invalid IP address or host.',
+      })
+      return
+    }
+    setRecSavedOrigin(origin)
+    setRecHostInput(formatRecommendationHostDisplay(origin))
+    setRecTesting(true)
+    setRecStatus(null)
+    try {
+      const data = await postRecommendationService<{ library?: string }>(origin, 'pair')
+      setRecStatus({
+        kind: 'success',
+        text: `Connected · Library: ${data.library || 'ready'} (${origin})`,
+      })
+    } catch (err) {
+      setRecStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Saved address, but connection check failed.',
+      })
+    } finally {
+      setRecTesting(false)
+    }
+  }
+
+  const handleClearRecommendation = () => {
+    writeRecommendationHost('')
+    setRecSavedOrigin('')
+    setRecHostInput('')
+    setRecStatus(null)
+  }
 
   const applyArtworkCapacity = (nextValue: number) => {
     const clamped = clampArtworkMemoryEntries(nextValue)
@@ -165,7 +226,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                   Cadence Settings
                 </h1>
                 <p className="text-xs text-white/50">
-                  Diagnostics logging, metadata triage priorities, and Gemini configuration
+                  Diagnostics, playback engine, recommendation IP, priorities, and Gemini configuration
                 </p>
               </div>
             </div>
@@ -321,6 +382,77 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                     className="w-20 rounded-lg border border-white/15 bg-black/50 px-2.5 py-1 text-right text-xs text-white focus:border-[#D4AF37]/60 focus:outline-none"
                   />
                 </div>
+              </div>
+            </div>
+
+            <div
+              role="tabpanel"
+              aria-labelledby={`${baseId}-tab-recommendation`}
+              hidden={activeTab !== 'recommendation'}
+            >
+              <div className="rounded-xl border border-white/[0.08] bg-black/35 p-4">
+                <h2 className="mb-1 text-sm font-semibold text-white">Recommendation Engine</h2>
+                <p className="mb-4 text-xs text-white/50">
+                  Connect to your local Windows Recommendation service by IP address.
+                </p>
+                <form onSubmit={(e) => void handleSaveAndTestRecommendation(e)} className="space-y-3">
+                  <div>
+                    <label
+                      htmlFor={`${baseId}-rec-host`}
+                      className="mb-1.5 block text-xs font-medium text-white/80"
+                    >
+                      IP address
+                    </label>
+                    <input
+                      id={`${baseId}-rec-host`}
+                      aria-label="Recommendation Engine IP address"
+                      type="text"
+                      value={recHostInput}
+                      disabled={recTesting}
+                      onChange={(e) => {
+                        setRecHostInput(e.target.value)
+                        setRecStatus(null)
+                      }}
+                      placeholder="192.168.1.120"
+                      className="w-full rounded-xl border border-white/15 bg-black/50 px-3 py-2 text-sm text-white placeholder:text-white/35 focus:border-[#D4AF37]/60 focus:outline-none"
+                    />
+                    <p className="mt-1.5 text-[11px] text-white/45">
+                      Enter the LAN IP address (defaults to https://&lt;ip&gt;:8443) or a full HTTPS origin.
+                      {recSavedOrigin ? ` Saved: ${recSavedOrigin}` : ''}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={recTesting || !recHostInput.trim()}
+                      className="rounded-xl bg-[#D4AF37] px-4 py-2 text-xs font-semibold text-black transition-colors hover:bg-[#E0BE52] disabled:opacity-40 cursor-pointer"
+                    >
+                      {recTesting ? 'Testing connection…' : 'Save & Test Connection'}
+                    </button>
+                    {recSavedOrigin && (
+                      <button
+                        type="button"
+                        disabled={recTesting}
+                        onClick={handleClearRecommendation}
+                        className="rounded-xl border border-white/15 bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-white/80 transition-colors hover:bg-white/[0.10] cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  {recStatus && (
+                    <p
+                      role="status"
+                      className={`text-xs ${
+                        recStatus.kind === 'success' ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {recStatus.text}
+                    </p>
+                  )}
+                </form>
               </div>
             </div>
 

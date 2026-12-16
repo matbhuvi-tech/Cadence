@@ -50,9 +50,10 @@ test('CadenceSettingsModal renders native dialog, tablist, and diagnostics panel
   assert.doesNotMatch(html, /\brole="dialog"/)
   assert.doesNotMatch(html, /\baria-modal=/)
   assert.match(html, /role="tablist"/)
-  assert.equal(html.match(/role="tab"/g)?.length, 4)
-  assert.equal(html.match(/role="tabpanel"/g)?.length, 4)
+  assert.equal(html.match(/role="tab"/g)?.length, 5)
+  assert.equal(html.match(/role="tabpanel"/g)?.length, 5)
   assert.match(html, /Playback Engine/)
+  assert.match(html, /Recommendation Engine/)
   assert.match(html, /Debug Logging \(Idle Persistence\)/)
 })
 
@@ -70,6 +71,26 @@ test('CadenceSettingsModal renders Playback Engine tab cleanly on This PC by def
 
   assert.match(html, /This PC/)
   assert.match(html, /Connect to Cadence Core/)
+})
+
+test('CadenceSettingsModal renders Recommendation Engine tab with IP input and no query token', () => {
+  const html = renderToStaticMarkup(
+    createElement(CadenceSettingsModal, {
+      isOpen: true,
+      onClose: () => {},
+      initialTab: 'recommendation',
+      prioritySettings: DEFAULT_PRIORITY_SETTINGS,
+      prioritySummary: summary,
+      onSavePrioritySettings: () => {},
+    }),
+  )
+
+  const recPanel = html.split(/role="tabpanel"[^>]*aria-labelledby="[^"]*-tab-recommendation"/)[1]?.split(/role="tabpanel"/)[0] ?? html
+  assert.match(recPanel, /Recommendation Engine IP address/)
+  assert.match(recPanel, /Save &amp; Test Connection/)
+  assert.doesNotMatch(recPanel, /type="password"/i)
+  assert.doesNotMatch(recPanel, /query token/i)
+  assert.doesNotMatch(recPanel, /secure key/i)
 })
 
 test('CadenceSettingsModal renders Priority Settings tab with all 15 categories and Info · Exempt', () => {

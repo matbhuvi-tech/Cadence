@@ -153,4 +153,42 @@ describe('MusicRequest Phase 4 session delivery', () => {
     expect(submitSession.mock.calls[1][2].commandId).toBe(firstCmdId);
     expect(submitSession.mock.calls[1][2].mode).toBe('replace');
   });
+
+  it('prompts to open Settings when no Recommendation IP is saved and shows no query token input', () => {
+    const onOpenSettings = vi.fn();
+    render(<MusicRequest snapshot={makeSnapshot()} onOpenSettings={onOpenSettings} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Ask for music/i }));
+
+    expect(screen.queryByPlaceholderText(/query token/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Set your Recommendation Engine IP address in Settings/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open Settings' }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('auto-connects using the saved Settings IP address without an Authorization header', async () => {
+    window.localStorage.setItem('cadence.recommendation.host.v1', 'https://192.168.1.120:8443');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ library: 'lib-tamil', voice: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+
+    render(<MusicRequest snapshot={makeSnapshot()} />);
+    fireEvent.click(screen.getByRole('button', { name: /Ask for music/i }));
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://192.168.1.120:8443/v1/pair',
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+    const headers = (fetchSpy.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+    expect(headers.Authorization).toBeUndefined();
+    expect(await screen.findByLabelText('Music request')).toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+  });
 });

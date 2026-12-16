@@ -1583,6 +1583,13 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       action: () => openSettings('diagnostics'),
     },
     {
+      id: 'cmd-settings-recommendation',
+      title: 'Settings: Recommendation Engine (IP Address)',
+      category: 'ACTION',
+      icon: <Sparkles className="w-4 h-4 text-[#D4AF37]" />,
+      action: () => openSettings('recommendation'),
+    },
+    {
       id: 'cmd-settings-priorities',
       title: 'Settings: Priority Settings (Curate Triage)',
       category: 'ACTION',
@@ -2636,6 +2643,10 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
           isOpen={isAskMusicOpen}
           initialText={searchQuery}
           onClose={() => setIsAskMusicOpen(false)}
+          onOpenSettings={() => {
+            setIsAskMusicOpen(false)
+            openSettings('recommendation')
+          }}
           libraryId={activeCoreSnapshot.libraryId}
           currentTrackId={
             activeCoreSnapshot.queue.entries.find(

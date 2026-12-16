@@ -28,7 +28,7 @@ describe('CadenceSettingsModal', () => {
 
     const tablist = screen.getByRole('tablist', { name: 'Cadence Settings sections' })
     const tabs = within(tablist).getAllByRole('tab')
-    expect(tabs).toHaveLength(4)
+    expect(tabs).toHaveLength(5)
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByText(/Debug Logging \(Idle Persistence\)/i)).toBeVisible()
 
@@ -78,5 +78,46 @@ describe('CadenceSettingsModal', () => {
     await user.click(screen.getByRole('button', { name: /Save priorities/i }))
     expect(onSavePrioritySettings).toHaveBeenCalledTimes(1)
     expect(onSavePrioritySettings).toHaveBeenCalledWith(expect.any(Object))
+  })
+
+  it('saves Recommendation Engine IP address and tests connection without any token', async () => {
+    window.localStorage.clear()
+    const user = userEvent.setup()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ library: 'lib-tamil', voice: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    render(
+      <CadenceSettingsModal
+        isOpen
+        onClose={vi.fn()}
+        initialTab="recommendation"
+        prioritySettings={DEFAULT_PRIORITY_SETTINGS}
+        prioritySummary={emptySummary}
+        onSavePrioritySettings={vi.fn()}
+      />,
+    )
+
+    expect(screen.queryByPlaceholderText(/query token/i)).not.toBeInTheDocument()
+    const ipInput = screen.getByRole('textbox', { name: /Recommendation Engine IP address/i })
+    await user.type(ipInput, '192.168.1.120')
+    await user.click(screen.getByRole('button', { name: /Save & Test Connection/i }))
+
+    expect(window.localStorage.getItem('cadence.recommendation.host.v1')).toBe('https://192.168.1.120:8443')
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://192.168.1.120:8443/v1/pair',
+      expect.objectContaining({
+        method: 'POST',
+      }),
+    )
+    const fetchInit = fetchSpy.mock.calls[0]?.[1] as RequestInit
+    const headers = (fetchInit.headers ?? {}) as Record<string, string>
+    expect(headers.Authorization).toBeUndefined()
+    expect(await screen.findByText(/Connected · Library: lib-tamil/i)).toBeVisible()
+
+    fetchSpy.mockRestore()
   })
 })

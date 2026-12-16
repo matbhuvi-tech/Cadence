@@ -1,8 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { invoke } from '@tauri-apps/api/core'
-import { Mic, Search, Square, X, Plus, RefreshCw } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Mic, Search, Square, X, Plus, RefreshCw, Settings } from 'lucide-react'
 import type { Track } from '../../core/types'
-import { tauriBridge } from '../../services/tauriBridge'
+import {
+  formatRecommendationHostDisplay,
+  postRecommendationService,
+  readRecommendationHost,
+} from '../../services/recommendationSettings'
 
 type RecTrack = {
   id: string
@@ -32,12 +35,12 @@ export interface AskMusicModalProps {
   initialText?: string
   isOpen: boolean
   onClose: () => void
+  onOpenSettings?: () => void
   libraryId: string
   currentTrackId?: string
   queuedTrackIds: string[]
   catalogTracks: Track[]
   onAddToQueue: (tracks: Track[]) => void
-  defaultHost?: string
 }
 
 async function encodePcm16k(blob: Blob): Promise<ArrayBuffer> {
@@ -76,29 +79,18 @@ async function waitForMicReady(stream: MediaStream, signal: AbortSignal): Promis
   }
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer)
-  let binary = ''
-  const chunk = 0x8000
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk))
-  }
-  return btoa(binary)
-}
-
 export function AskMusicModal({
   initialText = '',
   isOpen,
   onClose,
+  onOpenSettings,
   libraryId,
   currentTrackId,
   queuedTrackIds,
   catalogTracks,
   onAddToQueue,
-  defaultHost = 'https://192.168.1.120:8443',
 }: AskMusicModalProps) {
-  const [host, setHost] = useState(defaultHost)
-  const [token, setToken] = useState('')
+  const [host, setHost] = useState(() => readRecommendationHost())
   const [pair, setPair] = useState<{ library: string; voice: boolean } | null>(null)
   const [text, setText] = useState('')
   const [language, setLanguage] = useState('')
@@ -116,7 +108,7 @@ export function AskMusicModal({
     [catalogTracks],
   )
 
-  function cancelOperation() {
+  const cancelOperation = useCallback(() => {
     activeRef.current?.abort()
     activeRef.current = null
     window.clearTimeout(timeoutRef.current)
@@ -128,17 +120,9 @@ export function AskMusicModal({
       recorderRef.current = null
     }
     setBusy('')
-  }
+  }, [])
 
-  useEffect(() => {
-    if (isOpen) { setText(initialText); setResult(null) }
-    if (!isOpen) {
-      cancelOperation()
-    }
-    return () => cancelOperation()
-  }, [isOpen, initialText])
-
-  function begin(label: string): AbortSignal {
+  const begin = useCallback((label: string): AbortSignal => {
     cancelOperation()
     setMessage('')
     setResult(null)
@@ -147,67 +131,63 @@ export function AskMusicModal({
     const ctrl = new AbortController()
     activeRef.current = ctrl
     return ctrl.signal
-  }
+  }, [cancelOperation])
 
-  async function postWindows(path: string, signal: AbortSignal, body?: string | ArrayBuffer) {
-    const url = new URL(host.trim())
-    if (url.protocol !== 'https:' || url.href !== url.origin + '/') {
-      throw new Error('Enter the HTTPS origin of your Windows Recommendation PC (e.g. https://192.168.1.120:8443).')
-    }
-    if (tauriBridge.isTauri()) {
-      const res = await invoke<{ status: number; body: Record<string, unknown> }>('rec_proxy_request', {
-        req: {
-          host: url.origin,
-          path,
-          token: token.trim(),
-          language: path === 'transcribe' && language ? language : null,
-          bodyJson: typeof body === 'string' ? body : null,
-          bodyBase64: body instanceof ArrayBuffer ? arrayBufferToBase64(body) : null,
-        },
-      })
-      signal.throwIfAborted()
-      if (res.status < 200 || res.status >= 300) {
-        throw new Error(String(res.body?.error || `Windows returned HTTP ${res.status}`))
-      }
-      return res.body
-    }
-    const response = await fetch(`${url.origin}/v1/${path}`, {
-      method: 'POST',
-      body,
-      signal,
-      credentials: 'omit',
-      redirect: 'error',
-      referrerPolicy: 'no-referrer',
-      headers: {
-        Authorization: `Bearer ${token.trim()}`,
-        ...(path === 'transcribe' && language ? { 'X-Language': language } : {}),
-        'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
-      },
-    })
-    const data = await response.json()
-    if (!response.ok) {
-      throw new Error(data.error || 'Check the Windows recommendation connection.')
-    }
-    signal.throwIfAborted()
-    return data
-  }
-
-  function fail(signal: AbortSignal, err: unknown) {
+  const fail = useCallback((signal: AbortSignal, err: unknown) => {
     if (!signal.aborted) {
       setMessage(err instanceof Error ? err.message : 'Request failed. Try typing instead.')
       cancelOperation()
     }
-  }
+  }, [cancelOperation])
 
-  async function handlePair() {
+  const connectWithHost = useCallback(async (targetHost: string) => {
     const signal = begin('Connecting…')
     try {
-      const data = await postWindows('pair', signal)
+      const data = await postRecommendationService<{ library: string; voice?: boolean }>(
+        targetHost,
+        'pair',
+        { signal },
+      )
       setPair({ library: data.library, voice: Boolean(data.voice) })
       cancelOperation()
     } catch (err) {
+      setPair(null)
       fail(signal, err)
     }
+  }, [begin, cancelOperation, fail])
+
+  useEffect(() => {
+    if (isOpen) {
+      const configuredHost = readRecommendationHost()
+      setHost(configuredHost)
+      setText(initialText)
+      setResult(null)
+      setChoice('')
+      setMessage('')
+      if (configuredHost) {
+        void connectWithHost(configuredHost)
+      } else {
+        setPair(null)
+      }
+    } else {
+      cancelOperation()
+    }
+    return () => cancelOperation()
+  }, [isOpen, initialText, connectWithHost, cancelOperation])
+
+  async function postWindows<T = Record<string, unknown>>(
+    path: 'pair' | 'query' | 'transcribe',
+    signal: AbortSignal,
+    body?: string | ArrayBuffer,
+  ): Promise<T> {
+    if (!host.trim()) {
+      throw new Error('Set your Recommendation Engine IP address in Settings.')
+    }
+    return postRecommendationService<T>(host, path, {
+      signal,
+      language: path === 'transcribe' && language ? language : undefined,
+      body,
+    })
   }
 
   async function handlePreview(overrideText?: string) {
@@ -216,7 +196,7 @@ export function AskMusicModal({
     const signal = begin('Searching…')
     try {
       const sameLibrary = pair.library === libraryId
-      const data: PreviewResponse = await postWindows(
+      const data = await postWindows<PreviewResponse>(
         'query',
         signal,
         JSON.stringify({
@@ -267,7 +247,7 @@ export function AskMusicModal({
           const blob = new Blob(chunks, { type: mic.mimeType })
           const pcm = await encodePcm16k(blob)
           signal.throwIfAborted()
-          const data = await postWindows('transcribe', signal, pcm)
+          const data = await postWindows<{ transcript?: string }>('transcribe', signal, pcm)
           setText(data.transcript || '')
           setMessage(
             data.transcript
@@ -318,63 +298,94 @@ export function AskMusicModal({
               </span>
             )}
           </div>
-          <button
-            onClick={onClose}
-            aria-label="Close Ask for music"
-            className="p-1.5 rounded-lg text-[#8E8E93] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                aria-label="Recommendation Engine Settings"
+                title="Recommendation Engine Settings"
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-[#A1A1AA] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>Settings</span>
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              aria-label="Close Ask for music"
+              className="p-1.5 rounded-lg text-[#8E8E93] hover:text-white hover:bg-white/[0.06] transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
         <div className="p-5 space-y-4 overflow-y-auto">
-          {!pair ? (
-            <div className="space-y-3">
+          {!host ? (
+            <div className="space-y-3 rounded-xl border border-white/[0.08] bg-black/30 p-4">
+              <p className="text-sm font-medium text-white">Recommendation Engine not configured</p>
               <p className="text-xs text-[#A1A1AA]">
-                Connect to your local Windows Recommendation service using your query token.
+                Set the IP address of your Windows Recommendation PC in Settings to search by text or voice.
               </p>
-              <input
-                aria-label="Windows HTTPS address"
-                value={host}
-                disabled={Boolean(busy)}
-                onChange={(e) => setHost(e.target.value)}
-                placeholder="https://192.168.1.120:8443"
-                className="w-full rounded-xl bg-black/40 border border-white/[0.08] px-3 py-2.5 text-sm focus:outline-none focus:border-[#D4AF37]/60"
-              />
-              <input
-                aria-label="Windows query token"
-                type="password"
-                autoComplete="off"
-                value={token}
-                disabled={Boolean(busy)}
-                onChange={(e) => setToken(e.target.value)}
-                placeholder="Windows query token"
-                className="w-full rounded-xl bg-black/40 border border-white/[0.08] px-3 py-2.5 text-sm focus:outline-none focus:border-[#D4AF37]/60"
-              />
-              <button
-                onClick={handlePair}
-                disabled={Boolean(busy) || !host.trim() || !token.trim()}
-                className="w-full py-2.5 rounded-xl bg-[#D4AF37] text-black text-sm font-medium hover:bg-[#E0BE52] disabled:opacity-40 transition-colors cursor-pointer"
-              >
-                {busy || 'Pair with Windows'}
-              </button>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4AF37] text-black px-4 py-2 text-xs font-semibold hover:bg-[#E0BE52] cursor-pointer"
+                >
+                  <Settings className="w-3.5 h-3.5" />
+                  Open Settings
+                </button>
+              )}
+            </div>
+          ) : !pair ? (
+            <div className="space-y-3 rounded-xl border border-white/[0.08] bg-black/30 p-4">
+              <div className="flex items-center justify-between text-xs text-[#A1A1AA]">
+                <span>Recommendation PC: {formatRecommendationHostDisplay(host)}</span>
+              </div>
+              {busy ? (
+                <div className="flex items-center gap-2 text-xs text-[#D4AF37]" role="status">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>{busy}</span>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void connectWithHost(host)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#D4AF37] text-black px-4 py-2 text-xs font-semibold hover:bg-[#E0BE52] cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Retry
+                  </button>
+                  {onOpenSettings && (
+                    <button
+                      type="button"
+                      onClick={onOpenSettings}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.10] border border-white/[0.08] px-3.5 py-2 text-xs font-medium text-[#EDEDED] cursor-pointer"
+                    >
+                      <Settings className="w-3.5 h-3.5" />
+                      Open Settings
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
               <div className="flex items-center justify-between text-xs text-[#8E8E93]">
-                <span>Voice or text search against your synced library</span>
-                <button
-                  onClick={() => {
-                    cancelOperation()
-                    setPair(null)
-                    setResult(null)
-                    setMessage('')
-                  }}
-                  className="text-[#A1A1AA] hover:text-white underline cursor-pointer"
-                >
-                  Disconnect
-                </button>
+                <span>Voice or text search against {formatRecommendationHostDisplay(host)}</span>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="text-[#A1A1AA] hover:text-white underline cursor-pointer"
+                  >
+                    Change IP
+                  </button>
+                )}
               </div>
 
               <textarea

@@ -353,7 +353,8 @@ export function App() {
               resultSelection={activeProfile.engineKind === 'core' ? resultSelection : undefined}
               askMusic={isConnected && coreSnapshot && activeProfile.engineKind === 'core' ? query =>
                 <MusicRequest key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
-                  libraryQuery={query} snapshot={coreSnapshot} enqueue={queuePreview} submitSession={queueSession} /> : undefined}
+                  libraryQuery={query} snapshot={coreSnapshot} enqueue={queuePreview} submitSession={queueSession}
+                  onOpenSettings={() => setIsDiagnosticsOpen(true)} /> : undefined}
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}

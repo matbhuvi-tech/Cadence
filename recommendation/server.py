@@ -64,7 +64,7 @@ def transcriber(model_path, device="cpu", music_context=False):
     return recognize
 
 
-def application(snapshot, origins, digest, recognize=None, guided=None,
+def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 ingest_digest=None, store=None, llm_parser=None,
                 audio_stage=None, gpu_coord=None):
     validate(snapshot)
@@ -177,10 +177,11 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
                             "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Language",
                             "Access-Control-Allow-Private-Network": "true"})
             return reply()
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or not secrets.compare_digest(
-                hashlib.sha256(auth[7:].encode()).hexdigest(), digest):
-            return reply(401, error="Check your Windows query token")
+        if digest:
+            auth = request.headers.get("Authorization", "")
+            if not auth.startswith("Bearer ") or not secrets.compare_digest(
+                    hashlib.sha256(auth[7:].encode()).hexdigest(), digest):
+                return reply(401, error="Check your Windows query token")
         if request.path == "/v1/pair":
             active_lib = (store.committed_catalogue_state() or snapshot)["library"] if store else snapshot["library"]
             return reply(library=active_lib, voice=bool(recognize), guided=bool(guided), llm=bool(llm_parser))
@@ -374,6 +375,7 @@ def main():
     parser.add_argument("--audio-stage-quota-mib", type=int, default=2048)
     parser.add_argument("--llm-model", type=str)
     parser.add_argument("--llm-url", type=str, default="http://127.0.0.1:11434")
+    parser.add_argument("--require-query-key", action="store_true")
     parser.add_argument("--mask", type=lambda s: int(s, 0))
     args = parser.parse_args()
     if args.issue:
@@ -407,7 +409,7 @@ def main():
         digest = hashlib.sha256(token.encode()).hexdigest()
         print("Temporary voice test token (expires on stop):", token, flush=True)
     else:
-        digest = (ROOT / "query.key").read_text().strip()
+        digest = (ROOT / "query.key").read_text().strip() if args.require_query_key else None
     ingest_key_path = ROOT / "ingest.key"
     ingest_digest = ingest_key_path.read_text().strip() if ingest_key_path.is_file() else None
     store = None
