@@ -930,9 +930,6 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     facets.composer ||
     facets.language ||
     facets.format ||
-    facets.encoding ||
-    facets.bitDepth ||
-    facets.sampleRate ||
     facets.genre ||
     facets.ensemble ||
     facets.mastering ||
@@ -977,9 +974,6 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     const filterState: FacetFilterState = {
       searchQuery,
       formatFilter: facets.format,
-      encodingFilter: facets.encoding,
-      bitDepthFilter: facets.bitDepth,
-      sampleRateFilter: facets.sampleRate,
       eraFilter: facets.era,
       composerFilter: facets.composer,
       languageFilter: facets.language,
