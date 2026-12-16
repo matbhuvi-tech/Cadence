@@ -834,7 +834,9 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
     return cachedDescriptor;
   }
 
-  async function hydrateCatalog(snapshot: CoreSnapshot): Promise<CoreSnapshot> {
+  async function hydrateCatalog(snapshot: CoreSnapshot, force = false): Promise<CoreSnapshot> {
+    if (!force && snapshot.catalog.nextCursor && cachedDescriptor?.capabilities.includes('catalog.paged_search')
+        && cachedCatalogRevision !== snapshot.catalog.revision) return snapshot;
     if (!snapshot.catalog.nextCursor) {
       cachedCatalogRevision = snapshot.catalog.revision;
       cachedCatalogTracks = snapshot.catalog.tracks;
@@ -895,6 +897,13 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
   }
 
   return {
+    async searchTracks(query: string, offset: number) {
+      const page = assertRecord(await requestCore({protocolVersion: 2, operation: 'catalog.search', query, offset}));
+      if (!Array.isArray(page.tracks) || page.tracks.length > 100 || typeof page.total !== 'number' ||
+          !Number.isSafeInteger(page.total) || page.total < page.tracks.length + offset) throw new CoreClientError('invalid_payload');
+      return { ...projectCoreCatalogToReleases(page.tracks.map(parseCoreCatalogTrack)), total: page.total };
+    },
+    loadFullCatalog: (snapshot: CoreSnapshot) => hydrateCatalog(snapshot, true),
     async prepare(onFirstPage?: (snapshot: CoreSnapshot) => void): Promise<{ descriptor: CoreDescriptor; snapshot: CoreSnapshot }> {
       const descriptor = await ensureHello(true);
       const rawSnap = await requestCore({ protocolVersion: descriptor.protocolVersion, operation: 'session.snapshot' });

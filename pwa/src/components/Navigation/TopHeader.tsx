@@ -19,6 +19,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   status,
   isConnected,
   isConnecting,
+  serverLabel,
   outputLabel,
   queueCount = 0,
   isQueueOpen = false,
@@ -41,6 +42,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             aria-live="polite"
             className="flex items-center text-xs min-w-0"
           >
+            {serverLabel && <span className="sr-only">Playback engine: {serverLabel}</span>}
             <div className="flex items-center space-x-1.5 min-w-0">
               <span
                 aria-hidden="true"

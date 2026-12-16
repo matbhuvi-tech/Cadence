@@ -35,6 +35,7 @@ interface FacetedFiltersProps {
   onReset: () => void
   tracks: Track[]
   releases: Release[]
+  category?: 'composer' | 'ensemble' | 'mastering' | 'unique'
 }
 
 export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
@@ -43,10 +44,11 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
   onReset,
   tracks = [],
   releases = [],
+  category,
 }) => {
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     era: true,
-    composer: true,
+    composer: false,
     language: true,
     format: true,
     genre: false,
@@ -67,6 +69,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
   // 1. Dynamic Recording Era Options
   // ==========================================
   const eraOptions = useMemo(() => {
+    if (category) return []
     const counts: Record<string, number> = {
       'earlier-1970': 0,
       '1971-1980': 0,
@@ -127,7 +130,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
         value: key,
         count: counts[key],
       }))
-  }, [tracks, releases])
+  }, [tracks, releases, category])
 
   // ==========================================
   // 2. Dynamic Composer Authority Options
@@ -196,6 +199,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
   // 3. Dynamic Language Options
   // ==========================================
   const languageOptions = useMemo(() => {
+    if (category) return []
     const counts: Record<string, number> = {}
     const relMap = new Map<string, Release>()
     releases.forEach((r) => relMap.set(r.id, r))
@@ -237,12 +241,13 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
       value: lang,
       count: counts[lang] || 0,
     }))
-  }, [tracks, releases])
+  }, [tracks, releases, category])
 
   // ==========================================
   // 4. Dynamic Resolution & Format Options
   // ==========================================
   const formatOptions = useMemo(() => {
+    if (category) return []
     const counts: Record<string, number> = {
       WAV: 0,
       MP3: 0,
@@ -297,12 +302,13 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
         value: key,
         count: counts[key],
       }))
-  }, [tracks])
+  }, [tracks, category])
 
   // ==========================================
   // 5. Dynamic Genre & Repertoire Options
   // ==========================================
   const genreOptions = useMemo(() => {
+    if (category) return []
     const counts = new Map<string, number>()
     const relMap = new Map<string, Release>()
     releases.forEach((r) => relMap.set(r.id, r))
@@ -328,7 +334,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
         value: genre,
         count,
       }))
-  }, [tracks, releases])
+  }, [tracks, releases, category])
 
   // ==========================================
   // 6. Dynamic Ensemble & Artist Credit Options
@@ -376,20 +382,20 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
 
     const list = [
       ...(FEATURES.DYNAMIC_RANGE ? [
-        { label: 'Audiophile Master (DR14+)', value: 'audiophile_dr14', count: dr14Count },
-        { label: 'Wide Dynamic Range (DR10–13)', value: 'high_dr10_13', count: dr10Count },
-        { label: 'Compressed Mastering (DR < 10)', value: 'compressed_dr_low', count: drLowCount },
+        { label: 'DR 14+', value: 'audiophile_dr14', count: dr14Count },
+        { label: 'DR 10–13', value: 'high_dr10_13', count: dr10Count },
+        { label: 'DR below 10', value: 'compressed_dr_low', count: drLowCount },
       ] : []),
-      { label: '24-bit / DSD Studio Pressing', value: 'high_res_24bit', count: highRes24Count },
+      { label: '24/32-bit or DSD', value: 'high_res_24bit', count: highRes24Count },
     ]
 
     return list.filter((item) => item.count > 0)
   }, [tracks])
 
   return (
-    <div className="bento-card p-3.5 flex flex-col gap-3 bg-[#12151D]/90 border-white/[0.07]">
+    <div className={category ? "flex flex-col gap-3" : "bento-card p-3.5 flex flex-col gap-3 bg-[#12151D]/90 border-white/[0.07]"}>
       {/* Header */}
-      <div className="flex items-center justify-between pb-1 border-b border-white/[0.06]">
+      {!category && <div className="flex items-center justify-between pb-1 border-b border-white/[0.06]">
         <div className="flex items-center gap-2">
           <SlidersHorizontal className="w-4 h-4 text-[#00F5FF]" />
           <span className="text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
@@ -407,12 +413,12 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
           <RotateCcw className="w-3 h-3" />
           Reset
         </button>
-      </div>
+      </div>}
 
       {/* ========================================== */}
       {/* Section 1: Recording Era */}
       {/* ========================================== */}
-      <div data-tutorial-id="filter-era-pills" className="flex flex-col gap-1">
+      {!category && <div data-tutorial-id="filter-era-pills" className="flex flex-col gap-1">
         <button
           onClick={() => toggleSection('era')}
           className="flex items-center justify-between text-xs font-medium text-[#CBD5E1] hover:text-[#F1F5F9] py-1"
@@ -466,7 +472,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
                       </span>
                     </div>
                     <span className="text-[10px] font-mono text-[#64748B] bg-white/[0.04] px-1.5 py-0.2 rounded">
-                      {opt.count}
+                      {opt.count} tracks
                     </span>
                   </label>
                 )
@@ -474,12 +480,12 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
             )}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* ========================================== */}
       {/* Section 2: Composer */}
       {/* ========================================== */}
-      <div data-tutorial-id="filter-composer-pills" className="flex flex-col gap-1">
+      {(!category || category === 'composer' || category === 'unique') && <div data-tutorial-id="filter-composer-pills" className="flex flex-col gap-1">
         <button
           onClick={() => toggleSection('composer')}
           className="flex items-center justify-between text-xs font-medium text-[#CBD5E1] hover:text-[#F1F5F9] py-1"
@@ -566,12 +572,12 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
             )}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* ========================================== */}
       {/* Section 3: Language */}
       {/* ========================================== */}
-      <div data-tutorial-id="filter-language-pills" className="flex flex-col gap-1">
+      {!category && <div data-tutorial-id="filter-language-pills" className="flex flex-col gap-1">
         <button
           onClick={() => toggleSection('language')}
           className="flex items-center justify-between text-xs font-medium text-[#CBD5E1] hover:text-[#F1F5F9] py-1"
@@ -633,12 +639,12 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
             )}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* ========================================== */}
       {/* Section 4: Resolution & Format */}
       {/* ========================================== */}
-      <div data-tutorial-id="filter-format-pills" className="flex flex-col gap-1">
+      {!category && <div data-tutorial-id="filter-format-pills" className="flex flex-col gap-1">
         <button
           onClick={() => toggleSection('format')}
           className="flex items-center justify-between text-xs font-medium text-[#CBD5E1] hover:text-[#F1F5F9] py-1"
@@ -700,12 +706,12 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
             )}
           </div>
         )}
-      </div>
+      </div>}
 
       {/* ========================================== */}
       {/* Section 5: Genre & Repertoire */}
       {/* ========================================== */}
-      {genreOptions.length > 0 && (
+      {!category && genreOptions.length > 0 && (
         <div className="flex flex-col gap-1">
           <button
             onClick={() => toggleSection('genre')}
@@ -771,7 +777,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
       {/* ========================================== */}
       {/* Section 6: Ensemble & Performer Credit */}
       {/* ========================================== */}
-      {ensembleOptions.length > 0 && (
+      {(!category || category === 'ensemble' || category === 'unique') && (category === 'unique' || category === 'ensemble' || ensembleOptions.length > 0) && (
         <div className="flex flex-col gap-1">
           <button
             onClick={() => toggleSection('ensemble')}
@@ -779,7 +785,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
           >
             <div className="flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5 text-[#A78BFA]" />
-              <span>Ensemble / Performer</span>
+              <span>Artist / Performer</span>
             </div>
             {openSections.ensemble ? (
               <ChevronDown className="w-3.5 h-3.5 text-[#64748B]" />
@@ -837,7 +843,7 @@ export const FacetedFilters: React.FC<FacetedFiltersProps> = ({
       {/* ========================================== */}
       {/* Section 7: Mastering & Dynamic Range */}
       {/* ========================================== */}
-      {masteringOptions.length > 0 && (
+      {(!category || category === 'mastering' || category === 'unique') && (category === 'unique' || category === 'mastering' || masteringOptions.length > 0) && (
         <div className="flex flex-col gap-1">
           <button
             onClick={() => toggleSection('mastering')}

@@ -481,10 +481,10 @@ const OmniCommandBarDialog: React.FC<OmniCommandBarProps> = ({
             type="text"
             value={query}
             onChange={(e) => {
-              setQuery(e.target.value)
+              setQuery(initialQuery === '>' ? '>' + e.target.value.replace(/^>+/, '') : e.target.value)
               setSelectedIndex(0)
             }}
-            placeholder="Search albums, tracks, composers, filter by 'FLAC 1990s', or type '>' for commands..."
+            placeholder={initialQuery === ">" ? "Find a command" : "Search albums, tracks, composers, filter by 'FLAC 1990s', or type '>' for commands..."}
             className="w-full bg-transparent text-sm text-[#EDEDED] placeholder:text-[#636366] focus:outline-none font-sans font-medium selection:bg-[#D4AF37]/30"
           />
 

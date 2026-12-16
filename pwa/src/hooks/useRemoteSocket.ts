@@ -847,6 +847,8 @@ export function useRemoteSocket() {
             capabilities: prepared.descriptor.capabilities,
             outputLabel: prepared.snapshot.output?.label ?? target.outputLabel,
           };
+          activeProfileRef.current = updatedProfile;
+          setActiveProfileState(updatedProfile);
           applyCoreSnapshot(prepared.snapshot, updatedProfile);
           setIsConnected(true);
           setIsConnecting(false);
@@ -1560,6 +1562,24 @@ export function useRemoteSocket() {
           }
         };
 
+        // A bounded set of explicit, visible track IDs. Core validates membership
+        // against its complete catalogue before mutating the queue.
+        if (action === 'result_selection') {
+          if (cmd.engine !== snap.engineId || cmd.library !== snap.libraryId ||
+              cmd.revision !== snap.revision || !Array.isArray(cmd.ids) ||
+              !cmd.ids.length || cmd.ids.length > 200 || new Set(cmd.ids).size !== cmd.ids.length ||
+              !cmd.ids.every(id => typeof id === 'string' && id)) return false;
+          const commandId = makeCmdId('results');
+          const entries = cmd.ids.map((trackId, i) => ({ entryId: commandId + '_' + i, trackId }));
+          if (cmd.play === true) return Boolean(await runCoreCommand({
+            operation: 'playback.control', action: 'play_selection', entries, commandId, expectedRevision: snap.revision,
+          }));
+          if (snap.queue.entries.length + entries.length > 4096) return false;
+          return Boolean(await runCoreCommand({
+            operation: 'queue.replace', entries: [...snap.queue.entries, ...entries], commandId, expectedRevision: snap.revision,
+          }));
+        }
+
         // Release-level playback (replace queue with release tracks, then play target track)
         if (
           (action === 'play_release' && typeof cmd.release_id === 'string') ||
@@ -2057,6 +2077,26 @@ export function useRemoteSocket() {
     []
   );
 
+  const searchCoreTracks = useCallback(async (query: string, offset: number) => {
+    const client = coreClientRef.current;
+    if (!client || !isForegroundRef.current) throw new Error('Disconnected');
+    return client.searchTracks(query, offset);
+  }, []);
+
+  const loadFullCatalog = useCallback(async () => {
+    const client = coreClientRef.current;
+    const initial = coreSnapshotRef.current;
+    if (!client || !initial) return;
+    try {
+      const result = await client.loadFullCatalog(initial);
+      const current = coreSnapshotRef.current;
+      if (client === coreClientRef.current && current?.catalog.revision === result.catalog.revision)
+        applyCoreSnapshot({ ...current, catalog: result.catalog });
+    } catch {
+      if (client === coreClientRef.current) setConflictEvent('Unable to load the full library. Try again.');
+    }
+  }, [applyCoreSnapshot]);
+
   const retryConnection = useCallback(() => {
     reconnectAttemptRef.current = 0;
     autoFallbackAttemptedRef.current = false;
@@ -2076,6 +2116,11 @@ export function useRemoteSocket() {
     leaveCoreAndClear,
     trustObservedCertificate,
     coreSnapshot,
+    searchCoreTracks, loadFullCatalog,
+    resultSelection: (ids: string[], play: boolean) => coreSnapshot && activeProfile?.engineKind === 'core'
+      ? sendCommand({action:'result_selection', ids, play, engine:coreSnapshot.engineId,
+          library:coreSnapshot.libraryId, revision:coreSnapshot.revision})
+      : Promise.resolve(false),
     coreCatalogTracks: (coreSnapshot?.catalog.tracks ?? []) as CoreCatalogTrack[],
     outputLabel: coreSnapshot?.output?.label ?? activeProfile?.outputLabel ?? status.activeDevice ?? null,
     lockScreenControls,

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cadence_core_lib::core_runtime::doctor::run_engine_doctor;
 use cadence_core_lib::core_runtime::dragonfish::{
-    probe_healthcheck_with_data_dir, DragonfishNode, DEFAULT_CONTROL_PORT,
+    probe_healthcheck_with_data_dir, DragonfishError, DragonfishNode, DEFAULT_CONTROL_PORT,
 };
 use cadence_core_lib::core_runtime::windows_engine::{
     default_windows_engine_data_dir, detect_legacy_desktop_db, migrate_legacy_desktop_db,
@@ -177,9 +177,9 @@ fn signal_running_engine_stop() -> bool {
         CloseHandle(ev);
     }
 
-    // Wait up to 5 seconds for the running instance to release its singleton mutex
+    // Wait up to 8 seconds for the running instance to release its singleton mutex and sockets
     let mutex_name: Vec<u16> = SINGLETON_MUTEX_NAME.encode_utf16().collect();
-    for _ in 0..50 {
+    for _ in 0..80 {
         let mtx = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
         if mtx.is_null() {
             return true;
@@ -991,6 +991,21 @@ fn print_usage() {
     );
 }
 
+fn format_bootstrap_error(err: &DragonfishError) -> String {
+    match err {
+        DragonfishError::PortConflict { addr, detail, .. } => format!(
+            "TCP port {} ({}) is already in use by another process.\n\n\
+             Close any running Cadence Playback Engine or conflicting app using port {}, then launch Cadence Playback Engine again.\n\n\
+             Details: {}",
+            addr.port(),
+            addr,
+            addr.port(),
+            detail
+        ),
+        other => other.user_message(),
+    }
+}
+
 fn main() {
     cadence_core_lib::diagnostics::init_from_env();
     let attached_console = attach_parent_console_if_present();
@@ -1324,7 +1339,10 @@ fn main() {
             if show_dialogs {
                 show_gui_message(
                     "Cadence Playback Engine",
-                    &format!("Failed to start Cadence Playback Engine:\n\n{err:?}"),
+                    &format!(
+                        "Failed to start Cadence Playback Engine:\n\n{}",
+                        format_bootstrap_error(&err)
+                    ),
                     true,
                 );
             }
@@ -1410,5 +1428,21 @@ mod tests {
         assert!(lines[1].starts_with('[') && lines[1].contains("] Service stopped cleanly"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_bootstrap_error_formats_port_conflict_clearly() {
+        let err = super::DragonfishError::PortConflict {
+            role: "control",
+            addr: "0.0.0.0:4040".parse().unwrap(),
+            detail: "Only one usage of each socket address is normally permitted. (os error 10048)"
+                .into(),
+        };
+        let msg = super::format_bootstrap_error(&err);
+        assert!(msg.contains("4040"), "expected port 4040 in message: {msg}");
+        assert!(
+            !msg.contains("StatePersistence"),
+            "unexpected StatePersistence in message: {msg}"
+        );
     }
 }

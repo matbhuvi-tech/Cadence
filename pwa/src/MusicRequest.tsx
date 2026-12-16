@@ -1,3 +1,4 @@
+import { Mic } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CoreSnapshot } from './services/coreRemoteClient';
 import type { QueueSessionMode, QueueSessionOptions, QueueSessionResult } from './hooks/useRemoteSocket';
@@ -37,6 +38,7 @@ type Props = {
     options?: QueueSessionOptions
   ) => Promise<QueueSessionResult>;
   initialHost?: string;
+  libraryQuery?: string;
 };
 
 const DURATION_PRESETS = [
@@ -99,7 +101,7 @@ async function waitForMicReady(stream: MediaStream, signal: AbortSignal) {
   }
 }
 
-export function MusicRequest({ snapshot, enqueue, submitSession, initialHost = '' }: Props) {
+export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, initialHost = '' }: Props) {
   const localTest = import.meta.env.DEV && import.meta.env.MODE === 'voice-test' && !snapshot;
   const dialog = useRef<HTMLDialogElement>(null);
   const [host, setHost] = useState(initialHost);
@@ -383,12 +385,14 @@ export function MusicRequest({ snapshot, enqueue, submitSession, initialHost = '
   const field = 'w-full rounded-xl bg-zinc-900 p-3 min-h-12';
 
   return <>
-    <button className="min-h-12 text-[#D4AF37] text-sm" onClick={() => {
+    <button aria-label={libraryQuery === undefined ? undefined : 'Ask for music by text or voice'}
+      className="min-h-12 min-w-12 text-[#D4AF37] text-sm" onClick={() => {
+      if (libraryQuery !== undefined) setText(libraryQuery);
       if (!snapshot && pair) setTesting(true);
       if (snapshot) setCachedMixes(loadCachedMixes(snapshot.libraryId));
       dialog.current?.showModal();
     }}>
-      {snapshot ? 'Ask for music · Voice or text' : 'Start or resume voice test'}
+      {libraryQuery !== undefined ? <Mic className="mx-auto h-5 w-5"/> : snapshot ? 'Ask for music · Voice or text' : 'Start or resume voice test'}
     </button>
     <dialog id="music-request" aria-label="Ask for music" ref={dialog}
       onClose={() => { cancel(); setTesting(false); setResult(undefined); setText(''); setMessage(''); setConfirmReplace(false); setSelectedMixId(null); }}

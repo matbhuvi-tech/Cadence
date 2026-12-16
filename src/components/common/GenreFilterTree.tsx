@@ -72,8 +72,8 @@ export function GenreFilterTree({ options, selected, exact, onSelect, onExactCha
   }
 
   return (
-    <section aria-label="Genre filters" className="min-w-0 rounded-xl border border-amber-300/20 bg-zinc-950/30">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-white/10 p-2 sm:px-3">
+    <section aria-label="Genre filters" className="min-w-0 rounded-xl bg-zinc-950/30">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 p-2 sm:px-3">
         <label className="relative min-w-36 flex-1">
           <Search aria-hidden="true" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-400" />
           <input
@@ -97,7 +97,7 @@ export function GenreFilterTree({ options, selected, exact, onSelect, onExactCha
         </div>
       ) : (
         <div className="grid min-w-0 sm:grid-cols-[minmax(8rem,1fr)_minmax(0,3fr)]">
-          <nav aria-label="Browse genres" className="flex max-h-48 gap-1 overflow-auto border-b border-white/10 p-2 sm:flex-col sm:border-b-0 sm:border-r">
+          <nav aria-label="Browse genres" className="flex max-h-48 gap-1 overflow-auto p-2 sm:flex-col">
             {roots.map(id => (
               <button
                 key={id}

@@ -157,6 +157,7 @@ pub struct HeadlessCoreRuntime<
     music_read_only: bool,
     library: Option<library::Library>,
     catalog_extras: HashMap<String, Value>,
+    track_index: Vec<(usize, String)>,
     curate_pending: bool,
     curate_worker_active: bool,
     track_db_ids: HashMap<String,String>,
@@ -230,6 +231,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             config,
             db: Some(db),
             renderer: shared_renderer,
+            track_index: build_track_index(owner.catalog_tracks(), &HashMap::new()),
             owner,
             track_files,
             arena: LockedBytesArena::new(probe, locker, headroom),
@@ -516,6 +518,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             let extras=library.enriched_tracks().map_err(RuntimeError::Database)?;
             self.catalog_extras=self.track_db_ids.iter().filter_map(|(public,raw)|extras.get(raw).map(|e|(public.clone(),e.clone()))).collect();
         }
+        self.track_index = build_track_index(self.owner.catalog_tracks(), &self.catalog_extras);
         Ok(count)
     }
 
@@ -839,6 +842,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         let library = library::Library::open(db, all_roots).map_err(RuntimeError::Database)?;
         let extras=library.enriched_tracks().map_err(RuntimeError::Database)?;
         self.catalog_extras=self.track_db_ids.iter().filter_map(|(public,raw)|extras.get(raw).map(|e|(public.clone(),e.clone()))).collect();
+        self.track_index = build_track_index(self.owner.catalog_tracks(), &self.catalog_extras);
         let remaining=library.recovery_cooldown().map_err(RuntimeError::Database)?;
         if !remaining.is_zero(){
             self.last_stopped_at=Some(Instant::now()-(COOLDOWN_DURATION-remaining.min(COOLDOWN_DURATION)));
@@ -912,6 +916,37 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             return json!({"ok":false,"error":{"code":"identity_mismatch"}});
         }
         let operation=request["operation"].as_str().unwrap_or_default().to_string();
+        if operation == "catalog.search" {
+            let (Some(query), Some(offset)) = (request["query"].as_str(), request["offset"].as_u64()) else {
+                return json!({"ok":false,"error":{"code":"invalid_payload"}});
+            };
+            if query.len() > 1024 || offset > self.track_index.len() as u64 {
+                return json!({"ok":false,"error":{"code":"invalid_payload"}});
+            }
+            let revision = self.library.as_ref().map(|lib| lib.revision()).unwrap_or(0);
+            let needle = compact_search(query);
+            let mut page = Vec::new();
+            let mut bytes = 512;
+            let mut total = 0;
+            let mut full = false;
+            for (index, text) in &self.track_index {
+                if !needle.is_empty() && !text.contains(&needle) { continue; }
+                total += 1u64;
+                if total <= offset || full || page.len() >= 100 { continue; }
+                let track = &self.owner.catalog_tracks()[*index];
+                let mut value = json!(track);
+                if let Some(extra) = self.catalog_extras.get(&track.id) {
+                    for field in ["composerName","folderName","dynamicRange","hasCoverArt"] {
+                        if let Some(v) = extra.get(field) { value[field] = v.clone(); }
+                    }
+                }
+                bytes += serde_json::to_vec(&value).map_or(MAX_MESSAGE_BYTES, |v| v.len()+1);
+                full = bytes > MAX_MESSAGE_BYTES;
+                if !full { page.push(value); }
+            }
+            if full && page.is_empty() { return json!({"ok":false,"error":{"code":"invalid_payload"}}); }
+            return json!({"ok":true,"data":{"revision":revision,"total":total,"tracks":page}});
+        }
         let public_ids=&self.public_track_ids;
         if operation=="curate.draft.save"{
             if let Some(raw)=request["draft"]["trackId"].as_str().and_then(|id|self.track_db_ids.get(id)){
@@ -992,7 +1027,8 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             response["data"]["protocolVersion"]=json!(2);
             response["data"]["protocolRevision"]=json!(crate::build_info::CORE_PROTOCOL_V2_REVISION);
             response["data"]["build"]=serde_json::to_value(crate::build_info::current_build_info()).unwrap_or(Value::Null);
-            if let Some(caps)=response["data"]["capabilities"].as_array_mut(){caps.extend(["fs.browse","folders.manage","playlists.manage","artwork.read","artwork.changes","curate.write","enrichment.manage","diagnostics.manage"].iter().map(|s|json!(s)));}
+            if let Some(caps)=response["data"]["capabilities"].as_array_mut(){if self.track_index.len() > 20000 { caps.push(json!("catalog.paged_search")); }
+                caps.extend(["fs.browse","folders.manage","playlists.manage","artwork.read","artwork.changes","curate.write","enrichment.manage","diagnostics.manage"].iter().map(|s|json!(s)));}
         }
         let catalog=if operation=="catalog.page" {response.get_mut("data")} else if operation=="session.snapshot"{response.get_mut("data").and_then(|v|v.get_mut("catalog"))} else {None};
         if let Some(catalog)=catalog {
@@ -2548,6 +2584,40 @@ mod tests {
     }
 
     #[test]
+    fn track_search_pages_cover_a_hundred_thousand_without_storage_reads() {
+        let dir = std::env::temp_dir().join(format!("cadence_search_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = HeadlessConfig {
+            db_path: dir.join("cadence.db"),
+            engine_id: "eng_search".into(), library_id: "lib_search".into(),
+            label: "Search test".into(), output: None, headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        };
+        let mut rt = HeadlessCoreRuntime::open(config, TestRenderer).unwrap();
+        let tracks = (0..100_000).map(|i| CatalogTrack {
+            id: format!("t_{i}"), title: format!("Song {i}"), album: "Album".into(),
+            artist: "S.Janaki".into(), duration_seconds: 10., ..Default::default()
+        }).collect();
+        rt.owner.replace_catalog(tracks).unwrap();
+        rt.track_index = build_track_index(rt.owner.catalog_tracks(), &rt.catalog_extras);
+        rt.last_stopped_at = Some(Instant::now());
+        let request = json!({"engineId":"eng_search","libraryId":"lib_search","operation":"catalog.search",
+            "protocolVersion":2, "query":"S. Jana","offset":99990});
+        let response = rt.request_v2_at(request.clone(),Instant::now());
+        assert_eq!(response["data"]["total"],100000);
+        assert_eq!(response["data"]["tracks"][9]["id"],"t_99999");
+        let mut first = request.clone();
+        first["offset"] = json!(0);
+        let response = rt.request_v2_at(first,Instant::now());
+        assert!(response["data"]["tracks"].as_array().unwrap().len() <= 100);
+        assert!(serde_json::to_vec(&response).unwrap().len() <= MAX_MESSAGE_BYTES);
+        let mut bad = request;
+        bad["libraryId"] = json!("wrong");
+        assert_eq!(rt.request_v2_at(bad,Instant::now())["error"]["code"],"identity_mismatch");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn curate_restart_preserves_the_original_cooldown_deadline() {
         let dir = std::env::temp_dir().join(format!("cadence_guard_{}", uuid::Uuid::new_v4()));
         let data_dir = dir.join("data");
@@ -2758,3 +2828,28 @@ fn encode_base64_bytes(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod artwork_changes_tests;
+
+fn compact_search(input: &str) -> String {
+    input.chars().filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation())
+        .flat_map(char::to_lowercase).collect()
+}
+
+// Build during catalogue admission only. A search never opens SQLite or music storage.
+fn build_track_index(tracks: &[CatalogTrack], extras: &HashMap<String, Value>) -> Vec<(usize, String)> {
+    let mut index: Vec<_> = tracks.iter().enumerate().map(|(i, t)| {
+        let mut fields = vec![t.title.as_str(), &t.artist, &t.album,
+            t.album_artist.as_deref().unwrap_or_default(), t.format.as_deref().unwrap_or_default()];
+        fields.extend(t.credits.iter().map(|credit| credit.name.as_str()));
+        if let Some(extra) = extras.get(&t.id) {
+            fields.extend(["composerName","folderName"].iter().filter_map(|key| extra[*key].as_str()));
+        }
+        let year = t.release_year.map(|v| v.to_string()).unwrap_or_default();
+        fields.push(&year);
+        (i, compact_search(&fields.join("\0")))
+    }).collect();
+    index.sort_unstable_by_key(|(i, _)| {
+        let t = &tracks[*i];
+        (&t.album, &t.release_id, t.disc_number, t.track_number, *i)
+    });
+    index
+}

@@ -621,3 +621,5 @@
 
 - #76 — Preserve the RC1 catalogue on Windows, stop ambiguous container migrations, and report enrichment seeding errors.
 
+## Unified search and scalable Tracks (2026-12-16)
+Desktop mounts all expanded tracks, mobile search truncates results, and artwork misses need the full playback idle gate. Target 100k+ tracks with bounded rendering and one library search per device.

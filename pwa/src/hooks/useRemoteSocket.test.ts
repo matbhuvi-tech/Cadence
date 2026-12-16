@@ -47,6 +47,10 @@ function setup(initial = snapshot) {
     getFolderScanStatus: vi.fn(),
     getRendererPacing: vi.fn(),
     saveRendererPacing: vi.fn(),
+    searchTracks: vi.fn(),
+    loadFullCatalog: vi.fn(),
+    getUpnpPacer: vi.fn(),
+    setUpnpPacer: vi.fn(),
   }
   vi.mocked(createPwaCoreClient).mockReturnValue(client)
   return { client, ...renderHook(useRemoteSocket) }

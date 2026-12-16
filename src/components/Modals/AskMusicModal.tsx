@@ -29,6 +29,7 @@ type PreviewResponse = {
 }
 
 export interface AskMusicModalProps {
+  initialText?: string
   isOpen: boolean
   onClose: () => void
   libraryId: string
@@ -86,6 +87,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 export function AskMusicModal({
+  initialText = '',
   isOpen,
   onClose,
   libraryId,
@@ -129,11 +131,12 @@ export function AskMusicModal({
   }
 
   useEffect(() => {
+    if (isOpen) { setText(initialText); setResult(null) }
     if (!isOpen) {
       cancelOperation()
     }
     return () => cancelOperation()
-  }, [isOpen])
+  }, [isOpen, initialText])
 
   function begin(label: string): AbortSignal {
     cancelOperation()

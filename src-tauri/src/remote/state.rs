@@ -108,8 +108,7 @@ impl RemoteState {
         let (event_tx, _) = broadcast::channel(128);
         let eng_clone = engine.clone();
         let artwork_cache = ArtworkCache::new(cache_dir, move || {
-            let status = eng_clone.get_status();
-            status.is_playing && !status.is_paused
+            !matches!(eng_clone.hygiene_state(), crate::diagnostics::HygieneState::Idle)
         });
 
         let initial_token = load_or_create_pairing_token(&token_file);

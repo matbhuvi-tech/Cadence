@@ -264,8 +264,9 @@ export class AuditService {
         r.artwork.resolution.includes('Low-Res')
     )
     if (lowResReleases.length > 0) {
+      const lowResIds = new Set(lowResReleases.map(r => r.id))
       const affectedTrackIds = tracks
-        .filter((t) => lowResReleases.some((r) => r.id === t.releaseId))
+        .filter((t) => lowResIds.has(t.releaseId))
         .map((t) => t.id)
 
       if (affectedTrackIds.length > 0) {

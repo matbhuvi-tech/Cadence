@@ -13,11 +13,17 @@ import {
 } from './catalogFilters';
 import { AlbumDetailPane, AlbumModal } from './AlbumModal';
 
-type BrowseBy = 'albums' | 'artists' | 'composers' | 'performers';
+import { MobileTracks, type SearchPage } from './MobileTracks';
+
+type BrowseBy = 'tracks' | 'albums' | 'artists' | 'composers' | 'performers';
 
 const EMPTY_DIRECTORY: { name: string; count: number }[] = [];
 
 interface CatalogViewProps {
+  askMusic?: (query: string) => React.ReactNode;
+  searchPage?: SearchPage;
+  resultSelection?: (ids: string[], play: boolean) => Promise<boolean>;
+  loadFullCatalog?: () => Promise<void>;
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
@@ -83,7 +89,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   activeTrackPath = null,
   isPlaybackPlaying = false,
   selectedRelease: controlledSelectedRelease,
-  onSelectRelease,
+  onSelectRelease, askMusic, searchPage, loadFullCatalog, resultSelection,
   artistFilter: controlledArtistFilter,
   onChangeArtistFilter,
   onPlayRelease,
@@ -125,6 +131,16 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [selectedPerformer, setSelectedPerformer] = useState<string | null>(null);
   const [trackAction, setTrackAction] = useState<{ key: string; pending: boolean; message: string; error: boolean } | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const beforeSearch = React.useRef<BrowseBy>('albums');
+  const [loadingFull, setLoadingFull] = useState(false);
+  const changeSearch = (value: string) => {
+    if (value.trim() && !searchQuery.trim()) {
+      beforeSearch.current = browseBy;
+      if (engineKind !== 'core' || coreTracksByRelease || searchPage) setBrowseBy('tracks');
+      setSelectedPerformer(null);
+    } else if (!value.trim() && searchQuery.trim()) setBrowseBy(beforeSearch.current);
+    setSearchQuery(value);
+  };
   const [facets, setFacets] = useState<CatalogFacets>({});
   const [sortBy, setSortBy] = useState<SortBy>('year_desc');
   const [isFilterShelfOpen, setIsFilterShelfOpen] = useState<boolean>(false);
@@ -259,6 +275,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   // Filter, search, and sort (matching desktop defaults: Year Newest First)
   const filteredReleases = useMemo(() => {
+    if (browseBy !== 'albums') return [];
     const base = filterAndSortReleases(releases, searchQuery, facets, sortBy);
     if (!artistFilter) return base;
     const target = artistFilter.trim().toLowerCase();
@@ -272,7 +289,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             (t.composer || '').trim().toLowerCase() === target
         )
     );
-  }, [releases, searchQuery, facets, sortBy, artistFilter]);
+  }, [browseBy, releases, searchQuery, facets, sortBy, artistFilter]);
 
   useEffect(() => {
     setVisibleCount(100);
@@ -302,11 +319,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     );
   }, [selectedPerformer, coreTracksByRelease]);
 
-  const runTrackAction = async (track: DbTrack, action: 'play' | 'queue') => {
+  const runTrackAction = async (track: DbTrack, action: 'play' | 'queue' | 'next') => {
     const key = `${track.releaseId}-${track.id}`;
     setTrackAction({ key, pending: true, message: action === 'play' ? 'Sending play request…' : 'Adding to queue…', error: false });
     try {
-      const result = await (action === 'play' ? onPlayTrack(track.filePath) : onQueueTrack(track.filePath, false));
+      const result = await (action === 'play' ? onPlayTrack(track.filePath) : onQueueTrack(track.filePath, action === 'next'));
       const failed = result === false;
       if (failed) {
         setTrackAction((current) => current?.key === key ? {
@@ -337,31 +354,33 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             <Search className="w-4 h-4 text-zinc-500 absolute left-3 pointer-events-none" />
             <input
               type="search"
-              placeholder="Search albums or artists..."
+              id="remote-library-search" aria-label="Search library" placeholder="Search tracks, albums, artists…"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full bg-zinc-900/90 border border-zinc-800 rounded-xl pl-9 pr-14 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-[#D4AF37]/60"
+              onChange={(e) => changeSearch(e.target.value)}
+              onKeyDown={e => { if (e.key === "Escape") changeSearch("") }}
+              className="min-h-12 w-full bg-zinc-900/90 border border-zinc-800 rounded-xl pl-9 pr-28 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-[#D4AF37]/60"
             />
             <div className="absolute right-2 flex items-center gap-1">
+              {askMusic?.(searchQuery)}
               {searchQuery && (
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => changeSearch('')}
                   aria-label="Clear search"
-                  className="px-1 text-sm text-zinc-500 hover:text-zinc-300"
+                  className="min-w-12 min-h-12 text-sm text-zinc-500 hover:text-zinc-300"
                 >
                   ×
                 </button>
               )}
-              <button
+              {!searchQuery && <button
                 type="button"
                 onClick={() => loadData(true)}
                 disabled={catalogLoading}
                 aria-label="Refresh catalog"
-                className="rounded-lg p-1.5 text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
+                className="min-w-12 min-h-12 grid place-items-center rounded-lg p-1.5 text-zinc-500 hover:text-zinc-200 disabled:opacity-50"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${catalogLoading ? 'animate-spin' : ''}`} />
-              </button>
+              </button>}
             </div>
           </div>
 
@@ -371,6 +390,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 { id: 'albums', label: 'Albums' },
                 { id: 'artists', label: 'Artists' },
                 { id: 'composers', label: 'Composers' },
+                { id: 'tracks', label: 'Tracks' },
                 { id: 'performers', label: 'Performers' },
               ] as { id: BrowseBy; label: string }[]
             ).map((item) => {
@@ -381,7 +401,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   key={item.id}
                   onClick={() => { setSelectedPerformer(null); setBrowseBy(item.id); }}
                   aria-pressed={active}
-                  className={`min-h-[34px] px-3 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
+                  className={`min-h-12 px-2 rounded-full text-xs font-medium whitespace-nowrap transition-colors ${
                     active
                       ? 'bg-[#D4AF37]/20 border border-[#D4AF37]/50 text-[#D4AF37]'
                       : 'bg-zinc-900/70 border border-zinc-800 text-zinc-400 hover:text-zinc-200'
@@ -425,7 +445,17 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </>
         )}
 
-        {/* Main Scrollable Grid / Directory */}
+        {searchPage && loadFullCatalog && <button disabled={loadingFull} className="px-3 min-h-12 text-xs text-amber-200"
+          onClick={async () => { setLoadingFull(true); try { await loadFullCatalog() } finally { setLoadingFull(false) } }}>
+          {loadingFull ? 'Loading full library…' : 'Tracks searches the full library · Load all albums'}
+        </button>}
+        {browseBy === 'tracks' ? <>
+          {trackAction?.error && <p role="alert" className="px-3 text-rose-300">{trackAction.message}</p>}
+          <MobileTracks key={searchQuery} query={searchQuery} token={token} baseUrl={baseUrl} engineKind={engineKind}
+            releases={releases} tracks={coreTracksByRelease} searchPage={searchPage} incomplete={catalogIncomplete}
+            resultSelection={resultSelection} onToast={onTriggerToast}
+            open={setSelectedRelease} act={runTrackAction} pending={trackAction?.pending} active={activeTrackPath} />
+        </> : (
         <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-2 pb-28">
           {isCoreMode && !catalogAvailable ? (
             <p role="status" className="py-20 text-center text-sm text-zinc-400">
@@ -647,7 +677,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               </button>
             </div>
           )}
-          {isCoreMode && catalogIncomplete && !catalogLoading && (
+          {isCoreMode && catalogIncomplete && !searchPage && !catalogLoading && (
             <div className="py-3">
               <p role="alert" className="text-sm text-rose-300">
                 The library could not be fully loaded. Results may be incomplete.
@@ -661,7 +691,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               </button>
             </div>
           )}
-        </div>
+        </div>)}
       </div>
 
       {/* Tablet Inline Master-Detail Pane (>= lg) */}

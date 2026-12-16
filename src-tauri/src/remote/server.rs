@@ -81,6 +81,7 @@ pub async fn start_remote_server(
         .route("/api/remote/devices", get(list_devices).post(set_device))
         .route("/api/remote/queue", get(get_queue))
         .route("/api/remote/library/releases", get(get_releases))
+        .route("/api/remote/library/search", get(search_tracks))
         .route("/api/remote/library/tracks", get(get_tracks))
         .route("/api/remote/ws", get(ws_handler))
         .nest("/api/remote/library/artwork", artwork_router)
@@ -493,6 +494,51 @@ async fn get_releases(
     Ok(Json(sliced))
 }
 
+#[derive(Deserialize)]
+struct TrackSearch {
+    token: Option<String>,
+    query: String,
+    offset: u32,
+}
+
+async fn search_tracks(
+    headers: HeaderMap,
+    Query(q): Query<TrackSearch>,
+    State(state): State<Arc<RemoteState>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let token = resolve_token(&headers, q.token.as_deref());
+    if !state.validate_token(token.as_deref()) { return Err(StatusCode::UNAUTHORIZED); }
+    if q.query.len() > 1024 { return Err(StatusCode::BAD_REQUEST); }
+    let _idle = state.engine.try_curate_draft_read().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let conn = state.db.conn.try_lock().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, release_id, file_path, file_name, title, artist_credit, album_title,
+                track_number, duration_secs, format, sample_rate, bit_depth, disc_number,
+                release_year, composer, count(*) OVER ()
+         FROM tracks WHERE is_online = 1 AND (?1 = '' OR
+            instr(replace(replace(lower(coalesce(title,'') || '|' || coalesce(artist_credit,'') ||
+            '|' || coalesce(album_title,'') || '|' || coalesce(composer,'') || '|' || coalesce(format,'') ||
+            '|' || coalesce(release_year,'')),'.',''),' ',''), ?1) > 0)
+         ORDER BY album_title, release_id, disc_number, track_number, id LIMIT 100 OFFSET ?2"
+    ).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let needle = q.query.to_lowercase().replace([' ', '.'], "");
+    let mut total = 0i64;
+    let rows = stmt.query_map(rusqlite::params![needle, q.offset], |row| {
+        total = row.get(15)?;
+        let text = |i: usize| row.get::<_, String>(i).unwrap_or_default();
+        let number = |i: usize| row.get::<_, i64>(i).ok();
+        Ok(serde_json::json!({
+            "id": text(0), "releaseId":text(1), "filePath":text(2), "fileName":text(3),
+            "title":text(4), "artistCredit":text(5), "albumTitle":text(6), "trackNumber":number(7),
+            "durationSecs":row.get::<_, f64>(8).unwrap_or_default(), "format":text(9),
+            "sampleRate":number(10), "bitDepth":number(11), "discNumber":number(12),
+            "releaseYear":number(13), "composer":text(14), "isOnline":true, "hasEmbeddedArt":false
+        }))
+    }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let tracks = rows.collect::<Result<Vec<_>, _>>().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"total":total,"tracks":tracks})))
+}
+
 async fn get_tracks(
     headers: HeaderMap,
     Query(q): Query<LibraryQuery>,
@@ -581,63 +627,63 @@ async fn get_artwork(
         return Ok((headers, bytes).into_response());
     }
 
-    // 2. Release-level Deduplication: Check if this id belongs to a parent release whose art is already cached
-    let (release_id, source_path): (Option<String>, Option<String>) = {
-        let conn = state.db.conn.lock();
-        let stmt = conn
-            .prepare("SELECT release_id, file_path FROM tracks WHERE id = ?1 OR file_path = ?1 LIMIT 1")
-            .ok();
-        stmt.and_then(|mut s| {
-            s.query_row(rusqlite::params![&id], |row| Ok((row.get(0)?, row.get(1)?))).ok()
-        }).unwrap_or((None, None))
-    };
+    // Use the same serialized idle permit as curate reads. Never hold it over await.
+    let (target_key, release_cover_url, mut thumb) = {
+        let Some(_idle) = state.engine.try_curate_draft_read() else {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        };
+        // 2. Release-level Deduplication: Check if this id belongs to a parent release whose art is already cached
+        let (release_id, source_path): (Option<String>, Option<String>) = {
+            let conn = state.db.conn.lock();
+            let stmt = conn
+                .prepare("SELECT release_id, file_path FROM tracks WHERE id = ?1 OR file_path = ?1 LIMIT 1")
+                .ok();
+            stmt.and_then(|mut s| {
+                s.query_row(rusqlite::params![&id], |row| Ok((row.get(0)?, row.get(1)?))).ok()
+            }).unwrap_or((None, None))
+        };
 
-    if let Some(ref rel_id) = release_id {
-        if let Some((bytes, mime)) = state.artwork_cache.get_cached_only(rel_id) {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
-            headers.insert(
-                header::CACHE_CONTROL,
-                "public, max-age=604800, immutable".parse().unwrap(),
-            );
-            return Ok((headers, bytes).into_response());
+        if let Some(ref rel_id) = release_id {
+            if let Some((bytes, mime)) = state.artwork_cache.get_cached_only(rel_id) {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, mime.parse().unwrap());
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    "public, max-age=604800, immutable".parse().unwrap(),
+                );
+                return Ok((headers, bytes).into_response());
+            }
         }
-    }
 
-    // 3. Audiophile Rule 1: Storage Bus Silence during active playback.
-    // If not in NVMe cache and playback is active, return 204 No Content immediately
-    // without reading or seeking the music library storage drives.
-    let status = state.engine.get_status();
-    if status.is_playing && !status.is_paused {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
+        // 4. Fallback: Generate thumbnail if audio engine is idle
+        let target_key = release_id.as_deref().unwrap_or(&id);
+        let resolved_source = source_path.or_else(|| {
+            let conn = state.db.conn.lock();
+            let stmt = conn
+                .prepare("SELECT file_path FROM tracks WHERE id = ?1 OR release_id = ?1 LIMIT 1")
+                .ok();
+            stmt.and_then(|mut s| {
+                s.query_row(rusqlite::params![&id], |row| row.get(0)).ok()
+            })
+        });
+        let release_cover_url: Option<String> = {
+            let conn = state.db.conn.lock();
+            let stmt = conn
+                .prepare("SELECT front_cover_url FROM releases WHERE id = ?1 LIMIT 1")
+                .ok();
+            stmt.and_then(|mut s| {
+                s.query_row(rusqlite::params![target_key], |row| row.get(0)).ok()
+            })
+        };
 
-    // 4. Fallback: Generate thumbnail if audio engine is idle
-    let target_key = release_id.as_deref().unwrap_or(&id);
-    let resolved_source = source_path.or_else(|| {
-        let conn = state.db.conn.lock();
-        let stmt = conn
-            .prepare("SELECT file_path FROM tracks WHERE id = ?1 OR release_id = ?1 LIMIT 1")
-            .ok();
-        stmt.and_then(|mut s| {
-            s.query_row(rusqlite::params![&id], |row| row.get(0)).ok()
-        })
-    });
-    let release_cover_url: Option<String> = {
-        let conn = state.db.conn.lock();
-        let stmt = conn
-            .prepare("SELECT front_cover_url FROM releases WHERE id = ?1 LIMIT 1")
-            .ok();
-        stmt.and_then(|mut s| {
-            s.query_row(rusqlite::params![target_key], |row| row.get(0)).ok()
-        })
+        let thumb = state
+            .artwork_cache
+            .get_or_create_thumbnail(target_key, resolved_source.as_deref(), release_cover_url.as_deref());
+
+        (target_key.to_owned(), release_cover_url, thumb)
     };
 
-    let mut thumb = state
-        .artwork_cache
-        .get_or_create_thumbnail(target_key, resolved_source.as_deref(), release_cover_url.as_deref());
-
-    if thumb.is_none() {
+    if thumb.is_none() && state.engine.try_curate_draft_read().is_some() {
         if let Some(ref url) = release_cover_url {
             if url.starts_with("http://") || url.starts_with("https://") {
                 if let Ok(client) = reqwest::Client::builder()
@@ -647,9 +693,12 @@ async fn get_artwork(
                     if let Ok(resp) = client.get(url).send().await {
                         if resp.status().is_success() {
                             if let Ok(raw_bytes) = resp.bytes().await {
+                                let Some(_idle) = state.engine.try_curate_draft_read() else {
+                                    return Ok(StatusCode::NO_CONTENT.into_response());
+                                };
                                 thumb = state
                                     .artwork_cache
-                                    .cache_thumbnail_from_bytes(target_key, &raw_bytes);
+                                    .cache_thumbnail_from_bytes(&target_key, &raw_bytes);
                             }
                         }
                     }

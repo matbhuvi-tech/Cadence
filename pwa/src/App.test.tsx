@@ -1,6 +1,6 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import type { CoreSnapshot } from './services/coreRemoteClient';
 
@@ -198,6 +198,7 @@ vi.mock('./hooks/useMediaSession', () => ({
 }));
 
 describe('App navigation, search round-trip, and safety guarantees', () => {
+  afterEach(() => vi.restoreAllMocks());
   beforeEach(() => {
     localStorage.clear();
     mockPlayRelease.mockClear();
@@ -208,6 +209,11 @@ describe('App navigation, search round-trip, and safety guarantees', () => {
   });
 
   it('defaults to Library, navigates Home/Library/Search without unsolicited playback, and preserves Search state across Up Next', async () => {
+    // Exercise the phone dialog, not the >=1024px inline tablet details pane.
+    vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+      media: query, matches: false, onchange: null, addListener: vi.fn(), removeListener: vi.fn(),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+    }));
     const user = userEvent.setup();
     render(<App />);
 

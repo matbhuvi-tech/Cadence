@@ -1,3 +1,4 @@
+import { matchesAudioProperties } from './audioPropertyFilters'
 import { matchesGenre } from './genreFacet'
 import {
   Track,
@@ -22,7 +23,6 @@ import {
   matchesComposer,
   matchesEra,
   matchesFormat,
-  matchesSearchText,
   resolveKnownComposer,
   detectLanguage,
   KNOWN_COMPOSERS,
@@ -44,6 +44,9 @@ export interface LibraryStats {
 export interface FacetFilterState {
   searchQuery: string
   formatFilter?: string
+  encodingFilter?: 'PCM' | 'DSD'
+  bitDepthFilter?: number
+  sampleRateFilter?: number
   eraFilter?: string
   composerFilter?: string
   languageFilter?: string
@@ -991,6 +994,9 @@ export class RelationalGraphEngine {
     return mount.isReadOnlyLocked
   }
 
+  // Cache only immutable external projections. Editing APIs use the live maps below.
+  private searchSources = new WeakMap<Track[], { releases: Release[]; text: string[] }>()
+
   // Filter & Query
   public filterTracks(filters: FacetFilterState, sourceTracks?: Track[], sourceReleases?: Release[]): Track[] {
     // Pure read-only filtering: explicit source arrays (including Core catalogs or an empty local library [])
@@ -1004,33 +1010,40 @@ export class RelationalGraphEngine {
 
     // Search query (punctuation- & whitespace-tolerant, including canonical composer fallback)
     if (filters.searchQuery && filters.searchQuery.trim()) {
-      const q = filters.searchQuery.trim()
-      result = result.filter((t) => {
-        const rel = releaseMap.get(t.releaseId)
-        const inferredComposer =
-          !t.composerName && !rel?.composerName
-            ? resolveKnownComposer(t.albumArtist || t.artistCredit || rel?.artistCredit)?.canonicalName
-            : undefined
-        return (
-          matchesSearchText(t.title, q) ||
-          matchesSearchText(t.artistCredit, q) ||
-          matchesSearchText(t.albumArtist, q) ||
-          matchesSearchText(t.composerName, q) ||
-          matchesSearchText(inferredComposer, q) ||
-          matchesSearchText(t.workTitle, q) ||
-          matchesSearchText(t.movementTitle, q) ||
-          matchesSearchText(t.folderName, q) ||
-          matchesSearchText(rel?.title, q) ||
-          matchesSearchText(rel?.artistCredit, q) ||
-          matchesSearchText(rel?.composerName, q) ||
-          matchesSearchText(rel?.folderName, q)
-        )
-      })
+      const q = filters.searchQuery.trim().toLowerCase()
+      const compact = (text: string) => text.replace(/[\s.,\-_–—'"()/\\&:]+/g, '')
+      const needle = compact(q)
+      let index = sourceTracks && this.searchSources.get(sourceTracks)
+      if (!index || !sourceReleases || index.releases !== sourceReleases) {
+        const inferred = new Map<string, string>()
+        const text = result.map(t => {
+          const rel = releaseMap.get(t.releaseId)
+          const artist = t.albumArtist || t.artistCredit || rel?.artistCredit || ''
+          if (!t.composerName && !rel?.composerName && artist && !inferred.has(artist)) {
+            inferred.set(artist, resolveKnownComposer(artist)?.canonicalName ?? '')
+          }
+          const raw = [t.title, t.artistCredit, t.albumArtist, t.composerName,
+            !t.composerName && !rel?.composerName ? inferred.get(artist) : '',
+            t.workTitle, t.movementTitle, t.folderName, rel?.title, rel?.artistCredit,
+            rel?.composerName, rel?.folderName, t.format, rel?.releaseYear].join('\0').toLowerCase()
+          return raw + '\0' + compact(raw)
+        })
+        index = { releases: sourceReleases ?? [], text }
+        if (sourceTracks && sourceReleases) this.searchSources.set(sourceTracks, index)
+      }
+      const text = index.text
+      result = result.filter((_, i) => text[i].includes(q) || (needle.length >= 2 && text[i].includes(needle)))
     }
 
     // Resolution & Format Filter
     if (filters.formatFilter) {
       result = result.filter((t) => matchesFormat(t, filters.formatFilter!))
+    }
+
+    if (filters.encodingFilter || filters.bitDepthFilter !== undefined || filters.sampleRateFilter !== undefined) {
+      result = result.filter(t => matchesAudioProperties(t, {
+        encoding: filters.encodingFilter, bitDepth: filters.bitDepthFilter, sampleRate: filters.sampleRateFilter,
+      }))
     }
 
     // Recording Era Filter

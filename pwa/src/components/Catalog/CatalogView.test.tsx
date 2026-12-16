@@ -40,6 +40,7 @@ it('loads and searches albums beyond the first 2,000 releases', async () => {
   render(<CatalogView token="paging-test" onPlayRelease={vi.fn()} onQueueRelease={vi.fn()} onPlayTrack={vi.fn()} onQueueTrack={vi.fn()} />)
   await waitFor(() => expect(fetchReleases).toHaveBeenCalledTimes(11))
   await userEvent.type(screen.getByPlaceholderText(/search/i), 'Album 2050')
+  await userEvent.click(screen.getByRole('button', {name: 'Albums'}))
   expect(await screen.findByText('Album 2050')).toBeInTheDocument()
 })
 
@@ -85,6 +86,7 @@ it('distinguishes an empty library from a search with no matches', async () => {
   render(<CatalogView token="populated-library" {...props} />)
   expect(await screen.findByText('Blue Train')).toBeInTheDocument()
   await userEvent.type(screen.getByPlaceholderText(/search/i), 'Nonexistent Album')
+  await userEvent.click(screen.getByRole('button', {name: 'Albums'}))
   expect(await screen.findByText('No releases found')).toBeInTheDocument()
 })
 
@@ -119,4 +121,26 @@ it('shows connect prompt when Core catalog is unavailable and incomplete notice 
   await userEvent.type(screen.getByPlaceholderText(/search/i), 'Nonexistent Core Album')
   expect(await screen.findByText('Results may be incomplete')).toBeInTheDocument()
   expect(screen.queryByText('No releases found')).not.toBeInTheDocument()
+})
+
+it('shows matches beyond 60 in grouped Tracks, preserving play and queue targets', async () => {
+  const release = {id:'r',title:'Soundtrack',artistCredit:'Composer',folderPath:'',folderName:'',isCompilation:false,hasDsd:false,hasHighRes:false,hasFlac:true}
+  const tracks = Array.from({length:150},(_,i)=>({id:String(i),releaseId:'r',filePath:String(i),fileName:'x',title:'Song '+i,artistCredit:'S.Janaki',albumTitle:'Soundtrack',durationSecs:120,format:'FLAC',hasEmbeddedArt:true,isOnline:true}))
+  const play = vi.fn(), queue = vi.fn()
+  render(<CatalogView token="large" engineKind="core" coreReleases={[release]} coreTracksByRelease={new Map([['r',tracks]])}
+    onPlayRelease={vi.fn()} onQueueRelease={vi.fn()} onPlayTrack={play} onQueueTrack={queue} />)
+  const field = screen.getByLabelText('Search library')
+  await userEvent.type(field,'S. Jana')
+  expect(screen.getByText('150 tracks')).toBeInTheDocument()
+  expect(screen.getAllByRole('button',{name:/^Play Song/}).length).toBeLessThan(35)
+  await userEvent.click(screen.getByRole('button',{name:'Collapse all'}))
+  expect(screen.queryByText('Song 0')).toBeNull()
+  await userEvent.click(screen.getByRole('button',{name:'Expand all'}))
+  await userEvent.clear(field)
+  expect(screen.getByRole('button',{name:'Albums'})).toHaveAttribute('aria-pressed','true')
+  await userEvent.type(field,'Song 149')
+  await userEvent.click(screen.getByRole('button',{name:'Play Song 149'}))
+  await userEvent.click(screen.getByRole('button',{name:'Queue Song 149'}))
+  expect(play).toHaveBeenCalledWith('149')
+  expect(queue).toHaveBeenCalledWith('149',false)
 })

@@ -245,6 +245,9 @@ export interface FacetSelections {
   composer?: string
   language?: string
   format?: string
+  encoding?: 'PCM' | 'DSD'
+  bitDepth?: number
+  sampleRate?: number
   genre?: string
   ensemble?: string
   mastering?: string

@@ -12,7 +12,6 @@ import { HomeView } from './components/Home/HomeView';
 import { MusicRequest } from './MusicRequest';
 import { CatalogView } from './components/Catalog/CatalogView';
 import { AlbumModal } from './components/Catalog/AlbumModal';
-import { SearchView, type SearchScope } from './components/Search/SearchView';
 import { projectCoreCatalogToReleases } from './services/coreRemoteClient';
 import { QueueView } from './components/Queue/QueueView';
 import { PairingView } from './components/Connection/PairingView';
@@ -37,8 +36,6 @@ export function App() {
   const [showLeaveCorePrompt, setShowLeaveCorePrompt] = useState<boolean>(false);
   const [selectedRelease, setSelectedRelease] = useState<DbRelease | null>(null);
   const [librarySelectedRelease, setLibrarySelectedRelease] = useState<DbRelease | null>(null);
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const [searchScope, setSearchScope] = useState<SearchScope>('all');
   const [libraryArtistFilter, setLibraryArtistFilter] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -68,7 +65,7 @@ export function App() {
     leaveCoreAndClear,
     trustObservedCertificate,
     coreSnapshot,
-    coreCatalogTracks,
+    coreCatalogTracks, searchCoreTracks, loadFullCatalog, resultSelection,
     outputLabel,
     lockScreenControls,
     setLockScreenControls,
@@ -229,7 +226,11 @@ export function App() {
   const handleSelectTab = (tab: TabId) => {
     setIsQueueOpen(false);
     setSelectedRelease(null);
-    setActiveTab(tab);
+    if (tab === 'search') {
+      setLibrarySelectedRelease(null);
+      setActiveTab('library');
+      requestAnimationFrame(() => document.getElementById('remote-library-search')?.focus());
+    } else setActiveTab(tab);
   };
 
   // Pairing / Engine Discovery Screen when unpaired or switching engines
@@ -316,9 +317,7 @@ export function App() {
         </div>
       )}
 
-      {activeTab === 'home' && isConnected && coreSnapshot && activeProfile.engineKind === 'core' &&
-        <MusicRequest key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
-          snapshot={coreSnapshot} enqueue={queuePreview} submitSession={queueSession} />}
+
       {/* Adaptive Workspace: Left Rail (Tablet/Desktop) + Main Destination */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <TabBar activeTab={activeTab} onSelectTab={handleSelectTab} variant="rail" />
@@ -348,6 +347,13 @@ export function App() {
 
           <div className={activeTab === 'library' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
             <CatalogView
+              key={sharedCatalog.cacheKey}
+              searchPage={activeProfile.engineKind === "core" && activeProfile.capabilities?.includes("catalog.paged_search") && sharedCatalog.catalogIncomplete ? searchCoreTracks : undefined}
+              loadFullCatalog={loadFullCatalog}
+              resultSelection={activeProfile.engineKind === 'core' ? resultSelection : undefined}
+              askMusic={isConnected && coreSnapshot && activeProfile.engineKind === 'core' ? query =>
+                <MusicRequest key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
+                  libraryQuery={query} snapshot={coreSnapshot} enqueue={queuePreview} submitSession={queueSession} /> : undefined}
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}
@@ -367,37 +373,6 @@ export function App() {
               onTriggerToast={showToast}
               getLastCommandError={getLastCommandError}
               onManageFolders={canManageFolders ? () => setIsFoldersOpen(true) : undefined}
-            />
-          </div>
-
-          <div className={activeTab === 'search' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-            <SearchView
-              releases={sharedCatalog.releases}
-              coreTracksByRelease={coreTracksByRelease}
-              engineKind={activeProfile.engineKind}
-              token={token}
-              baseUrl={baseUrl}
-              loading={sharedCatalog.loading}
-              loadError={sharedCatalog.loadError}
-              catalogAvailable={sharedCatalog.catalogAvailable}
-              catalogIncomplete={sharedCatalog.catalogIncomplete}
-              query={searchQuery}
-              onChangeQuery={setSearchQuery}
-              scope={searchScope}
-              onChangeScope={setSearchScope}
-              onRetry={() => sharedCatalog.refresh(true)}
-              onOpenRelease={handleOpenRelease}
-              onOpenArtistInLibrary={(artist) => {
-                setLibraryArtistFilter(artist);
-                setSelectedRelease(null);
-                setLibrarySelectedRelease(null);
-                setIsQueueOpen(false);
-                setActiveTab('library');
-              }}
-              onPlayTrack={playTrack}
-              onQueueTrack={queueTrack}
-              onTriggerToast={showToast}
-              getLastCommandError={getLastCommandError}
             />
           </div>
 

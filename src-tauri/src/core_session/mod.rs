@@ -222,6 +222,10 @@ pub struct SessionOwner<R> {
 }
 
 impl<R: Renderer> SessionOwner<R> {
+    pub(crate) fn catalog_tracks(&self) -> &[CatalogTrack] {
+        &self.catalog
+    }
+
     /// Constant-size activity observation for storage admission. Never serialize
     /// the catalog or queue merely to check the playback guard.
     pub fn activity(&self) -> &'static str {

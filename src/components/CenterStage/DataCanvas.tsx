@@ -1,11 +1,12 @@
 import { GenreFilterTree } from '../common/GenreFilterTree'
+import { parseFacetTokens } from '../../core/searchIntentClassifier'
 import { genreOptions } from '../../core/genreFacet'
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Layers,
   Table,
   FolderTree,
-  Search,
+  Search, Mic,
   Sparkles,
   ShieldAlert,
   X,
@@ -42,7 +43,9 @@ interface DataCanvasProps {
   onViewModeChange: (mode: CanvasViewMode) => void
   albumDisplayMode?: AlbumDisplayMode
   onAlbumDisplayModeChange?: (mode: AlbumDisplayMode) => void
+  resultsQuery?: string
   searchQuery: string
+  onAskMusic?: () => void
   onSearchChange: (q: string) => void
 
   works: Work[]
@@ -119,16 +122,22 @@ function FilterEditor({ facets, onFacetChange, closeFilters, availableLanguages,
   genreSourceReleases: Release[]
 }) {
   const [draftFacets, setDraftFacets] = useState<FacetSelections>(() => ({ ...facets }))
-  const [showMoreFilters, setShowMoreFilters] = useState(false)
+  const audioOptions = useMemo(() => {
+    const source = mountAndFolderScopedTracks ?? tracks
+    return {
+      bitDepths: [...new Set(source.map(track => track.bitDepth).filter((value): value is number => typeof value === 'number' && value > 0))].sort((a, b) => a - b),
+      sampleRates: [...new Set(source.map(track => track.sampleRate).filter((value): value is number => typeof value === 'number' && value > 0))].sort((a, b) => a - b),
+    }
+  }, [mountAndFolderScopedTracks, tracks])
+  const selectionCount = [draftFacets.era, draftFacets.language, draftFacets.genre, draftFacets.composer, draftFacets.ensemble, draftFacets.format, draftFacets.encoding, draftFacets.bitDepth, draftFacets.sampleRate, draftFacets.mastering, draftFacets.reviewStatus === 'staged', draftFacets.favoritesOnly].filter(Boolean).length
   return (
-<aside id="catalog-filter-editor" aria-label="Catalog filters" className="w-[min(22rem,42%)] shrink-0 flex flex-col border-r border-white/10 bg-[#16171D] text-xs"><div className="flex-1 space-y-4 overflow-y-auto p-3">
+    <aside id="catalog-filter-editor" aria-label="Catalog filters" className="w-[min(22rem,42%)] shrink-0 min-h-0 flex flex-col border-r border-white/10 bg-[#16171D] pb-28 text-xs">
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
           {/* Era Row */}
-          <div className="space-y-1.5">
-            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Era:
-            </span>
+          <details open className="space-y-1.5 border-b border-white/10 pb-3">
+            <summary className="cursor-pointer py-2 font-semibold text-zinc-100">Era {draftFacets.era && <span className="ml-2 text-amber-300">1 selected</span>}</summary>
             <div className="flex items-center gap-1 flex-wrap">
-              {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s'].map((era) => (
+              {['1960s', '1970s', '1980s', '1990s', '2000s', '2010s', '2020s', 'unknown'].map((era) => (
                 <button
                   key={era}
                   autoFocus={era === '1960s'}
@@ -139,53 +148,15 @@ function FilterEditor({ facets, onFacetChange, closeFilters, availableLanguages,
                     : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
                     }`}
                 >
-                  {era}
+                  {era === 'unknown' ? 'Unknown year' : era}
                 </button>
               ))}
             </div>
-          </div>
-
-          {/* Format Row */}
-          <div className="space-y-1.5">
-            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Format:
-            </span>
-            <div className="flex items-center gap-1 flex-wrap">
-              {[
-                { label: '24-bit Hi-Res', val: '24-bit Hi-Res' },
-                { label: 'Native DSD', val: 'DSD' },
-                { label: 'WAV', val: 'WAV' },
-                { label: 'FLAC', val: 'FLAC' },
-                { label: 'AIFF', val: 'AIFF' },
-                { label: 'ALAC', val: 'ALAC' },
-              ].map((f) => {
-                const isFormatActive =
-                  draftFacets.format === f.val ||
-                  (f.val === 'DSD' && (draftFacets.format === 'DSD256' || draftFacets.format === 'Native DSD')) ||
-                  (f.val === '24-bit Hi-Res' && (draftFacets.format === 'high_res_24bit' || draftFacets.format === '24-bit Hi-Res'))
-                return (
-                  <button
-                    key={f.val}
-                    aria-pressed={isFormatActive}
-                    onClick={() => setDraftFacets({ ...draftFacets, format: isFormatActive ? undefined : f.val })}
-                    className={`px-2.5 py-1 rounded-full text-xs font-mono transition-all cursor-pointer ${isFormatActive
-                      ? 'bg-white text-black font-semibold shadow-sm'
-                      : 'bg-white/[0.04] hover:bg-white/[0.08] text-[#8E8E93] hover:text-white border border-white/[0.05]'
-                      }`}
-                  >
-                    {f.label}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
+          </details>
           {/* Dynamic Language Row */}
-          {availableLanguages.length > 0 && (
-            <div className="space-y-1.5">
-              <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-                Language:
-              </span>
+          {(
+            <details open className="space-y-1.5 border-b border-white/10 pb-3">
+              <summary className="cursor-pointer py-2 font-semibold text-zinc-100">Language {draftFacets.language && <span className="ml-2 text-amber-300">1 selected</span>}</summary>
               <div className="flex items-center gap-1 flex-wrap">
                 {availableLanguages.map((lang) => {
                   const isLangActive = draftFacets.language?.toLowerCase() === lang.toLowerCase()
@@ -204,12 +175,13 @@ function FilterEditor({ facets, onFacetChange, closeFilters, availableLanguages,
                   )
                 })}
               </div>
-            </div>
+            </details>
           )}
 
-          {availableGenres.length > 0 && (
-            <div>
-              <span className="font-mono text-[10px] uppercase text-zinc-400">Genre</span>
+
+          {(
+            <details className="border-b border-white/10 pb-3">
+              <summary className="cursor-pointer py-2 font-semibold text-zinc-100">Genre</summary>
               <GenreFilterTree
                 options={availableGenres}
                 selected={draftFacets.genre}
@@ -217,14 +189,35 @@ function FilterEditor({ facets, onFacetChange, closeFilters, availableLanguages,
                 onSelect={genre => setDraftFacets({ ...draftFacets, genre })}
                 onExactChange={genreExact => setDraftFacets({ ...draftFacets, genreExact })}
               />
-            </div>
+            </details>
           )}
 
+
+        <FacetedFilters category="unique" facets={draftFacets} onFacetChange={setDraftFacets} onReset={() => setDraftFacets({})} tracks={mountAndFolderScopedTracks ?? tracks} releases={genreSourceReleases} />
+          {/* Format Row */}
+          <details className="space-y-1.5 border-b border-white/10 pb-3">
+            <summary className="cursor-pointer py-2 font-semibold text-zinc-100">Audio Format & Resolution</summary>
+            <div className="grid gap-3 py-2">
+              <label className="grid gap-1 text-zinc-300">File format
+                <select aria-label="File format" value={draftFacets.format ?? ''} onChange={event => setDraftFacets({ ...draftFacets, format: event.target.value || undefined })} className="rounded border border-white/10 bg-zinc-900 p-2 text-white">
+                  <option value="">Any format</option>{['WAV', 'FLAC', 'AIFF', 'ALAC', 'MP3'].map(value => <option key={value} value={value}>{value}</option>)}
+                  {draftFacets.format && !['WAV', 'FLAC', 'AIFF', 'ALAC', 'MP3'].includes(draftFacets.format) && <option value={draftFacets.format}>{draftFacets.format} (legacy)</option>}
+                </select>
+              </label>
+              <label className="grid gap-1 text-zinc-300">Encoding
+                <select aria-label="Encoding" value={draftFacets.encoding ?? ''} onChange={event => setDraftFacets({ ...draftFacets, encoding: (event.target.value || undefined) as 'PCM' | 'DSD' | undefined })} className="rounded border border-white/10 bg-zinc-900 p-2 text-white"><option value="">Any encoding</option><option>PCM</option><option>DSD</option></select>
+              </label>
+              <label className="grid gap-1 text-zinc-300">Bit depth
+                <select aria-label="Bit depth" value={draftFacets.bitDepth ?? ''} onChange={event => setDraftFacets({ ...draftFacets, bitDepth: event.target.value ? Number(event.target.value) : undefined })} className="rounded border border-white/10 bg-zinc-900 p-2 text-white"><option value="">Any bit depth</option>{audioOptions.bitDepths.map(value => <option key={value} value={value}>{value}-bit</option>)}</select>
+              </label>
+              <label className="grid gap-1 text-zinc-300">Sample rate
+                <select aria-label="Sample rate" value={draftFacets.sampleRate ?? ''} onChange={event => setDraftFacets({ ...draftFacets, sampleRate: event.target.value ? Number(event.target.value) : undefined })} className="rounded border border-white/10 bg-zinc-900 p-2 text-white"><option value="">Any sample rate</option>{audioOptions.sampleRates.map(value => <option key={value} value={value}>{value.toLocaleString()} Hz</option>)}</select>
+              </label>
+            </div>
+          </details>
           {/* Review Status Row */}
-          <div className="space-y-1.5">
-            <span className="block font-mono text-[10px] uppercase text-[#8E8E93] font-semibold shrink-0">
-              Review:
-            </span>
+          <details className="space-y-1.5 border-b border-white/10 pb-3">
+            <summary className="cursor-pointer py-2 font-semibold text-zinc-100">Review Status</summary>
             <div className="flex items-center gap-1 flex-wrap">
               <button
                 onClick={() =>
@@ -247,15 +240,13 @@ function FilterEditor({ facets, onFacetChange, closeFilters, availableLanguages,
 
 
             </div>
-          </div>
-          <details onToggle={event => setShowMoreFilters(event.currentTarget.open)}><summary className="cursor-pointer text-zinc-200">More filters</summary>
-            {showMoreFilters && <FacetedFilters facets={draftFacets} onFacetChange={setDraftFacets} onReset={() => setDraftFacets({})} tracks={mountAndFolderScopedTracks ?? tracks} releases={genreSourceReleases} />}
-          </details></div>
-          <div className="flex gap-2 border-t border-white/10 p-3">
-            <button type="button" onClick={closeFilters} className="rounded-lg px-3 py-2 text-white">Cancel</button>
-            <button type="button" onClick={() => { onFacetChange?.(draftFacets); closeFilters() }} className="rounded-lg bg-amber-400 px-3 py-2 font-semibold text-black">Show results</button>
-          </div>
-        </aside>
+          </details>
+      </div>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/10 p-3">
+        <button type="button" onClick={closeFilters} className="rounded-lg px-3 py-2 text-white">Cancel</button>
+        <button type="button" onClick={() => { onFacetChange?.(draftFacets); closeFilters() }} className="rounded-lg bg-amber-400 px-3 py-2 font-semibold text-black">Apply filters ({selectionCount})</button>
+      </div>
+    </aside>
   )
 }
 
@@ -265,6 +256,8 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   albumDisplayMode = 'album_first',
   onAlbumDisplayModeChange,
   searchQuery,
+  resultsQuery = searchQuery,
+  onAskMusic,
   onSearchChange,
   works,
   releases,
@@ -324,6 +317,21 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
 
   const [coverSortBy, setCoverSortBy] = useState<SortBy>('year_desc')
   const [coverCardSize, setCoverCardSize] = useState<CardSize>('standard')
+  const previousBrowse = useRef<{ mode: CanvasViewMode; tab: EntityTab; album?: string | null } | null>(null)
+  const changeQuery = (text: string) => {
+    if (text.trim() && !searchQuery.trim()) {
+      previousBrowse.current = { mode: viewMode, tab: activeCoverTab, album: selectedAlbumId }
+      onSelectAlbumId?.(null)
+      onViewModeChange('virtual_table')
+    } else if (!text.trim() && previousBrowse.current) {
+      const { mode, tab, album } = previousBrowse.current
+      previousBrowse.current = null
+      onViewModeChange(mode)
+      setActiveCoverTab(tab)
+      onSelectAlbumId?.(album ?? null)
+    }
+    onSearchChange(text)
+  }
   const inlineSearchInputRef = useRef<HTMLInputElement>(null)
 
   // Derive distinct canonical albums, artist, and composer counts with 1:1 parity
@@ -357,6 +365,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
 
   // Dynamically detect non-zero languages across the mount/folder catalog scope
   const availableLanguages = useMemo(() => {
+    if (!isFilterShelfOpen) return []
     const sourceTracks = mountAndFolderScopedTracks && mountAndFolderScopedTracks.length > 0 ? mountAndFolderScopedTracks : tracks
     const langCounts = new Map<string, number>()
     const releaseMap = new Map<string, Release>()
@@ -386,7 +395,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
     return Array.from(langCounts.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([lang]) => lang)
-  }, [mountAndFolderScopedTracks, tracks, releases])
+  }, [isFilterShelfOpen, mountAndFolderScopedTracks, tracks, releases])
 
   const availableGenres = useMemo(() => genreOptions(
     groupAlbumReleases(genreSourceReleases, splitReleaseIds)
@@ -458,9 +467,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   // Active filter count and tokens
   const activeTokens = useMemo(() => {
     const tokens: { key: keyof FacetSelections | 'search'; label: string; value: string }[] = []
-    if (searchQuery.trim()) {
-      tokens.push({ key: 'search', label: 'Search', value: searchQuery.trim() })
-    }
+
     if (facets.reviewStatus === 'staged') {
       tokens.push({ key: 'reviewStatus', label: 'Review', value: 'Staged for Review' })
     }
@@ -473,6 +480,9 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
     if (facets.format) {
       tokens.push({ key: 'format', label: 'Format', value: facets.format })
     }
+    if (facets.encoding) tokens.push({ key: 'encoding', label: 'Encoding', value: facets.encoding })
+    if (facets.bitDepth) tokens.push({ key: 'bitDepth', label: 'Bit depth', value: facets.bitDepth + '-bit' })
+    if (facets.sampleRate) tokens.push({ key: 'sampleRate', label: 'Sample rate', value: facets.sampleRate.toLocaleString() + ' Hz' })
     if (facets.mastering) {
       tokens.push({ key: 'mastering', label: 'Tier', value: facets.mastering === 'audiophile_dr14' ? 'DR14+' : facets.mastering === 'high_res_24bit' ? '24-bit Hi-Res' : facets.mastering })
     }
@@ -489,7 +499,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
       tokens.push({ key: 'ensemble', label: 'Performer', value: facets.ensemble })
     }
     return tokens
-  }, [searchQuery, facets])
+  }, [facets])
 
   const handleRemoveToken = (tokenKey: keyof FacetSelections | 'search') => {
     if (tokenKey === 'search') {
@@ -525,7 +535,28 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
 
   return (
     <main ref={containerRef} className="flex-1 min-h-0 flex flex-col h-full overflow-hidden bg-[#0C0D10] select-none">
-      {/* 1. Sleek macOS Sub-Toolbar */}
+      <div className="mx-auto flex w-full max-w-2xl items-center gap-2 px-5 pt-3 pb-1">
+        <div className="flex w-full items-center rounded-2xl bg-[#20232a] border border-white/10 focus-within:border-[#D4AF37]/60 px-3 gap-3">
+          <Search className="w-4 text-zinc-400" />
+          <input id="library-search" ref={inlineSearchInputRef} value={searchQuery}
+            aria-label="Search music" placeholder={onAskMusic ? 'Search music or describe what you want to hear' : 'Search tracks, albums, artists or composers'}
+            className="flex-1 min-w-0 h-11 text-sm text-white outline-none bg-transparent"
+            onChange={e => changeQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === 'Escape') { e.stopPropagation(); if (searchQuery) changeQuery(''); else e.currentTarget.blur() }
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && searchQuery.trim()) {
+                const intent = parseFacetTokens(searchQuery)
+                if (intent && onFacetChange) {
+                  onFacetChange({ ...facets, ...intent.facets })
+                  onSearchChange(intent.residualQuery)
+                } else if (onAskMusic && resultsQuery === searchQuery && !tracks.length) onAskMusic()
+              }
+            }} />
+          {searchQuery ? <button title="Clear search" onClick={() => changeQuery('')}><X className="w-4" /></button> :
+            <kbd className="text-xs text-zinc-400">Ctrl+F</kbd>}
+          {onAskMusic && <button title="Ask for music by text or voice" onClick={onAskMusic} className="rounded-full bg-amber-200 p-2 text-black"><Mic className="w-4 h-4" /></button>}
+        </div>
+      </div>
       <header className="px-6 py-2.5 border-b border-white/[0.05] bg-[#121316]/70 backdrop-blur-2xl flex items-center justify-between gap-4 flex-nowrap shrink-0 z-20">
         {/* Left: View Title or Translucent Entity Switcher & Active Filter Tokens */}
         <div className="flex items-center gap-3 min-w-0 flex-1 overflow-hidden">
@@ -555,36 +586,6 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
               {viewTitle}
             </span>
           )}
-
-          {/* Decoupled In-Place Filter Input (⌘F) */}
-          <div className="relative flex items-center min-w-0 shrink">
-            <Search className="w-3.5 h-3.5 text-[#8E8E93] absolute left-2.5 pointer-events-none" />
-            <input
-              ref={inlineSearchInputRef}
-              type="text"
-              value={searchQuery}
-              onChange={(e) => onSearchChange(e.target.value)}
-              placeholder={
-                viewMode === 'virtual_table'
-                  ? 'Filter tracks (⌘F)...'
-                  : activeCoverTab === 'artists'
-                    ? 'Filter artists (⌘F)...'
-                    : activeCoverTab === 'composers'
-                      ? 'Filter composers (⌘F)...'
-                      : 'Filter in-place (⌘F)...'
-              }
-              className={`pl-8 pr-7 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.07] border border-white/[0.08] focus:border-[#D4AF37]/50 text-xs text-white placeholder:text-[#636366] focus:outline-none min-w-0 transition-all font-sans truncate ${tier === 'wide' ? 'w-44' : tier === 'compact' ? 'w-32' : 'w-24 focus:w-40'}`}
-            />
-            {searchQuery && (
-              <button
-                onClick={() => onSearchChange('')}
-                className="absolute right-2 text-[#8E8E93] hover:text-white p-0.5 cursor-pointer"
-                title="Clear inline filter"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
 
           {activeTokens.length > 0 && (
             <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 max-w-xl">
@@ -915,6 +916,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
             {viewMode === 'virtual_table' && (
               <div className="w-full h-full max-w-[2000px] mx-auto flex flex-col min-h-0">
                 <VirtualDataTable
+                  query={resultsQuery}
                   tracks={tracks}
                   releases={releases}
                   albumDisplayMode={albumDisplayMode}

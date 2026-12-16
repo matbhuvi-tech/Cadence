@@ -67,6 +67,18 @@ test.describe.serial('Cadence Cross-Platform E2E: Desktop + PWA + cadence-headle
       )
       .toBe(true)
 
+    await desktopPage.keyboard.press('Control+k')
+    const search = desktopPage.getByRole('textbox', { name: 'Search music' })
+    await expect(search).toBeFocused()
+    await search.fill('Variation 01')
+    await expect(desktopPage.getByText('Variation 01', {exact:true}).first()).toBeVisible()
+    await desktopPage.getByRole('button', {name:'Collapse All', exact:true}).first().click()
+    await expect(desktopPage.getByText('Variation 01', {exact:true})).toHaveCount(0)
+    await desktopPage.getByRole('button', {name:'Expand All', exact:true}).first().click()
+    await expect(desktopPage.getByText('Variation 01', {exact:true}).first()).toBeVisible()
+    await search.press('Escape')
+    await expect(symphonyCards).toHaveCount(2)
+
     // Connecting to an idle engine must not auto-play
     const snapRes = await fetch(`${stack.coreUrl}/v1/core`, {
       method: 'POST',
@@ -236,6 +248,10 @@ test.describe.serial('Cadence Cross-Platform E2E: Desktop + PWA + cadence-headle
     await expect(pwaPage.locator('body')).toContainText('ROSE-RS130')
 
     // Switch PWA to Up Next / Queue view and verify dual-controller queue parity & real audio format badges
+    const mobileSearch = pwaPage.getByLabel('Search library')
+    await mobileSearch.fill('Variation 01')
+    await expect(pwaPage.getByRole('button', {name:'Play Variation 01',exact:true}).first()).toBeVisible()
+    await mobileSearch.clear()
     await pwaPage.getByRole('button', { name: /Up Next/i }).click()
     await expect(pwaPage.locator('body')).toContainText('Playback Queue')
     await expect(pwaPage.locator('body')).toContainText('Goldberg Variations')

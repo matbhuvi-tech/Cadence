@@ -166,3 +166,8 @@ export async function sendRemoteCommand(
     return false;
   }
 }
+
+export async function searchLocalTracks(token: string, baseUrl: string | undefined, query: string, offset: number) {
+  return requestJson<{ tracks: DbTrack[]; total: number }>(
+    '/api/remote/library/search?query=' + encodeURIComponent(query) + '&offset=' + offset, token, baseUrl);
+}

@@ -8,7 +8,6 @@ import {
   Layers,
   Table,
   Sparkles,
-  Command,
   ShieldCheck,
   RotateCcw,
   Music4,
@@ -23,7 +22,6 @@ import {
   Settings,
   SlidersHorizontal,
   Activity,
-  Mic,
 } from 'lucide-react'
 import { Track, Release, Work, Credit, StorageMount, AuditIssue, AlbumDisplayMode, Playlist, ActiveEntityScope, NavigationAnchor } from './core/types'
 import { graphEngine, FacetFilterState } from './core/graphEngine'
@@ -338,6 +336,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   const [viewMode, setViewMode] = useState<CanvasViewMode>('cover_grid')
   const [albumDisplayMode, setAlbumDisplayMode] = useState<AlbumDisplayMode>('album_first')
   const [searchQuery, setSearchQuery] = useState('')
+  const libraryQuery = React.useDeferredValue(searchQuery)
   const [facets, setFacets] = useState<FacetSelections>({})
   const [activeTriageFilter, setActiveTriageFilter] = useState<string | undefined>()
   const [selectedMountId, setSelectedMountId] = useState<string | undefined>()
@@ -923,7 +922,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
 
   // Whether any filters are currently active on the Virtual Grid
   const isGridFilterActive = Boolean(
-    searchQuery.trim() ||
+    libraryQuery.trim() ||
     selectedMountId ||
     selectedFolderFilter ||
     facets.era ||
@@ -972,7 +971,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       })
     }
     const filterState: FacetFilterState = {
-      searchQuery,
+      searchQuery: libraryQuery,
       formatFilter: facets.format,
       eraFilter: facets.era,
       composerFilter: facets.composer,
@@ -1001,7 +1000,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       result = result.filter((t) => favoriteReleaseIds.has(t.releaseId))
     }
     return result
-  }, [isCoreActive, topMode, searchQuery, facets, selectedMountId, selectedFolderFilter, tracks, releases, works, auditIssues, storageMounts, stagedReleaseIds])
+  }, [isCoreActive, topMode, libraryQuery, facets, selectedMountId, selectedFolderFilter, tracks, releases, works, auditIssues, storageMounts, stagedReleaseIds])
 
   // 2. Dynamic hygiene diagnostics & health score scoped to the active grid slice
   const scopedAuditResult = useMemo(() => {
@@ -1404,9 +1403,13 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   // Keyboard shortcut listener
   useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'k' || (e.shiftKey && e.key.toLowerCase() === 'p'))) {
         e.preventDefault()
-        setIsCommandBarOpen((prev) => !prev)
+        if (e.shiftKey) setIsCommandBarOpen((prev) => !prev)
+        else {
+          setTopMode('library')
+          requestAnimationFrame(() => document.getElementById('library-search')?.focus())
+        }
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'o') {
         e.preventDefault()
         setIsImportModalOpen(true)
@@ -1669,30 +1672,6 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
 
         {/* Right Toolbar Actions */}
         <div className="flex items-center gap-2">
-          {/* Ask for Music (Voice / Text Recommendation) Trigger */}
-          {isCoreActive && activeCoreSnapshot && (
-            <button
-              onClick={() => setIsAskMusicOpen(true)}
-              title="Ask for music (Voice or text search)"
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-[#D4AF37]/10 hover:bg-[#D4AF37]/20 border border-[#D4AF37]/30 text-[11px] text-[#D4AF37] hover:text-[#F0CF65] transition-all cursor-pointer"
-            >
-              <Mic className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Ask</span>
-            </button>
-          )}
-
-          {/* Unified Spotlight Search Trigger */}
-          <button
-            data-tutorial-id="btn-spotlight-cmd"
-            onClick={() => setIsCommandBarOpen(true)}
-            title="Spotlight Search & Command Palette (⌘K)"
-            className="flex items-center gap-2 px-2.5 py-1 rounded-[7px] bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-[11px] text-[#8E8E93] hover:text-[#EDEDED] transition-all cursor-pointer"
-          >
-            <Command className="w-3.5 h-3.5 text-[#8E8E93]" />
-            <span className="hidden sm:inline">Search</span>
-            <kbd className="text-[10px] px-1 py-0.2 rounded bg-black/40 text-[#636366] font-mono">⌘K</kbd>
-          </button>
-
           {/* Background Save Queue status pill */}
           {(topMode !== 'curate' || curateQueueHost) && <CommitStatusPill
             portalTarget={topMode === 'curate' ? curateQueueHost : null}
@@ -2210,7 +2189,9 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                   albumDisplayMode={albumDisplayMode}
                   onAlbumDisplayModeChange={setAlbumDisplayMode}
                   searchQuery={searchQuery}
+                  resultsQuery={libraryQuery}
                   onSearchChange={setSearchQuery}
+                  onAskMusic={isCoreActive && activeCoreSnapshot ? () => setIsAskMusicOpen(true) : undefined}
                   works={isCoreActive ? [] : works}
                   releases={displayedReleases}
                   tracks={filteredTracks}
@@ -2340,7 +2321,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
         isOpen={isCommandBarOpen}
         onClose={() => setIsCommandBarOpen(false)}
         commands={commands}
-        initialQuery={searchQuery}
+        initialQuery=">"
         onSelectEntity={(entity) => {
           // Safe navigation: drills into Listen album view & focuses track without mutating playback
           if (entity.type === 'album') {
@@ -2653,6 +2634,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       {isCoreActive && activeCoreSnapshot && (
         <AskMusicModal
           isOpen={isAskMusicOpen}
+          initialText={searchQuery}
           onClose={() => setIsAskMusicOpen(false)}
           libraryId={activeCoreSnapshot.libraryId}
           currentTrackId={

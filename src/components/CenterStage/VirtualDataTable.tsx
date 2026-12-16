@@ -27,7 +27,11 @@ import { useOptionalEngineController } from '../../context/EngineControllerConte
 import { backdropAnalyzer } from '../../services/backdropAnalyzer'
 import { FEATURES } from '../../config/features'
 
+import { useTrackWindow } from '../../core/trackWindow'
+const metrics = { header: 106, columns: 38, row: 58, gap: 16 }
+
 interface VirtualDataTableProps {
+  query?: string
   tracks: Track[]
   releases?: Release[]
   albumDisplayMode?: AlbumDisplayMode
@@ -73,11 +77,13 @@ interface ReleaseGroup {
   sampleRates: string[]
   avgDr: number
   tracks: Track[]
+  rowHeight: number
   stagedCount: number
 }
 
 export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
   tracks,
+  query = '',
   releases = [],
   albumDisplayMode = 'album_first',
   selectedTrackId,
@@ -113,6 +119,25 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
     return list
   }, [tracks, sortField, sortOrder])
 
+  const lookup = useMemo(() => {
+    const map = new Map<string, Release>()
+    for (const r of releases) {
+      const put = (key: string) => { if (!map.has(key)) map.set(key, r) }
+      put('id:' + r.id)
+      if (r.masterReleaseId) {
+        put('master:' + r.masterReleaseId)
+        if (r.variants?.some(v => v.isCurrentMaster)) put('active:' + r.masterReleaseId)
+      }
+      if (r.folderPath) put('path:' + r.folderPath)
+      if (r.title) put('album:' + r.title)
+      if (r.folderName) {
+        put(JSON.stringify([r.folderName, 'artist', r.artistCredit]))
+        put(JSON.stringify([r.folderName, 'title', r.title]))
+      }
+    }
+    return map
+  }, [releases])
+
   // Hierarchical Release & Folder Groups
   const releaseGroups = useMemo<ReleaseGroup[]>(() => {
     const groupMap = new Map<string, Track[]>()
@@ -133,31 +158,19 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
     const groups: ReleaseGroup[] = []
 
     groupMap.forEach((groupTracks, key) => {
-      // 1. Exact match by master release ID (current master variant preferred) or release ID
-      let rel = releases?.find((r) => r.masterReleaseId === key && r.variants?.some((v) => v.isCurrentMaster))
-      if (!rel) {
-        rel = releases?.find((r) => r.masterReleaseId === key)
+      let rel = lookup.get('active:' + key) ?? lookup.get('master:' + key) ?? lookup.get('id:' + key)
+      for (const t of groupTracks) {
+        if (rel) break
+        if (t.folderPath) rel = lookup.get('path:' + t.folderPath)
       }
-      if (!rel) {
-        rel = releases?.find((r) => r.id === key)
+      for (const t of groupTracks) {
+        if (rel) break
+        if (t.pendingSidecarEdits?.album) rel = lookup.get('album:' + t.pendingSidecarEdits.album)
       }
-      // 2. Exact match by folder path
-      if (!rel) {
-        rel = releases?.find((r) => r.folderPath && groupTracks.some((t) => t.folderPath && t.folderPath === r.folderPath))
-      }
-      // 3. Match by pending edited album title
-      if (!rel) {
-        rel = releases?.find((r) => r.title && groupTracks.some((t) => t.pendingSidecarEdits?.album === r.title))
-      }
-      // 4. Scoped fallback: folderName ONLY if artist or album title also matches
-      if (!rel) {
-        rel = releases?.find(
-          (r) =>
-            r.folderName &&
-            groupTracks.some(
-              (t) => t.folderName === r.folderName && (t.artistCredit === r.artistCredit || (t as any).albumTitle === r.title)
-            )
-        )
+      for (const t of groupTracks) {
+        if (rel) break
+        if (t.folderName) rel = lookup.get(JSON.stringify([t.folderName, 'artist', t.artistCredit])) ??
+          lookup.get(JSON.stringify([t.folderName, 'title', (t as Track & { albumTitle?: string }).albumTitle]))
       }
 
       const title =
@@ -209,15 +222,18 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
         sampleRates,
         avgDr,
         tracks: groupTracks,
+        rowHeight: groupTracks.some(t => t.workTitle || t.movementTitle ||
+          (t.canonicalAlbumTitle && !t.isCanonicalAlbumTrack)) ? 98 : metrics.row,
         stagedCount,
       })
     })
 
     return groups
-  }, [sortedTracks, releases])
+  }, [sortedTracks, lookup])
 
   // Track collapsed groups (all folders expanded by default across any number of albums)
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())
+  const { ref: scrollRef, items, total } = useTrackWindow(releaseGroups, collapsedGroups, metrics, query)
   const [openMenuGroupId, setOpenMenuGroupId] = useState<string | null>(null)
 
   useEffect(() => {
@@ -336,26 +352,30 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
       </div>
 
       {/* Hierarchical Folder & Tracks View with Smooth Full Vertical Scrolling */}
-      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col p-4 gap-4 pb-28">
-        {releaseGroups.map((group) => {
+      <div ref={scrollRef} className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 pb-28 [overflow-anchor:none]">
+        <div className="relative" style={{ height: total }}>
+        {items.map(({ row, i, first, last, top, height }) => {
+          const group = releaseGroups[i]
           const isExpanded = !collapsedGroups.has(group.id)
 
           return (
             <div
               key={group.id}
-              className="flex flex-col relative shrink-0 overflow-hidden group/album rounded-2xl border border-white/[0.08] bg-[#12151D]/80 shadow-xl transition-all duration-300"
+              style={{ top, height, zIndex: openMenuGroupId === group.id ? 2 : undefined }}
+              className="absolute inset-x-0 flex flex-col hover:z-[1] group/album rounded-2xl border border-white/[0.08] bg-[#12151D]/80 shadow-xl"
             >
               {/* Dedicated Full-Card Cinematic Album-Art Backdrop */}
               <PanoramicAtmosphericBackdrop
                 coverArtUrl={group.coverArtUrl}
                 backdropUrl={group.backdropUrl}
+                className="max-h-[360px] rounded-2xl"
                 overlayVariant="banner"
               />
 
               {/* Album Content Layer: Header + Track List */}
               <div className="relative z-10 flex flex-col w-full">
                 {/* 1. EMBEDDED PANORAMIC COVER ART HERO BANNER HEADER */}
-                <div className="relative min-h-[104px] px-5 py-4 flex items-center justify-between gap-4 border-b border-white/[0.08] select-none">
+                <div className="relative h-[104px] px-5 py-4 flex items-center justify-between gap-4 border-b border-white/[0.08] select-none">
                   {/* Left: Collapse, Sharp Front Artwork Thumbnail & Album Metadata */}
                   <div className="flex items-center gap-3.5 min-w-0 flex-1 z-10">
                     {/* Expand / Collapse Toggle Button */}
@@ -496,10 +516,10 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
                         }
                       }}
                       className="px-4 py-2 rounded-xl bg-[#00F5FF] hover:bg-[#00F5FF]/90 text-black font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-cyan-500/20 hover:scale-105 active:scale-95 transition-all cursor-pointer"
-                      title="Play all tracks in this album"
+                      title={query.trim() ? "Play matching tracks" : "Play all tracks in this album"}
                     >
                       <Play className="w-3.5 h-3.5 fill-current" />
-                      <span>Play Album</span>
+                      <span>{query.trim() ? 'Play ' + group.tracks.length + ' matches' : 'Play Album'}</span>
                     </button>
 
                     <button
@@ -618,7 +638,7 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
                 {isExpanded && (
                   <div>
                     {/* Table Header */}
-                    <div className="grid grid-cols-12 gap-3 px-5 py-2.5 text-[11px] font-mono text-[#64748B] border-b border-white/[0.04] uppercase tracking-wider">
+                    <div className="grid h-[38px] grid-cols-12 gap-3 px-5 py-2.5 text-[11px] font-mono text-[#64748B] border-b border-white/[0.04] uppercase tracking-wider">
                       <div className="col-span-1 text-center">#</div>
                       <div className={FEATURES.DYNAMIC_RANGE ? 'col-span-6 sm:col-span-7' : 'col-span-7 sm:col-span-8'}>Title</div>
                       <div className="col-span-3 sm:col-span-2 text-right">Format / Spec</div>
@@ -627,8 +647,9 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
                     </div>
 
                     {/* Track Rows */}
-                    <div className="divide-y divide-white/[0.03]">
-                      {group.tracks.map((track, idx) => {
+                    <div style={{ paddingTop: first * row }} className="divide-y divide-white/[0.03]">
+                      {group.tracks.slice(first, last).map((track, index) => {
+                        const idx = first + index
                         const isCurrentPlaying = currentTrack?.id === track.id
                         const isSelected = selectedTrackId === track.id
                         const trackDrClass = IntegrityScanner.getDrBadgeClass(track.drScore)
@@ -638,6 +659,7 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
                             key={track.id}
                             onClick={() => onSelectTrack(track.id)}
                             onDoubleClick={() => playTrack(track, group.tracks)}
+                            style={{ height: row }}
                             className={`grid grid-cols-12 gap-3 px-5 py-2.5 items-center transition-colors cursor-pointer group/tr ${
                               isCurrentPlaying
                                 ? 'bg-cyan-500/10 text-cyan-300'
@@ -829,6 +851,7 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
             </div>
           )
         })}
+        </div>
       </div>
     </div>
   )
