@@ -71,16 +71,68 @@ The listener's task is to ask for music, check the interpretation and queue it w
 
 **The NAS playback engine owns every library read for acoustic analysis**, including the initial sample, subsequent additions and retries. Windows never reads the NAS share directly. The NAS pushes audio to local Windows staging. GPU analysis, voice search and ranking can continue on Windows using only local data.
 
-1. Keep pending track IDs and revisions in the export queue. If playback state is unknown, defer work. Start only when the engine confirms idle and the 30-second post-stop cooldown has elapsed. Paused, Loading and Playing are ineligible.
-2. Allow one bounded read at a time. Check eligibility at dispatch for every chunk under the same coordination mechanism that revokes export on playback intent. Limit disk throughput as well as network throughput. Never prefetch a backlog.
-3. On playback intent, revoke dispatch immediately and cancel outstanding work where supported. Never wait for a Windows acknowledgement on the playback path. Resume from the last acknowledged chunk in the next eligible window, restarting any changed track. Analyse only verified complete inputs.
-4. Test Play during a sustained export on the target NAS. Trace outstanding physical reads, filesystem read-ahead, network traffic and playback startup latency against an export-disabled baseline. Cancellation alone cannot guarantee disk silence. Keep export disabled if background I/O overlaps protected states.
+#### NAS export and playback protection
 
-- Collect 30–50 favourite seeds across eras, singers, duets and styles. For a subset, label good follow-ups and plausible but unwanted matches. Reserve unseen seeds for the final comparison.
-- Compare metadata-only ranking with audio-only and hybrid lists in blind listening tests. Evaluate MERT and one alternative on identical excerpts spanning vocal passages and interludes. Check whether results cluster by mastering era instead of musical character.
-- Cache vectors by audio identity, model and preprocessing version. Start with exact CPU similarity and use the GPU for extraction. Recompute only affected items. Keep raga labels evidence-based and defer automatic classification until separately evaluated.
+- Keep audio export off unless `CADENCE_ENABLE_AUDIO_EXPORT=1`. Configure it independently of `CADENCE_DISABLE_REC_SYNC`. In `audio_export.rs`, reuse the transport gate and background scheduling from `rec_sync.rs`. Never inherit Phase 3's exception for long pauses.
+- Require confirmed idle and `EnrichmentIdleGate::is_transport_storage_idle()`. Block startup until state is known. Block Loading, Playing, Paused, shutdown and the full 30 seconds after stopping. Apply this to queue maintenance, file opens, reads, retries and network dispatch.
+- Coordinate playback intent and dispatch through one revocable permit. Register for cancellation before checking eligibility, then atomically admit each read and POST against the current permit generation. Playback intent immediately invalidates outstanding permits. Race pacing waits and POSTs against `cancel_notify()`. Cancel where supported, discard stale results and close the handle as soon as possible. Playback never waits for disk, a worker lock or a Windows acknowledgement.
+- Allow one chunk in flight, default 256 KiB, without prefetch. Pace reads and sends separately using `CADENCE_AUDIO_EXPORT_MAX_BPS` (default 2 MiB/s) without catch-up bursts. On Linux, trial `POSIX_FADV_RANDOM` on open and `POSIX_FADV_DONTNEED` after reads. Measure read-ahead and ZFS ARC behaviour on the target NAS. Neither hints nor cancellation guarantee physical silence.
 
-**Release decision** — Keep audio ranking only if preferred on held-out seeds without reducing rediscovery or session quality. Track accepted songs per ten suggestions, genuinely rediscovered songs per session, early skips, unwanted repeats and interruptions. Compare against the same metadata baseline. Track voice accuracy and response latency separately.
+**NAS exit test** — Trigger Play during sustained export at read, pacing, POST and acknowledgement boundaries. Compare physical reads, read-ahead, NIC traffic and playback startup latency against export disabled. Correlate device traces with `/proc/<pid>/io`, `iostat` and transport events. Test unknown state, prolonged pause, resume and cooldown. Keep export disabled if export I/O overlaps protected states or playback regresses.
+
+#### Resumable transfer and Windows staging
+
+- Persist `rec_audio_export_queue` in SQLite on NAS system storage. Key by library, generation, track ID and file revision. Record total bytes, acknowledged offset, SHA-256 progress, status and retry count. Derive the revision from file identity, size and high-resolution modification/change timestamps. Recheck the open file and catalogue path on resume and before finalisation. Discard changed transfers and restart at zero.
+- Stream SHA-256 during export. Checkpoint resumable hash state with its matching offset, or reconstruct it through bounded idle-only reads after a crash. Never hash the whole library in advance.
+- In `recommendation/server.py`, `ingest.py` and `audio_stage.py`, authenticate HTTPS uploads with `ingest.key`. Reject query credentials and chunks over 512 KiB. Stage locally under a quota. Acknowledge only contiguous bytes durably stored with a recoverable cursor. Reconcile partial files with that cursor after restart.
+- For the same transfer and offset, identical retries return the committed cursor even after a lost final reply. Reject conflicting bytes and gaps with the expected offset. Reconcile the sender's checkpoint with Windows on retry. Verify final length and full SHA-256 before publishing for extraction. Retain completion receipts after purging audio.
+- Invalidate stale associations on deletion or generation change. Expire abandoned partial files and optionally purge verified files once all requested embeddings, descriptors and passage annotations are cached. Test outages, crashes on either side, duplicate and reordered chunks, mutation, checksum failure, quota exhaustion and cleanup.
+
+#### Windows extraction and GPU scheduling
+
+- Isolate optional dependencies in `recommendation/requirements-audio.txt`. Pilot MERT (`m-a-p/MERT-v1-95M`) and CLAP (`laion/larger_clap_music`) on representative Tamil recordings before bulk extraction. Check licences, dependencies, input limits, PyAV format support including DSD, peak VRAM and listening quality.
+- In `audio_embed.py`, use the same source intervals for both models. Start with three 20–30 second excerpts across early, middle and late passages. Before evaluation, freeze and version the positions, silence threshold, short-track rules, downmix, model-specific resampling, window splitting, pooling and aggregation. Record decode failures and unsupported formats. Audit a labelled sample for vocal and interlude coverage. Position alone cannot identify a passage.
+- Store **each excerpt embedding and the aggregate track embedding** in Windows SQLite. Key by audio SHA-256, model ID and revision, preprocessing version and excerpt index or aggregate marker. Retain source timestamps and L2-normalise vectors. Reuse unchanged results and recompute only affected entries. Keep raga labels evidence-based and defer automatic classification.
+- On the 12 GB RTX 4070, prioritise interactive Whisper, then interactive Qwen2.5:7B, then offline extraction. Run MERT and CLAP sequentially outside the server event loop. Admit bounded jobs only with sufficient VRAM headroom and no pending interactive work. Yield between jobs and unload the extractor if needed. Allow for running GPU work that cannot be preempted.
+- Compare peak VRAM, voice accuracy and Whisper and Qwen response latency with extraction off and under load, including cold starts. Pause extraction if interactive targets are missed. Use exact NumPy cosine search on CPU. Benchmark the proposed sub-2 ms search target at about 10,000 tracks.
+
+#### Essentia alongside MERT and CLAP
+
+Pilot Essentia as an optional source of measurable audio features on the same Windows-staged recordings. Verify Windows installation, licensing and reproducibility before bulk analysis. Keep the existing extraction limits and interactive priorities. Neither feature extraction nor passage matching requires additional NAS access or playback telemetry.
+
+- For the same source intervals used by MERT and CLAP, estimate tempo (BPM), onset rate, musical key and mode, and timbre (MFCC means and deviations). Keep raw values, units, available confidence scores and missing-value reasons. Version the Essentia build, parameters and exact time bounds alongside the audio hash. Keep passage estimates separate from track summaries.
+- Compare tempo by ratio, onset rate and timbre by distance after standardisation on the development set, and key and mode by agreement when reliable. Check half-time and double-time errors. Omit unreliable estimates, especially on short passages. Key and mode alone cannot establish a raga.
+- Compute cosine similarity separately for MERT and CLAP. Calibrate each score and the Essentia component scores on development examples to a common scale. Combine them by weighted mean over reliable shared evidence, with a minimum evidence threshold. Freeze weights and thresholds before held-out listening. Explain only measured similarities.
+
+#### Instrumental interlude search
+
+For “Find songs like the second interlude in this track”, compare the requested passage directly with instrumental interludes across eligible recordings. Preserve whole-track search for ordinary “more like this” requests.
+
+1. Mark reference intervals by ear, including songs with multiple interludes or none. For automatic candidates, scan overlapping windows across the staged recording with a validated singing-voice detector. Merge contiguous low-vocal regions between sung sections, trim silence and reject short gaps. Label intros and outros separately. The three fixed excerpts can miss an entire interlude.
+2. Record start and end times, confidence, detector revision and any manual correction. Use chronological order for first and second interludes. If the requested passage is ambiguous, ask for a timestamp or range. If no reliable passage exists, offer whole-track search explicitly.
+3. Extract MERT, CLAP and Essentia features within each passage boundary. Keep these separate from the fixed excerpts used for track averages. Compare the selected seed against each eligible interlude using the calibrated scores. Retain the best qualifying match per recording, exclude the seed and its reissues, and apply the usual queue exclusions. Return both time ranges and the matching evidence. Queue the full song.
+4. Test missed interludes, vocal bleed, silence, instrumental introductions and duplicate editions. Measure detection precision and recall against hand labels using a frozen overlap threshold. Blindly compare passage results with whole-track results for the same requests. Report accepted matches per ten, coverage, latency and any bias towards tracks with more candidate passages.
+
+#### Blind comparison and release decision
+
+1. In `eval_audio.py`, collect 30–50 favourite seeds across eras, singers, duets and styles. Reserve unseen seeds before tuning. Label good follow-ups and plausible unwanted matches for a development subset.
+2. In `engine.py`, compare `metadata_only`, `audio_only` and `hybrid`. Preserve explicit filters, queue exclusions, recording deduplication and Phase 4 sequencing. Hybrid falls back to metadata where vectors are missing. Report coverage and exclude unsupported comparisons from audio-only scoring. Never claim acoustic evidence for a fallback.
+3. Freeze the Phase 4 baseline, catalogue, history, structured requests, model settings, weights and minimum improvement and no-regression thresholds before held-out listening. Keep Qwen out of ranking. Randomise and blind list order for each seed. Check for clustering by mastering or reissue decade separately from original film year.
+4. Report preference, accepted songs per ten suggestions, genuine rediscoveries per session, early skips, unwanted repeats and interruptions per seed and overall. Track interactive performance separately.
+
+5. Compare MERT, CLAP and Essentia individually, then MERT plus CLAP with and without Essentia on the same eligible tracks. Report coverage separately. Keep all editions and passages of each recording in the same evaluation split.
+
+**Release decision** — Leave audio ranking disabled by default. Enable it only if held-out preference beats the frozen baseline by the agreed margin without reducing rediscovery or session quality. Adopt Essentia only where it improves the comparison. Gate interlude search separately on pre-agreed detection, listening and latency targets. NAS export must independently pass its interruption test.
+
+### 6. Evaluate local Qwen assistance
+
+Extend the existing optional Ollama intent fallback with Qwen2.5:7B. Evaluate each capability separately against the best validated Phase 5 configuration, retaining Phase 4 if audio did not qualify.
+
+- **Musical intent and conversation.** Translate Tamil, English and mixed requests into explicit constraints and soft preferences. For “songs like Mandram Vandha Thendralukku, especially the interludes, but fewer familiar hits”, resolve the seed locally and favour rediscovery. Carry constraints through follow-ups and clarify ambiguous edits. Use excerpt similarity for vocals, orchestration or interludes only after validating passage identification.
+- **Taste and mood.** Build editable local preference profiles from explicit feedback and listening evidence. Test semantic mood discovery. Keep inferred moods, instruments and ragas separate from verified metadata and never write them to tags.
+- **Explanations and reranking.** Explain picks using recorded ranking evidence. Separately test Qwen reordering a bounded shortlist of eligible NAS IDs. Reject invented IDs and reapply exclusions, filters, deduplication and sequencing. Fall back to deterministic results on timeout, invalid output or unavailable Ollama. Preserve preview and explicit queue confirmation.
+
+**Exit test** — Compare interpretation accuracy, follow-up corrections, explanation fidelity and latency with Qwen assistance on and off. Blind-test ranking changes on fresh held-out seeds using Phase 5 metrics. Require zero explicit constraint violations or unintended queue changes.
 
 ## Proposed interface contracts
 
@@ -88,6 +140,7 @@ The listener's task is to ask for music, check the interpretation and queue it w
 | --- | --- |
 | POST /v1/catalogue/batches | Library, generation, revision, batch ID, snapshot boundary or changes → committed cursor |
 | POST /v1/history/batches | Library, sequence range, events, coverage gaps → committed cursor |
+| POST /v1/audio/chunks | Library, generation, track ID, file revision, total bytes, offset, chunk, final flag and final SHA-256 → committed `acked_offset` and verification status |
 | POST /v1/transcribe | Short audio clip, optional language hints → editable transcript |
 | POST /v1/query | Text or structured intent, seed, exclusions, duration → interpretation, alternatives, ranked track IDs, reasons, freshness |
 | POST /v1/feedback | Request ID, track ID, explicit preference, event ID → reversible preference |

@@ -2,6 +2,7 @@
 //! strict locked-RAM admission, and 30-second post-playback storage silence.
 
 pub mod artwork_changes;
+pub mod audio_export;
 pub mod curate;
 pub mod doctor;
 pub mod dragonfish;

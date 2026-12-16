@@ -13,7 +13,9 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from audio_stage import AudioChunkConflict, AudioQuotaExceeded, AudioStageStore, MAX_AUDIO_CHUNK
 from engine import ROOT, validate
+from gpu_coord import GpuCoordinator
 from ingest import IngestConflictError, IngestStore
 from intent import preview
 from guided import GuidedTest, MAX_AUDIO
@@ -63,10 +65,65 @@ def transcriber(model_path, device="cpu", music_context=False):
 
 
 def application(snapshot, origins, digest, recognize=None, guided=None,
-                ingest_digest=None, store=None, llm_parser=None):
+                ingest_digest=None, store=None, llm_parser=None,
+                audio_stage=None, gpu_coord=None):
     validate(snapshot)
     sessions = {"original": guided}
     memory_feedback = {}
+
+    async def serve_audio_chunk(request):
+        headers = {"Cache-Control": "no-store"}
+
+        def reply(_status=200, **body):
+            return web.json_response(body, status=_status, headers=headers)
+
+        auth = request.headers.get("Authorization", "")
+        if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
+                hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
+            return reply(401, error="Check your Windows ingest token")
+        if not audio_stage:
+            return reply(503, error="Audio staging disabled")
+        if request.content_type != "application/octet-stream":
+            return reply(415, error="Unsupported format")
+        if request.content_length is None or request.content_length > MAX_AUDIO_CHUNK:
+            return reply(413, error="Chunk exceeds 512 KiB limit")
+        try:
+            data = await asyncio.wait_for(request.read(), 15)
+            if len(data) > MAX_AUDIO_CHUNK:
+                return reply(413, error="Chunk exceeds 512 KiB limit")
+            total_bytes = int(request.headers.get("X-Cadence-Total-Bytes", "-1"))
+            offset = int(request.headers.get("X-Cadence-Offset", "-1"))
+            is_final = request.headers.get("X-Cadence-Final", "0") == "1"
+            res = await asyncio.to_thread(
+                audio_stage.ingest_chunk,
+                library=request.headers.get("X-Cadence-Library", ""),
+                generation=request.headers.get("X-Cadence-Generation", ""),
+                track_id=request.headers.get("X-Cadence-Track-Id", ""),
+                file_rev=request.headers.get("X-Cadence-File-Rev", ""),
+                total_bytes=total_bytes,
+                offset=offset,
+                chunk=data,
+                chunk_sha256=request.headers.get("X-Cadence-Chunk-Sha256", ""),
+                is_final=is_final,
+                final_sha256=request.headers.get("X-Cadence-Final-Sha256"),
+                file_ext=request.headers.get("X-Cadence-File-Ext", "bin"),
+            )
+            return reply(**res)
+        except AudioChunkConflict as exc:
+            return reply(
+                409,
+                error=str(exc),
+                action=exc.action,
+                acked_offset=exc.acked_offset,
+                expected_file_rev=exc.expected_file_rev,
+            )
+        except AudioQuotaExceeded as exc:
+            return reply(507, error=str(exc))
+        except (ValueError, TypeError, TimeoutError, web.HTTPRequestEntityTooLarge) as exc:
+            message = str(exc) if type(exc) is ValueError else "Check the audio chunk request"
+            return reply(400, error=message)
+        except Exception:
+            return reply(500, error="Audio chunk staging failed")
 
     async def serve_ingest(request):
         headers = {"Cache-Control": "no-store"}
@@ -86,7 +143,13 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
             data = await asyncio.wait_for(request.read(), 15)
             body = json.loads(data)
             if request.path == "/v1/catalogue/batches":
-                return reply(**store.ingest_catalogue_batch(body))
+                res = store.ingest_catalogue_batch(body)
+                if audio_stage and res.get("published"):
+                    snap = store.current_snapshot()
+                    audio_stage.invalidate_for_catalogue(
+                        snap["library"], snap["generation"], [t["id"] for t in snap["tracks"]]
+                    )
+                return reply(**res)
             if request.path == "/v1/history/batches":
                 return reply(**store.ingest_history_batch(body))
             return reply(404, error="Unknown ingest route")
@@ -157,7 +220,12 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
                 language = request.headers.get("X-Language")
                 if language not in (None, "ta", "en"):
                     return reply(400, error="Unknown language")
-                return reply(transcript=recognize(data, language))
+                if gpu_coord:
+                    with gpu_coord.interactive_scope("whisper"):
+                        transcript = await asyncio.to_thread(recognize, data, language)
+                else:
+                    transcript = await asyncio.to_thread(recognize, data, language)
+                return reply(transcript=transcript)
             body = json.loads(data)
             if request.path == "/v1/feedback":
                 if store:
@@ -212,13 +280,23 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
             )
             if needs_llm:
                 try:
-                    structured = await asyncio.to_thread(
-                        llm_parser,
-                        body["text"],
-                        body.get("current"),
-                        body.get("exclude"),
-                        active_snap,
-                    )
+                    if gpu_coord:
+                        with gpu_coord.interactive_scope("qwen"):
+                            structured = await asyncio.to_thread(
+                                llm_parser,
+                                body["text"],
+                                body.get("current"),
+                                body.get("exclude"),
+                                active_snap,
+                            )
+                    else:
+                        structured = await asyncio.to_thread(
+                            llm_parser,
+                            body["text"],
+                            body.get("current"),
+                            body.get("exclude"),
+                            active_snap,
+                        )
                     llm_result = preview(active_snap, structured)
                     if rule_result is None or llm_result["results"] or not rule_result["results"]:
                         result = llm_result
@@ -259,6 +337,8 @@ def application(snapshot, origins, digest, recognize=None, guided=None,
     if ingest_digest and store:
         for path in ("/v1/catalogue/batches", "/v1/history/batches"):
             app.router.add_post(path, serve_ingest)
+    if ingest_digest and audio_stage:
+        app.router.add_post("/v1/audio/chunks", serve_audio_chunk)
     return app
 
 
@@ -290,6 +370,8 @@ def main():
     parser.add_argument("--voice-test-dir", type=Path)
     parser.add_argument("--snapshot", type=Path, default=ROOT / "fixture.json")
     parser.add_argument("--store", type=Path)
+    parser.add_argument("--audio-stage-dir", type=Path)
+    parser.add_argument("--audio-stage-quota-mib", type=int, default=2048)
     parser.add_argument("--llm-model", type=str)
     parser.add_argument("--llm-url", type=str, default="http://127.0.0.1:11434")
     parser.add_argument("--mask", type=lambda s: int(s, 0))
@@ -329,12 +411,24 @@ def main():
     ingest_key_path = ROOT / "ingest.key"
     ingest_digest = ingest_key_path.read_text().strip() if ingest_key_path.is_file() else None
     store = None
+    audio_stage = None
+    gpu_coord = None
+    db_path = args.store or (ROOT / "ingest.sqlite3")
     if args.store or ingest_digest:
-        store = IngestStore(args.store or (ROOT / "ingest.sqlite3"), initial_snapshot=snapshot)
+        store = IngestStore(db_path, initial_snapshot=snapshot)
+        gpu_coord = GpuCoordinator(db_path)
+    if args.audio_stage_dir or ingest_digest:
+        stage_dir = args.audio_stage_dir or (ROOT / "audio_staging")
+        audio_stage = AudioStageStore(
+            db_path,
+            stage_dir,
+            quota_bytes=args.audio_stage_quota_mib * 1024 * 1024,
+        )
     llm_parser = make_ollama_parser(args.llm_model, args.llm_url) if args.llm_model else None
     app = application(snapshot, args.origin, digest,
                       transcriber(args.model, args.device, args.music_context) if args.model else None,
-                      guided, ingest_digest=ingest_digest, store=store, llm_parser=llm_parser)
+                      guided, ingest_digest=ingest_digest, store=store, llm_parser=llm_parser,
+                      audio_stage=audio_stage, gpu_coord=gpu_coord)
     web.run_app(app, host=args.host, port=8443, ssl_context=tls, access_log=None)
 
 

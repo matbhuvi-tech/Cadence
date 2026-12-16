@@ -4,3 +4,8 @@ __pycache__/
 *.pem
 *.key
 aliases_auto.json
+audio_staging/
+
+/tamil60/
+/tamil_collection/
+/collection_smoke/

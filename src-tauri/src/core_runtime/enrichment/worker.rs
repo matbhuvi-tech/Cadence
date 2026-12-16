@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 pub const COOLDOWN_MS: u64 = 30_000;
 const COALESCE_BATCH_SIZE: usize = 5;
@@ -47,6 +47,7 @@ fn now_epoch_ms() -> u64 {
 
 pub struct EnrichmentIdleGate {
     transport_active: AtomicBool,
+    transport_state_confirmed: AtomicBool,
     last_stopped_ms: AtomicU64,
     cooldown_ms: AtomicU64,
     user_paused: AtomicBool,
@@ -62,14 +63,51 @@ pub struct EnrichmentIdleGate {
     curate_wake_lock: Mutex<()>,
     curate_wake_cond: Condvar,
     cancel_notify: Notify,
+    permit_lock: Mutex<()>,
+    permit_generation: AtomicU64,
+    permit_watch_tx: watch::Sender<u64>,
     events: Mutex<VecDeque<Value>>,
     gates: Arc<GateRegistry>,
 }
 
+/// Revocable export permit tied to a monotonic transport-idle generation.
+/// Registered for cancellation *before* eligibility is confirmed so playback intent
+/// cannot race or lose wakeups between eligibility check and chunk dispatch.
+pub struct ExportPermit {
+    gate: Arc<EnrichmentIdleGate>,
+    generation: u64,
+    watch_rx: watch::Receiver<u64>,
+}
+
+impl ExportPermit {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.gate.permit_generation.load(Ordering::Acquire) == self.generation
+            && self.gate.is_audio_export_eligible()
+    }
+
+    /// Resolves as soon as this permit is revoked or transport is no longer strictly idle.
+    pub async fn cancelled(&mut self) {
+        loop {
+            if !self.is_valid() {
+                return;
+            }
+            if self.watch_rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 impl EnrichmentIdleGate {
     pub fn new(gates: Arc<GateRegistry>) -> Self {
+        let (permit_watch_tx, _rx) = watch::channel(0u64);
         Self {
             transport_active: AtomicBool::new(false),
+            transport_state_confirmed: AtomicBool::new(false),
             last_stopped_ms: AtomicU64::new(0),
             cooldown_ms: AtomicU64::new(COOLDOWN_MS),
             user_paused: AtomicBool::new(false),
@@ -85,9 +123,52 @@ impl EnrichmentIdleGate {
             curate_wake_lock: Mutex::new(()),
             curate_wake_cond: Condvar::new(),
             cancel_notify: Notify::new(),
+            permit_lock: Mutex::new(()),
+            permit_generation: AtomicU64::new(0),
+            permit_watch_tx,
             events: Mutex::new(VecDeque::new()),
             gates,
         }
+    }
+
+    /// Confirm that transport state is known and currently idle (fail-closed startup gate).
+    pub fn confirm_transport_idle(&self) {
+        let _guard = self.permit_lock.lock();
+        self.transport_state_confirmed.store(true, Ordering::Release);
+        self.wake();
+        self.wake_curate();
+    }
+
+    pub fn is_transport_state_confirmed(&self) -> bool {
+        self.transport_state_confirmed.load(Ordering::Acquire)
+    }
+
+    /// Strictly fail-closed eligibility for Phase 5 NAS audio export.
+    /// Blocks Unknown startup state, Shutdown, Loading, Playing, Paused, and the 30s post-stop cooldown.
+    pub fn is_audio_export_eligible(&self) -> bool {
+        self.transport_state_confirmed.load(Ordering::Acquire)
+            && self.is_transport_storage_idle()
+    }
+
+    /// Atomically register for cancellation and verify strict idle eligibility under the
+    /// same coordination lock that playback intent uses to revoke permits.
+    pub fn try_acquire_export_permit(self: &Arc<Self>) -> Option<ExportPermit> {
+        let _guard = self.permit_lock.lock().ok()?;
+        let watch_rx = self.permit_watch_tx.subscribe();
+        let generation = self.permit_generation.load(Ordering::Acquire);
+        if !self.is_audio_export_eligible() {
+            return None;
+        }
+        Some(ExportPermit {
+            gate: Arc::clone(self),
+            generation,
+            watch_rx,
+        })
+    }
+
+    fn revoke_export_permits_locked(&self) {
+        let next = self.permit_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.permit_watch_tx.send(next);
     }
 
     pub fn set_cooldown_ms(&self, ms: u64) {
@@ -97,11 +178,16 @@ impl EnrichmentIdleGate {
     }
 
     pub fn set_transport_active(&self, active: bool) {
-        let was_active = self.transport_active.swap(active, Ordering::AcqRel);
-        if active {
-            self.cancel_notify.notify_waiters();
-        } else if was_active {
-            self.last_stopped_ms.store(now_epoch_ms(), Ordering::Release);
+        {
+            let _guard = self.permit_lock.lock();
+            self.transport_state_confirmed.store(true, Ordering::Release);
+            let was_active = self.transport_active.swap(active, Ordering::AcqRel);
+            if active {
+                self.revoke_export_permits_locked();
+                self.cancel_notify.notify_waiters();
+            } else if was_active {
+                self.last_stopped_ms.store(now_epoch_ms(), Ordering::Release);
+            }
         }
         self.wake();
         self.wake_curate();
@@ -129,8 +215,12 @@ impl EnrichmentIdleGate {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        {
+            let _guard = self.permit_lock.lock();
+            self.shutdown.store(true, Ordering::Release);
+            self.revoke_export_permits_locked();
+            self.cancel_notify.notify_waiters();
+        }
         self.wake();
         self.wake_curate();
     }
@@ -425,6 +515,40 @@ fn apply_background_thread_isolation() {
     #[cfg(unix)]
     unsafe {
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        #[cfg(target_os = "linux")]
+        {
+            // Set idle I/O scheduling class (fallback to lowest best-effort level 7 if unprivileged).
+            const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+            const IOPRIO_CLASS_BE: libc::c_int = 2;
+            const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+            const IOPRIO_CLASS_SHIFT: libc::c_int = 13;
+            let idle_prio = (IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT) | 0;
+            if libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, idle_prio) != 0 {
+                let low_be = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 7;
+                let _ = libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, low_be);
+            }
+            // Pin away from Cores 0/1 and the streaming pacer core when >= 4 CPUs are available.
+            let cores = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let available: Vec<usize> = (0..cores).collect();
+            let partition = crate::core_runtime::partition_truenas_cpus(&available);
+            let bg_cores: Vec<usize> = partition
+                .control_cores
+                .into_iter()
+                .filter(|&c| c >= 2 && Some(c) != partition.pacer_core)
+                .collect();
+            if !bg_cores.is_empty() {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                for cpu in bg_cores {
+                    if cpu < libc::CPU_SETSIZE as usize {
+                        libc::CPU_SET(cpu, &mut set);
+                    }
+                }
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
+        }
     }
 }
 

@@ -220,7 +220,12 @@ def _personal_signal_score(t, reasons):
     return bonus
 
 
-def rank(t, q, seed):
+VALID_RANKING_MODES = frozenset({"metadata_only", "audio_only", "hybrid"})
+
+
+def rank(t, q, seed, audio_sim=None, ranking_mode="metadata_only", audio_weight=0.35):
+    if ranking_mode not in VALID_RANKING_MODES:
+        raise ValueError(f"Unsupported ranking_mode: {ranking_mode}")
     reasons = []
     if "min_days" in q:
         if (t.get("days_since_play") or 0) < q["min_days"]:
@@ -229,6 +234,14 @@ def rank(t, q, seed):
             reasons.append(f"Last heard {t['days_since_play']} days ago")
     if not _passes_filters(t, q, reasons):
         return
+
+    if ranking_mode == "audio_only":
+        if not seed or audio_sim is None:
+            return
+        sim_clamped = max(0.0, float(audio_sim))
+        reasons.append(f"Acoustic similarity ({audio_sim:.2f})")
+        return round(10.0 * sim_clamped, 4), reasons
+
     year = t["era_year"]
     score = float(len(t["singers"]) + int(bool(t["composer"]))) if q["mode"] == "recommend" else 0.0
     if seed:
@@ -262,7 +275,8 @@ def rank(t, q, seed):
             elif decade_diff == 1 and core_match:
                 earned += 0.4
                 reasons.append(f"Adjacent era ({year})")
-        if not core_match and q["mode"] == "similar":
+        strong_audio = ranking_mode == "hybrid" and audio_sim is not None and float(audio_sim) >= 0.70
+        if not core_match and q["mode"] == "similar" and not strong_audio:
             return
         if known_weight > 0:
             score += round(10.0 * earned / (known_weight + 2.0), 4)
@@ -274,6 +288,13 @@ def rank(t, q, seed):
         reasons.append(f"Last heard {days} days ago")
     elif q["mode"] in ("similar", "recommend", "mix"):
         score += _personal_signal_score(t, reasons)
+
+    if ranking_mode == "hybrid" and seed and audio_sim is not None and q["mode"] in ("similar", "recommend", "mix"):
+        w = min(1.0, max(0.0, float(audio_weight)))
+        sim_score = 10.0 * max(0.0, float(audio_sim))
+        score = (1.0 - w) * score + w * sim_score
+        reasons.append(f"Acoustic similarity ({audio_sim:.2f})")
+
     return round(score, 4), reasons or [f"Catalogue match: {t['title']}"]
 
 
@@ -365,7 +386,9 @@ def sequence(candidates, blocked, target, q=None):
     return out
 
 
-def handle(snapshot, request=None):
+def handle(snapshot, request=None, audio_similarity=None, ranking_mode="metadata_only", audio_weight=0.35):
+    if ranking_mode not in VALID_RANKING_MODES:
+        raise ValueError(f"Unsupported ranking_mode: {ranking_mode}")
     index = aliases(snapshot if request is not None else None)
     tracks = {t["id"]: normalize(t, index) for t in snapshot["tracks"]}
     meta = {k: snapshot[k] for k in ("version", "library", "generation", "revision", "as_of")}
@@ -381,8 +404,20 @@ def handle(snapshot, request=None):
     candidates = []
     little_evidence_candidates = []
     collect_little_evidence = q["mode"] in ("rediscover", "recommend", "mix") or "min_days" in q
+    sim_map = audio_similarity if isinstance(audio_similarity, dict) else None
+    supported_audio = 0
     for t in tracks.values():
-        result = rank(t, q, seed)
+        sim = sim_map.get(t["id"]) if sim_map is not None else None
+        if sim is not None:
+            supported_audio += 1
+        result = rank(
+            t,
+            q,
+            seed,
+            audio_sim=sim,
+            ranking_mode=ranking_mode,
+            audio_weight=audio_weight,
+        )
         if result:
             candidates.append((result[0], t, result[1]))
         elif collect_little_evidence and t.get("days_since_play") is None and (t.get("play_count") or 0) == 0:
@@ -401,7 +436,15 @@ def handle(snapshot, request=None):
             little.append(dict(id=t["id"], title=t["title"], album=t.get("album"),
                                seconds=t.get("seconds"), reasons=reasons))
         sequenced["little_evidence"] = little
-    return dict(meta, interpretation=q, **sequenced)
+    out = dict(meta, interpretation=q, **sequenced)
+    if ranking_mode != "metadata_only":
+        out["ranking_mode"] = ranking_mode
+        out["audio_coverage"] = {
+            "supported_tracks": supported_audio,
+            "total_tracks": len(tracks),
+            "seed_has_vector": bool(seed and sim_map is not None and seed["id"] in sim_map),
+        }
+    return out
 
 
 def main():

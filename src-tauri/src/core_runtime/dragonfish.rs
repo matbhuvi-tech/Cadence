@@ -643,6 +643,7 @@ pub struct DragonfishNode<
     enrichment_worker: Option<super::enrichment::worker::EnrichmentWorker>,
     curate_worker: Option<super::curate::CurateJobWorker>,
     rec_sync_worker: Option<super::rec_sync::RecSyncWorker>,
+    audio_export_worker: Option<super::audio_export::AudioExportWorker>,
     renderer_registry: Arc<Mutex<LinuxRendererRegistry>>,
     require_selected_renderer: Arc<AtomicBool>,
 }
@@ -963,6 +964,27 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             None
         };
 
+        // Confirm initial transport idle state only after runtime/recovery cooldown initialization.
+        rt.enrichment_idle_gate().confirm_transport_idle();
+
+        let audio_export_worker = if let Some(export_cfg) =
+            super::audio_export::AudioExportConfig::from_env(
+                identity.library_id.clone(),
+                identity.engine_id.clone(),
+            )
+        {
+            rt.db().and_then(|db_ref| {
+                super::audio_export::AudioExportWorker::start(
+                    db_ref.clone(),
+                    rt.enrichment_idle_gate(),
+                    export_cfg,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+
         rt.set_curate_worker_active(true);
         if !config.allow_loopback_for_tests {
             crate::diagnostics::install_panic_hook("cadence-headless", config.app_data_dir.clone());
@@ -1221,6 +1243,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             enrichment_worker,
             curate_worker,
             rec_sync_worker,
+            audio_export_worker,
             renderer_registry,
             require_selected_renderer,
         })
@@ -1357,6 +1380,7 @@ impl<P: PlatformProbe, L: MemoryLocker> DragonfishNode<P, L> {
         if let Some(mut cw) = self.curate_worker.take() {
             cw.shutdown();
         }
+        drop(self.audio_export_worker.take());
         drop(self.rec_sync_worker.take());
         if let Some(join) = self.control_join.take() {
             let wake_addr = if self.control_listen_addr.ip().is_unspecified() {
