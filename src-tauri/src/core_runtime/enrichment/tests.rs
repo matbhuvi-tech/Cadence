@@ -44,6 +44,50 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 struct DummyRenderer;
+
+#[test]
+fn enrichment_recovers_after_another_connection_releases_write_lock() {
+    let dir = temp_dir("cadence-enrichment-sqlite-lock");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path.clone()).unwrap();
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root',?1,'local','native',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+        conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Album',?1,'Album','Artist',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,created_at) VALUES('t','r','m',?1,'Album',?2,'t.flac',100,1,'Song','Artist','Album',1,1,180.0,'FLAC',CURRENT_TIMESTAMP)", params![dir.to_string_lossy(), dir.join("t.flac").to_string_lossy()]).unwrap();
+    }
+    let gates = Arc::new(GateRegistry::new());
+    let gate = Arc::new(EnrichmentIdleGate::new(gates));
+    gate.set_transport_active(true);
+    gate.set_cooldown_ms(0);
+    let mut worker = EnrichmentWorker::start_with_providers(
+        EnrichmentWorkerConfig { db_path: db_path.clone(), artwork_dir: dir.join("artwork"), enable_external: false },
+        Arc::clone(&gate), vec![], None,
+    );
+    // Let the worker open its own connection before the competing transaction starts.
+    std::thread::sleep(Duration::from_millis(250));
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    gate.set_transport_active(false);
+    let deadline = Instant::now() + Duration::from_secs(9);
+    while gate.seed_error.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let failure = gate.seed_error.lock().unwrap().clone();
+    blocker.execute_batch("ROLLBACK").unwrap();
+    gate.wake();
+    let deadline = Instant::now() + Duration::from_secs(9);
+    while gate.seed_error.lock().unwrap().is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let recovered = gate.seed_error.lock().unwrap().is_none();
+    worker.shutdown();
+    assert!(failure.as_deref().is_some_and(|s| s.contains("locked")), "expected a lock error, got {failure:?}");
+    assert!(recovered, "worker did not recover after the lock was released");
+    let count: i64 = db.conn.lock().query_row("SELECT count(*) FROM enrichment_album_state WHERE release_id='r'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+}
 impl Renderer for DummyRenderer {
     fn apply(&mut self, _action: &RendererAction) -> Result<(), RendererError> {
         Ok(())

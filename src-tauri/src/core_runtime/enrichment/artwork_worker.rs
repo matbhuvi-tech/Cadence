@@ -316,7 +316,9 @@ fn persist_album_artwork(
     let trace_json = serde_json::to_string(trace).unwrap_or_else(|_| "[]".to_string());
     let now = epoch_secs();
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO artwork_items
             (entity_kind, entity_id, status, image_hash, mime, width, height, size_bytes, source, source_path, ref_mtime, trace_json, updated_at)

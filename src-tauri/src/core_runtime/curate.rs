@@ -104,6 +104,40 @@ pub enum RemoteCurateError {
 
 pub fn ensure_schema(db: &AppDb) -> Result<(), RemoteCurateError> {
     let conn = db.conn.lock();
+    let table_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'table'
+               AND name IN ('remote_curate_drafts', 'remote_curate_jobs', 'remote_curate_journal', 'core_writer_leases')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let has_result_sha: bool = if table_count == 4 {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_curate_jobs') WHERE name = 'result_file_sha256')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    let draft_col_count: i64 = if table_count == 4 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('remote_curate_drafts')
+             WHERE name IN ('dry_run_revision', 'dry_run_file_sha256', 'dry_run_file_size', 'dry_run_mtime_ns', 'dry_run_writable_ok')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    if table_count == 4 && has_result_sha && draft_col_count == 5 {
+        return Ok(());
+    }
+
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS remote_curate_drafts (
             draft_id TEXT PRIMARY KEY,
@@ -149,13 +183,6 @@ pub fn ensure_schema(db: &AppDb) -> Result<(), RemoteCurateError> {
     )
     .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
 
-    let has_result_sha: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_curate_jobs') WHERE name = 'result_file_sha256')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
     if !has_result_sha {
         let _ = conn.execute(
             "ALTER TABLE remote_curate_jobs ADD COLUMN result_file_sha256 TEXT",
@@ -185,7 +212,14 @@ pub fn ensure_schema(db: &AppDb) -> Result<(), RemoteCurateError> {
         }
     }
 
-    // Reclaim orphaned audio BLOBs left behind by prior failed/finished jobs.
+    Ok(())
+}
+
+/// Reclaims orphaned audio BLOBs left behind by prior failed/finished curate jobs.
+/// Intended for idle background maintenance only (never interactive request paths)
+/// and uses a non-blocking PASSIVE WAL checkpoint.
+pub fn prune_orphaned_journals(db: &AppDb) -> Result<usize, RemoteCurateError> {
+    let conn = db.conn.lock();
     let pruned = conn
         .execute(
             "DELETE FROM remote_curate_journal
@@ -195,11 +229,11 @@ pub fn ensure_schema(db: &AppDb) -> Result<(), RemoteCurateError> {
              )",
             [],
         )
-        .unwrap_or(0);
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
     if pruned > 0 {
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
-    Ok(())
+    Ok(pruned)
 }
 
 fn normalize_root(path: &Path) -> String {
@@ -279,7 +313,7 @@ pub fn save_draft(
         .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
     let mut conn = db.conn.lock();
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
 
     let applying: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_curate_jobs WHERE draft_id=?1 AND status IN ('approved_waiting_idle','cooling_down','applying'))",params![input.draft_id],|r|r.get(0)).map_err(|e|RemoteCurateError::Database(e.to_string()))?;
@@ -602,7 +636,7 @@ pub fn approve_draft(
     let job_id = format!("job_{}", uuid::Uuid::new_v4());
     let mut conn = db.conn.lock();
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
 
     tx.execute(
@@ -866,7 +900,7 @@ pub fn execute_pending_jobs(
         let projection_result = (|| -> Result<(),RemoteCurateError> {
         let mut conn = db.conn.lock();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
         for ch in &changes {
             let column = match ch.field.as_str() {
@@ -1160,8 +1194,14 @@ fn run_curate_worker_loop(
         return;
     };
     let _ = ensure_schema(&db);
+    let mut orphan_pruned_once = false;
 
     while !stop.load(std::sync::atomic::Ordering::Acquire) && !gate.is_shutdown() {
+        if !orphan_pruned_once && gate.is_transport_storage_idle() {
+            if prune_orphaned_journals(&db).is_ok() {
+                orphan_pruned_once = true;
+            }
+        }
         if music_read_only || !has_active_jobs(&db) {
             gate.wait_curate(Duration::from_secs(5));
             continue;

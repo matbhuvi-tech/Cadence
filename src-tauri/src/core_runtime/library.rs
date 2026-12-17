@@ -70,7 +70,9 @@ impl Library {
         }
         {
             let mut conn = db.conn.lock();
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?;
             tx.execute_batch("CREATE TABLE IF NOT EXISTS engine_authorized_roots(path TEXT PRIMARY KEY); DELETE FROM engine_authorized_roots;").map_err(|e|e.to_string())?;
             for root in &roots {
                 tx.execute(
@@ -212,7 +214,17 @@ impl Library {
     }
 
     pub fn record_activity(&self, active: bool) -> Result<()> {
-        self.db.conn.lock().execute("INSERT INTO engine_transport_guard VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET active=excluded.active,stopped_ms=excluded.stopped_ms",params![active,epoch_ms()]).map_err(|e|e.to_string())?;
+        let conn = self.db.conn.lock();
+        let prev_ms: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap_or(5_000);
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(0));
+        let res = conn.execute(
+            "INSERT INTO engine_transport_guard VALUES(1,?1,?2) ON CONFLICT(id) DO UPDATE SET active=excluded.active,stopped_ms=excluded.stopped_ms",
+            params![active, epoch_ms()],
+        );
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(prev_ms.max(0) as u64));
+        res.map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -397,7 +409,6 @@ impl Library {
                 let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(256).clamp(1, 512) as usize;
                 let database_id = req.get("databaseId").and_then(Value::as_str);
                 let conn = self.db.conn.lock();
-                crate::core_runtime::artwork_changes::prune(&conn, 50_000).map_err(|e| e.to_string())?;
                 let result = crate::core_runtime::artwork_changes::page(&conn, database_id, after, limit).map_err(|e| e.to_string())?;
                 serde_json::to_value(result).map_err(|e| e.to_string())
             }
@@ -423,7 +434,9 @@ impl Library {
                         path.file_name().and_then(|s| s.to_str()).unwrap_or("Music")
                     });
                 let mut conn = self.db.conn.lock();
-                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
                 tx.execute("INSERT OR IGNORE INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES(?1,?2,?3,'local_disk','native',CURRENT_TIMESTAMP)",params![mount,title,path.to_string_lossy()]).map_err(|e| e.to_string())?;
                 tx.execute("INSERT INTO watched_folders(id,mount_id,folder_path,display_name,scan_mode) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(folder_path) DO UPDATE SET display_name=excluded.display_name, scan_mode=excluded.scan_mode",params![id,mount,path.to_string_lossy(),title,mode]).map_err(|e| e.to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
@@ -620,7 +633,9 @@ impl Library {
     fn playlist(&self, op: &str, req: &Value) -> Result<Value> {
         let id = required(req, "playlistId")?;
         let mut conn = self.db.conn.lock();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let (mut title, mut description): (String, Option<String>) = tx
             .query_row(
                 "SELECT title,description FROM playlists WHERE id=?1",
@@ -929,7 +944,9 @@ impl Library {
         };
         let cover_sentinel = has_art_for_release.then(|| format!("cadence-art://{release}"));
         let mut conn = self.db.conn.lock();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mount: String = tx
             .query_row(
                 "SELECT mount_id FROM watched_folders WHERE id=?1",

@@ -361,7 +361,8 @@ fn shared_root_writer_exclusion_blocks_standalone_worker_on_core_leased_root() {
 #[test]
 fn curate_execute_releases_handle_avoids_blob_journal_and_prunes_orphans() {
     use cadence_core_lib::core_runtime::curate::{
-        approve_draft, dry_run_draft, ensure_schema, execute_pending_jobs, get_job, save_draft,
+        approve_draft, dry_run_draft, ensure_schema, execute_pending_jobs, get_job,
+        prune_orphaned_journals, save_draft,
     };
 
     let dir = temp_dir("handle_and_blobs");
@@ -372,7 +373,7 @@ fn curate_execute_releases_handle_avoids_blob_journal_and_prunes_orphans() {
     let db = AppDb::new(db_path).unwrap();
     ensure_schema(&db).unwrap();
 
-    // Seed an orphaned legacy journal BLOB for a failed job and verify ensure_schema prunes it.
+    // Seed an orphaned legacy journal BLOB for a failed job and verify idle maintenance prunes it.
     {
         let conn = db.conn.lock();
         conn.execute(
@@ -385,7 +386,7 @@ fn curate_execute_releases_handle_avoids_blob_journal_and_prunes_orphans() {
             [],
         ).unwrap();
     }
-    ensure_schema(&db).unwrap();
+    prune_orphaned_journals(&db).unwrap();
     let orphan_count: i64 = db
         .conn
         .lock()

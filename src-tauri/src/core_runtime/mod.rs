@@ -198,6 +198,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             artwork_changes::ensure_schema(&conn)
                 .map_err(|e| RuntimeError::Database(e.to_string()))?;
         }
+        curate::ensure_schema(&db).map_err(|e| RuntimeError::Database(format!("{e:?}")))?;
         let (catalog, track_files) = load_catalog_projection(&db)?;
         let shared_renderer = SharedRenderer {
             inner: Arc::new(Mutex::new(renderer)),
@@ -227,6 +228,10 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         let idle_gate = Arc::new(enrichment::worker::EnrichmentIdleGate::new(Arc::clone(
             &enrichment_gates,
         )));
+        // Bound interactive control-listener SQLite lock waits to 250 ms so
+        // background write contention cannot stall /healthz or remote commands.
+        // Background workers use dedicated connections with a 5000 ms timeout.
+        let _ = db.conn.lock().busy_timeout(Duration::from_millis(250));
         Ok(Self {
             config,
             db: Some(db),
@@ -699,6 +704,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         if let Some(db) = self.db.take() {
             if let Some(conn_mutex) = Arc::into_inner(db.conn) {
                 let conn = conn_mutex.into_inner();
+                let _ = conn.busy_timeout(Duration::from_millis(5_000));
                 let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 let _ = conn.close();
             }

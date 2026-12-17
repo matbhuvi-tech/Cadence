@@ -950,9 +950,9 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             identity.engine_id.clone(),
         ) {
             let unclean = rt.enrichment_idle_gate().cooldown_remaining_ms() > 0;
-            rt.db().and_then(|db_ref| {
+            crate::db::AppDb::open_dedicated(&db_path).ok().and_then(|worker_db| {
                 super::rec_sync::RecSyncWorker::start(
-                    db_ref.clone(),
+                    worker_db,
                     rt.listening_events(),
                     rt.enrichment_idle_gate(),
                     rec_cfg,
@@ -973,9 +973,9 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
                 identity.engine_id.clone(),
             )
         {
-            rt.db().and_then(|db_ref| {
+            crate::db::AppDb::open_dedicated(&db_path).ok().and_then(|worker_db| {
                 super::audio_export::AudioExportWorker::start(
-                    db_ref.clone(),
+                    worker_db,
                     rt.enrichment_idle_gate(),
                     export_cfg,
                 )

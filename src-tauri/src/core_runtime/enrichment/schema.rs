@@ -2619,7 +2619,9 @@ pub fn apply_user_overlay(
     let sig = compute_release_raw_signature(conn, rid)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
 
     let allowed_release_fields = ["album", "album_artist", "year", "composer", "genre"];
     for (k, v) in release_fields {
@@ -2916,7 +2918,9 @@ pub fn accept_album_proposal(conn: &mut Connection, release_id: &str) -> std::re
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     let prov = provider.as_deref().unwrap_or("enrichment");
     let dist = distance.unwrap_or(0.0);
     let conf = (1.0 - dist).clamp(0.0, 1.0);
@@ -3139,7 +3143,9 @@ pub fn revert_album_to_file_tags(conn: &mut Connection, release_id: &str) -> std
     let sig = compute_release_raw_signature(conn, rid)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
 
     let track_ids_in_release: Vec<String> = {
         let mut stmt = tx
@@ -3251,7 +3257,9 @@ pub fn lock_album_file_tags(conn: &mut Connection, release_id: &str) -> std::res
     let sig = compute_release_raw_signature(conn, rid)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND origin='auto'",
         params![rid],
@@ -3311,7 +3319,9 @@ pub fn lock_album_file_tags(conn: &mut Connection, release_id: &str) -> std::res
 pub fn unlock_album_for_enrichment(conn: &mut Connection, release_id: &str) -> std::result::Result<(), String> {
     let rid = strip_core_release_prefix(release_id);
     let now = epoch_secs();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE metadata_overlays SET locked = 0 WHERE entity_type='release' AND entity_id=?1 AND origin='auto'",
         params![rid],
@@ -3474,7 +3484,7 @@ pub fn record_file_commit_for_tracks(
     if !table_exists(conn, "enrichment_album_state") || !table_exists(conn, "metadata_user_actions") {
         ensure_schema(conn)?;
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     record_file_commit_for_tracks_in_tx(&tx, track_changes)?;
     tx.commit()?;
     Ok(())
@@ -3610,7 +3620,7 @@ pub(crate) fn run_incremental_track_artist_requeue_step_with_stats(
     }
 
     let limit = batch_limit.max(1);
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
     if baseline_missing.is_none() {
         let mut count_stmt = tx.prepare(

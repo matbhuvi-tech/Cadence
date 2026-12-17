@@ -370,7 +370,9 @@ pub fn flush_buffer_to_db(
 ) -> Result<usize, String> {
     ensure_schema(conn)?;
     let (events, overflow_drops) = buffer.drain();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT OR IGNORE INTO rec_sync_state(id, library_id, generation, last_acked_catalogue_rev, last_acked_history_seq, needs_snapshot, unclean_shutdown)
          VALUES (1, ?1, ?2, 0, 0, 1, ?3)",

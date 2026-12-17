@@ -667,6 +667,7 @@ fn run_worker_loop(
             if !gate.is_idle_now() {
                 continue;
             }
+            let seed_started = Instant::now();
             let seeded = match seed_pending_albums_and_artwork(&conn) {
                 Ok(counts) => {
                     if gate.seed_error.lock().unwrap().take().is_some() {
@@ -678,7 +679,14 @@ fn run_worker_loop(
                     let message = error.to_string();
                     let mut last_seed_error = gate.seed_error.lock().unwrap();
                     if last_seed_error.as_ref() != Some(&message) {
-                        eprintln!("Auto-Enrichment could not queue catalogue albums: {message}");
+                        let sqlite_code = match &error {
+                            rusqlite::Error::SqliteFailure(code, _) => Some(code.extended_code),
+                            _ => None,
+                        };
+                        eprintln!(
+                            "Auto-Enrichment could not queue catalogue albums: {message} (sqlite_extended_code={sqlite_code:?}, elapsed_ms={})",
+                            seed_started.elapsed().as_millis()
+                        );
                         *last_seed_error = Some(message);
                         gate.push_event("enrichment.updated", json!({ "queueFailed": true }));
                     }
@@ -1436,7 +1444,7 @@ pub async fn process_text_enrichment_album(
     let mut applied_any = false;
     let mut wrote_release_album = false;
     let mut wrote_release_artist = false;
-    let Ok(tx) = conn.transaction() else {
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
         return false;
     };
 
@@ -2691,7 +2699,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                     reason_code,
                     last_error,
                 } => {
-                    if let Ok(tx) = conn.transaction() {
+                    if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
                         upsert_track_state(
                             &tx,
                             track_id,
@@ -2718,7 +2726,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
         .flatten()
         .unwrap_or_default();
 
-    let Ok(tx) = conn.transaction() else {
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
         return false;
     };
 
