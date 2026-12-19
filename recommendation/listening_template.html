@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cadence · Listening pilot</title>
+<style>
+*{box-sizing:border-box}body{color-scheme:dark;background:#12151a;color:#faf7ee;font:16px/1.45 system-ui;margin:0 auto;width:min(94%,960px)}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px;position:sticky;top:0;background:#12151a;padding:12px 0;border-bottom:1px solid #45484e}
+#progress{margin-right:auto}#message{width:100%;font-size:14px;color:#c4cbd5}
+button,select{font:inherit;border:1px solid #626873;border-radius:8px;padding:8px 12px;background:#252a32;cursor:pointer}
+button:hover,select:hover{border-color:#e3bc74}#save{background:#edc882;color:#201b10;font-weight:600}
+section{padding:24px 0;border-top:1px solid #45484e}div{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+article{padding:18px;background:#20242b;border-radius:12px}h2,h3,p{margin:4px 0 12px}small,h3{color:#edc882}
+ol{padding-left:24px;margin:0}li{padding:12px 0;border-top:1px solid #383d45;overflow-wrap:anywhere}
+li select{display:block;margin:8px 0;width:100%}label{display:inline-flex;align-items:center;gap:6px;margin-right:12px;min-height:34px;font-size:14px}
+input{accent-color:#edc882;width:18px;height:18px;margin:0}footer{margin-top:14px}
+@media(max-width:760px){div{grid-template-columns:1fr}body{font-size:15px}header{gap:5px}button{padding:7px}}
+</style>
+<header><strong id="progress"></strong><button id="save">Save HTML</button><button id="csv">Export CSV</button>
+<span id="message" role="status"></span></header>
+<h1>What would you play next?</h1>
+<p>Listen in Cadence, rate each song and choose your preferred list. Changes autosave in this browser. Save HTML to keep an editable file with your answers.</p>
+<main></main>
+<script id="sheet" type="application/json">__SHEET__</script>
+<script>
+const $ = selector => document.querySelector(selector)
+const original = JSON.parse($('#sheet').textContent)
+const key = 'cadence-pilot-v1:' + original.id + ':' + location.pathname
+let state = original
+let handle
+function message(text){ $('#message').textContent = text }
+try {
+  const draft = JSON.parse(localStorage.getItem(key))
+  if (draft && draft.id === original.id && draft.time > original.time) state = draft
+  message(state.time ? 'Restored answers · ' + new Date(state.time).toLocaleString() : 'Ready to score')
+} catch { message('Browser storage unavailable. Use Save HTML to keep your answers.') }
+const rows = state.rows
+function progress(){
+  $('#progress').textContent = rows.filter(r=>r[7]).length + ' / ' + rows.length + ' rated · ' +
+    rows.filter(r=>r[10]).length + ' / ' + rows.length/10 + ' lists chosen'
+}
+function change(row, index, value){
+  row[index] = value
+  state.time = Date.now()
+  progress()
+  try {
+    localStorage.setItem(key, JSON.stringify(state))
+    message('Saved in this browser · ' + new Date().toLocaleTimeString() + ' · Save HTML to update the file.')
+  } catch { message('Could not autosave. Use Save HTML before closing.') }
+}
+function add(parent, tag, text){
+  const el = document.createElement(tag)
+  if(text !== undefined) el.textContent = text
+  parent.append(el)
+  return el
+}
+function choice(parent, row, index, name, options){
+  const select = add(parent,'select')
+  select.setAttribute('aria-label', name)
+  for(const [value, label] of options) select.add(new Option(label,value))
+  select.value = row[index]
+  select.onchange = () => change(row,index,select.value)
+}
+for(let i=0;i<rows.length;i+=10){
+  const seed = rows[i]
+  const section = add($('main'),'section')
+  add(section,'small','SESSION ' + seed[0] + ' / ' + rows.length/10)
+  add(section,'h2',seed[1])
+  add(section,'p',seed[2])
+  const grid = add(section,'div')
+  for(const offset of [i,i+5]){
+    const article = add(grid,'article')
+    add(article,'h3','List ' + rows[offset][3])
+    const list = add(article,'ol')
+    for(const row of rows.slice(offset,offset+5)){
+      const li = add(list,'li',row[5])
+      add(li,'br')
+      add(li,'small',row[6])
+      choice(li,row,7,'Rate ' + row[5],[['','Unrated'],['keep','Keep'],['skip','Skip'],['unsure','Unsure']])
+      for(const [index, label] of [[8,'Rediscovery'],[9,'Wrong version']]){
+        const wrap = add(li,'label')
+        const box = add(wrap,'input')
+        box.type = 'checkbox'
+        box.checked = row[index] === 'yes'
+        box.onchange = () => change(row,index,box.checked ? 'yes' : '')
+        wrap.append(label)
+      }
+    }
+  }
+  const footer = add(section,'footer','Preferred list  ')
+  choice(footer,seed,10,'Preferred list for ' + seed[1],[['','Choose…'],['A','List A'],['B','List B'],['tie','Tie']])
+}
+progress()
+function download(blob, name){
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(blob)
+  link.download = name
+  link.click()
+}
+$('#csv').onclick = () => {
+  const quote = v => '"' + String(v).replaceAll('"','""') + '"'
+  const data = [state.header,...rows].map(row=>row.map(quote).join(',')).join('\r\n')
+  download(new Blob(['\ufeff',data],{type:'text/csv;charset=utf-8'}),'score_sheet.csv')
+}
+$('#save').onclick = async () => {
+  const time = state.time
+  const copy = document.documentElement.cloneNode(true)
+  copy.querySelector('main').replaceChildren()
+  copy.querySelector('#sheet').textContent = JSON.stringify(state).replaceAll('<','\\u003c')
+  const blob = new Blob(['<!doctype html>\n',copy.outerHTML],{type:'text/html;charset=utf-8'})
+  try {
+    if(window.showSaveFilePicker){
+      handle ??= await window.showSaveFilePicker({suggestedName:'listen.html',types:[{description:'Listening pilot',accept:{'text/html':['.html']}}]})
+      const file = await handle.createWritable()
+      await file.write(blob)
+      await file.close()
+      message(time === state.time ? 'Saved to ' + handle.name : 'Newer changes pending. Save again.')
+      return
+    }
+  } catch(error){
+    handle = undefined
+    if(error.name === 'AbortError'){ message('File save cancelled.'); return }
+  }
+  download(blob,'listen-scored.html')
+  message('Requested an editable HTML download. Check your downloads before closing.')
+}
+</script></html>

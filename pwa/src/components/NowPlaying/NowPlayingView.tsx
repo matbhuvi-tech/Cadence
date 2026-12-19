@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Play, Pause, SkipBack, SkipForward, Disc3, Shield, ShieldAlert, RefreshCw, Speaker, ChevronDown } from 'lucide-react';
+import { Play, Pause, SkipBack, SkipForward, Disc3, Shield, ShieldAlert, RefreshCw, Speaker, ChevronDown, Sparkles, ListMusic } from 'lucide-react';
 import type { PlaybackStatus, AudioStreamInfo, EngineKind } from '../../types/remote';
 import { getArtworkUrl } from '../../services/api';
 import { VolumeGuard } from './VolumeGuard';
@@ -10,6 +10,8 @@ interface NowPlayingViewProps {
   baseUrl?: string;
   engineKind?: EngineKind;
   onClose?: () => void;
+  onOpenQueue?: () => void;
+  onOpenMoreLikeThis?: () => void;
   onPlayPause: () => void;
   onNextTrack: () => void;
   onPrevTrack: () => void;
@@ -54,6 +56,8 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   baseUrl,
   engineKind,
   onClose,
+  onOpenQueue,
+  onOpenMoreLikeThis,
   onPlayPause,
   onNextTrack,
   onPrevTrack,
@@ -194,8 +198,19 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           >
             <ChevronDown className="w-6 h-6" />
           </button>
-          <div className="w-10 h-1 rounded-full bg-zinc-700/60 mx-auto" />
-          <div className="w-10" />
+          <span className="text-sm font-semibold tracking-tight text-zinc-100">Now Playing</span>
+          {onOpenQueue ? (
+            <button
+              type="button"
+              onClick={onOpenQueue}
+              className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/60 active:scale-95 transition-all"
+              aria-label="Open Queue"
+            >
+              <ListMusic className="w-5 h-5" />
+            </button>
+          ) : (
+            <div className="w-11" />
+          )}
         </div>
       )}
 
@@ -314,6 +329,18 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
           <SkipForward className="w-6 h-6 fill-current" />
         </button>
       </div>
+
+      {/* More Like This Discovery Action */}
+      {onOpenMoreLikeThis && Boolean(status.currentFile) && (
+        <button
+          type="button"
+          onClick={onOpenMoreLikeThis}
+          className="w-full max-w-sm min-h-[48px] mb-3 rounded-2xl bg-[#171920] hover:bg-[#1F222B] border border-zinc-800/90 px-4 py-3 flex items-center justify-center gap-2.5 text-sm font-semibold text-zinc-100 active:scale-[0.98] transition-all"
+        >
+          <Sparkles className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
+          <span>More Like This</span>
+        </button>
+      )}
 
       <details className="group w-full max-w-sm mb-4 border-t border-zinc-800">
         <summary className="min-h-14 flex cursor-pointer list-none items-center justify-between gap-3 py-3 text-left focus-visible:outline-2 focus-visible:outline-[#D4AF37] [&::-webkit-details-marker]:hidden">

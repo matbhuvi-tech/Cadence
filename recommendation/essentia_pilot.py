@@ -4,6 +4,9 @@ import json
 import sys
 from pathlib import Path
 
+import essentia
+essentia.log.infoActive = False
+essentia.log.warningActive = False
 import essentia.standard as es
 import numpy as np
 from pilot_passages import passages

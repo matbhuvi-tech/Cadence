@@ -103,12 +103,12 @@ describe('CadenceSettingsModal', () => {
 
     expect(screen.queryByPlaceholderText(/query token/i)).not.toBeInTheDocument()
     const ipInput = screen.getByRole('textbox', { name: /Recommendation Engine IP address/i })
-    await user.type(ipInput, '192.168.1.120')
+    await user.type(ipInput, '192.168.1.50')
     await user.click(screen.getByRole('button', { name: /Save & Test Connection/i }))
 
-    expect(window.localStorage.getItem('cadence.recommendation.host.v1')).toBe('https://192.168.1.120:8443')
+    expect(window.localStorage.getItem('cadence.recommendation.host.v1')).toBe('https://192.168.1.50:8443')
     expect(fetchSpy).toHaveBeenCalledWith(
-      'https://192.168.1.120:8443/v1/pair',
+      'https://192.168.1.50:8443/v1/pair',
       expect.objectContaining({
         method: 'POST',
       }),

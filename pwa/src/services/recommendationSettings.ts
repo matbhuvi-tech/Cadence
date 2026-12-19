@@ -2,7 +2,7 @@ export const RECOMMENDATION_HOST_STORAGE_KEY = 'cadence.recommendation.host.v1';
 export const DEFAULT_RECOMMENDATION_PORT = 8443;
 
 const INVALID_HOST_ERROR =
-  'Enter a valid IP address or host (e.g. 192.168.1.120 or https://192.168.1.120:8443).';
+  'Enter a valid IP address or host (e.g. 192.168.1.50 or https://192.168.1.50:8443).';
 
 export function normalizeRecommendationHost(input: string): string {
   const trimmed = input.trim().replace(/\/+$/, '');

@@ -137,6 +137,32 @@ describe('NowPlayingView', () => {
     await user.keyboard('{Escape}')
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it('renders More Like This button and invokes callback when tapped', async () => {
+    const user = userEvent.setup()
+    const onOpenMoreLikeThis = vi.fn()
+    render(
+      <NowPlayingView
+        status={makeStatus()}
+        token="4829"
+        onOpenMoreLikeThis={onOpenMoreLikeThis}
+        onPlayPause={vi.fn()}
+        onNextTrack={vi.fn()}
+        onPrevTrack={vi.fn()}
+        onSeek={vi.fn()}
+        onVolumeChange={vi.fn()}
+        onTogglePurity={vi.fn()}
+        outputDevices={[]}
+        isLoadingDevices={false}
+        isChangingDevice={false}
+        deviceError={null}
+        onChangeOutputDevice={vi.fn()}
+        onRefreshOutputDevices={vi.fn()}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: 'More Like This' }))
+    expect(onOpenMoreLikeThis).toHaveBeenCalledTimes(1)
+  })
 })
 
 

@@ -470,7 +470,7 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
     let base = req.host.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(base).map_err(|_| "Enter a valid HTTPS address.".to_string())?;
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.path() != "/" {
-        return Err("Enter an exact HTTPS origin (e.g. https://192.168.1.120:8443).".to_string());
+        return Err("Enter an exact HTTPS origin (e.g. https://192.168.1.50:8443).".to_string());
     }
     if !matches!(req.path.as_str(), "pair" | "query" | "transcribe" | "feedback") {
         return Err("Unsupported recommendation endpoint.".to_string());

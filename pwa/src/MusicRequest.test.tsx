@@ -168,7 +168,7 @@ describe('MusicRequest Phase 4 session delivery', () => {
   });
 
   it('auto-connects using the saved Settings IP address without an Authorization header', async () => {
-    window.localStorage.setItem('cadence.recommendation.host.v1', 'https://192.168.1.120:8443');
+    window.localStorage.setItem('cadence.recommendation.host.v1', 'https://192.168.1.50:8443');
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ library: 'lib-tamil', voice: true }), {
         status: 200,
@@ -181,7 +181,7 @@ describe('MusicRequest Phase 4 session delivery', () => {
 
     await waitFor(() => {
       expect(fetchSpy).toHaveBeenCalledWith(
-        'https://192.168.1.120:8443/v1/pair',
+        'https://192.168.1.50:8443/v1/pair',
         expect.objectContaining({ method: 'POST' })
       );
     });

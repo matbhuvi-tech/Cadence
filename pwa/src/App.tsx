@@ -8,6 +8,7 @@ import { TopHeader } from './components/Navigation/TopHeader';
 import { TabBar, TabId } from './components/Navigation/TabBar';
 import { MiniPlayer } from './components/Navigation/MiniPlayer';
 import { NowPlayingView } from './components/NowPlaying/NowPlayingView';
+import { MoreLikeThisView } from './components/NowPlaying/MoreLikeThisView';
 import { HomeView } from './components/Home/HomeView';
 import { MusicRequest } from './MusicRequest';
 import { CatalogView } from './components/Catalog/CatalogView';
@@ -30,6 +31,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabId>('library');
   const [isQueueOpen, setIsQueueOpen] = useState<boolean>(false);
   const [isNowPlayingOpen, setIsNowPlayingOpen] = useState<boolean>(false);
+  const [moreLikeThisSeed, setMoreLikeThisSeed] = useState<{ id: string; title: string } | null>(null);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState<boolean>(false);
   const [isFoldersOpen, setIsFoldersOpen] = useState<boolean>(false);
   const [showSwitchingPairing, setShowSwitchingPairing] = useState<boolean>(false);
@@ -40,6 +42,7 @@ export function App() {
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const isNowPlayingOpenRef = useRef(isNowPlayingOpen);
+  const moreLikeThisSeedRef = useRef(moreLikeThisSeed);
   const isDiagnosticsOpenRef = useRef(isDiagnosticsOpen);
   const isFoldersOpenRef = useRef(isFoldersOpen);
   const showSwitchingPairingRef = useRef(showSwitchingPairing);
@@ -48,12 +51,13 @@ export function App() {
 
   useEffect(() => {
     isNowPlayingOpenRef.current = isNowPlayingOpen;
+    moreLikeThisSeedRef.current = moreLikeThisSeed;
     isDiagnosticsOpenRef.current = isDiagnosticsOpen;
     isFoldersOpenRef.current = isFoldersOpen;
     showSwitchingPairingRef.current = showSwitchingPairing;
     isQueueOpenRef.current = isQueueOpen;
     selectedReleaseRef.current = selectedRelease;
-  }, [isNowPlayingOpen, isDiagnosticsOpen, isFoldersOpen, showSwitchingPairing, isQueueOpen, selectedRelease]);
+  }, [isNowPlayingOpen, moreLikeThisSeed, isDiagnosticsOpen, isFoldersOpen, showSwitchingPairing, isQueueOpen, selectedRelease]);
 
   const {
     activeProfile,
@@ -171,6 +175,8 @@ export function App() {
         setIsFoldersOpen(false);
       } else if (isDiagnosticsOpenRef.current) {
         setIsDiagnosticsOpen(false);
+      } else if (moreLikeThisSeedRef.current) {
+        setMoreLikeThisSeed(null);
       } else if (isNowPlayingOpenRef.current) {
         if (window.history.state?.modal === 'now-playing') {
           window.history.back();
@@ -460,26 +466,75 @@ export function App() {
       {/* Full Sheet NowPlaying Modal Overlay */}
       {isNowPlayingOpen && (
         <div className="fixed inset-0 z-50 bg-[#0D0E11] flex flex-col animate-in fade-in slide-in-from-bottom-6 duration-200">
-          <NowPlayingView
-            status={status}
-            token={token}
-            baseUrl={baseUrl}
-            engineKind={activeProfile.engineKind}
-            onClose={() => setIsNowPlayingOpen(false)}
-            onPlayPause={playPause}
-            onNextTrack={nextTrack}
-            onPrevTrack={prevTrack}
-            onSeek={seek}
-            onVolumeChange={setVolume}
-            onTogglePurity={togglePurity}
-            outputDevices={outputDevices}
-            isLoadingDevices={isLoadingDevices}
-            isChangingDevice={isChangingDevice}
-            deviceError={deviceError}
-            canRefreshOutputs={canRefreshOutputs}
-            onChangeOutputDevice={changeOutputDevice}
-            onRefreshOutputDevices={refreshOutputDevices}
-          />
+          {moreLikeThisSeed && coreSnapshot ? (
+            <MoreLikeThisView
+              seedTrackId={moreLikeThisSeed.id}
+              seedTitle={moreLikeThisSeed.title}
+              snapshot={coreSnapshot}
+              status={status}
+              token={token}
+              baseUrl={baseUrl}
+              engineKind={activeProfile.engineKind}
+              submitSession={queueSession}
+              enqueue={queuePreview}
+              onBack={() => setMoreLikeThisSeed(null)}
+              onPlayPause={playPause}
+              onOpenSettings={() => {
+                setMoreLikeThisSeed(null);
+                setIsNowPlayingOpen(false);
+                setIsDiagnosticsOpen(true);
+              }}
+              onTriggerToast={showToast}
+            />
+          ) : (
+            <NowPlayingView
+              status={status}
+              token={token}
+              baseUrl={baseUrl}
+              engineKind={activeProfile.engineKind}
+              onClose={() => {
+                setMoreLikeThisSeed(null);
+                setIsNowPlayingOpen(false);
+              }}
+              onOpenQueue={() => {
+                setMoreLikeThisSeed(null);
+                setIsNowPlayingOpen(false);
+                setIsQueueOpen(true);
+              }}
+              onOpenMoreLikeThis={
+                isConnected && coreSnapshot && activeProfile.engineKind === 'core'
+                  ? () => {
+                      const currentEntry = coreSnapshot.queue.entries.find(
+                        (e) => e.entryId === coreSnapshot.queue.currentEntryId
+                      );
+                      const seedId = currentEntry?.trackId;
+                      if (!seedId) {
+                        showToast('Play a track first to find similar songs.');
+                        return;
+                      }
+                      const title =
+                        status.streamInfo?.title ||
+                        coreSnapshot.catalog.tracks.find((t) => t.id === seedId)?.title ||
+                        'Now Playing';
+                      setMoreLikeThisSeed({ id: seedId, title });
+                    }
+                  : undefined
+              }
+              onPlayPause={playPause}
+              onNextTrack={nextTrack}
+              onPrevTrack={prevTrack}
+              onSeek={seek}
+              onVolumeChange={setVolume}
+              onTogglePurity={togglePurity}
+              outputDevices={outputDevices}
+              isLoadingDevices={isLoadingDevices}
+              isChangingDevice={isChangingDevice}
+              deviceError={deviceError}
+              canRefreshOutputs={canRefreshOutputs}
+              onChangeOutputDevice={changeOutputDevice}
+              onRefreshOutputDevices={refreshOutputDevices}
+            />
+          )}
         </div>
       )}
 

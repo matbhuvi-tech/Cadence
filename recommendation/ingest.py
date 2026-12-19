@@ -41,11 +41,23 @@ def _validate_track(track):
         raise ValueError("Invalid track object")
     for field in ("id", "recording", "title"):
         _check_nonempty_str(track.get(field), field)
-    for field in ("seconds", "year", "release_year", "days_since_play"):
+    for field in ("seconds", "year", "release_year", "days_since_play", "sample_rate", "bit_depth"):
         n = track.get(field)
         if n is not None and (type(n) is not int or n < int(field != "days_since_play")):
             raise ValueError(f"Invalid {field}")
-    for field in ("film", "album", "language", "composer", "mood"):
+    for field in (
+        "film",
+        "album",
+        "language",
+        "composer",
+        "mood",
+        "format",
+        "release_id",
+        "edition",
+        "master_album_id",
+        "rel_path_sha256",
+        "collection_rel_sha256",
+    ):
         if track.get(field) is not None and not isinstance(track.get(field), str):
             raise ValueError(f"Invalid {field}")
     singers = track.get("singers")

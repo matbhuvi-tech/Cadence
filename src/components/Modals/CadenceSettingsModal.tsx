@@ -413,7 +413,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                         setRecHostInput(e.target.value)
                         setRecStatus(null)
                       }}
-                      placeholder="192.168.1.120"
+                      placeholder="192.168.1.50"
                       className="w-full rounded-xl border border-white/15 bg-black/50 px-3 py-2 text-sm text-white placeholder:text-white/35 focus:border-[#D4AF37]/60 focus:outline-none"
                     />
                     <p className="mt-1.5 text-[11px] text-white/45">

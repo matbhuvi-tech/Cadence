@@ -220,7 +220,7 @@ describe('DiagnosticsSheet offline support export', () => {
         activeProfile={{
           id: 'core-1',
           label: 'Ubuntu Playback Engine',
-          baseUrl: 'https://192.168.1.120:4040',
+          baseUrl: 'https://192.168.1.50:4040',
           port: 4040,
           token: 'tok',
           engineKind: 'core',
@@ -309,12 +309,12 @@ describe('DiagnosticsSheet offline support export', () => {
     );
 
     const ipInput = screen.getByRole('textbox', { name: /Recommendation Engine IP address/i });
-    await user.type(ipInput, '192.168.1.120');
+    await user.type(ipInput, '192.168.1.50');
     await user.click(screen.getByRole('button', { name: /Save & Test/i }));
 
-    expect(window.localStorage.getItem('cadence.recommendation.host.v1')).toBe('https://192.168.1.120:8443');
+    expect(window.localStorage.getItem('cadence.recommendation.host.v1')).toBe('https://192.168.1.50:8443');
     expect(fetchSpy).toHaveBeenCalledWith(
-      'https://192.168.1.120:8443/v1/pair',
+      'https://192.168.1.50:8443/v1/pair',
       expect.objectContaining({ method: 'POST' })
     );
     const headers = (fetchSpy.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;

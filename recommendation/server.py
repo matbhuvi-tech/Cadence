@@ -1,6 +1,7 @@
 """Single-process interactive LAN preview. No NAS connections or audio files."""
 import argparse
 import asyncio
+from contextlib import closing
 import ctypes
 import hashlib
 import ipaddress
@@ -8,7 +9,10 @@ import json
 import os
 from pathlib import Path
 import secrets
+import sqlite3
 import ssl
+import subprocess
+import sys
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -20,6 +24,7 @@ from ingest import IngestConflictError, IngestStore
 from intent import preview
 from guided import GuidedTest, MAX_AUDIO
 from llm_intent import make_ollama_parser
+from more_like_this import MoreLikeThisResolver
 
 MAX_QUERY = 128 * 1024
 MAX_INGEST = 2 * 1024 * 1024
@@ -66,7 +71,7 @@ def transcriber(model_path, device="cpu", music_context=False):
 
 def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 ingest_digest=None, store=None, llm_parser=None,
-                audio_stage=None, gpu_coord=None):
+                audio_stage=None, gpu_coord=None, similar_resolver=None):
     validate(snapshot)
     sessions = {"original": guided}
     memory_feedback = {}
@@ -161,6 +166,70 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
             return reply(400, error=message)
         except Exception:
             return reply(500, error="Ingest failed")
+
+    async def serve_audio_needed(request):
+        headers = {"Cache-Control": "no-store"}
+
+        def reply(_status=200, **body):
+            return web.json_response(body, status=_status, headers=headers)
+
+        auth = request.headers.get("Authorization", "")
+        if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
+                hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
+            return reply(401, error="Check your Windows ingest token")
+        if request.content_length and request.content_length > MAX_QUERY:
+            return reply(413, error="Request too large")
+        try:
+            raw = await asyncio.wait_for(request.read(), 10)
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                raise ValueError("Expected JSON object")
+            snap = store.current_snapshot()
+            req_lib = body.get("library")
+            req_gen = body.get("generation")
+            if (req_lib and req_lib != snap.get("library")) or (
+                req_gen and req_gen != snap.get("generation")
+            ):
+                return reply(
+                    409,
+                    error="Catalogue library or generation mismatch; resync snapshot",
+                    action="resync_snapshot",
+                    committed_revision=snap.get("revision"),
+                )
+            excluded = set()
+            if audio_stage:
+                for item in audio_stage.list_verified_files(snap.get("library"), snap.get("generation")):
+                    excluded.add(item["track_id"])
+            try:
+                with closing(sqlite3.connect(store.db_path, timeout=5.0)) as conn:
+                    rows = conn.execute(
+                        "SELECT DISTINCT track_id FROM audio_extract_failures"
+                    ).fetchall()
+                    for (tid,) in rows:
+                        if tid:
+                            excluded.add(tid)
+            except sqlite3.Error:
+                pass
+            if similar_resolver is not None:
+                res = await asyncio.to_thread(similar_resolver.missing_tracks, snap, excluded)
+            else:
+                tracks = snap.get("tracks") or []
+                missing_ids = [t["id"] for t in tracks if t["id"] not in excluded]
+                res = {
+                    "library": snap.get("library"),
+                    "generation": snap.get("generation"),
+                    "revision": snap.get("revision"),
+                    "total_tracks": len(tracks),
+                    "covered_count": 0,
+                    "missing_count": len(missing_ids),
+                    "missing_track_ids": missing_ids,
+                }
+            return reply(**res)
+        except (ValueError, TypeError, TimeoutError, web.HTTPRequestEntityTooLarge) as exc:
+            message = str(exc) if type(exc) is ValueError else "Check the audio needed request"
+            return reply(400, error=message)
+        except Exception:
+            return reply(500, error="Audio coverage check failed")
 
     async def serve(request):
         origin = request.headers.get("Origin")
@@ -259,6 +328,17 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 )
             else:
                 active_snap = snapshot
+            if (
+                similar_resolver is not None
+                and isinstance(body, dict)
+                and "text" not in body
+                and body.get("mode") == "similar"
+            ):
+                result = similar_resolver.preview_similar(active_snap, body)
+                result["parser"] = "structured"
+                if store:
+                    result["freshness"] = store.freshness()
+                return reply(**result)
             used_llm = False
             rule_result = None
             try:
@@ -338,6 +418,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
     if ingest_digest and store:
         for path in ("/v1/catalogue/batches", "/v1/history/batches"):
             app.router.add_post(path, serve_ingest)
+        app.router.add_post("/v1/audio/needed", serve_audio_needed)
     if ingest_digest and audio_stage:
         app.router.add_post("/v1/audio/chunks", serve_audio_chunk)
     return app
@@ -372,9 +453,12 @@ def main():
     parser.add_argument("--snapshot", type=Path, default=ROOT / "fixture.json")
     parser.add_argument("--store", type=Path)
     parser.add_argument("--audio-stage-dir", type=Path)
-    parser.add_argument("--audio-stage-quota-mib", type=int, default=2048)
+    parser.add_argument("--audio-stage-quota-mib", type=int, default=4096)
+    parser.add_argument("--no-audio-worker", action="store_true")
     parser.add_argument("--llm-model", type=str)
     parser.add_argument("--llm-url", type=str, default="http://127.0.0.1:11434")
+    parser.add_argument("--audio-index", type=Path)
+    parser.add_argument("--ready-manifest", type=Path)
     parser.add_argument("--require-query-key", action="store_true")
     parser.add_argument("--mask", type=lambda s: int(s, 0))
     args = parser.parse_args()
@@ -427,10 +511,47 @@ def main():
             quota_bytes=args.audio_stage_quota_mib * 1024 * 1024,
         )
     llm_parser = make_ollama_parser(args.llm_model, args.llm_url) if args.llm_model else None
+    index_path = args.audio_index or (ROOT / "audio_index.sqlite3")
+    ready_path = args.ready_manifest or (ROOT / "tamil_collection" / "ready.json")
+    durations_path = ROOT / "listening_sets" / "2" / "durations.json"
+    similar_resolver = MoreLikeThisResolver(
+        index_path=index_path if index_path.is_file() else None,
+        ready_path=ready_path if ready_path.is_file() else None,
+        durations_path=durations_path if durations_path.is_file() else None,
+    )
     app = application(snapshot, args.origin, digest,
                       transcriber(args.model, args.device, args.music_context) if args.model else None,
                       guided, ingest_digest=ingest_digest, store=store, llm_parser=llm_parser,
-                      audio_stage=audio_stage, gpu_coord=gpu_coord)
+                      audio_stage=audio_stage, gpu_coord=gpu_coord,
+                      similar_resolver=similar_resolver)
+    if audio_stage is not None and not args.no_audio_worker:
+        worker_cmd = [
+            sys.executable,
+            "-u",
+            str(ROOT / "audio_worker.py"),
+            "--db",
+            str(db_path),
+            "--stage-dir",
+            str(stage_dir),
+            "--collection",
+            str(ready_path.parent),
+            "--audio-index",
+            str(index_path),
+            "--mask",
+            hex(args.mask),
+        ]
+        worker_proc = subprocess.Popen(worker_cmd, cwd=ROOT)
+        print(f"[server] started audio_worker.py (pid={worker_proc.pid})", flush=True)
+
+        async def _stop_audio_worker(_app):
+            if worker_proc.poll() is None:
+                worker_proc.terminate()
+                try:
+                    await asyncio.to_thread(worker_proc.wait, 5)
+                except subprocess.TimeoutExpired:
+                    worker_proc.kill()
+
+        app.on_cleanup.append(_stop_audio_worker)
     web.run_app(app, host=args.host, port=8443, ssl_context=tls, access_log=None)
 
 

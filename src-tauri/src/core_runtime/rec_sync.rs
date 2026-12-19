@@ -14,6 +14,7 @@ use crate::db::AppDb;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -422,8 +423,84 @@ pub fn flush_buffer_to_db(
     Ok(inserted)
 }
 
+fn normalize_slash_path(raw: &str) -> String {
+    raw.trim().replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+fn sha256_rel_v1(rel: &str) -> Option<String> {
+    let clean = rel.trim().replace('\\', "/");
+    let clean = clean.trim_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rel_v1:");
+    hasher.update(clean.to_lowercase().as_bytes());
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Compute privacy-preserving versioned relative-path digests without exposing absolute paths.
+/// Returns `(rel_path_sha256, collection_rel_sha256)`.
+pub fn compute_rel_path_digests(file_path: &str, roots: &[String]) -> (Option<String>, Option<String>) {
+    let norm_path = normalize_slash_path(file_path);
+    let lower_path = norm_path.to_lowercase();
+
+    let mut best_rel: Option<&str> = None;
+    let mut best_root_len = 0usize;
+    for root in roots {
+        let norm_root = normalize_slash_path(root);
+        if norm_root.is_empty() {
+            continue;
+        }
+        let lower_root = norm_root.to_lowercase();
+        if lower_path.starts_with(&lower_root)
+            && norm_path.len() > norm_root.len()
+            && norm_path.as_bytes()[norm_root.len()] == b'/'
+            && norm_root.len() > best_root_len
+        {
+            best_root_len = norm_root.len();
+            best_rel = Some(&norm_path[norm_root.len() + 1..]);
+        }
+    }
+    let rel_digest = best_rel.and_then(sha256_rel_v1);
+
+    let collection_digest = lower_path
+        .find("/tamil/")
+        .map(|idx| &norm_path[idx + "/tamil/".len()..])
+        .and_then(sha256_rel_v1)
+        .or_else(|| {
+            best_rel.and_then(|r| {
+                let rl = r.to_lowercase();
+                if rl.starts_with("tamil/") {
+                    sha256_rel_v1(&r["tamil/".len()..])
+                } else {
+                    None
+                }
+            })
+        });
+
+    (rel_digest, collection_digest)
+}
+
 /// Build v1 recommendation catalogue track objects from NAS SQLite (idle-only).
 pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> {
+    let mut rel_roots: Vec<String> = Vec::new();
+    if let Ok(env_root) = std::env::var("CADENCE_REC_REL_ROOT") {
+        let trimmed = env_root.trim();
+        if !trimmed.is_empty() {
+            rel_roots.push(trimmed.to_string());
+        }
+    }
+    if let Ok(mut wf_stmt) = conn.prepare("SELECT folder_path FROM watched_folders WHERE is_enabled != 0") {
+        if let Ok(wf_rows) = wf_stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for r in wf_rows.flatten() {
+                if !r.trim().is_empty() {
+                    rel_roots.push(r);
+                }
+            }
+        }
+    }
+
     let mut credits_by_track: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
     {
         let mut stmt = conn
@@ -462,9 +539,20 @@ pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> 
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT t.id,
+    let has_language_col: bool = conn
+        .prepare("PRAGMA table_info(tracks)")
+        .and_then(|mut s| {
+            let names: Vec<String> = s
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .collect();
+            Ok(names.iter().any(|n| n.eq_ignore_ascii_case("language")))
+        })
+        .unwrap_or(false);
+    let language_expr = if has_language_col { "t.language" } else { "NULL" };
+
+    let query_sql = format!(
+        "SELECT t.id,
                     COALESCE(NULLIF(TRIM(ov_trk_title.value_text), ''), t.title),
                     COALESCE(NULLIF(TRIM(ov_trk_artist.value_text), ''), t.artist_credit),
                     COALESCE(NULLIF(TRIM(ov_album.value_text), ''), t.album_title),
@@ -477,11 +565,18 @@ pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> 
                         r.release_year
                     ),
                     COALESCE(NULLIF(TRIM(t.composer), ''), NULLIF(TRIM(r.composer_name), '')),
-                    t.language,
+                    {language_expr},
                     t.duration_secs,
                     t.release_id,
                     t.musicbrainz_recording_id,
-                    t.acoustid_fingerprint
+                    t.acoustid_fingerprint,
+                    t.format,
+                    t.sample_rate,
+                    t.bit_depth,
+                    t.file_path,
+                    t.folder_name,
+                    r.master_album_id,
+                    CASE WHEN NULLIF(TRIM(ov_album.value_text), '') IS NOT NULL THEN 1 ELSE 0 END
              FROM tracks t
              LEFT JOIN releases r ON t.release_id = r.id
              LEFT JOIN metadata_overlays ov_album
@@ -500,9 +595,9 @@ pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> 
                       COALESCE(t.disc_number, 1) ASC,
                       COALESCE(t.track_number, 0) ASC,
                       COALESCE(NULLIF(TRIM(ov_trk_title.value_text), ''), t.title) ASC,
-                      t.id ASC",
-        )
-        .map_err(|e| e.to_string())?;
+                      t.id ASC"
+    );
+    let mut stmt = conn.prepare(&query_sql).map_err(|e| e.to_string())?;
 
     let mut used_ids = HashSet::new();
     let mut tracks = Vec::new();
@@ -522,6 +617,13 @@ pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> 
                 row.get::<_, String>(10)?,
                 row.get::<_, Option<String>>(11)?,
                 row.get::<_, Option<String>>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<i64>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, Option<String>>(17)?,
+                row.get::<_, Option<String>>(18)?,
+                row.get::<_, i64>(19)?,
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -541,6 +643,13 @@ pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> 
             release_id,
             mb_recording_id,
             acoustid_fp,
+            raw_format,
+            sample_rate,
+            bit_depth,
+            file_path,
+            folder_name,
+            master_album_id,
+            has_album_overlay,
         ) = row.map_err(|e| e.to_string())?;
 
         let public_id = super::sanitize_or_hash_token(&raw_id, &mut used_ids);
@@ -623,6 +732,42 @@ pub fn export_catalogue_tracks(conn: &Connection) -> Result<Vec<Value>, String> 
         }
         if let Some(lang) = language.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             obj.insert("language".into(), json!(lang));
+        }
+        if !release_id.trim().is_empty() {
+            obj.insert("release_id".into(), json!(release_id.trim()));
+        }
+        if let Some(fmt) = raw_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_uppercase())
+        {
+            obj.insert("format".into(), json!(fmt));
+        }
+        if let Some(sr) = sample_rate.filter(|&v| v > 0) {
+            obj.insert("sample_rate".into(), json!(sr));
+        }
+        if let Some(bd) = bit_depth.filter(|&v| v > 0) {
+            obj.insert("bit_depth".into(), json!(bd));
+        }
+        if let Some(ed) = super::derive_clean_edition(
+            folder_name.as_deref(),
+            album.trim(),
+            has_album_overlay != 0,
+        ) {
+            obj.insert("edition".into(), json!(ed));
+        }
+        if let Some(ma) = master_album_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("master_album_id".into(), json!(ma));
+        }
+        if let Some(fp) = file_path.as_deref() {
+            let (rel_digest, col_digest) = compute_rel_path_digests(fp, &rel_roots);
+            if let Some(d) = rel_digest {
+                obj.insert("rel_path_sha256".into(), json!(d));
+            }
+            if let Some(d) = col_digest {
+                obj.insert("collection_rel_sha256".into(), json!(d));
+            }
         }
         tracks.push(Value::Object(obj));
     }
@@ -1128,5 +1273,64 @@ mod tests {
         // Resumed: immediately blocked again
         buf.on_resumed(t0 + Duration::from_secs(36));
         assert!(!buf.can_sync_now(&gate, t0 + Duration::from_secs(36)));
+    }
+
+    #[test]
+    fn compute_rel_path_digests_matches_cross_platform_separators_and_hides_paths() {
+        let roots = vec!["/mnt/music/Master/Tamil".to_string()];
+        let (rel_linux, col_linux) = compute_rel_path_digests(
+            "/mnt/music/Master/Tamil/2010s/Angadi Theru/01 Aval Appadi Ondrum.wav",
+            &roots,
+        );
+        let (rel_win, col_win) = compute_rel_path_digests(
+            r"\\nas.local\Music\Master\Tamil\2010s\Angadi Theru\01 Aval Appadi Ondrum.wav",
+            &[r"\\nas.local\Music\Master\Tamil".to_string()],
+        );
+        assert!(rel_linux.is_some());
+        assert_eq!(rel_linux, rel_win);
+        assert_eq!(col_linux, col_win);
+        assert_eq!(rel_linux, col_linux);
+        assert_eq!(rel_linux.as_ref().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn export_catalogue_tracks_includes_format_release_and_private_path_digests() {
+        let dir = std::env::temp_dir().join(format!("cadence-recexport-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = AppDb::new(dir.join("test.db")).unwrap();
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp) VALUES ('m1', 'NAS', '/mnt/music', 'local', 'zfs', '2026-01-01T00:00:00Z')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO watched_folders(id, mount_id, folder_path, display_name) VALUES ('wf1', 'm1', '/mnt/music/Master/Tamil', 'Tamil')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO releases(id, title, folder_path, folder_name, artist_credit, composer_name, created_at) VALUES ('rel_1', 'Angadi Theru', '/mnt/music/Master/Tamil/Angadi Theru', 'Angadi Theru (PGGB)', 'G.V. Prakash Kumar', 'G.V. Prakash Kumar', '2026-01-01T00:00:00Z')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO tracks(id, release_id, mount_id, folder_path, folder_name, file_path, file_name, file_size, mtime, title, artist_credit, album_title, composer, duration_secs, format, sample_rate, bit_depth, is_online, created_at) VALUES ('track_1', 'rel_1', 'm1', '/mnt/music/Master/Tamil/Angadi Theru', 'Angadi Theru (PGGB)', '/mnt/music/Master/Tamil/Angadi Theru/01 Aval.dsf', '01 Aval.dsf', 1000, 1, 'Aval Appadi Ondrum', 'Vineeth Sreenivasan', 'Angadi Theru', 'G.V. Prakash Kumar', 240.0, 'dsf', 11289600, 1, 1, '2026-01-01T00:00:00Z')",
+                [],
+            ).unwrap();
+        }
+        let exported = {
+            let conn = db.conn.lock();
+            export_catalogue_tracks(&conn).unwrap()
+        };
+        assert_eq!(exported.len(), 1);
+        let obj = exported[0].as_object().unwrap();
+        assert_eq!(obj.get("format").and_then(Value::as_str), Some("DSF"));
+        assert_eq!(obj.get("sample_rate").and_then(Value::as_i64), Some(11289600));
+        assert_eq!(obj.get("bit_depth").and_then(Value::as_i64), Some(1));
+        assert_eq!(obj.get("release_id").and_then(Value::as_str), Some("rel_1"));
+        assert!(obj.get("rel_path_sha256").and_then(Value::as_str).is_some());
+        assert!(obj.get("collection_rel_sha256").and_then(Value::as_str).is_some());
+        let serialized = serde_json::to_string(&exported[0]).unwrap();
+        assert!(!serialized.contains("/mnt/music"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

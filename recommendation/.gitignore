@@ -5,7 +5,10 @@ __pycache__/
 *.key
 aliases_auto.json
 audio_staging/
+*.local.cmd
 
 /tamil60/
 /tamil_collection/
 /collection_smoke/
+/listening_sets/
+pilot_staging/

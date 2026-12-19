@@ -185,6 +185,18 @@ pub fn refresh_export_queue(
     generation: &str,
     idle_gate: &Arc<EnrichmentIdleGate>,
 ) -> Result<usize, String> {
+    refresh_export_queue_filtered(conn, library_id, generation, idle_gate, None)
+}
+
+/// Populate/refresh the export queue, optionally filtering to only `needed_ids` reported by Windows
+/// and marking any already-covered pending/in-progress rows as completed.
+pub fn refresh_export_queue_filtered(
+    conn: &Connection,
+    library_id: &str,
+    generation: &str,
+    idle_gate: &Arc<EnrichmentIdleGate>,
+    needed_ids: Option<&HashSet<String>>,
+) -> Result<usize, String> {
     let Some(permit) = idle_gate.try_acquire_export_permit() else {
         return Ok(0);
     };
@@ -223,6 +235,21 @@ pub fn refresh_export_queue(
             )
             .optional()
             .map_err(|e| e.to_string())?;
+        if let Some(needed) = needed_ids {
+            if !needed.contains(&public_id) {
+                if matches!(existing.as_ref(), Some((_, status)) if status == "pending" || status == "in_progress")
+                {
+                    conn.execute(
+                        "UPDATE rec_audio_export_queue
+                         SET status = 'completed', updated_at_ms = ?4
+                         WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
+                        params![library_id, generation, &public_id, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
+        }
         match existing {
             None => {
                 conn.execute(
@@ -398,6 +425,59 @@ fn build_http_client(cert_pem_path: Option<&PathBuf>) -> Result<reqwest::Client,
         builder = builder.add_root_certificate(cert);
     }
     builder.build().map_err(|e| e.to_string())
+}
+
+/// Query Windows `/v1/audio/needed` under an idle `ExportPermit` to fetch only uncovered track IDs.
+/// Returns `Ok(None)` if preempted by playback intent, or `Err(...)` to fail closed and back off.
+pub async fn fetch_needed_track_ids(
+    client: &reqwest::Client,
+    config: &AudioExportConfig,
+    permit: &mut ExportPermit,
+) -> Result<Option<HashSet<String>>, String> {
+    if !permit.is_valid() {
+        return Ok(None);
+    }
+    let url = format!("{}/v1/audio/needed", config.windows_url);
+    let req_fut = client
+        .post(&url)
+        .bearer_auth(&config.ingest_token)
+        .json(&serde_json::json!({
+            "library": config.library_id,
+            "generation": config.generation,
+        }))
+        .send();
+
+    let resp = tokio::select! {
+        biased;
+        _ = permit.cancelled() => return Ok(None),
+        res = req_fut => res.map_err(|e| e.to_string())?,
+    };
+
+    let status = resp.status();
+    let parsed: Value = tokio::select! {
+        biased;
+        _ = permit.cancelled() => return Ok(None),
+        body = resp.json::<Value>() => body.unwrap_or_else(|_| serde_json::json!({})),
+    };
+
+    if !permit.is_valid() {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(format!("Audio needed check failed ({status}): {parsed}"));
+    }
+    let Some(arr) = parsed.get("missing_track_ids").and_then(Value::as_array) else {
+        return Err(format!("Audio needed response missing missing_track_ids: {parsed}"));
+    };
+    let mut out = HashSet::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if !s.is_empty() {
+                out.insert(s.to_string());
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Execute one single-chunk bounded export step under a revocable `ExportPermit`.
@@ -824,12 +904,46 @@ impl AudioExportWorker {
                     }
 
                     if last_queue_refresh.elapsed() >= Duration::from_secs(120) {
-                        let refresh_res = {
-                            let conn = db.conn.lock();
-                            refresh_export_queue(&conn, &config.library_id, &config.generation, &gate_clone)
+                        let Some(mut permit) = gate_clone.try_acquire_export_permit() else {
+                            active = None;
+                            gate_clone.wait_curate(Duration::from_secs(5));
+                            continue;
                         };
-                        if refresh_res.is_ok() {
-                            last_queue_refresh = Instant::now();
+                        match rt.block_on(fetch_needed_track_ids(&client, &config, &mut permit)) {
+                            Ok(Some(needed)) => {
+                                let refresh_res = {
+                                    let conn = db.conn.lock();
+                                    refresh_export_queue_filtered(
+                                        &conn,
+                                        &config.library_id,
+                                        &config.generation,
+                                        &gate_clone,
+                                        Some(&needed),
+                                    )
+                                };
+                                match refresh_res {
+                                    Ok(_) => {
+                                        last_queue_refresh = Instant::now();
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[audio-export] queue refresh failed (retry in {backoff_secs}s): {err}");
+                                        backoff_secs = (backoff_secs * 2).min(300);
+                                        gate_clone.wait_curate(Duration::from_secs(backoff_secs));
+                                        continue;
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                active = None;
+                                gate_clone.wait_curate(Duration::from_secs(5));
+                                continue;
+                            }
+                            Err(err) => {
+                                eprintln!("[audio-export] coverage check deferred (retry in {backoff_secs}s): {err}");
+                                backoff_secs = (backoff_secs * 2).min(300);
+                                gate_clone.wait_curate(Duration::from_secs(backoff_secs));
+                                continue;
+                            }
                         }
                     }
 
@@ -994,5 +1108,55 @@ mod tests {
         std::fs::write(&audio, b"mutated-audio-bytes-different-length-9876543210").unwrap();
         let rev2 = compute_file_rev(&std::fs::metadata(&audio).unwrap());
         assert_ne!(rev1, rev2);
+    }
+
+    #[test]
+    fn refresh_export_queue_filtered_skips_covered_and_completes_existing_pending() {
+        let dir = std::env::temp_dir().join(format!("cadence_audio_filter_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio1 = dir.join("covered.flac");
+        let audio2 = dir.join("missing.flac");
+        std::fs::write(&audio1, b"covered-audio").unwrap();
+        std::fs::write(&audio2, b"missing-audio").unwrap();
+
+        let db = test_db_with_track("trk-covered", &audio1);
+        {
+            let conn = db.conn.lock();
+            conn.execute(
+                "INSERT OR REPLACE INTO tracks(id, file_path, is_online) VALUES (?1, ?2, 1)",
+                params!["trk-missing", audio2.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+        let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+        gate.confirm_transport_idle();
+
+        // Initially enqueue both without filter.
+        {
+            let conn = db.conn.lock();
+            assert_eq!(refresh_export_queue(&conn, "lib1", "gen1", &gate).unwrap(), 2);
+        }
+
+        // Now apply Windows filter reporting only trk-missing as needed.
+        let mut needed = HashSet::new();
+        needed.insert("trk-missing".to_string());
+        {
+            let conn = db.conn.lock();
+            assert_eq!(
+                refresh_export_queue_filtered(&conn, "lib1", "gen1", &gate, Some(&needed)).unwrap(),
+                0
+            );
+            let covered_status: String = conn
+                .query_row(
+                    "SELECT status FROM rec_audio_export_queue WHERE track_id = 'trk-covered'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(covered_status, "completed");
+
+            let next = next_pending_item(&conn, "lib1", "gen1").unwrap().unwrap();
+            assert_eq!(next.track_id, "trk-missing");
+        }
     }
 }

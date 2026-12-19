@@ -85,14 +85,17 @@ def validate(snapshot):
             raise ValueError("Duplicate track ID")
         seen.add(t["id"])
         for field in ("seconds", "year", "release_year", "days_since_play",
-                      "play_count", "replay_count", "manual_choice_count", "skip_count"):
+                      "play_count", "replay_count", "manual_choice_count", "skip_count",
+                      "sample_rate", "bit_depth"):
             n = t.get(field)
-            min_val = int(field in ("seconds", "year", "release_year"))
+            min_val = int(field in ("seconds", "year", "release_year", "sample_rate", "bit_depth"))
             if n is not None and (type(n) is not int or n < min_val):
                 raise ValueError(f"Invalid {field}")
         if t.get("favorite") is not None and type(t["favorite"]) is not bool:
             raise ValueError("Invalid favorite")
-        for field in ("film", "album", "language", "composer", "mood"):
+        for field in ("film", "album", "language", "composer", "mood", "format",
+                      "release_id", "edition", "master_album_id",
+                      "rel_path_sha256", "collection_rel_sha256"):
             if t.get(field) is not None and not isinstance(t[field], str):
                 raise ValueError(f"Invalid {field}")
         singers = t.get("singers")

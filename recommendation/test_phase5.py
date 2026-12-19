@@ -154,7 +154,7 @@ class Phase5AudioStageTests(unittest.TestCase):
             self.assertEqual(r2_after_purge["status"], "already_completed")
             self.assertTrue(r2_after_purge["verified"])
 
-            # Quota enforcement.
+            # Quota enforcement (whole-file admission rejects oversized or non-fitting new files on chunk 0).
             tiny_stage = AudioStageStore(tmp / "tiny.sqlite3", tmp / "tiny_dir", quota_bytes=100)
             with self.assertRaises(AudioQuotaExceeded):
                 tiny_stage.ingest_chunk(
@@ -163,6 +163,22 @@ class Phase5AudioStageTests(unittest.TestCase):
                     chunk_sha256=hashlib.sha256(b"x" * 200).hexdigest(), is_final=True,
                     final_sha256=hashlib.sha256(b"x" * 200).hexdigest(),
                 )
+            # Chunk 0 fits alone (40B), 60B fits first, then 50B total_bytes rejected even for a 10B chunk.
+            ok_chunk = b"a" * 60
+            tiny_stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t3", file_rev="r1",
+                total_bytes=60, offset=0, chunk=ok_chunk,
+                chunk_sha256=hashlib.sha256(ok_chunk).hexdigest(), is_final=True,
+                final_sha256=hashlib.sha256(ok_chunk).hexdigest(),
+            )
+            small_c0 = b"b" * 10
+            with self.assertRaises(AudioQuotaExceeded):
+                tiny_stage.ingest_chunk(
+                    library="lib1", generation="g1", track_id="t4", file_rev="r1",
+                    total_bytes=50, offset=0, chunk=small_c0,
+                    chunk_sha256=hashlib.sha256(small_c0).hexdigest(), is_final=False,
+                )
+            self.assertEqual(len(list((tmp / "tiny_dir").glob("*"))), 1)
 
     def test_partial_file_reconciliation_and_invalidation(self):
         with tempfile.TemporaryDirectory() as tmp:

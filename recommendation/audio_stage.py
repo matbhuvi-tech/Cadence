@@ -8,7 +8,7 @@ import sqlite3
 import time
 
 MAX_AUDIO_CHUNK = 512 * 1024
-DEFAULT_STAGE_QUOTA_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+DEFAULT_STAGE_QUOTA_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
 DEFAULT_PARTIAL_TTL_SECS = 7 * 24 * 3600
 
 
@@ -278,6 +278,14 @@ class AudioStageStore:
                         action="resume_from_offset",
                         acked_offset=0,
                         expected_file_rev=file_rev,
+                    )
+                if total_bytes > self.quota_bytes:
+                    raise AudioQuotaExceeded(
+                        f"Track size ({total_bytes} B) exceeds staging quota ({self.quota_bytes} B)"
+                    )
+                if self.staged_disk_bytes() + total_bytes > self.quota_bytes:
+                    raise AudioQuotaExceeded(
+                        "Windows audio staging quota insufficient for incoming file; waiting for worker purge"
                     )
                 staging_path = self._staging_file_path(library, generation, track_id, file_rev, file_ext)
                 acked_offset = 0

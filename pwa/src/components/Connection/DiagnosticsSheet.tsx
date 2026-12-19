@@ -914,7 +914,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
                   setRecHostInput(e.target.value);
                   setRecStatus(null);
                 }}
-                placeholder="192.168.1.120"
+                placeholder="192.168.1.50"
                 className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-700 px-3 text-xs font-mono text-zinc-100 focus:outline-none focus:border-[#D4AF37]"
               />
               {recSavedOrigin && (

@@ -352,7 +352,7 @@
 - **Reported:** While playing DSD256 through TrueNAS `Music Room Core` → HiFi ROSE RS130 → T+A DAC 200, playback suffers frequent audible stutters, whereas Windows UPnP playback was stutter-free.
 - **Cause:**
   1. In `src-tauri/src/core_runtime/upnp_session.rs`, `query_socket_tcp_info` defined a truncated `KernelTcpInfoPrefix` ending at `tcpi_total_retrans` and passed `info.tcpi_rcv_space.max(65_536)` as `tcpi_snd_wnd`.
-  2. Live `ss -tin` telemetry on TrueNAS (`192.168.1.6:18890 -> 192.168.1.106:52896`) showed RS130's real `snd_wnd = 1,476,992` bytes while the server socket's `rcv_space = 14,480` bytes (clamped to `65_536`).
+  2. Live `ss -tin` telemetry on TrueNAS (`192.168.1.10:18890 -> 192.168.1.20:52896`) showed RS130's real `snd_wnd = 1,476,992` bytes while the server socket's `rcv_space = 14,480` bytes (clamped to `65_536`).
   3. Because `steady_sndbuf * 2 = 65_536` for bitrates `> 160 KB/s`, `sample.snd_wnd <= low_wnd_floor` (`65_536 <= 65_536`) evaluated `true` on every `200 ms` `TCP_INFO` probe, immediately aborting `InitialFill` (`1.180x`) and trapping steady-state streaming in `FlowSuppressed` (`0.995x`), draining the `512 KiB` (`185.7 ms` DSD256) pre-roll.
 - **Fix:**
   1. Updated `query_socket_tcp_info` in `src-tauri/src/core_runtime/upnp_session.rs` to read `libc::tcp_info` up to the kernel-returned `len` (guarded by `core::mem::offset_of!`), extracting the real `tcpi_snd_wnd`, `tcpi_min_rtt`, and `tcpi_bytes_retrans`.
@@ -369,7 +369,7 @@
 ## GitHub #38 & #39: Core tracks shown as FLAC Core Stream & clicking Play on multi-track album triggers 'Connection lost'
 
 - **Links:** https://github.com/matbhuvi-tech/Cadence/issues/38, https://github.com/matbhuvi-tech/Cadence/issues/39
-- **Reported:** While testing live TrueNAS Dragonfish Core (`192.168.1.6:4040`), all 1,886 NAS tracks rendered as `FLAC · Core Stream` with global catalog index numbers (`199`, `200`, `201`) instead of `WAV 16-bit / 44.1 kHz` and album track numbers, and clicking Play on `Delhi - 6` immediately showed `Music Room Core: Connection lost. Playback may still be continuing.` while Core stayed running at `revision: 0`.
+- **Reported:** While testing live TrueNAS Dragonfish Core (`192.168.1.10:4040`), all 1,886 NAS tracks rendered as `FLAC · Core Stream` with global catalog index numbers (`199`, `200`, `201`) instead of `WAV 16-bit / 44.1 kHz` and album track numbers, and clicking Play on `Delhi - 6` immediately showed `Music Room Core: Connection lost. Playback may still be continuing.` while Core stayed running at `revision: 0`.
 - **Causes:**
   1. `CatalogTrack` / `load_catalog_projection` omitted `format`, `sample_rate`, `bit_depth`, `track_number`, `disc_number`, and `release_year`, and `mapCoreCatalogToUi` hardcoded `format: 'FLAC'`, `sampleRateStr: 'Core Stream'`, and `trackNumber: index + 1`.
   2. `dragonfish.rs` (`admit_requested_tracks_for_v1_command`) admitted only `entries[0..2]` on `queue.replace` (and skipped `queue.control` `next`/`previous`/`jump`), whereas `core_runtime/mod.rs` (`rejects_unadmitted_target`) rejected any `queue.replace` containing unadmitted entries `>= 2` with `not_ready`, and `coreControllerTransport.ts` mapped `not_ready` into `Connection lost`. Control timeouts (`5000 ms`) were also tight for larger ZFS `mlock` reads.

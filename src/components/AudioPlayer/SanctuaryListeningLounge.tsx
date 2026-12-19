@@ -20,10 +20,13 @@ import { PanoramicAtmosphericBackdrop } from '../common/PanoramicAtmosphericBack
 import { CadenceArtworkFallback } from '../common/CadenceArtworkFallback'
 import { extractEngineArtworkReleaseId, useResolvedMediaUrl } from '../common/EngineArtworkImg'
 import { resolveMediaUrl } from '../../services/tauriBridge'
+import { SanctuaryMoreLikeThisPanel } from './SanctuaryMoreLikeThisPanel'
 
 interface SanctuaryListeningLoungeProps {
   isOpen: boolean
   onClose: () => void
+  onOpenRecommendationSettings?: () => void
+  onTriggerToast?: (message: string) => void
 }
 
 const formatClockTime = (seconds: number) => {
@@ -123,6 +126,8 @@ const CoreSanctuaryScrubber: React.FC<{
 export const SanctuaryListeningLounge: React.FC<SanctuaryListeningLoungeProps> = ({
   isOpen,
   onClose,
+  onOpenRecommendationSettings,
+  onTriggerToast,
 }) => {
   const {
     currentTrack,
@@ -146,6 +151,7 @@ export const SanctuaryListeningLounge: React.FC<SanctuaryListeningLoungeProps> =
     seek,
     setVolume,
     toggleMute,
+    addToQueue,
     isCoreActive,
     coreConnected,
     corePositionSeconds,
@@ -153,19 +159,35 @@ export const SanctuaryListeningLounge: React.FC<SanctuaryListeningLoungeProps> =
   const engine = useOptionalEngineController()
   const coreSnapshot = isCoreActive ? engine?.activeCoreSnapshot ?? null : null
   const coreCurrentEntryId = coreSnapshot?.queue.currentEntryId ?? null
+  const coreSeedTrackId =
+    coreSnapshot?.queue.entries.find((e) => e.entryId === coreCurrentEntryId)?.trackId ??
+    currentTrack?.id ??
+    null
+  const canShowMoreLikeThis = Boolean(isCoreActive && coreConnected && coreSnapshot && coreSeedTrackId)
 
   const [imgError, setImgError] = useState(false)
+  const [moreLikeThisSeed, setMoreLikeThisSeed] = useState<{ id: string; title: string } | null>(null)
 
-  // Listen for Escape key to close lounge
+  useEffect(() => {
+    if (!isOpen || !isCoreActive) {
+      setMoreLikeThisSeed(null)
+    }
+  }, [isOpen, isCoreActive])
+
+  // Listen for Escape key to close More Like This first, then the lounge
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && isOpen) {
+        if (moreLikeThisSeed) {
+          setMoreLikeThisSeed(null)
+          return
+        }
         onClose()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [isOpen, onClose])
+  }, [isOpen, moreLikeThisSeed, onClose])
 
   const fallbackDuration = currentTrack?.durationSeconds || currentTrack?.duration || 0
   const resolvedRelease =
@@ -332,53 +354,87 @@ export const SanctuaryListeningLounge: React.FC<SanctuaryListeningLoungeProps> =
           </div>
         </div>
 
-        {/* Track Metadata & Playback Status */}
-        <div className="max-w-lg w-full space-y-6 text-left">
-          <div>
-            {currentTrack?.workId && (
-              <div className="text-xs font-medium uppercase tracking-widest text-amber-300/90 mb-1.5">
-                Classical Work
+        {/* Track Metadata & Playback Status OR More Like This Panel */}
+        {moreLikeThisSeed && coreSnapshot ? (
+          <SanctuaryMoreLikeThisPanel
+            seedTrackId={moreLikeThisSeed.id}
+            seedTitle={moreLikeThisSeed.title}
+            libraryId={coreSnapshot.libraryId}
+            queuedTrackIds={coreSnapshot.queue.entries.map((e) => e.trackId)}
+            catalogTracks={engine?.coreCatalogTracks ?? []}
+            catalogReleases={engine?.coreCatalogReleases ?? []}
+            onAddToQueue={(tracks) => addToQueue(tracks)}
+            onBack={() => setMoreLikeThisSeed(null)}
+            onOpenSettings={onOpenRecommendationSettings}
+            onTriggerToast={onTriggerToast}
+          />
+        ) : (
+          <div className="max-w-lg w-full space-y-6 text-left">
+            <div>
+              {currentTrack?.workId && (
+                <div className="text-xs font-medium uppercase tracking-widest text-amber-300/90 mb-1.5">
+                  Classical Work
+                </div>
+              )}
+              <h1 className="text-3xl sm:text-4xl font-semibold text-white tracking-tight leading-tight">
+                {currentTrack?.title || 'No Track Selected'}
+              </h1>
+              <p className="text-lg text-white/90 font-medium mt-1.5">
+                {currentTrack?.artistCredit || 'Unknown Artist'}
+              </p>
+              <p className="text-sm text-white/60 mt-0.5">
+                {resolvedRelease?.title || 'Release'}
+                {resolvedRelease?.releaseYear ? ` (${resolvedRelease.releaseYear})` : ''}
+              </p>
+            </div>
+
+            {/* Simplified Credits Pills */}
+            {(currentTrack?.composerName || ensembleName || conductorName) && (
+              <div className="flex flex-wrap gap-2">
+                {currentTrack?.composerName && (
+                  <span className="px-3 py-1.5 rounded-full bg-white/[0.08] backdrop-blur-md border border-white/[0.14] text-xs text-white/90 flex items-center gap-1.5">
+                    <Music2 className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+                    <span className="text-white/65">Composer:</span>
+                    <span className="font-medium text-white">{currentTrack.composerName}</span>
+                  </span>
+                )}
+                {ensembleName && (
+                  <span className="px-3 py-1.5 rounded-full bg-white/[0.08] backdrop-blur-md border border-white/[0.14] text-xs text-white/90 flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+                    <span className="text-white/65">Ensemble:</span>
+                    <span className="font-medium text-white">{ensembleName}</span>
+                  </span>
+                )}
+                {conductorName && (
+                  <span className="px-3 py-1.5 rounded-full bg-white/[0.08] backdrop-blur-md border border-white/[0.14] text-xs text-white/90 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+                    <span className="text-white/65">Conductor:</span>
+                    <span className="font-medium text-white">{conductorName}</span>
+                  </span>
+                )}
               </div>
             )}
-            <h1 className="text-3xl sm:text-4xl font-semibold text-white tracking-tight leading-tight">
-              {currentTrack?.title || 'No Track Selected'}
-            </h1>
-            <p className="text-lg text-white/90 font-medium mt-1.5">
-              {currentTrack?.artistCredit || 'Unknown Artist'}
-            </p>
-            <p className="text-sm text-white/60 mt-0.5">
-              {resolvedRelease?.title || 'Release'}
-              {resolvedRelease?.releaseYear ? ` (${resolvedRelease.releaseYear})` : ''}
-            </p>
-          </div>
 
-          {/* Simplified Credits Pills */}
-          {(currentTrack?.composerName || ensembleName || conductorName) && (
-            <div className="flex flex-wrap gap-2">
-              {currentTrack?.composerName && (
-                <span className="px-3 py-1.5 rounded-full bg-white/[0.08] backdrop-blur-md border border-white/[0.14] text-xs text-white/90 flex items-center gap-1.5">
-                  <Music2 className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
-                  <span className="text-white/65">Composer:</span>
-                  <span className="font-medium text-white">{currentTrack.composerName}</span>
-                </span>
-              )}
-              {ensembleName && (
-                <span className="px-3 py-1.5 rounded-full bg-white/[0.08] backdrop-blur-md border border-white/[0.14] text-xs text-white/90 flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
-                  <span className="text-white/65">Ensemble:</span>
-                  <span className="font-medium text-white">{ensembleName}</span>
-                </span>
-              )}
-              {conductorName && (
-                <span className="px-3 py-1.5 rounded-full bg-white/[0.08] backdrop-blur-md border border-white/[0.14] text-xs text-white/90 flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
-                  <span className="text-white/65">Conductor:</span>
-                  <span className="font-medium text-white">{conductorName}</span>
-                </span>
-              )}
-            </div>
-          )}
-        </div>
+            {/* More Like This Discovery Trigger (Core Mode) */}
+            {canShowMoreLikeThis && coreSeedTrackId && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMoreLikeThisSeed({
+                      id: coreSeedTrackId,
+                      title: currentTrack?.title || 'Now Playing',
+                    })
+                  }
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-white/[0.08] hover:bg-white/[0.16] backdrop-blur-md border border-white/15 text-sm font-medium text-white transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2"
+                >
+                  <Sparkles className="w-4 h-4 text-[#D4AF37]" aria-hidden="true" />
+                  <span>More Like This</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </main>
 
       {/* Bottom Transport Controls & Scrubber */}

@@ -490,7 +490,7 @@ def configure_recommendation_sync(destination, existing_env):
         'Windows Recommendation PC address (IP or https://host:8443)',
         prev_url or '',
         lambda v: bool(normalize_rec_url(v)),
-        'Enter a LAN IP (e.g. 192.168.1.120) or https://host:8443.',
+        'Enter a LAN IP (e.g. 192.168.1.50) or https://host:8443.',
     ))
     token = prompt(
         'Windows ingest token (from Windows setup)',

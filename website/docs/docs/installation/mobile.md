@@ -16,7 +16,7 @@ Every Linux, Docker, TrueNAS, and Windows Playback Engine hosts the Mobile Remot
    ```text
    https://<engine-lan-ip>:4040
    ```
-   *(Replace `<engine-lan-ip>` with the `CADENCE_ADVERTISED_IP` configured during engine setup, e.g. `https://192.168.1.6:4040`.)*
+   *(Replace `<engine-lan-ip>` with the `CADENCE_ADVERTISED_IP` configured during engine setup, e.g. `https://192.168.1.10:4040`.)*
 2. Because Cadence generates a private, local self-signed TLS certificate on your server (never relying on external cloud domains), accept the one-time local certificate prompt in your browser:
    - **iOS Safari:** Tap **Show Details → visit this website → Visit Website**.
    - **Android Chrome:** Tap **Advanced → Proceed to `<engine-lan-ip>` (unsafe)**.

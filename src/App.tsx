@@ -2579,6 +2579,11 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       <SanctuaryListeningLounge
         isOpen={isSanctuaryOpen}
         onClose={() => setIsSanctuaryOpen(false)}
+        onOpenRecommendationSettings={() => {
+          setIsSanctuaryOpen(false)
+          openSettings('recommendation')
+        }}
+        onTriggerToast={showToast}
       />
 
       {/* Create Playlist Modal */}

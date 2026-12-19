@@ -1051,14 +1051,14 @@ fn empty_and_deep_subfolder_watched_roots_report_accurate_album_counts() {
     let conn = db.conn.lock();
     ensure_schema(&conn).unwrap();
 
-    let empty_root = "//192.168.1.6/Mathan/Music Collection/Master/Tamil";
-    let deep_root = "//192.168.1.6/Mathan/Music Collection/Master/Hindi";
-    let deep_album_dir = "//192.168.1.6/Mathan/Music Collection/Master/Hindi/1990s/AR Rahman/Roja";
+    let empty_root = "//nas.local/Music/Master/Tamil";
+    let deep_root = "//nas.local/Music/Master/Hindi";
+    let deep_album_dir = "//nas.local/Music/Master/Hindi/1990s/AR Rahman/Roja";
     let deep_track_file = format!("{deep_album_dir}/01.flac");
 
     conn.execute(
         "INSERT INTO storage_mounts(id, name, mount_path, mount_type, file_system, last_seen_timestamp)
-         VALUES('m_smb', 'NAS', '//192.168.1.6/Mathan', 'network_smb', 'cifs', CURRENT_TIMESTAMP)",
+         VALUES('m_smb', 'NAS', '//nas.local/Music', 'network_smb', 'cifs', CURRENT_TIMESTAMP)",
         [],
     )
     .unwrap();
@@ -1409,18 +1409,18 @@ fn universal_folder_path_and_filename_parser_handles_diverse_catalogue_layouts()
     vocab.add_artist("Pink Floyd", 10);
 
     let roots = vec![
-        "//192.168.1.6/Music/Master".to_string(),
+        "//nas.local/Music/Master".to_string(),
         "/srv/audio".to_string(),
     ];
 
     // 1. Language + Artist + Album
-    let ev1 = parse_folder_path_evidence("//192.168.1.6/Music/Master/Tamil/Anirudh/Kaththi", &roots, &vocab);
+    let ev1 = parse_folder_path_evidence("//nas.local/Music/Master/Tamil/Anirudh/Kaththi", &roots, &vocab);
     assert_eq!(ev1.language.as_deref(), Some("Tamil"));
     assert_eq!(ev1.album_artist.as_deref(), Some("Anirudh Ravichander"));
     assert_eq!(ev1.album_title, "Kaththi");
 
     // 2. Language + Album (no artist directory)
-    let ev2 = parse_folder_path_evidence("//192.168.1.6/Music/Master/Tamil/Kumki", &roots, &vocab);
+    let ev2 = parse_folder_path_evidence("//nas.local/Music/Master/Tamil/Kumki", &roots, &vocab);
     assert_eq!(ev2.language.as_deref(), Some("Tamil"));
     assert_eq!(ev2.album_artist, None);
     assert_eq!(ev2.album_title, "Kumki");

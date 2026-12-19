@@ -382,16 +382,16 @@ class InstallerTests(unittest.TestCase):
             mock_perm.assert_not_called()
 
     def test_recommendation_pc_pairing_pins_cert_and_mounts_volume(self):
-        self.assertEqual(installer.normalize_rec_url('192.168.1.120'), 'https://192.168.1.120:8443')
+        self.assertEqual(installer.normalize_rec_url('192.168.1.50'), 'https://192.168.1.50:8443')
         self.assertEqual(installer.normalize_rec_url('https://music.home:9443/'), 'https://music.home:9443')
-        self.assertEqual(installer.normalize_rec_url('http://192.168.1.120:8443'), '')
+        self.assertEqual(installer.normalize_rec_url('http://192.168.1.50:8443'), '')
         with tempfile.TemporaryDirectory() as d:
             dest = pathlib.Path(d)
             fake_pem = '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n'
             with mock.patch.object(installer, 'fetch_tls_cert_pem', return_value=(fake_pem, 'AA:BB:CC')), \
-                 mock.patch('builtins.input', side_effect=['y', '192.168.1.120', 'secret-ingest-token', 'y']):
+                 mock.patch('builtins.input', side_effect=['y', '192.168.1.50', 'secret-ingest-token', 'y']):
                 rec_env, cert_host = installer.configure_recommendation_sync(dest, {})
-            self.assertEqual(rec_env['CADENCE_REC_URL'], 'https://192.168.1.120:8443')
+            self.assertEqual(rec_env['CADENCE_REC_URL'], 'https://192.168.1.50:8443')
             self.assertEqual(rec_env['CADENCE_REC_INGEST_TOKEN'], 'secret-ingest-token')
             self.assertEqual(rec_env['CADENCE_REC_CERT'], '/etc/cadence/rec-server.pem')
             self.assertTrue((dest / 'rec-server.pem').is_file())
