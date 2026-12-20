@@ -71,6 +71,7 @@ import { FocusedWorkbench } from './components/CenterStage/FocusedWorkbench'
 import { CurationWorkbench } from './components/Curate/CurationWorkbench'
 import { UnifiedCurateCockpit } from './components/Curate/UnifiedCurateCockpit'
 import { SanctuaryListeningLounge } from './components/AudioPlayer/SanctuaryListeningLounge'
+import { useRecommendationAvailability } from './hooks/useRecommendationAvailability'
 import { ScanProgressPayload, WatchedFolder, SkippedFile } from './core/types'
 import { backdropAnalyzer } from './services/backdropAnalyzer'
 import { CreatePlaylistModal } from './components/Modals/CreatePlaylistModal'
@@ -409,6 +410,15 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   const [compilationModalRelease, setCompilationModalRelease] = useState<Release | null>(null)
   const [navigationAnchor, setNavigationAnchor] = useState<NavigationAnchor | null>(null)
   const [isAskMusicOpen, setIsAskMusicOpen] = useState(false)
+  const recAvailability = useRecommendationAvailability({
+    enabled: isCoreActive && Boolean(activeCoreSnapshot),
+    coreLibraryId: activeCoreSnapshot?.libraryId ?? null,
+  })
+  useEffect(() => {
+    if (!recAvailability.paired && isAskMusicOpen) {
+      setIsAskMusicOpen(false)
+    }
+  }, [recAvailability.paired, isAskMusicOpen])
   const [sidecarTrackId, setSidecarTrackId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [isActivityPopoverOpen, setIsActivityPopoverOpen] = useState(false)
@@ -2198,7 +2208,11 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                   searchQuery={searchQuery}
                   resultsQuery={libraryQuery}
                   onSearchChange={setSearchQuery}
-                  onAskMusic={isCoreActive && activeCoreSnapshot ? () => setIsAskMusicOpen(true) : undefined}
+                  onAskMusic={
+                    isCoreActive && activeCoreSnapshot && recAvailability.paired
+                      ? () => setIsAskMusicOpen(true)
+                      : undefined
+                  }
                   works={isCoreActive ? [] : works}
                   releases={displayedReleases}
                   tracks={filteredTracks}
@@ -2579,6 +2593,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       <SanctuaryListeningLounge
         isOpen={isSanctuaryOpen}
         onClose={() => setIsSanctuaryOpen(false)}
+        recommendationPaired={recAvailability.paired}
         onOpenRecommendationSettings={() => {
           setIsSanctuaryOpen(false)
           openSettings('recommendation')

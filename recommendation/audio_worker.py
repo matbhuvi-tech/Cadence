@@ -53,12 +53,27 @@ def _read_json(path: Path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def _default_essentia_runner(collection_root: Path) -> None:
+def _default_essentia_runner(collection_root: Path, essentia_script: Path | None = None) -> None:
     col = collection_root.resolve()
-    if col.parent == ROOT.resolve():
+    script_path = (essentia_script or (ROOT / "essentia_pilot.py")).resolve()
+    script_dir = script_path.parent
+    if col.parent == ROOT.resolve() and script_dir == ROOT.resolve():
         arg = shlex.quote(col.name)
+        cmd = (
+            "TF_CPP_MIN_LOG_LEVEL=3 TF_NUM_INTRAOP_THREADS=4 TF_NUM_INTEROP_THREADS=1 "
+            f"OPENBLAS_NUM_THREADS=1 ~/.cadence-essentia/bin/python essentia_pilot.py {arg}"
+        )
+        cwd = ROOT
     else:
-        arg = f"$(wslpath -u {shlex.quote(str(col))})"
+        col_wsl = f"$(wslpath -u {shlex.quote(str(col))})"
+        script_dir_wsl = f"$(wslpath -u {shlex.quote(str(script_dir))})"
+        script_wsl = f"$(wslpath -u {shlex.quote(str(script_path))})"
+        cmd = (
+            "TF_CPP_MIN_LOG_LEVEL=3 TF_NUM_INTRAOP_THREADS=4 TF_NUM_INTEROP_THREADS=1 "
+            f"OPENBLAS_NUM_THREADS=1 PYTHONPATH={script_dir_wsl} "
+            f"~/.cadence-essentia/bin/python {script_wsl} {col_wsl}"
+        )
+        cwd = script_dir
     subprocess.run(
         [
             "wsl",
@@ -67,10 +82,9 @@ def _default_essentia_runner(collection_root: Path) -> None:
             "--",
             "bash",
             "-lc",
-            "TF_CPP_MIN_LOG_LEVEL=3 TF_NUM_INTRAOP_THREADS=4 TF_NUM_INTEROP_THREADS=1 "
-            f"OPENBLAS_NUM_THREADS=1 ~/.cadence-essentia/bin/python essentia_pilot.py {arg}",
+            cmd,
         ],
-        cwd=ROOT,
+        cwd=cwd,
         check=True,
     )
 
@@ -589,6 +603,7 @@ def main():
     parser.add_argument("--db", type=Path, default=ROOT / "ingest.sqlite3")
     parser.add_argument("--stage-dir", type=Path, default=ROOT / "audio_staging")
     parser.add_argument("--collection", type=Path, default=ROOT / "tamil_collection")
+    parser.add_argument("--essentia-script", type=Path)
     parser.add_argument("--audio-index", type=Path, default=ROOT / "audio_index.sqlite3")
     parser.add_argument("--no-index", action="store_true", help="Disable ready.json and audio_index.sqlite3 updates")
     parser.add_argument("--models", nargs="+", default=["mert-v1-95m", "clap-music"])
@@ -619,6 +634,11 @@ def main():
     if args.clap_path:
         model_paths["clap-music"] = args.clap_path
 
+    essentia_runner = (
+        (lambda col_root: _default_essentia_runner(col_root, args.essentia_script))
+        if args.essentia_script
+        else _default_essentia_runner
+    )
     pending_index_tracks = 0
     batch_size = max(1, int(args.index_batch_size))
     while True:
@@ -635,6 +655,7 @@ def main():
             collection_root=None if args.no_index else args.collection,
             index_path=None if args.no_index else args.audio_index,
             ingest_store=ingest_store,
+            essentia_runner=essentia_runner,
             rebuild_index=False,
         )
         pending_index_tracks += stats.get("added", 0)

@@ -1,5 +1,16 @@
 export const RECOMMENDATION_HOST_STORAGE_KEY = 'cadence.recommendation.host.v1';
+export const RECOMMENDATION_HOST_CHANGED_EVENT = 'cadence:recommendation-host-changed';
 export const DEFAULT_RECOMMENDATION_PORT = 8443;
+
+function emitRecommendationHostChanged(origin: string): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(RECOMMENDATION_HOST_CHANGED_EVENT, { detail: { origin } }));
+    }
+  } catch {
+    // Ignore event dispatch errors in restricted environments.
+  }
+}
 
 const INVALID_HOST_ERROR =
   'Enter a valid IP address or host (e.g. 192.168.1.50 or https://192.168.1.50:8443).';
@@ -57,6 +68,7 @@ export function writeRecommendationHost(rawInput: string): string {
     } catch {
       // Ignore storage write failures.
     }
+    emitRecommendationHostChanged('');
     return '';
   }
 
@@ -68,6 +80,7 @@ export function writeRecommendationHost(rawInput: string): string {
   } catch {
     // Ignore storage write failures.
   }
+  emitRecommendationHostChanged(normalized);
   return normalized;
 }
 
@@ -83,4 +96,35 @@ export function formatRecommendationHostDisplay(origin: string): string {
   } catch {
     return trimmed;
   }
+}
+
+export async function pairRecommendationService(
+  hostOrigin: string,
+  signal?: AbortSignal,
+): Promise<{ library: string; voice: boolean; llm: boolean }> {
+  const url = new URL(hostOrigin.trim());
+  if (url.protocol !== 'https:' || url.href !== url.origin + '/') {
+    throw new Error('Enter the HTTPS origin of your Windows Recommendation PC.');
+  }
+  const response = await fetch(`${url.origin}/v1/pair`, {
+    method: 'POST',
+    signal,
+    credentials: 'omit',
+    redirect: 'error',
+    referrerPolicy: 'no-referrer',
+    headers: { 'Content-Type': 'application/octet-stream' },
+  });
+  const data = (await response.json()) as { library?: unknown; voice?: unknown; llm?: unknown; error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || 'Check the Windows recommendation connection.');
+  }
+  const library = typeof data.library === 'string' && data.library.trim() ? data.library.trim() : '';
+  if (!library) {
+    throw new Error('Recommendation service did not return a library ID.');
+  }
+  return {
+    library,
+    voice: Boolean(data.voice),
+    llm: Boolean(data.llm),
+  };
 }

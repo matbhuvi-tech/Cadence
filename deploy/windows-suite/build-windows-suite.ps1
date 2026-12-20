@@ -1,6 +1,7 @@
 param(
   [string]$DesktopInstaller = "",
   [string]$EngineInstaller = "",
+  [string]$RecommendationInstaller = "",
   [string]$Version = "",
   [string]$OutputFile = "",
   [switch]$BuildComponents,
@@ -36,6 +37,8 @@ if ($BuildComponents) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & (Join-Path $RepoRoot "deploy\windows-engine\build-windows-engine.ps1") -RequireInstaller
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & (Join-Path $RepoRoot "deploy\windows-recommendation\build-windows-recommendation.ps1") -RequireInstaller
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   } finally {
     Pop-Location
   }
@@ -52,7 +55,11 @@ if (-not $Version) {
 
 if (-not $DesktopInstaller) {
   $candidate = Get-ChildItem -Path $BundleDir -Filter "*-setup.exe" -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -ne "cadence-engine-setup.exe" -and $_.Name -notlike "Cadence_*_x64-setup.exe" } |
+    Where-Object {
+      $_.Name -ne "cadence-engine-setup.exe" -and
+      $_.Name -ne "cadence-recommendation-setup.exe" -and
+      $_.Name -notlike "Cadence_*_x64-setup.exe"
+    } |
     Sort-Object LastWriteTime -Descending |
     Select-Object -First 1
   if ($candidate) {
@@ -64,6 +71,13 @@ if (-not $EngineInstaller) {
   $candidate = Join-Path $BundleDir "cadence-engine-setup.exe"
   if (Test-Path $candidate) {
     $EngineInstaller = $candidate
+  }
+}
+
+if (-not $RecommendationInstaller) {
+  $candidate = Join-Path $BundleDir "cadence-recommendation-setup.exe"
+  if (Test-Path $candidate) {
+    $RecommendationInstaller = $candidate
   }
 }
 
@@ -79,6 +93,11 @@ if (-not $EngineInstaller -or -not (Test-Path -LiteralPath $EngineInstaller -Pat
 # MakeNSIS resolves relative paths from the directory of cadence-suite.nsi.
 $DesktopInstaller = (Resolve-Path -LiteralPath $DesktopInstaller).ProviderPath
 $EngineInstaller = (Resolve-Path -LiteralPath $EngineInstaller).ProviderPath
+if ($RecommendationInstaller -and (Test-Path -LiteralPath $RecommendationInstaller -PathType Leaf)) {
+  $RecommendationInstaller = (Resolve-Path -LiteralPath $RecommendationInstaller).ProviderPath
+} else {
+  $RecommendationInstaller = ""
+}
 
 # A Desktop-only build leaves the old unified installer untouched. Do not silently
 # wrap an engine/desktop setup that predates the corresponding newly built binary.
@@ -120,12 +139,17 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutputFile) | Out
 
 Write-Host "Packaging unified Cadence suite installer ($OutputFile) with $Makensis..." -ForegroundColor Cyan
 $nsiScript = Join-Path $PSScriptRoot "cadence-suite.nsi"
-& $Makensis `
-  "/DPRODUCT_VERSION=$Version" `
-  "/DDESKTOP_INSTALLER=$DesktopInstaller" `
-  "/DENGINE_INSTALLER=$EngineInstaller" `
-  "/DOUT_FILE=$OutputFile" `
-  $nsiScript
+$makensisArgs = @(
+  "/DPRODUCT_VERSION=$Version",
+  "/DDESKTOP_INSTALLER=$DesktopInstaller",
+  "/DENGINE_INSTALLER=$EngineInstaller",
+  "/DOUT_FILE=$OutputFile"
+)
+if ($RecommendationInstaller) {
+  $makensisArgs += "/DRECOMMENDATION_INSTALLER=$RecommendationInstaller"
+}
+$makensisArgs += $nsiScript
+& $Makensis @makensisArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Built: $OutputFile" -ForegroundColor Green
@@ -138,6 +162,9 @@ $manifest = [ordered]@{
   suite = @{ file = (Split-Path -Leaf $OutputFile); sha256 = (Get-Sha256Hex $OutputFile) }
   desktop = @{ file = (Split-Path -Leaf $DesktopInstaller); sha256 = (Get-Sha256Hex $DesktopInstaller) }
   engine = @{ file = (Split-Path -Leaf $EngineInstaller); sha256 = (Get-Sha256Hex $EngineInstaller) }
+}
+if ($RecommendationInstaller) {
+  $manifest.recommendation = @{ file = (Split-Path -Leaf $RecommendationInstaller); sha256 = (Get-Sha256Hex $RecommendationInstaller) }
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$OutputFile.manifest.json" -Encoding UTF8
 Write-Host "Build manifest: $OutputFile.manifest.json" -ForegroundColor Green

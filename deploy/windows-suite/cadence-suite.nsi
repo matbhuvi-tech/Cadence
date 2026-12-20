@@ -14,6 +14,9 @@
 !ifndef ENGINE_INSTALLER
   !error "ENGINE_INSTALLER must be defined"
 !endif
+!ifndef RECOMMENDATION_INSTALLER
+  !define RECOMMENDATION_INSTALLER ""
+!endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\..\src-tauri\target\release\bundle\nsis\Cadence_${PRODUCT_VERSION}_x64-setup.exe"
 !endif
@@ -60,6 +63,24 @@ Section /o "Run Local Engine as Windows Service (Headless)" SecService
   ; Executed via /SERVICE or /TRAY in SecRunEngine when SecEngine is also selected
 SectionEnd
 
+!if "${RECOMMENDATION_INSTALLER}" != ""
+Section /o "Cadence Recommendation Engine (AI Search & Voice)" SecRecommendation
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\cadence-recommendation-setup.exe" "${RECOMMENDATION_INSTALLER}"
+  DetailPrint "Installing Cadence Recommendation Engine..."
+  StrCpy $0 "/S"
+  ${If} ${SectionIsSelected} ${SecFirewall}
+    StrCpy $0 "$0 /FIREWALL"
+  ${EndIf}
+  ExecWait '"$PLUGINSDIR\cadence-recommendation-setup.exe" $0' $1
+  IntCmp $1 0 rec_ok
+    DetailPrint "Cadence Recommendation Engine installer failed with exit code $1."
+    SetErrors
+    Abort
+  rec_ok:
+SectionEnd
+!endif
+
 Section "-RunEngineInstaller" SecRunEngine
   ${If} ${SectionIsSelected} ${SecEngine}
     DetailPrint "Installing Cadence Local Playback Engine..."
@@ -102,4 +123,7 @@ FunctionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecEngine} "Local Windows Playback Engine (WASAPI Exclusive / UPnP on this PC). Uncheck if connecting only to a Linux or TrueNAS NAS Engine."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Adds Windows Firewall (Private profile) allow rules for TCP 4040/18890 and UDP 1900/5353 so your Mobile Remote and UPnP renderers can reach this PC. Requests Administrator permission once."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecService} "Registers and starts Cadence as an automatic Windows Service (no tray icon), sharing your Cadence library and pairing identity in %LOCALAPPDATA%\CadenceEngine so switching modes keeps your library intact. Recommended for headless audio PCs; uncheck for user-tray mode (recommended for interactive desktop use)."
+!if "${RECOMMENDATION_INSTALLER}" != ""
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecRecommendation} "Optional local AI Recommendation Engine (Whisper large-v3 voice search, Ollama + Qwen 7B, and More-Like-This similarity). Includes a guided Setup UI to download AI models on demand."
+!endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END

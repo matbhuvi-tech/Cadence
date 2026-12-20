@@ -25,6 +25,7 @@ import { SanctuaryMoreLikeThisPanel } from './SanctuaryMoreLikeThisPanel'
 interface SanctuaryListeningLoungeProps {
   isOpen: boolean
   onClose: () => void
+  recommendationPaired?: boolean
   onOpenRecommendationSettings?: () => void
   onTriggerToast?: (message: string) => void
 }
@@ -126,6 +127,7 @@ const CoreSanctuaryScrubber: React.FC<{
 export const SanctuaryListeningLounge: React.FC<SanctuaryListeningLoungeProps> = ({
   isOpen,
   onClose,
+  recommendationPaired = false,
   onOpenRecommendationSettings,
   onTriggerToast,
 }) => {
@@ -163,16 +165,18 @@ export const SanctuaryListeningLounge: React.FC<SanctuaryListeningLoungeProps> =
     coreSnapshot?.queue.entries.find((e) => e.entryId === coreCurrentEntryId)?.trackId ??
     currentTrack?.id ??
     null
-  const canShowMoreLikeThis = Boolean(isCoreActive && coreConnected && coreSnapshot && coreSeedTrackId)
+  const canShowMoreLikeThis = Boolean(
+    isCoreActive && coreConnected && coreSnapshot && coreSeedTrackId && recommendationPaired,
+  )
 
   const [imgError, setImgError] = useState(false)
   const [moreLikeThisSeed, setMoreLikeThisSeed] = useState<{ id: string; title: string } | null>(null)
 
   useEffect(() => {
-    if (!isOpen || !isCoreActive) {
+    if (!isOpen || !isCoreActive || !recommendationPaired) {
       setMoreLikeThisSeed(null)
     }
-  }, [isOpen, isCoreActive])
+  }, [isOpen, isCoreActive, recommendationPaired])
 
   // Listen for Escape key to close More Like This first, then the lounge
   useEffect(() => {

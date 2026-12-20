@@ -480,6 +480,18 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(5));
 
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let cert_path = std::path::PathBuf::from(local_app)
+            .join("CadenceRecommendation")
+            .join("certs")
+            .join("server.pem");
+        if let Ok(pem) = std::fs::read(&cert_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let cert_path = std::path::PathBuf::from(home)
             .join(".cadence")
@@ -531,6 +543,111 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
         .await
         .unwrap_or_else(|_| serde_json::json!({}));
     Ok(RecProxyResponse { status, body })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecSetupRequest {
+    pub method: String,
+    pub path: String,
+    pub body_json: Option<String>,
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecSetupResponse {
+    pub status: u16,
+    pub body: Value,
+    pub text: Option<String>,
+}
+
+fn is_allowed_rec_setup_route(method: &str, path: &str) -> bool {
+    match method {
+        "GET" => {
+            matches!(path, "/api/status" | "/api/status?refresh=1" | "/api/cert")
+                || matches!(
+                    path,
+                    "/api/addons/whisper_cuda/status"
+                        | "/api/addons/ollama_qwen/status"
+                        | "/api/addons/acoustic_gpu/status"
+                        | "/api/addons/essentia_wsl/status"
+                )
+        }
+        "POST" => {
+            matches!(path, "/api/config" | "/api/token/rotate" | "/api/restart")
+                || matches!(
+                    path,
+                    "/api/addons/whisper_cuda/install"
+                        | "/api/addons/ollama_qwen/install"
+                        | "/api/addons/acoustic_gpu/install"
+                        | "/api/addons/essentia_wsl/install"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Loopback-only IPC proxy for Desktop Settings -> Local Recommendation Engine Setup UI (127.0.0.1:8444).
+#[tauri::command]
+pub async fn rec_setup_request(req: RecSetupRequest) -> Result<RecSetupResponse, String> {
+    let port = req.port.unwrap_or(8444);
+    if port == 0 {
+        return Err("Invalid setup port.".to_string());
+    }
+    let method = req.method.trim().to_ascii_uppercase();
+    let path = req.path.trim();
+    if !is_allowed_rec_setup_route(&method, path) {
+        return Err("Unsupported recommendation setup endpoint.".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| format!("Setup HTTP client error: {e}"))?;
+
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let mut call = if method == "POST" {
+        client.post(&url)
+    } else {
+        client.get(&url)
+    };
+
+    if method == "POST" {
+        if let Some(json_str) = req.body_json {
+            call = call
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json_str);
+        }
+    }
+
+    let res = call
+        .send()
+        .await
+        .map_err(|e| format!("Local Recommendation Engine setup service unreachable ({e})."))?;
+    let status = res.status().as_u16();
+    if path == "/api/cert" {
+        let pem = res
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading certificate: {e}"))?;
+        return Ok(RecSetupResponse {
+            status,
+            body: serde_json::json!({}),
+            text: Some(pem),
+        });
+    }
+
+    let body = res
+        .json::<Value>()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({}));
+    Ok(RecSetupResponse {
+        status,
+        body,
+        text: None,
+    })
 }
 
 fn dispatch_sse_block(app: &AppHandle, engine_id: &str, block: &str) {

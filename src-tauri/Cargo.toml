@@ -24,6 +24,11 @@ name = "cadence-engine"
 path = "src/bin/cadence_engine.rs"
 required-features = ["engine-audio"]
 
+[[bin]]
+name = "cadence-recommendation"
+path = "src/bin/cadence_recommendation.rs"
+required-features = ["recommendation-launcher"]
+
 [[test]]
 name = "curate_identity"
 path = "tests/curate_identity.rs"
@@ -47,6 +52,7 @@ required-features = ["desktop"]
 [features]
 default = ["desktop", "bundled-sqlite"]
 bundled-sqlite = ["rusqlite/bundled", "dep:symphonia", "dep:rusty-chromaprint", "dep:base64"]
+recommendation-launcher = ["bundled-sqlite", "dep:local-ip-address"]
 engine-audio = [
     "bundled-sqlite",
     "dep:socket2",
@@ -154,6 +160,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

@@ -1,0 +1,705 @@
+"""Guided on-demand AI capability pack detection and installer.
+
+Runs user-initiated installation jobs for Whisper large-v3 (CUDA), Ollama + Qwen 7B,
+MERT/CLAP acoustic extractors (PyTorch CUDA), and Essentia (WSL2 Ubuntu-24.04).
+Nothing runs automatically at startup; all jobs execute at BELOW_NORMAL priority.
+"""
+from collections import deque
+from dataclasses import dataclass, field
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+WHISPER_REPO_ID = "Systran/faster-whisper-large-v3"
+WHISPER_REVISION = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434"
+OLLAMA_DEFAULT_MODEL = "qwen2.5:7b"
+OLLAMA_INSTALLER_URL = "https://ollama.com/download/OllamaSetup.exe"
+MERT_REPO_ID = "m-a-p/MERT-v1-95M"
+CLAP_REPO_ID = "laion/larger_clap_music"
+ESSENTIA_VERSION = "essentia-tensorflow==2.1b6.dev1389"
+ESSENTIA_VOICE_PB_SHA256 = "b734bca3fc99257cf0088211b44bd36e8a26fbb1f9ce67e1e97d39f188094b0a"
+ESSENTIA_VOICE_PB_URL = (
+    "https://essentia.upf.edu/models/classifiers/voice_instrumental/"
+    "voice_instrumental-musicnn-msd-2.pb"
+)
+
+WHISPER_CUDA_PACKAGES = [
+    "faster-whisper==1.2.1",
+    "ctranslate2==4.9.3",
+    "nvidia-cublas-cu12==12.9.2.10",
+    "nvidia-cudnn-cu12==9.29.0.40",
+    "nvidia-cuda-nvrtc-cu12==12.9.86",
+]
+
+ACOUSTIC_GPU_PACKAGES = [
+    "transformers>=4.46.0,<5.0.0",
+    "nnAudio>=0.3.3",
+    "einops>=0.8.0",
+    "scipy>=1.14.0",
+]
+
+PACK_ORDER = ("core", "whisper_cuda", "ollama_qwen", "acoustic_gpu", "essentia_wsl")
+RESTART_EXIT_CODE = 42
+MAX_LOG_LINES = 200
+
+
+def _win_creationflags() -> int:
+    if os.name == "nt":
+        return 0x08000000 | 0x00004000  # CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    return 0
+
+
+def _online_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("HF_HUB_OFFLINE", None)
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    return env
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def read_json_dict(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _detect_gpu() -> dict:
+    info = {"present": False, "name": None, "vram_mib": None}
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return info
+    try:
+        res = subprocess.run(
+            [smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=_win_creationflags(),
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            line = res.stdout.strip().splitlines()[0]
+            parts = [p.strip() for p in line.split(",")]
+            info["present"] = True
+            info["name"] = parts[0] if parts else "NVIDIA GPU"
+            if len(parts) > 1 and parts[1].isdigit():
+                info["vram_mib"] = int(parts[1])
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
+
+
+def _detect_ram_gib() -> float | None:
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(stat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return round(stat.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            return None
+    return None
+
+
+def _detect_disk_free_gib(data_dir: Path) -> float | None:
+    target = data_dir
+    while not target.exists() and target.parent != target:
+        target = target.parent
+    try:
+        usage = shutil.disk_usage(target)
+        return round(usage.free / (1024 ** 3), 1)
+    except OSError:
+        return None
+
+
+def _detect_wsl() -> dict:
+    info = {"available": False, "ubuntu_installed": False, "essentia_ready": False}
+    if os.name != "nt":
+        return info
+    wsl = shutil.which("wsl")
+    if not wsl:
+        return info
+    try:
+        res = subprocess.run(
+            [wsl, "-l", "-q"],
+            capture_output=True,
+            timeout=5,
+            creationflags=_win_creationflags(),
+        )
+        if res.returncode == 0:
+            info["available"] = True
+            # wsl -l -q outputs UTF-16LE on Windows
+            raw = res.stdout
+            try:
+                text = raw.decode("utf-16-le") if b"\x00" in raw else raw.decode("utf-8", "ignore")
+            except Exception:
+                text = raw.decode("utf-8", "ignore")
+            distros = [line.strip().strip("\x00") for line in text.splitlines() if line.strip()]
+            info["ubuntu_installed"] = any(d.lower() == "ubuntu-24.04" for d in distros)
+            if info["ubuntu_installed"]:
+                check = subprocess.run(
+                    [wsl, "-d", "Ubuntu-24.04", "--", "bash", "-lc", "test -x ~/.cadence-essentia/bin/python"],
+                    capture_output=True,
+                    timeout=10,
+                    creationflags=_win_creationflags(),
+                )
+                info["essentia_ready"] = check.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return info
+
+
+def _detect_ollama(url: str = OLLAMA_DEFAULT_URL) -> dict:
+    info = {"installed": bool(shutil.which("ollama")), "running": False, "models": [], "url": url}
+    try:
+        req = Request(f"{url.rstrip('/')}/api/tags", method="GET")
+        with urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode("utf8"))
+            info["running"] = True
+            info["installed"] = True
+            info["models"] = [
+                str(m.get("name", "")) for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")
+            ]
+    except (URLError, OSError, ValueError):
+        pass
+    return info
+
+
+def detect_hardware(data_dir: Path, ollama_url: str = OLLAMA_DEFAULT_URL) -> dict:
+    return {
+        "gpu": _detect_gpu(),
+        "ram_gib": _detect_ram_gib(),
+        "disk_free_gib": _detect_disk_free_gib(data_dir),
+        "wsl": _detect_wsl(),
+        "ollama": _detect_ollama(ollama_url),
+        "python": sys.executable,
+    }
+
+
+def _module_installed(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
+
+
+def _existing_hf_whisper_dir() -> Path | None:
+    candidate = (
+        Path.home()
+        / ".cache"
+        / "huggingface"
+        / "hub"
+        / "models--Systran--faster-whisper-large-v3"
+        / "snapshots"
+        / WHISPER_REVISION
+    )
+    if candidate.is_dir() and (candidate / "model.bin").is_file():
+        return candidate
+    return None
+
+
+def _has_whisper_model(data_dir: Path, config: dict) -> bool:
+    configured = config.get("model")
+    if configured and Path(configured).is_dir() and (Path(configured) / "model.bin").is_file():
+        return True
+    managed = data_dir / "models" / "whisper-large-v3"
+    if managed.is_dir() and (managed / "model.bin").is_file():
+        return True
+    return _existing_hf_whisper_dir() is not None
+
+
+def _find_local_voice_pb() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for rel in ("voice.pb", "tamil60/voice.pb", "tamil_collection/voice.pb"):
+        candidate = here / rel
+        if not candidate.is_file():
+            continue
+        try:
+            if _sha256_file(candidate) == ESSENTIA_VOICE_PB_SHA256:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _has_voice_pb(data_dir: Path) -> bool:
+    path = data_dir / "collection" / "voice.pb"
+    if not path.is_file():
+        return False
+    try:
+        return _sha256_file(path) == ESSENTIA_VOICE_PB_SHA256
+    except OSError:
+        return False
+
+
+@dataclass
+class PackJobState:
+    state: str = "idle"  # idle | running | installed | failed | action_required
+    progress: str = ""
+    error: str | None = None
+    logs: deque = field(default_factory=lambda: deque(maxlen=MAX_LOG_LINES))
+    updated_at: float = field(default_factory=time.time)
+    on_log: object = None
+
+    def append(self, line: str) -> None:
+        text = line.rstrip("\r\n")
+        if text:
+            self.logs.append(text)
+            self.progress = text
+            self.updated_at = time.time()
+            if callable(self.on_log):
+                self.on_log(text)
+
+    def to_dict(self) -> dict:
+        return {
+            "state": self.state,
+            "progress": self.progress,
+            "error": self.error,
+            "logs": list(self.logs),
+            "updated_at": self.updated_at,
+        }
+
+
+class AddonManager:
+    """Thread-safe manager for inspecting and installing optional AI packs."""
+
+    def __init__(self, data_dir: Path, config_path: Path, on_restart=None):
+        self.data_dir = Path(data_dir)
+        self.config_path = Path(config_path)
+        self.on_restart = on_restart
+        self._lock = threading.Lock()
+        self._jobs: dict[str, PackJobState] = {pack_id: PackJobState() for pack_id in PACK_ORDER}
+        self._threads: dict[str, threading.Thread] = {}
+        self._cached_hw: dict | None = None
+
+    def hardware(self, refresh: bool = False) -> dict:
+        if refresh or self._cached_hw is None:
+            cfg = read_json_dict(self.config_path)
+            self._cached_hw = detect_hardware(self.data_dir, cfg.get("llm_url") or OLLAMA_DEFAULT_URL)
+        return self._cached_hw
+
+    def pack_statuses(self, refresh_hw: bool = False) -> list[dict]:
+        cfg = read_json_dict(self.config_path)
+        hw = self.hardware(refresh=refresh_hw)
+        ollama_models = hw["ollama"]["models"]
+        llm_model = cfg.get("llm_model") or OLLAMA_DEFAULT_MODEL
+        has_qwen = any(m == llm_model or m.startswith(f"{llm_model.split(':')[0]}:7b") for m in ollama_models)
+        whisper_ready = _module_installed("faster_whisper") and _has_whisper_model(self.data_dir, cfg)
+        acoustic_ready = (
+            _module_installed("torch")
+            and _module_installed("transformers")
+            and _module_installed("nnAudio")
+            and _module_installed("einops")
+            and _module_installed("scipy")
+        )
+        essentia_ready = bool(hw["wsl"]["essentia_ready"]) and _has_voice_pb(self.data_dir)
+
+        definitions = [
+            {
+                "id": "core",
+                "title": "Core Search, Sync & More-Like-This",
+                "description": "Catalogue sync, strict bilingual search, history rediscovery, feedback, and acoustic index serving.",
+                "size_hint": "Bundled",
+                "installed": True,
+                "enabled": True,
+                "can_install": False,
+                "requirements": "None",
+            },
+            {
+                "id": "whisper_cuda",
+                "title": "Voice Search (Whisper large-v3 + CUDA)",
+                "description": "On-device Tamil/English speech recognition using Systran Whisper large-v3 with NVIDIA CUDA FP16.",
+                "size_hint": "~4.5 GB download",
+                "installed": whisper_ready,
+                "enabled": whisper_ready and bool(cfg.get("model")),
+                "can_install": True,
+                "requirements": "NVIDIA GPU recommended (8+ GB VRAM)",
+            },
+            {
+                "id": "ollama_qwen",
+                "title": "Natural Language Understanding (Ollama + Qwen 7B)",
+                "description": "Local loopback-only query parser for natural Tamil and English requests using Qwen 2.5 7B.",
+                "size_hint": "~4.7 GB model",
+                "installed": has_qwen and hw["ollama"]["running"],
+                "enabled": has_qwen and bool(cfg.get("llm_model")),
+                "can_install": True,
+                "requirements": "Ollama running locally on 127.0.0.1:11434",
+            },
+            {
+                "id": "acoustic_gpu",
+                "title": "Acoustic Similarity Worker (MERT + CLAP)",
+                "description": "Installs PyTorch CUDA and caches MERT-v1-95M & LAION CLAP Music models for automatic More-Like-This indexing.",
+                "size_hint": "~3.8 GB download",
+                "installed": acoustic_ready,
+                "enabled": acoustic_ready and bool(cfg.get("audio_worker_enabled", False)),
+                "can_install": True,
+                "requirements": "NVIDIA GPU with CUDA",
+            },
+            {
+                "id": "essentia_wsl",
+                "title": "Vocal & Passage Analysis (Essentia via WSL2)",
+                "description": "Sets up ~/.cadence-essentia inside WSL2 Ubuntu-24.04 with verified voice.pb classifier.",
+                "size_hint": "~1.2 GB inside WSL2",
+                "installed": essentia_ready,
+                "enabled": essentia_ready,
+                "can_install": True,
+                "requirements": "WSL2 with Ubuntu-24.04",
+            },
+        ]
+
+        with self._lock:
+            for item in definitions:
+                job = self._jobs[item["id"]]
+                item["job"] = job.to_dict()
+        return definitions
+
+    def job_status(self, pack_id: str) -> dict:
+        if pack_id not in PACK_ORDER:
+            raise ValueError(f"Unknown addon pack: {pack_id}")
+        with self._lock:
+            return self._jobs[pack_id].to_dict()
+
+    def start_install(self, pack_id: str) -> dict:
+        if pack_id not in PACK_ORDER or pack_id == "core":
+            raise ValueError(f"Pack '{pack_id}' is not installable")
+        with self._lock:
+            job = self._jobs[pack_id]
+            if job.state == "running":
+                return {"started": False, "reason": "already_running", "job": job.to_dict()}
+            job.state = "running"
+            job.error = None
+            job.logs.clear()
+            job.append(f"Starting setup for {pack_id}...")
+            thread = threading.Thread(target=self._run_job, args=(pack_id,), daemon=True)
+            self._threads[pack_id] = thread
+            thread.start()
+            return {"started": True, "job": job.to_dict()}
+
+    def _run_subprocess(self, job: PackJobState, cmd: list[str], env: dict[str, str] | None = None) -> None:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env or _online_env(),
+            creationflags=_win_creationflags(),
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            job.append(line)
+        code = proc.wait()
+        if code != 0:
+            raise RuntimeError(f"Command exited with code {code}: {' '.join(cmd[:4])}")
+
+    def _update_config(self, updates: dict) -> None:
+        cfg = read_json_dict(self.config_path)
+        cfg.update(updates)
+        atomic_write_json(self.config_path, cfg)
+
+    def _run_job(self, pack_id: str) -> None:
+        with self._lock:
+            job = self._jobs[pack_id]
+        try:
+            if pack_id == "whisper_cuda":
+                self._install_whisper_cuda(job)
+            elif pack_id == "ollama_qwen":
+                self._install_ollama_qwen(job)
+            elif pack_id == "acoustic_gpu":
+                self._install_acoustic_gpu(job)
+            elif pack_id == "essentia_wsl":
+                self._install_essentia_wsl(job)
+            if job.state == "running":
+                job.state = "installed"
+                job.append("Done. Restart the Recommendation Engine to apply changes.")
+            self._cached_hw = None
+        except Exception as exc:
+            job.state = "failed"
+            job.error = str(exc)
+            job.append(f"ERROR: {exc}")
+
+    def _install_whisper_cuda(self, job: PackJobState) -> None:
+        job.append("Installing faster-whisper and NVIDIA CUDA 12 runtime wheels...")
+        self._run_subprocess(job, [sys.executable, "-m", "pip", "install", "--upgrade", *WHISPER_CUDA_PACKAGES])
+        existing_hf = _existing_hf_whisper_dir()
+        managed_dir = self.data_dir / "models" / "whisper-large-v3"
+        if existing_hf is not None:
+            model_dir = existing_hf
+            job.append(f"Reusing cached Whisper large-v3 snapshot at {model_dir}.")
+        elif managed_dir.is_dir() and (managed_dir / "model.bin").is_file():
+            model_dir = managed_dir
+            job.append(f"Reusing existing Whisper large-v3 model at {model_dir}.")
+        else:
+            model_dir = managed_dir
+            model_dir.mkdir(parents=True, exist_ok=True)
+            job.append(f"Downloading pinned {WHISPER_REPO_ID} ({WHISPER_REVISION[:10]})...")
+            dl_code = (
+                "from huggingface_hub import snapshot_download; "
+                f"snapshot_download(repo_id={WHISPER_REPO_ID!r}, revision={WHISPER_REVISION!r}, "
+                f"local_dir={str(model_dir)!r}); print('Whisper model ready')"
+            )
+            self._run_subprocess(job, [sys.executable, "-c", dl_code])
+        if not (model_dir / "model.bin").is_file():
+            raise RuntimeError("Whisper download completed but model.bin is missing")
+        self._update_config({
+            "model": str(model_dir),
+            "device": "cuda",
+            "music_context": True,
+        })
+        job.append("Whisper large-v3 configured (CUDA FP16 + bilingual music context).")
+
+    def _install_ollama_qwen(self, job: PackJobState) -> None:
+        cfg = read_json_dict(self.config_path)
+        ollama_url = (cfg.get("llm_url") or OLLAMA_DEFAULT_URL).rstrip("/")
+        model_name = cfg.get("llm_model") or OLLAMA_DEFAULT_MODEL
+        status = _detect_ollama(ollama_url)
+        if not status["running"]:
+            if os.name == "nt" and not status["installed"]:
+                installer_path = self.data_dir / "models" / "OllamaSetup.exe"
+                installer_path.parent.mkdir(parents=True, exist_ok=True)
+                job.append("Downloading official Ollama installer for Windows...")
+                with urlopen(OLLAMA_INSTALLER_URL, timeout=60) as resp, installer_path.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+                job.append("Launching OllamaSetup.exe. Finish installation, then click Install again to pull Qwen 7B.")
+                subprocess.Popen([str(installer_path)], creationflags=0x00000008)
+                job.state = "action_required"
+                return
+            raise RuntimeError(
+                "Ollama is not running on http://127.0.0.1:11434. Start Ollama and try again."
+            )
+
+        job.append(f"Pulling {model_name} via local Ollama...")
+        payload = json.dumps({"name": model_name, "stream": True}).encode("utf8")
+        req = Request(
+            f"{ollama_url}/api/pull",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        last_status = ""
+        with urlopen(req, timeout=1800) as resp:
+            for raw_line in resp:
+                line = raw_line.decode("utf8", "ignore").strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if event.get("error"):
+                    raise RuntimeError(str(event["error"]))
+                st = str(event.get("status", ""))
+                total = event.get("total")
+                completed = event.get("completed")
+                if total and completed is not None:
+                    pct = int(min(100, round(completed * 100.0 / total)))
+                    msg = f"{st}: {pct}%"
+                else:
+                    msg = st
+                if msg and msg != last_status:
+                    job.append(msg)
+                    last_status = msg
+        self._update_config({
+            "llm_model": model_name,
+            "llm_url": ollama_url,
+        })
+        job.append(f"Ollama model {model_name} configured.")
+
+    def _install_acoustic_gpu(self, job: PackJobState) -> None:
+        job.append("Installing PyTorch CUDA 12.4 wheels...")
+        self._run_subprocess(
+            job,
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "torch",
+                "--index-url",
+                "https://download.pytorch.org/whl/cu124",
+            ],
+        )
+        job.append("Installing MERT/CLAP acoustic extraction dependencies...")
+        self._run_subprocess(job, [sys.executable, "-m", "pip", "install", "--upgrade", *ACOUSTIC_GPU_PACKAGES])
+        hf_cache = self.data_dir / "models" / "hf_cache"
+        hf_cache.mkdir(parents=True, exist_ok=True)
+        env = _online_env()
+        env["HF_HOME"] = str(hf_cache)
+        job.append(f"Pre-caching {MERT_REPO_ID} and {CLAP_REPO_ID}...")
+        cache_code = (
+            "from huggingface_hub import snapshot_download; "
+            f"snapshot_download({MERT_REPO_ID!r}); "
+            f"snapshot_download({CLAP_REPO_ID!r}); "
+            "print('Acoustic models cached')"
+        )
+        self._run_subprocess(job, [sys.executable, "-c", cache_code], env=env)
+        self._update_config({"audio_worker_enabled": True})
+        job.append("MERT & CLAP acoustic worker enabled.")
+
+    def _install_essentia_wsl(self, job: PackJobState) -> None:
+        wsl_info = _detect_wsl()
+        if not wsl_info["available"] or not wsl_info["ubuntu_installed"]:
+            job.state = "action_required"
+            job.append(
+                "WSL2 with Ubuntu-24.04 is required for Essentia. "
+                "Open an Administrator terminal, run: wsl --install -d Ubuntu-24.04, reboot, then click Install again."
+            )
+            return
+
+        job.append("Checking ~/.cadence-essentia inside WSL2 Ubuntu-24.04...")
+        setup_cmd = (
+            "set -e; "
+            'if [ -x "$HOME/.cadence-essentia/bin/python" ] && '
+            'TF_CPP_MIN_LOG_LEVEL=3 "$HOME/.cadence-essentia/bin/python" -c "import essentia" >/dev/null 2>&1; then '
+            'echo "Reusing existing ~/.cadence-essentia environment."; '
+            "else "
+            'echo "Creating ~/.cadence-essentia (no ensurepip/sudo required)..."; '
+            'rm -rf "$HOME/.cadence-essentia"; '
+            'python3 -m venv --without-pip "$HOME/.cadence-essentia"; '
+            'python3 -c "import urllib.request; urllib.request.urlretrieve(\'https://bootstrap.pypa.io/get-pip.py\', \'/tmp/cadence-get-pip.py\')"; '
+            '"$HOME/.cadence-essentia/bin/python" /tmp/cadence-get-pip.py --no-warn-script-location; '
+            "rm -f /tmp/cadence-get-pip.py; "
+            '"$HOME/.cadence-essentia/bin/pip" install --upgrade pip; '
+            f'"$HOME/.cadence-essentia/bin/pip" install {ESSENTIA_VERSION} numpy; '
+            "fi"
+        )
+        self._run_subprocess(job, ["wsl", "-d", "Ubuntu-24.04", "--", "bash", "-lc", setup_cmd])
+
+        voice_pb = self.data_dir / "collection" / "voice.pb"
+        voice_pb.parent.mkdir(parents=True, exist_ok=True)
+        if not _has_voice_pb(self.data_dir):
+            local_pb = _find_local_voice_pb()
+            if local_pb is not None:
+                tmp = voice_pb.with_suffix(".pb.tmp")
+                shutil.copyfile(local_pb, tmp)
+                os.replace(tmp, voice_pb)
+                job.append("Copied verified voice.pb from local bundle.")
+            else:
+                job.append("Downloading and verifying Essentia voice.pb classifier...")
+                tmp = voice_pb.with_suffix(".pb.tmp")
+                with urlopen(ESSENTIA_VOICE_PB_URL, timeout=60) as resp, tmp.open("wb") as out:
+                    shutil.copyfileobj(resp, out)
+                digest = _sha256_file(tmp)
+                if digest != ESSENTIA_VOICE_PB_SHA256:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(f"voice.pb SHA-256 mismatch (got {digest[:16]}...)")
+                os.replace(tmp, voice_pb)
+        job.append("Essentia WSL2 environment and voice.pb verified.")
+
+
+def run_cli_install(data_dir: Path, packs: list[str], stream=None) -> int:
+    """Synchronous CLI installer for Windows Setup (NSIS nsExec::ExecToLog) and scripts."""
+    out = stream or sys.stdout
+
+    def _emit(line: str) -> None:
+        out.write(line + "\n")
+        out.flush()
+
+    if not packs:
+        raise ValueError("Specify at least one pack to install")
+    invalid = [p for p in packs if p not in PACK_ORDER or p == "core"]
+    if invalid:
+        raise ValueError(f"Unsupported or non-installable pack(s): {', '.join(invalid)}")
+
+    data_path = Path(data_dir).resolve()
+    cfg_path = data_path / "config.json"
+    mgr = AddonManager(data_path, cfg_path)
+    failed = False
+    for pack_id in packs:
+        _emit(f"=== Installing {pack_id} ===")
+        job = mgr._jobs[pack_id]
+        job.state = "running"
+        job.error = None
+        job.logs.clear()
+        job.on_log = _emit
+        try:
+            mgr._run_job(pack_id)
+        finally:
+            job.on_log = None
+        if job.state == "failed":
+            failed = True
+            _emit(f"=== {pack_id}: FAILED ({job.error}) ===")
+        elif job.state == "action_required":
+            _emit(f"=== {pack_id}: ACTION REQUIRED ===")
+        else:
+            _emit(f"=== {pack_id}: OK ===")
+    return 1 if failed else 0
+
+
+def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Install Cadence Recommendation Engine AI capability packs."
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CadenceRecommendation",
+        help="Recommendation Engine data directory containing config.json",
+    )
+    parser.add_argument(
+        "--install",
+        nargs="+",
+        metavar="PACK",
+        help="One or more packs to install (whisper_cuda, ollama_qwen, acoustic_gpu, essentia_wsl)",
+    )
+    args = parser.parse_args()
+    if not args.install:
+        parser.error("Specify --install <pack1> [<pack2> ...]")
+    try:
+        return run_cli_install(args.data_dir, args.install)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

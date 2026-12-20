@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from addon_installer import RESTART_EXIT_CODE, read_json_dict
 from audio_stage import AudioChunkConflict, AudioQuotaExceeded, AudioStageStore, MAX_AUDIO_CHUNK
 from engine import ROOT, validate
 from gpu_coord import GpuCoordinator
@@ -25,6 +26,7 @@ from intent import preview
 from guided import GuidedTest, MAX_AUDIO
 from llm_intent import make_ollama_parser
 from more_like_this import MoreLikeThisResolver
+from setup_ui import create_setup_app
 
 MAX_QUERY = 128 * 1024
 MAX_INGEST = 2 * 1024 * 1024
@@ -439,92 +441,161 @@ def isolate(mask):
     os.environ["HF_HUB_OFFLINE"] = "1"
 
 
+def _serve_with_optional_setup(app, host, port, tls, setup_app=None, setup_port=0, restart_event=None):
+    if setup_app is None or setup_port <= 0:
+        web.run_app(app, host=host, port=port, ssl_context=tls, access_log=None)
+        return False
+
+    async def _run():
+        main_runner = web.AppRunner(app, access_log=None)
+        setup_runner = web.AppRunner(setup_app, access_log=None)
+        await main_runner.setup()
+        await setup_runner.setup()
+        try:
+            main_site = web.TCPSite(main_runner, host=host, port=port, ssl_context=tls)
+            setup_site = web.TCPSite(setup_runner, host="127.0.0.1", port=setup_port)
+            await main_site.start()
+            await setup_site.start()
+            print(f"[server] HTTPS listening on https://{host}:{port}", flush=True)
+            print(f"[server] Setup UI listening on http://127.0.0.1:{setup_port}/", flush=True)
+            while not (restart_event is not None and restart_event.is_set()):
+                await asyncio.sleep(0.25)
+            return True
+        finally:
+            await setup_runner.cleanup()
+            await main_runner.cleanup()
+
+    try:
+        return bool(asyncio.run(_run()))
+    except KeyboardInterrupt:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--issue", choices=["query", "ingest"])
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--setup-port", type=int, default=0)
     parser.add_argument("--origin", action="append")
     parser.add_argument("--cert", type=Path)
     parser.add_argument("--key", type=Path)
     parser.add_argument("--model", type=Path)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=("cpu", "cuda"))
     parser.add_argument("--music-context", action="store_true")
     parser.add_argument("--voice-test-dir", type=Path)
     parser.add_argument("--snapshot", type=Path, default=ROOT / "fixture.json")
     parser.add_argument("--store", type=Path)
     parser.add_argument("--audio-stage-dir", type=Path)
-    parser.add_argument("--audio-stage-quota-mib", type=int, default=4096)
+    parser.add_argument("--audio-stage-quota-mib", type=int)
     parser.add_argument("--no-audio-worker", action="store_true")
     parser.add_argument("--llm-model", type=str)
-    parser.add_argument("--llm-url", type=str, default="http://127.0.0.1:11434")
+    parser.add_argument("--llm-url", type=str)
     parser.add_argument("--audio-index", type=Path)
     parser.add_argument("--ready-manifest", type=Path)
     parser.add_argument("--require-query-key", action="store_true")
     parser.add_argument("--mask", type=lambda s: int(s, 0))
     args = parser.parse_args()
+
+    data_dir = args.data_dir.resolve() if args.data_dir else ROOT
+    config_path = args.config.resolve() if args.config else (data_dir / "config.json" if args.data_dir else None)
+    cfg = read_json_dict(config_path) if config_path else {}
+
     if args.issue:
         token = secrets.token_urlsafe(32)
-        (ROOT / (args.issue + ".key")).write_text(hashlib.sha256(token.encode()).hexdigest())
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / (args.issue + ".key")).write_text(hashlib.sha256(token.encode()).hexdigest())
         print(token)
         return
-    if not all((args.mask, args.cert, args.key, args.origin)):
-        parser.error("Specify --mask, --cert, --key and at least one --origin")
-    host = ipaddress.IPv4Address(args.host)
+
+    bind_host = args.host or cfg.get("host") or "127.0.0.1"
+    bind_port = args.port or int(cfg.get("port") or 8443)
+    origins = args.origin or cfg.get("origins") or []
+    cert_path = args.cert or (Path(cfg["cert"]) if cfg.get("cert") else (data_dir / "certs" / "server.pem" if args.data_dir else None))
+    key_path = args.key or (Path(cfg["key"]) if cfg.get("key") else (data_dir / "certs" / "server.key" if args.data_dir else None))
+    raw_mask = args.mask if args.mask is not None else cfg.get("mask")
+    mask = int(str(raw_mask), 0) if raw_mask is not None else None
+    model_path = args.model or (Path(cfg["model"]) if cfg.get("model") else None)
+    device = args.device or cfg.get("device") or "cpu"
+    music_context = bool(args.music_context or cfg.get("music_context", False))
+    llm_model = args.llm_model or cfg.get("llm_model") or None
+    llm_url = args.llm_url or cfg.get("llm_url") or "http://127.0.0.1:11434"
+    quota_mib = args.audio_stage_quota_mib if args.audio_stage_quota_mib is not None else int(cfg.get("audio_stage_quota_mib") or 4096)
+    require_query_key = bool(args.require_query_key or cfg.get("require_query_key", False))
+    audio_worker_enabled = (not args.no_audio_worker) and bool(cfg.get("audio_worker_enabled", not bool(args.data_dir)))
+
+    if not all((mask, cert_path, key_path, origins)):
+        parser.error("Specify --mask, --cert, --key and at least one --origin (or provide them in --config)")
+    host = ipaddress.IPv4Address(bind_host)
     if not any(host in ipaddress.ip_network(net) for net in
                ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
         parser.error("Bind to loopback or a private IPv4 address")
-    for origin in args.origin:
+    for origin in origins:
         url = urlsplit(origin)
         local_http = url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1", "tauri.localhost")
         if not url.hostname or url.username or (origin != "https://" + url.netloc and not (local_http and origin == "http://" + url.netloc)):
             parser.error("Supply an exact HTTPS origin (or local Tauri/localhost origin)")
-    isolate(args.mask)
+    isolate(mask)
+    data_dir.mkdir(parents=True, exist_ok=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(args.cert, args.key)
+    tls.load_cert_chain(cert_path, key_path)
     snapshot = json.loads(args.snapshot.read_text("utf8"))
     guided = None
     if args.voice_test_dir:
-        if not args.model or args.device != "cuda" or not args.music_context:
+        if not model_path or device != "cuda" or not music_context:
             parser.error("Guided tests require --model, --device cuda and --music-context")
-        if "models--Systran--faster-whisper-large-v3" not in args.model.resolve().parts:
+        if "models--Systran--faster-whisper-large-v3" not in model_path.resolve().parts and "whisper-large-v3" not in model_path.resolve().parts:
             parser.error("Use the cached Systran Whisper large-v3 snapshot")
         guided = GuidedTest(args.voice_test_dir, "Whisper large-v3 · CUDA FP16 · Tamil hint for mixed speech")
         token = secrets.token_hex(8)
         digest = hashlib.sha256(token.encode()).hexdigest()
         print("Temporary voice test token (expires on stop):", token, flush=True)
     else:
-        digest = (ROOT / "query.key").read_text().strip() if args.require_query_key else None
-    ingest_key_path = ROOT / "ingest.key"
+        qkey_path = data_dir / "query.key"
+        digest = qkey_path.read_text().strip() if (require_query_key and qkey_path.is_file()) else None
+    ingest_key_path = data_dir / "ingest.key"
     ingest_digest = ingest_key_path.read_text().strip() if ingest_key_path.is_file() else None
     store = None
     audio_stage = None
     gpu_coord = None
-    db_path = args.store or (ROOT / "ingest.sqlite3")
-    if args.store or ingest_digest:
+    db_path = args.store or (data_dir / "ingest.sqlite3")
+    stage_dir = args.audio_stage_dir or (data_dir / "audio_staging")
+    if args.store or ingest_digest or args.data_dir:
         store = IngestStore(db_path, initial_snapshot=snapshot)
         gpu_coord = GpuCoordinator(db_path)
-    if args.audio_stage_dir or ingest_digest:
-        stage_dir = args.audio_stage_dir or (ROOT / "audio_staging")
+    if args.audio_stage_dir or ingest_digest or args.data_dir:
         audio_stage = AudioStageStore(
             db_path,
             stage_dir,
-            quota_bytes=args.audio_stage_quota_mib * 1024 * 1024,
+            quota_bytes=quota_mib * 1024 * 1024,
         )
-    llm_parser = make_ollama_parser(args.llm_model, args.llm_url) if args.llm_model else None
-    index_path = args.audio_index or (ROOT / "audio_index.sqlite3")
-    ready_path = args.ready_manifest or (ROOT / "tamil_collection" / "ready.json")
+    llm_parser = make_ollama_parser(llm_model, llm_url) if llm_model else None
+    index_path = args.audio_index or (data_dir / "audio_index.sqlite3")
+    default_collection = (data_dir / "collection") if args.data_dir else (ROOT / "tamil_collection")
+    ready_path = args.ready_manifest or (default_collection / "ready.json")
     durations_path = ROOT / "listening_sets" / "2" / "durations.json"
     similar_resolver = MoreLikeThisResolver(
         index_path=index_path if index_path.is_file() else None,
         ready_path=ready_path if ready_path.is_file() else None,
         durations_path=durations_path if durations_path.is_file() else None,
     )
-    app = application(snapshot, args.origin, digest,
-                      transcriber(args.model, args.device, args.music_context) if args.model else None,
+    rec = None
+    if model_path:
+        try:
+            rec = transcriber(model_path, device, music_context)
+        except Exception as exc:
+            if args.data_dir:
+                print(f"[server] warning: voice model disabled ({exc})", flush=True)
+            else:
+                raise
+    app = application(snapshot, origins, digest,
+                      rec,
                       guided, ingest_digest=ingest_digest, store=store, llm_parser=llm_parser,
                       audio_stage=audio_stage, gpu_coord=gpu_coord,
                       similar_resolver=similar_resolver)
-    if audio_stage is not None and not args.no_audio_worker:
+    if audio_stage is not None and audio_worker_enabled:
         worker_cmd = [
             sys.executable,
             "-u",
@@ -535,10 +606,12 @@ def main():
             str(stage_dir),
             "--collection",
             str(ready_path.parent),
+            "--essentia-script",
+            str(ROOT / "essentia_pilot.py"),
             "--audio-index",
             str(index_path),
             "--mask",
-            hex(args.mask),
+            hex(mask),
         ]
         worker_proc = subprocess.Popen(worker_cmd, cwd=ROOT)
         print(f"[server] started audio_worker.py (pid={worker_proc.pid})", flush=True)
@@ -552,7 +625,31 @@ def main():
                     worker_proc.kill()
 
         app.on_cleanup.append(_stop_audio_worker)
-    web.run_app(app, host=args.host, port=8443, ssl_context=tls, access_log=None)
+
+    setup_app = None
+    restart_event = None
+    if args.setup_port and args.setup_port > 0:
+        import threading
+        restart_event = threading.Event()
+        setup_app = create_setup_app(
+            data_dir=data_dir,
+            config_path=config_path or (data_dir / "config.json"),
+            cert_path=cert_path,
+            engine_url=f"https://{bind_host}:{bind_port}",
+            on_restart=restart_event.set,
+        )
+
+    should_restart = _serve_with_optional_setup(
+        app,
+        host=bind_host,
+        port=bind_port,
+        tls=tls,
+        setup_app=setup_app,
+        setup_port=args.setup_port,
+        restart_event=restart_event,
+    )
+    if should_restart:
+        sys.exit(RESTART_EXIT_CODE)
 
 
 if __name__ == "__main__":

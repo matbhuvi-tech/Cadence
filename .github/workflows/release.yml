@@ -476,6 +476,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\deploy\windows-engine\build-windows-engine.ps1 -RequireInstaller -Version "${{ needs.prepare.outputs.semver }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\deploy\windows-recommendation\build-windows-recommendation.ps1 -RequireInstaller -Version "${{ needs.prepare.outputs.semver }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke-test Windows Engine CLI and stage installers
         shell: pwsh
@@ -495,11 +497,25 @@ jobs:
             throw "Unexpected cadence-engine --doctor output (exit=$LASTEXITCODE): $doctor"
           }
           Write-Host $doctor
+          $recVer = (.\src-tauri\target\release\cadence-recommendation.exe --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $recVer.StartsWith("cadence-recommendation ")) {
+            throw "Unexpected cadence-recommendation --version output (exit=$LASTEXITCODE): $recVer"
+          }
+          Write-Host $recVer
+          $recDoctor = (.\src-tauri\target\release\cadence-recommendation.exe --doctor --data-dir "$env:RUNNER_TEMP\rec-doctor-smoke" 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $recDoctor.Contains("Cadence Recommendation Engine Doctor")) {
+            throw "Unexpected cadence-recommendation --doctor output (exit=$LASTEXITCODE): $recDoctor"
+          }
+          Write-Host $recDoctor
 
           $semver = "${{ needs.prepare.outputs.semver }}"
           $nsisDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri\target\release\bundle\nsis"
           $desktopExe = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" |
-            Where-Object { $_.Name -ne "cadence-engine-setup.exe" -and $_.Name -notlike "Cadence_*_x64-setup.exe" } |
+            Where-Object {
+              $_.Name -ne "cadence-engine-setup.exe" -and
+              $_.Name -ne "cadence-recommendation-setup.exe" -and
+              $_.Name -notlike "Cadence_*_x64-setup.exe"
+            } |
             Select-Object -First 1
           if (-not $desktopExe) {
             throw "Desktop NSIS setup executable not found in $nsisDir"
@@ -508,12 +524,17 @@ jobs:
           if (-not (Test-Path -LiteralPath $engineExe -PathType Leaf)) {
             throw "Engine NSIS setup executable not found at $engineExe"
           }
+          $recExe = Join-Path $nsisDir "cadence-recommendation-setup.exe"
+          if (-not (Test-Path -LiteralPath $recExe -PathType Leaf)) {
+            throw "Recommendation Engine NSIS setup executable not found at $recExe"
+          }
 
           $stagingDir = Join-Path $env:GITHUB_WORKSPACE "staging-windows"
           $suiteOut = Join-Path $stagingDir "Cadence_${semver}_x64-setup.exe"
           .\deploy\windows-suite\build-windows-suite.ps1 `
             -DesktopInstaller $desktopExe.FullName `
             -EngineInstaller $engineExe `
+            -RecommendationInstaller $recExe `
             -Version $semver `
             -OutputFile $suiteOut `
             -RequireInstaller
@@ -522,6 +543,7 @@ jobs:
           }
           Copy-Item -LiteralPath $desktopExe.FullName -Destination (Join-Path $stagingDir "Cadence.Desktop_${semver}_x64-setup.exe")
           Copy-Item -LiteralPath $engineExe -Destination (Join-Path $stagingDir "Cadence.PlaybackEngine_${semver}_x64-setup.exe")
+          Copy-Item -LiteralPath $recExe -Destination (Join-Path $stagingDir "Cadence.RecommendationEngine_${semver}_x64-setup.exe")
 
       - name: Upload Windows installers
         uses: actions/upload-artifact@v4
@@ -714,6 +736,7 @@ jobs:
           | **Single Windows PC** *(WASAPI Exclusive / UPnP)* | \`Cadence_${SEMVER}_x64-setup.exe\` *(All-in-One installer; uncheck Local Engine to connect to a NAS instead)* |
           | **Linux / TrueNAS SCALE Audio Server + Windows Remote** | \`install.sh\` *(or \`.deb\` / \`.rpm\` / \`.tar.gz\` / \`Cadence.PlaybackEngine_${SEMVER}_Linux-setup.zip\`)* + \`Cadence.Desktop_${SEMVER}_x64-setup.exe\` |
           | **Standalone Windows Playback Engine** *(headless / tray / Windows Service)* | \`Cadence.PlaybackEngine_${SEMVER}_x64-setup.exe\` |
+          | **Standalone Windows Recommendation Engine** *(AI search, voice & More-Like-This)* | \`Cadence.RecommendationEngine_${SEMVER}_x64-setup.exe\` |
           | **Phone / Tablet Remote** | Built-in Web PWA via QR code, or \`Cadence.Remote_${SEMVER}*.apk\` *(Android)* |
 
           ### Linux / TrueNAS Profiles

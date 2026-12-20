@@ -4,6 +4,7 @@ import { RefreshCw, AlertTriangle, Speaker } from 'lucide-react';
 import { useRemoteSocket } from './hooks/useRemoteSocket';
 import { useMediaSession } from './hooks/useMediaSession';
 import { useCatalogData } from './hooks/useCatalogData';
+import { useRecommendationAvailability } from './hooks/useRecommendationAvailability';
 import { TopHeader } from './components/Navigation/TopHeader';
 import { TabBar, TabId } from './components/Navigation/TabBar';
 import { MiniPlayer } from './components/Navigation/MiniPlayer';
@@ -124,6 +125,16 @@ export function App() {
     clearQueue,
   } = useRemoteSocket();
   const isLoadingTrack = coreSnapshot?.playback.activity === 'loading';
+  const recAvailability = useRecommendationAvailability({
+    enabled: Boolean(isConnected && coreSnapshot && activeProfile?.engineKind === 'core'),
+    coreLibraryId: coreSnapshot?.libraryId ?? null,
+  });
+
+  useEffect(() => {
+    if (!recAvailability.paired && moreLikeThisSeed) {
+      setMoreLikeThisSeed(null);
+    }
+  }, [recAvailability.paired, moreLikeThisSeed]);
 
   // Project flat Core catalog tracks into Releases + per-release tracklists for full Library/Search parity
   const coreCatalog = useMemo(
@@ -357,10 +368,20 @@ export function App() {
               searchPage={activeProfile.engineKind === "core" && activeProfile.capabilities?.includes("catalog.paged_search") && sharedCatalog.catalogIncomplete ? searchCoreTracks : undefined}
               loadFullCatalog={loadFullCatalog}
               resultSelection={activeProfile.engineKind === 'core' ? resultSelection : undefined}
-              askMusic={isConnected && coreSnapshot && activeProfile.engineKind === 'core' ? query =>
-                <MusicRequest key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
-                  libraryQuery={query} snapshot={coreSnapshot} enqueue={queuePreview} submitSession={queueSession}
-                  onOpenSettings={() => setIsDiagnosticsOpen(true)} /> : undefined}
+              askMusic={
+                isConnected && coreSnapshot && activeProfile.engineKind === 'core' && recAvailability.paired
+                  ? query => (
+                      <MusicRequest
+                        key={JSON.stringify([coreSnapshot.engineId, coreSnapshot.libraryId])}
+                        libraryQuery={query}
+                        snapshot={coreSnapshot}
+                        enqueue={queuePreview}
+                        submitSession={queueSession}
+                        onOpenSettings={() => setIsDiagnosticsOpen(true)}
+                      />
+                    )
+                  : undefined
+              }
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}
@@ -502,7 +523,7 @@ export function App() {
                 setIsQueueOpen(true);
               }}
               onOpenMoreLikeThis={
-                isConnected && coreSnapshot && activeProfile.engineKind === 'core'
+                isConnected && coreSnapshot && activeProfile.engineKind === 'core' && recAvailability.paired
                   ? () => {
                       const currentEntry = coreSnapshot.queue.entries.find(
                         (e) => e.entryId === coreSnapshot.queue.currentEntryId

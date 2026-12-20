@@ -13,6 +13,7 @@ import {
   readRecommendationHost,
   writeRecommendationHost,
 } from '../../services/recommendationSettings'
+import { LocalRecommendationManager } from './LocalRecommendationManager'
 import {
   DEFAULT_ARTWORK_MEMORY_ENTRIES,
   MAX_ARTWORK_MEMORY_ENTRIES,
@@ -114,6 +115,37 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
       setRecStatus({
         kind: 'success',
         text: `Connected · Library: ${data.library || 'ready'} (${origin})`,
+      })
+    } catch (err) {
+      setRecStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Saved address, but connection check failed.',
+      })
+    } finally {
+      setRecTesting(false)
+    }
+  }
+
+  const handleUseLocalEngine = async (origin: string) => {
+    let normalized = origin
+    try {
+      normalized = writeRecommendationHost(origin)
+    } catch (err) {
+      setRecStatus({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Invalid local engine address.',
+      })
+      return
+    }
+    setRecSavedOrigin(normalized)
+    setRecHostInput(formatRecommendationHostDisplay(normalized))
+    setRecTesting(true)
+    setRecStatus(null)
+    try {
+      const data = await postRecommendationService<{ library?: string }>(normalized, 'pair')
+      setRecStatus({
+        kind: 'success',
+        text: `Connected · Library: ${data.library || 'ready'} (${normalized})`,
       })
     } catch (err) {
       setRecStatus({
@@ -389,6 +421,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
               role="tabpanel"
               aria-labelledby={`${baseId}-tab-recommendation`}
               hidden={activeTab !== 'recommendation'}
+              className="space-y-4"
             >
               <div className="rounded-xl border border-white/[0.08] bg-black/35 p-4">
                 <h2 className="mb-1 text-sm font-semibold text-white">Recommendation Engine</h2>
@@ -454,6 +487,10 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                   )}
                 </form>
               </div>
+              <LocalRecommendationManager
+                active={isOpen && activeTab === 'recommendation'}
+                onUseEngineAddress={(origin) => void handleUseLocalEngine(origin)}
+              />
             </div>
 
             <div

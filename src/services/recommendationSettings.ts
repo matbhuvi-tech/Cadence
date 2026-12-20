@@ -2,7 +2,18 @@ import { invoke } from '@tauri-apps/api/core'
 import { tauriBridge } from './tauriBridge'
 
 export const RECOMMENDATION_HOST_STORAGE_KEY = 'cadence.recommendation.host.v1'
+export const RECOMMENDATION_HOST_CHANGED_EVENT = 'cadence:recommendation-host-changed'
 export const DEFAULT_RECOMMENDATION_PORT = 8443
+
+function emitRecommendationHostChanged(origin: string): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(RECOMMENDATION_HOST_CHANGED_EVENT, { detail: { origin } }))
+    }
+  } catch {
+    // Ignore event dispatch errors in restricted environments.
+  }
+}
 
 const INVALID_HOST_ERROR =
   'Enter a valid IP address or host (e.g. 192.168.1.50 or https://192.168.1.50:8443).'
@@ -53,6 +64,7 @@ export function writeRecommendationHost(rawInput: string): string {
     } catch {
       // Ignore storage write failures.
     }
+    emitRecommendationHostChanged('')
     return ''
   }
 
@@ -64,6 +76,7 @@ export function writeRecommendationHost(rawInput: string): string {
   } catch {
     // Ignore storage write failures.
   }
+  emitRecommendationHostChanged(normalized)
   return normalized
 }
 

@@ -314,13 +314,13 @@ test('fetchMoreLikeThis posts expected payload to /v1/query and validates librar
   }
 })
 
-test('SanctuaryListeningLounge renders More Like This trigger in Core mode without raw cadence-art img src', async () => {
+test('SanctuaryListeningLounge gates More Like This trigger on recommendation pairing without raw cadence-art img src', async () => {
   const store = await createActiveCoreStore()
   const { AudioPlayerProvider } = await import('../context/AudioPlayerContext')
   const { EngineControllerProvider } = await import('../context/EngineControllerContext')
   const { SanctuaryListeningLounge } = await import('../components/AudioPlayer/SanctuaryListeningLounge')
 
-  const html = renderToStaticMarkup(
+  const unpairedHtml = renderToStaticMarkup(
     createElement(
       AudioPlayerProvider,
       null,
@@ -335,8 +335,27 @@ test('SanctuaryListeningLounge renders More Like This trigger in Core mode witho
     ),
   )
 
-  assert.match(html, /More Like This/)
-  assert.doesNotMatch(html, /src="cadence-art:\/\//)
+  assert.doesNotMatch(unpairedHtml, /More Like This/)
+  assert.doesNotMatch(unpairedHtml, /src="cadence-art:\/\//)
+
+  const pairedHtml = renderToStaticMarkup(
+    createElement(
+      AudioPlayerProvider,
+      null,
+      createElement(
+        EngineControllerProvider,
+        { storeOverride: store },
+        createElement(SanctuaryListeningLounge, {
+          isOpen: true,
+          recommendationPaired: true,
+          onClose: () => {},
+        }),
+      ),
+    ),
+  )
+
+  assert.match(pairedHtml, /More Like This/)
+  assert.doesNotMatch(pairedHtml, /src="cadence-art:\/\//)
 })
 
 test('SanctuaryMoreLikeThisPanel SSR renders header and Based on subtitle cleanly', async () => {

@@ -12,10 +12,8 @@ import subprocess
 import time
 import contextlib
 import math
-import av
 
 import numpy as np
-from scipy.stats import rankdata
 from audio_embed import (MertExtractor, ClapExtractor, decode_audio_mono,
                          extract_track_with_extractor, trim_silence_bounds,
                          select_excerpt_intervals)
@@ -122,6 +120,7 @@ def score_rows(groups, vectors, albums, years, weights):
             mask = albums != albums[i]
             result = np.zeros(len(s))
             if mask.any():
+                from scipy.stats import rankdata
                 result[mask] = sum(weight*rankdata(row[mask])/mask.sum() for weight,row in
                                    zip(weights,[cos[0][j],s/w,cos[1][j]]))
             gaps = np.where((years>0)&(years[i]>0),abs(years-years[i]),0)
@@ -346,7 +345,9 @@ def process(root,args):
                     if not valid_vector(target,m,spans,len(f['passages'])): raise ValueError('Invalid embedding')
                 if not outputs(t): raise ValueError('Incomplete outputs')
                 finish(t,item)
-            except (ValueError, av.error.FFmpegError, subprocess.CalledProcessError) as e:
+            except (ValueError, subprocess.CalledProcessError, Exception) as e:
+                if type(e).__name__ != "FFmpegError" and not isinstance(e, (ValueError, subprocess.CalledProcessError)):
+                    raise
                 message = f"{type(e).__name__}: {e}"
                 checkpoint(t, error=message)
                 purge(t)
