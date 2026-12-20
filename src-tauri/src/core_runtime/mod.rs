@@ -977,6 +977,9 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             return response;
         }
         if operation.starts_with("enrichment.") {
+            if operation == "enrichment.review.list" && self.ensure_storage_idle_at(now).is_err() {
+                return json!({ "ok": false, "error": { "code": "transport_busy", "message": "Enrichment review requires idle transport and cooldown" } });
+            }
             let Some(db) = self.db.as_ref() else {
                 return json!({ "ok": false, "error": { "code": "not_ready" } });
             };
@@ -999,6 +1002,15 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                     self.last_enrichment_dirty_version = self.idle_gate.catalog_dirty_version();
                 } else {
                     self.idle_gate.mark_catalog_dirty();
+                }
+            }
+            if operation == "enrichment.review.list" {
+                // A catalog refresh may be pending. Never send a raw track identifier
+                // when the public token for it is absent from the current catalog.
+                if let Some(items) = response["data"]["items"].as_array() {
+                    if items.iter().filter_map(|item| item["trackId"].as_str()).any(|id| !self.public_track_ids.contains_key(id)) {
+                        return json!({ "ok": false, "error": { "code": "not_ready", "message": "Catalog changed. Refresh and retry the review page." } });
+                    }
                 }
             }
             project_track_tokens(&mut response, &self.public_track_ids);
@@ -2619,6 +2631,122 @@ mod tests {
         let mut bad = request;
         bad["libraryId"] = json!("wrong");
         assert_eq!(rt.request_v2_at(bad,Instant::now())["error"]["code"],"identity_mismatch");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual scale measurement"]
+    fn enrichment_review_scale_measurement() {
+        let dir = std::env::temp_dir().join(format!("cadence_review_scale_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = HeadlessCoreRuntime::open(HeadlessConfig {
+            db_path: dir.join("cadence.db"), engine_id: "review".into(), library_id: "library".into(),
+            label: "Review".into(), output: None, headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        }, TestRenderer).unwrap();
+        {
+            let conn = rt.db.as_ref().unwrap().conn.lock();
+            conn.execute_batch("BEGIN;
+                INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root','/music','local','native',CURRENT_TIMESTAMP);
+                WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<899)
+                INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) SELECT printf('r%04d',i),'Album','/music','Album','Artist',CURRENT_TIMESTAMP FROM n;
+                WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<5999)
+                INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at)
+                SELECT printf('t%05d',i),printf('r%04d',i%900),'m','/music','Album',printf('/music/%d.flac',i),printf('%d.flac',i),100,1,'Song','Artist','Album',1,1,180.0,'FLAC',1,CURRENT_TIMESTAMP FROM n;
+                INSERT INTO enrichment_album_state(release_id,status,proposal_json) SELECT id,'needs_review','{\"reviewReleaseFields\":[\"year\"]}' FROM releases;
+                INSERT INTO enrichment_track_state(track_id,release_id,status,reason_code) SELECT id,release_id,'needs_review','ambiguous_credit' FROM tracks;
+                COMMIT;").unwrap();
+            let start = Instant::now();
+            let mut offset = 0;
+            loop {
+                let rows = enrichment::schema::list_enrichment_review_items(&conn, 200, offset).unwrap();
+                if rows.len() <= 200 { break; }
+                offset += 200;
+            }
+            eprintln!("900 releases, 6000 tracks, all pages: {:?}", start.elapsed());
+            assert_eq!(offset, 7600);
+        }
+        let start = Instant::now();
+        let mut request = json!({"offset":0, "limit":200});
+        let mut count = 0;
+        loop {
+            let (page, _) = enrichment::handle_enrichment_request(
+                rt.db.as_ref().unwrap(), &rt.enrichment_idle_gate(), "enrichment.review.list",
+                &request, &std::collections::HashMap::new(),
+            );
+            assert_eq!(page["ok"], true, "{page}");
+            count += page["data"]["items"].as_array().unwrap().len();
+            if page["data"]["nextOffset"].is_null() { break; }
+            request["offset"] = page["data"]["nextOffset"].clone();
+            request["snapshotId"] = page["data"]["snapshotId"].clone();
+        }
+        assert_eq!(count, 7800);
+        eprintln!("Windowed review pages: {:?}", start.elapsed());
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn enrichment_review_pages_are_idle_guarded_and_project_public_track_ids() {
+        let dir = std::env::temp_dir().join(format!("cadence_review_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = HeadlessCoreRuntime::open(HeadlessConfig {
+            db_path: dir.join("cadence.db"),
+            engine_id: "review".into(),
+            library_id: "library".into(),
+            label: "Review".into(),
+            output: None,
+            headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        }, TestRenderer).unwrap();
+        {
+            let conn = rt.db.as_ref().unwrap().conn.lock();
+            conn.execute_batch("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root','/music','local','native',CURRENT_TIMESTAMP);
+                INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Album','/music','Album','Artist',CURRENT_TIMESTAMP);
+                INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES('raw','r','m','/music','Album','/music/t.flac','t.flac',100,1,'Song','Artist','Album',1,1,180.0,'FLAC',1,CURRENT_TIMESTAMP);
+                INSERT INTO enrichment_track_state(track_id,release_id,status,reason_code) VALUES('raw','r','needs_review','ambiguous_credit');
+                INSERT INTO enrichment_album_state(release_id,status,vetoes_json) VALUES('r','no_match','[{\"code\":\"TRACK_COUNT_MISMATCH\"}]');").unwrap();
+        }
+        rt.public_track_ids.insert("raw".into(), "public-token".into());
+        let request = |offset| json!({"engineId":"review","libraryId":"library","operation":"enrichment.review.list","limit":1,"offset":offset});
+        let first = rt.request_v2_at(request(0), Instant::now());
+        assert_eq!(first["data"]["items"][0]["field"], "album");
+        assert_eq!(first["data"]["items"][0]["status"], "no_match");
+        assert_eq!(first["data"]["items"][0]["reason"], "TRACK_COUNT_MISMATCH");
+        assert_eq!(first["data"]["nextOffset"], 1);
+        let mut continuation = request(1);
+        assert!(first["data"]["snapshotId"].is_string());
+        continuation["snapshotId"] = first["data"]["snapshotId"].clone();
+        let second = rt.request_v2_at(continuation.clone(), Instant::now());
+        assert_eq!(second["data"]["items"][0]["trackId"], "public-token");
+        assert_eq!(second["data"]["items"][0]["field"], "track_artist");
+        assert_eq!(second["data"]["items"][0]["reason"], "ambiguous_credit");
+        assert!(second["data"]["nextOffset"].is_null());
+        assert_eq!(rt.request_v2_at(request(2), Instant::now())["data"]["items"], json!([]));
+        rt.db.as_ref().unwrap().conn.lock().execute(
+            "UPDATE enrichment_album_state SET status='needs_review', proposal_json=?1",
+            rusqlite::params![json!({"reviewReleaseFields":["year"],"tracks":[{"localTrackId":"raw","reviewFields":["track_title","track_artist"]}]}).to_string()],
+        ).unwrap();
+        assert_eq!(rt.request_v2_at(continuation, Instant::now())["error"]["code"], "not_ready");
+        let title = rt.request_v2_at(request(2), Instant::now());
+        assert_eq!(title["data"]["items"][0]["field"], "track_title");
+        assert_eq!(title["data"]["items"][0]["trackId"], "public-token");
+        let year = rt.request_v2_at(request(3), Instant::now());
+        assert_eq!(year["data"]["items"][0]["field"], "year");
+        assert!(year["data"]["nextOffset"].is_null());
+        rt.db.as_ref().unwrap().conn.lock().execute(
+            "UPDATE enrichment_album_state SET proposal_json=?1",
+            rusqlite::params![json!({"reviewReleaseFields":["year","year"],"tracks":["invalid",{"localTrackId":"raw","reviewFields":["track_title","track_title"]}]}).to_string()],
+        ).unwrap();
+        assert_eq!(rt.request_v2_at(request(3), Instant::now())["data"]["items"][0]["field"], "year");
+        assert!(rt.request_v2_at(request(3), Instant::now())["data"]["nextOffset"].is_null());
+        rt.db.as_ref().unwrap().conn.lock().execute("UPDATE enrichment_album_state SET proposal_json='invalid'", []).unwrap();
+        assert_eq!(rt.request_v2_at(request(2), Instant::now())["data"]["items"], json!([]));
+        rt.public_track_ids.clear();
+        assert_eq!(rt.request_v2_at(request(1), Instant::now())["error"]["code"], "not_ready");
+        rt.idle_gate.set_transport_active(true);
+        assert_eq!(rt.request_v2_at(request(0), Instant::now())["error"]["code"], "transport_busy");
+        rt.idle_gate.set_transport_active(false);
+        assert_eq!(rt.request_v2_at(request(0), Instant::now())["error"]["code"], "transport_busy");
         drop(rt);
         std::fs::remove_dir_all(dir).unwrap();
     }

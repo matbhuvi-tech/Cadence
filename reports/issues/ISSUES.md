@@ -1,5 +1,10 @@
 # Issue Log
 
+## Auto Enrichment and Curate handoff
+
+- The selected issue, enrichment status and navigation can lead to different album sets. A title correction can also select performer changes. Catalog saves and queued file updates have different scopes.
+- [Design and regression plan](../../docs/designs/AUTO_ENRICHMENT_AND_CURATE.md). Phases 0–1 on `feat/enrichment-review-projection` cover the [model-free baseline and review queue](../enrichment-review-baseline.md). Field edits and file persistence remain later phases.
+
 ## Personal recommendation engine — offline fixture
 
 - Branch `feat/personal-recommendation-engine` covers milestone 1 of [the design](../../docs/designs/PERSONAL_RECOMMENDATION_ENGINE_PLAN.md).

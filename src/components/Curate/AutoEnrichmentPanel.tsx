@@ -415,6 +415,7 @@ export function formatEnrichmentAlbumStatusBadge(status: string): {
 }
 
 export interface AutoEnrichmentInspectorCardProps {
+  transportBusy?: boolean
   albumId: string
   engineClient: EngineClient
   status?: EngineEnrichmentStatus | null
@@ -487,6 +488,7 @@ export function formatStripStatusBadge(detail: EngineEnrichmentAlbumDetail | nul
 }
 
 export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardProps> = ({
+  transportBusy = false,
   albumId,
   engineClient,
   status,
@@ -499,19 +501,26 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
 }) => {
   const [detail, setDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
   const [loading, setLoading] = useState(false)
-  const [mutating, setMutating] = useState(false)
+  const [actionPending, setMutating] = useState(false)
+  const mutating = actionPending || transportBusy
   const onDetailChangeRef = useRef(onDetailChange)
   onDetailChangeRef.current = onDetailChange
   const requestGenRef = useRef(0)
+  const scopeRef = useRef(0)
+  useEffect(() => {
+    setMutating(false)
+    return () => { scopeRef.current++ }
+  }, [albumId, engineClient, transportBusy])
   const lastAlbumIdRef = useRef<string | null>(null)
 
   const loadDetail = useCallback(async () => {
-    if (!albumId) return
+    if (!albumId || transportBusy) return
     const gen = ++requestGenRef.current
     setLoading(true)
     try {
       const next = await engineClient.getEnrichmentAlbumDetail(albumId)
       if (gen !== requestGenRef.current) return
+      if (next && stripCoreReleasePrefix(next.releaseId) !== stripCoreReleasePrefix(albumId)) return
       setDetail(next)
       onDetailChangeRef.current?.(next)
     } catch {
@@ -525,7 +534,7 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
         setLoading(false)
       }
     }
-  }, [albumId, engineClient])
+  }, [albumId, engineClient, transportBusy])
 
   useEffect(() => {
     if (lastAlbumIdRef.current !== albumId) {
@@ -533,26 +542,31 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
       setDetail(null)
       onDetailChangeRef.current?.(null)
     }
-    void loadDetail()
+    if (transportBusy) setLoading(false)
+    else void loadDetail()
     return () => {
       requestGenRef.current++
     }
-  }, [albumId, loadDetail, refreshNonce])
+  }, [albumId, loadDetail, refreshNonce, transportBusy])
 
   const runAction = async (
     label: string,
     fn: () => Promise<unknown>,
   ) => {
+    const scope = scopeRef.current
     setMutating(true)
     try {
       await fn()
+      // A late action must never start a fresh read for the previous album.
+      if (scope !== scopeRef.current) return
       await loadDetail()
+      if (scope !== scopeRef.current) return
       await onCatalogMutated()
-      showToast(label)
+      if (scope === scopeRef.current) showToast(label)
     } catch (err: any) {
-      showToast(err?.message || 'Failed to update album cache.')
+      if (scope === scopeRef.current) showToast(err?.message || 'Failed to update album cache.')
     } finally {
-      setMutating(false)
+      if (scope === scopeRef.current) setMutating(false)
     }
   }
 

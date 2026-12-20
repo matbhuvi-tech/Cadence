@@ -37,8 +37,8 @@ import {
 import { CurateArtworkThumbnail } from './CurateArtworkThumbnail'
 import { SelectedOutputCard } from './SelectedOutputCard'
 import {
-  evaluateCatalogProblems, filterAndRankCurateAlbums, loadDismissedProblems, loadPrioritySettings,
-  loadCurateFilterState, saveCurateFilterState, resolveFilterTransition, saveDismissedProblem, removeDismissedProblem,
+  evaluateCatalogProblems, loadDismissedProblems, loadPrioritySettings,
+  saveDismissedProblem, removeDismissedProblem,
   type CurateFilterState, type CurateProblemCategoryId, type CatalogProblemSummary, type PrioritySettings, type DismissedProblemsMap,
 } from '../../core/curatePriorities'
 import {
@@ -52,7 +52,11 @@ import {
 } from '../../core/types'
 import { getCurateChange, isReconciledCurateDraft, matchesCurateConfirmation, makeCurateCommitItems, projectCurateCommits, curateReviewKeys, type CurateCommitRow, type CurateValueChange } from '../../core/curateCommit'
 import { stepFilteredAlbumSelection, resolvePostCommitNavigation, applyAcceptedSuggestionsToDraft, resolveStagedAlbumIds, resolveAlbumSelectionDraftState } from '../../core/curateWorkflow'
-import { CurateAlbumSearch, CurateFilterBar } from './CurateFilterBar'
+import { CurateFilterBar } from './CurateFilterBar'
+import { reviewDispositions, selectCurateQueue, type ReviewDisposition } from '../../core/curateQueue'
+import { loadQueueState, queueScopeKey, saveQueueState } from '../../core/curateQueueState'
+import { loadEnrichmentReview } from '../../services/enrichmentReview'
+import type { EnrichmentReviewItem } from '../../core/coreProtocol'
 import { CurateCommitPreviewModal, type CommitPreviewAlbumInput } from './CurateCommitPreviewModal'
 import { labels } from './curateProblemLabels'
 import type { EnqueueBatchPayload } from '../../types/commit'
@@ -698,7 +702,10 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     () => summary ?? evaluateCatalogProblems(tracks, releases, prioritySettings, dismissedProblems),
     [summary, tracks, releases, prioritySettings, dismissedProblems],
   )
-  const [filter, setFilter] = useState(loadCurateFilterState)
+  const scopeKey = queueScopeKey(activeEngineId, activeLibraryId)
+  const [initialQueueState] = useState(() => loadQueueState(scopeKey))
+  const [hydratedScope, setHydratedScope] = useState(scopeKey)
+  const [filter, setFilter] = useState(initialQueueState.filter)
   const [showFilters, setShowFilters] = useState(() =>
     !filter.priorities.length && !filter.categories.length && !filter.selectedAlbumIdFilter,
   )
@@ -708,29 +715,60 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const [stagedIds, setStagedIds] = useState<ReadonlySet<string>>(new Set())
   const [enrichmentStatus, setEnrichmentStatus] = useState<EngineEnrichmentStatus | null>(null)
   const [enrichmentAlbums, setEnrichmentAlbums] = useState<EngineEnrichmentAlbumSummary[]>([])
-  const [enrichmentFilter, setEnrichmentFilter] = useState<'all' | 'auto_applied' | 'needs_review' | 'user_locked'>('all')
+  const [dispositions, setDispositions] = useState<ReviewDisposition[]>(initialQueueState.dispositions)
+  const [search, setSearch] = useState(initialQueueState.search)
+  const [reviewProjection, setReviewProjection] = useState<EnrichmentReviewItem[] | null>(null)
+  const [reviewUnavailable, setReviewUnavailable] = useState(false)
+  const reviewRequest = useRef<AbortController | null>(null)
+  const [skippedIds, setSkippedIds] = useState<ReadonlySet<string>>(new Set())
+  const [queueFinished, setQueueFinished] = useState(false)
+  const [cooldown, setCooldown] = useState(false)
+  useEffect(() => {
+    if (isPlaying) {
+      setCooldown(true)
+      return
+    }
+    if (!cooldown) return
+    const timer = setTimeout(() => setCooldown(false), 30_000)
+    return () => clearTimeout(timer)
+  }, [isPlaying, cooldown])
+  const transportBusy = isPlaying || cooldown
   const [enrichmentBusy, setEnrichmentBusy] = useState(false)
   const [enrichmentRefreshNonce, setEnrichmentRefreshNonce] = useState(0)
   const [cachedEnrichmentDetail, setCachedEnrichmentDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
 
   const refreshEnrichmentState = useCallback(async () => {
-    if (!engineClient) {
-      setEnrichmentStatus(null)
-      setEnrichmentAlbums([])
-      return
-    }
-    const [status, list] = await Promise.all([
+    reviewRequest.current?.abort()
+    if (!engineClient || transportBusy) return
+    const request = new AbortController()
+    reviewRequest.current = request
+    const [status, list, projection] = await Promise.all([
       engineClient.getEnrichmentStatus().catch(() => null),
       engineClient.listEnrichmentAlbums({ limit: 2000 }).catch(() => []),
+      loadEnrichmentReview(engineClient, request.signal).catch(() => null),
     ])
+    if (request.signal.aborted || reviewRequest.current !== request) return
+    if (projection !== null) setReviewProjection(projection)
+    setReviewUnavailable(projection === null)
     setEnrichmentStatus(status)
     setEnrichmentAlbums(list)
     setEnrichmentRefreshNonce((n) => n + 1)
-  }, [engineClient])
+  }, [engineClient, transportBusy])
+
+  useEffect(() => {
+    setCachedEnrichmentDetail(null)
+    setReviewProjection(null)
+    setReviewUnavailable(false)
+    setEnrichmentStatus(null)
+    setEnrichmentAlbums([])
+    setSkippedIds(new Set())
+    setQueueFinished(false)
+  }, [engineClient, activeEngineId, activeLibraryId])
 
   useEffect(() => {
     void refreshEnrichmentState()
-  }, [refreshEnrichmentState])
+    return () => reviewRequest.current?.abort()
+  }, [refreshEnrichmentState, activeEngineId, activeLibraryId])
 
   useEffect(() => {
     if (!engine) return
@@ -761,24 +799,24 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     }
     return [...byId.values()]
   }, [releases, tracks])
-  const filteredAlbums = useMemo(() => filterAndRankCurateAlbums(albums, problemSummary, filter), [albums, problemSummary, filter])
-  const hasActiveFilters = Boolean(filter.priorities.length || filter.categories.length || filter.selectedAlbumIdFilter)
+  const reviewRecords = useMemo(() => reviewProjection ?? enrichmentAlbums.map(album => ({
+    releaseId: album.releaseId, field: 'album', status: album.status, reason: null,
+  })), [reviewProjection, enrichmentAlbums])
+  const queue = useMemo(() => selectCurateQueue(albums, problemSummary, filter, reviewRecords, dispositions, search),
+    [albums, problemSummary, filter, reviewRecords, dispositions, search])
+  const filteredAlbums = queue.albums
+  const hasActiveFilters = Boolean(filter.priorities.length || filter.categories.length || filter.selectedAlbumIdFilter || dispositions.length || search)
   const changeFilter = (next: CurateFilterState) => {
     directSelection.current = null
-    const transition = resolveFilterTransition(albums, problemSummary, next, 'filter_change')
-    saveCurateFilterState(transition.filter)
-    setFilter(transition.filter)
-    if (transition.toastMessage) showToast(transition.toastMessage)
-    const applied = transition.filter
+    setFilter(next)
+    setQueueFinished(false)
+    setSkippedIds(new Set())
     const addedCategoryOrAlbum =
-      applied.categories.some(category => !filter.categories.includes(category)) ||
-      (applied.selectedAlbumIdFilter && applied.selectedAlbumIdFilter !== filter.selectedAlbumIdFilter)
+      next.categories.some(category => !filter.categories.includes(category)) ||
+      (next.selectedAlbumIdFilter && next.selectedAlbumIdFilter !== filter.selectedAlbumIdFilter)
     if (showFilters && addedCategoryOrAlbum) {
       setShowFilters(false)
       filterToggleRef.current?.focus()
-    }
-    if (!transition.filteredAlbums.some(album => album.id === selectedAlbumId)) {
-      setSelectedAlbumId(transition.filteredAlbums[0]?.id ?? null)
     }
   }
   const updateDismissals = (dismissals: DismissedProblemsMap) => {
@@ -786,7 +824,21 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     onDismissedProblemsChange?.(dismissals)
   }
   const [isRulesModalOpen, setIsRulesModalOpen] = useState(false)
-  const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(initialSelectedAlbumId || null)
+  const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(initialSelectedAlbumId || initialQueueState.selectedAlbumId)
+  useEffect(() => {
+    if (hydratedScope === scopeKey) return
+    const saved = loadQueueState(scopeKey)
+    directSelection.current = saved.selectedAlbumId
+    setFilter(saved.filter)
+    setDispositions(saved.dispositions)
+    setSearch(saved.search)
+    setSelectedAlbumId(saved.selectedAlbumId)
+    setHydratedScope(scopeKey)
+  }, [scopeKey, hydratedScope])
+  useEffect(() => {
+    if (scopeKey !== hydratedScope) return
+    saveQueueState(scopeKey, { filter, dispositions, search, selectedAlbumId })
+  }, [scopeKey, hydratedScope, filter, dispositions, search, selectedAlbumId])
   const [learnedRules, setLearnedRules] = useState<LearnedRule[]>(() => behavioralLearningService.getLearnedRules())
   const [conventions, setConventions] = useState<SemanticConventions>(() => behavioralLearningService.getConventions())
   const [dismissedPrompts, setDismissedPrompts] = useState<Set<string>>(new Set())
@@ -820,20 +872,12 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
   // 3. Build Rich Album Work Items
   const [albumItems, setAlbumItems] = useState<Map<string, AlbumWorkItem>>(new Map())
-  const displayedAlbums = useMemo(
+  const railAlbums = useMemo(
     () => filteredAlbums.flatMap(({ id }) => albumItems.get(id) ?? []),
     [filteredAlbums, albumItems],
   )
-  const railAlbums = useMemo(() => {
-    if (enrichmentFilter === 'all') return displayedAlbums
-    return Array.from(albumItems.values())
-      .filter((alb) => enrichmentByRelease.get(stripCoreReleasePrefix(alb.id))?.status === enrichmentFilter)
-      .sort((a, b) => (a.currentTitle || '').localeCompare(b.currentTitle || ''))
-  }, [enrichmentFilter, displayedAlbums, albumItems, enrichmentByRelease])
-  const filteredTrackCount = useMemo(
-    () => railAlbums.reduce((sum, alb) => sum + alb.tracks.length, 0),
-    [railAlbums],
-  )
+  const filteredTrackCount = queue.affectedTrackCount
+  const queueRowsById = useMemo(() => new Map(queue.rows.map(row => [row.album.id, row])), [queue.rows])
   const previousDraftItems = useRef(albumItems)
   const loadedDrafts = useRef(new Map<string, {
     serialized: string
@@ -1044,22 +1088,22 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     if (initialSelectedAlbumId) setSelectedAlbumId(initialSelectedAlbumId)
   }, [initialSelectedAlbumId])
   useEffect(() => {
+    if (scopeKey !== hydratedScope) return
+    // Wait for the saved status facet before replacing its restored selection.
+    if (engineClient && dispositions.length && reviewProjection === null && !reviewUnavailable) return
     const previous = previousFiltered.current
     previousFiltered.current = filteredAlbums
     const preserveSelection = preserveSelectionOnRank.current
     preserveSelectionOnRank.current = false
     setSelectedAlbumId(id => {
-      if (enrichmentFilter !== 'all') {
-        if (id && railAlbums.some(album => album.id === id)) return id
-        return railAlbums[0]?.id ?? null
-      }
+      if (queueFinished) return null
       if (id && (preserveSelection || (directSelection.current === id && !previous.some(album => album.id === id)))) return id
       if (id && !previous.some(album => album.id === id) && !filteredAlbums.some(album => album.id === id)) {
         return filteredAlbums[0]?.id ?? null
       }
       return resolvePostCommitNavigation(previous, filteredAlbums, id)
     })
-  }, [filteredAlbums, enrichmentFilter, railAlbums])
+  }, [filteredAlbums, queueFinished, scopeKey, hydratedScope, engineClient, dispositions.length, reviewProjection, reviewUnavailable])
   const activeItem = selectedAlbumId ? albumItems.get(selectedAlbumId) : undefined
   const activeItemId = activeItem?.id
 
@@ -1958,8 +2002,9 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       void refreshEnrichmentState()
     }
 
-    setSelectedAlbumId(current => current === selectedAlbum.id
-      ? stepFilteredAlbumSelection(filteredAlbums, current, 1) : current)
+    const successor = filteredAlbums[filteredAlbums.findIndex(album => album.id === selectedAlbum.id) + 1]
+    if (!successor) setQueueFinished(true)
+    setSelectedAlbumId(current => current === selectedAlbum.id ? successor?.id ?? null : current)
   }, [
     selectedAlbum,
     stagingAlbumId,
@@ -2224,6 +2269,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       if ((e.metaKey || e.ctrlKey) && (e.key === '[' || e.key === ']')) {
         e.preventDefault()
         directSelection.current = null
+        setQueueFinished(false)
         setSelectedAlbumId(current => stepFilteredAlbumSelection(filteredAlbums, current, e.key === '[' ? -1 : 1))
       } else if (e.key === 'Escape') {
         if (document.querySelector('[data-curate-priority-popover]:popover-open')) return
@@ -2671,7 +2717,11 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 type="button"
                 aria-label="Reset Filters"
                 title="Reset Filters"
-                onClick={() => changeFilter({ priorities: [], categories: [] })}
+                onClick={() => {
+                  setDispositions([])
+                  setSearch('')
+                  changeFilter({ priorities: [], categories: [] })
+                }}
                 className="flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-zinc-400 transition-colors hover:bg-white/[0.08] hover:text-white"
               >
                 <RotateCcw aria-hidden="true" className="h-3 w-3" />
@@ -2735,7 +2785,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   )}
                 </h2>
                 <p className="mt-0.5 text-[11px] text-zinc-400 tabular-nums">
-                  {railAlbums.length} {railAlbums.length === 1 ? 'album' : 'albums'} • {filteredTrackCount} {filteredTrackCount === 1 ? 'track' : 'tracks'}
+                  {railAlbums.length} {railAlbums.length === 1 ? 'album' : 'albums'} • {filteredTrackCount} affected {filteredTrackCount === 1 ? 'track' : 'tracks'}
                 </p>
               </div>
               {!showFilters && (
@@ -2793,77 +2843,62 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               </div>
             )}
 
-            {engineClient && enrichmentStatus && (
+            {engineClient && (
               <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Enrichment Filter">
-                {(
-                  [
-                    {
-                      key: 'auto_applied',
-                      label: `Auto (${enrichmentStatus.autoAppliedAlbums})`,
-                      tooltip:
-                        "Albums where automated enrichment found a high-confidence match and auto-applied metadata/artwork to Cadence's cache.",
-                    },
-                    {
-                      key: 'needs_review',
-                      label: `Review (${enrichmentStatus.needsReviewAlbums})`,
-                      tooltip:
-                        'Albums where automated enrichment found possible matches or ambiguous results that need your manual review.',
-                    },
-                    {
-                      key: 'user_locked',
-                      label: `Locked (${enrichmentStatus.userLockedAlbums})`,
-                      tooltip:
-                        'Albums you have manually edited or locked, preventing automated enrichment from overwriting your choices.',
-                    },
-                  ] as const
-                ).map((pill) => {
-                  const isActive = enrichmentFilter === pill.key
+                {reviewDispositions.map(key => {
+                  const label = ({
+                    auto_applied: 'Auto', needs_review: 'Review', user_locked: 'Locked', no_match: 'No match',
+                    failed: 'Failed', pending: 'Pending', not_evaluated: 'Not evaluated', artist_review: 'Artist review',
+                  })[key]
                   return (
-                    <button
-                      key={pill.key}
-                      type="button"
-                      title={pill.tooltip}
-                      aria-pressed={isActive}
+                    <button key={key} type="button" aria-pressed={dispositions.includes(key)}
+                      disabled={key === 'artist_review' && reviewProjection === null}
                       onClick={() => {
-                        const nextKey = isActive ? 'all' : pill.key
-                        setEnrichmentFilter(nextKey)
-                        if (nextKey === 'all') {
-                          setSelectedAlbumId((cur) =>
-                            cur && filteredAlbums.some((a) => a.id === cur) ? cur : filteredAlbums[0]?.id ?? null,
-                          )
-                        }
+                        directSelection.current = null
+                        setQueueFinished(false)
+                        setSkippedIds(new Set())
+                        setDispositions(current => current.includes(key) ? current.filter(value => value !== key) : [...current, key])
                       }}
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium border transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-[#D4AF37]/20 text-[#D4AF37] border-[#D4AF37]/40'
-                          : 'bg-white/[0.04] text-white/60 border-white/10 hover:text-white'
-                      }`}
-                    >
-                      {pill.label}
+                      className="px-2 py-0.5 rounded-full text-[10px] border border-white/10 text-white/70 aria-pressed:bg-amber-400/20 aria-pressed:text-amber-200 disabled:opacity-40">
+                      {label}
                     </button>
                   )
                 })}
+                {reviewUnavailable && <p role="status" className="w-full text-[10px] text-zinc-400">Detailed field review unavailable. Showing cached or album-level information. <button type="button" disabled={isPlaying} className="text-cyan-300" onClick={() => void refreshEnrichmentState()}>Retry review</button></p>}
               </div>
             )}
-
-            <CurateAlbumSearch
-              summary={problemSummary}
-              settings={prioritySettings}
-              filter={filter}
-              albums={albums}
-              onFilterChange={changeFilter}
-              placeholder={`Search within ${railAlbums.length} ${railAlbums.length === 1 ? 'album' : 'albums'}...`}
-            />
+            <input type="search" aria-label="Search filtered albums" value={search}
+              onChange={event => {
+                directSelection.current = null
+                setQueueFinished(false)
+                setSkippedIds(new Set())
+                setSearch(event.target.value)
+              }}
+              placeholder="Search filtered albums..."
+              className="mt-1 w-full rounded-md border border-white/15 bg-black/30 px-2 py-1 text-xs" />
+            <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+              <button type="button" disabled={!selectedAlbumId} onClick={() => {
+                if (!selectedAlbumId) return
+                setSkippedIds(previous => new Set([...previous, selectedAlbumId]))
+                const next = filteredAlbums[filteredAlbums.findIndex(album => album.id === selectedAlbumId) + 1]
+                directSelection.current = null
+                setQueueFinished(!next)
+                setSelectedAlbumId(next?.id ?? null)
+              }} className="text-cyan-300 disabled:text-zinc-500">Skip</button>
+              <span>{skippedIds.size} skipped</span>
+              {queueFinished && <button type="button" className="text-cyan-300" onClick={() => {
+                setQueueFinished(false)
+                setSelectedAlbumId(filteredAlbums.find(album => skippedIds.has(album.id))?.id ?? filteredAlbums[0]?.id ?? null)
+                setSkippedIds(new Set())
+              }}>Resume queue</button>}
+            </div>
           </div>
           <div className="flex-1 overflow-y-auto divide-y divide-white/[0.04]">
             {railAlbums.map((alb) => {
               const discriminator = formatAlbumDiscriminator(alb)
               const enrichInfo = enrichmentByRelease.get(stripCoreReleasePrefix(alb.id))
               const enrichBadge =
-                enrichInfo &&
-                (enrichInfo.status === 'auto_applied' ||
-                  enrichInfo.status === 'needs_review' ||
-                  enrichInfo.status === 'user_locked')
+                enrichInfo
                   ? formatEnrichmentAlbumStatusBadge(enrichInfo.status)
                   : null
               return (
@@ -2875,13 +2910,15 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   tabIndex={0}
                   aria-pressed={selectedAlbumId === alb.id}
                   onClick={() => {
-                    directSelection.current = enrichmentFilter === 'all' ? null : alb.id
+                    directSelection.current = null
+                    setQueueFinished(false)
                     setSelectedAlbumId(alb.id)
                   }}
                   onKeyDown={event => {
                     if (event.key === 'Enter' || event.key === ' ') {
                       event.preventDefault()
-                      directSelection.current = enrichmentFilter === 'all' ? null : alb.id
+                      directSelection.current = null
+                    setQueueFinished(false)
                       setSelectedAlbumId(alb.id)
                     }
                   }}
@@ -2922,10 +2959,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                           {enrichBadge.label}
                         </span>
                       )}
-                      {filter.categories.length !== 1 && problemSummary.albumProblems.get(alb.id)?.filter(problem =>
-                        (!filter.priorities.length || filter.priorities.includes(problem.priority)) &&
-                        (!filter.categories.length || filter.categories.includes(problem.categoryId)),
-                      ).sort((a, b) => a.priority.localeCompare(b.priority)).slice(0, 1).map(problem => (
+                      {filter.categories.length !== 1 && queueRowsById.get(alb.id)?.problems.slice().sort((a, b) => a.priority.localeCompare(b.priority)).slice(0, 1).map(problem => (
                         <span key={problem.categoryId} title={labels[problem.categoryId]}
                           className="min-w-0 truncate rounded bg-amber-500/20 px-1.5 text-[9px] text-amber-300">
                           {problem.priority} · {labels[problem.categoryId]}
@@ -2939,10 +2973,9 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
             {railAlbums.length === 0 && (
               <div className="p-8 text-center text-white/40 text-xs">
-                {enrichmentFilter !== 'all' ? (
-                  'No albums in this Auto-Enrichment state yet'
-                ) : resolveFilterTransition(albums, problemSummary, filter, 'batch_resolved').filterCompleted ? (
-                  <>All albums matching current filters are resolved
+                {hasActiveFilters ? (
+                  <>No albums match the current filters
+                    {!!dispositions.length && <button className="block mx-auto mt-2 text-cyan-300" onClick={() => setDispositions([])}>Clear status</button>}
                     <button className="block mx-auto mt-2 text-cyan-300" onClick={() => changeFilter({ priorities: [], categories: [] })}>Reset Filters</button>
                   </>
                 ) : 'No albums need curation'}
@@ -3294,8 +3327,21 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               )
             })()}
 
-            {engineClient && selectedAlbum && (
+            {engineClient && selectedAlbum && (<>
+              {selectedAlbum && !!queueRowsById.get(selectedAlbum.id)?.evidence.length && (
+                <section className="rounded-lg border border-white/10 p-3 space-y-2 text-xs">
+                  <h3 className="font-semibold text-zinc-200">Enrichment review</h3>
+                  {queueRowsById.get(selectedAlbum.id)?.evidence.map((item, index) => (
+                    <div key={`${item.trackId ?? item.releaseId}-${item.field}-${index}`} className="text-zinc-300">
+                      <span className="font-medium">{item.trackId ? selectedAlbum.tracks.find(track => track.trackId === item.trackId)?.localTitle ?? item.trackId : 'Album'} · {item.field.replaceAll('_', ' ')}</span>
+                      <span className="block text-zinc-400">{item.status.replaceAll('_', ' ')}{item.reason ? ` · ${item.reason}` : ''}</span>
+                    </div>
+                  ))}
+                </section>
+              )}
               <AutoEnrichmentInspectorCard
+                key={JSON.stringify([activeEngineId, activeLibraryId, selectedAlbum.id])}
+                transportBusy={transportBusy}
                 albumId={selectedAlbum.id}
                 engineClient={engineClient}
                 status={enrichmentStatus}
@@ -3308,7 +3354,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   await engine?.coreRefreshCatalog()
                   await refreshEnrichmentState()
                 }}
-              />
+              /></>
             )}
 
             {/* TABLE 1: Album-Level 4-Way Metadata Reconciliation Table */}
@@ -3767,7 +3813,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   }}>Retry</button>
                 </>
               ) : <span role="status">Loading Selected Output…</span>
-            ) : 'Select an album from the left queue to begin reconciliation'}
+            ) : queueFinished ? 'Queue complete for this session. Resume skipped albums or reset the filters.' : 'Select an album from the left queue to begin reconciliation'}
           </div>
         )}
       </div>

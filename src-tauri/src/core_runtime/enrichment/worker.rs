@@ -46,6 +46,7 @@ fn now_epoch_ms() -> u64 {
 }
 
 pub struct EnrichmentIdleGate {
+    pub(super) review_window: Mutex<Option<super::ReviewWindow>>,
     transport_active: AtomicBool,
     transport_state_confirmed: AtomicBool,
     last_stopped_ms: AtomicU64,
@@ -106,6 +107,7 @@ impl EnrichmentIdleGate {
     pub fn new(gates: Arc<GateRegistry>) -> Self {
         let (permit_watch_tx, _rx) = watch::channel(0u64);
         Self {
+            review_window: Mutex::new(None),
             transport_active: AtomicBool::new(false),
             transport_state_confirmed: AtomicBool::new(false),
             last_stopped_ms: AtomicU64::new(0),

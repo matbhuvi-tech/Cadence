@@ -2147,6 +2147,59 @@ pub fn compute_enrichment_status(
     })
 }
 
+/// Read the persisted enrichment dispositions for online catalog entities.
+/// Return one extra item so the caller can detect the final page without a count query.
+pub fn list_enrichment_review_items(
+    conn: &Connection,
+    limit: u64,
+    offset: i64,
+) -> Result<Vec<serde_json::Value>> {
+    let mut stmt = conn.prepare(
+        "WITH albums AS (
+             SELECT e.release_id, e.status,
+                    COALESCE(CASE WHEN json_valid(e.vetoes_json)
+                         THEN json_extract(e.vetoes_json, '$[0].code') END,
+                         CASE WHEN e.status IN ('failed','no_match') THEN e.status END) AS reason,
+                    CASE WHEN e.status IN ('auto_applied','needs_review') AND json_valid(e.proposal_json)
+                         THEN e.proposal_json END AS proposal
+             FROM enrichment_album_state e
+             WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.release_id=e.release_id AND t.is_online != 0)
+         )
+         SELECT release_id, track_id, field, status, MIN(reason) AS reason
+         FROM (
+             SELECT release_id, NULL AS track_id, 'album' AS field, status, reason FROM albums
+             UNION ALL
+             SELECT t.release_id, t.id, 'track_artist', e.status,
+                    COALESCE(e.reason_code, CASE WHEN e.status IN ('failed','no_match') THEN e.status END)
+             FROM enrichment_track_state e JOIN tracks t ON t.id=e.track_id
+             WHERE t.is_online != 0
+             UNION
+             SELECT a.release_id, NULL, field.value, 'needs_review', COALESCE(a.reason, 'field_review')
+             FROM albums a, json_each(a.proposal, '$.reviewReleaseFields') field
+             WHERE field.value IN ('album_artist','year','composer','genre')
+             UNION
+             SELECT a.release_id, t.id, field.value, 'needs_review',
+                    COALESCE(CASE WHEN field.value='track_artist' THEN json_extract(p.value, '$.reviewReason') END,
+                             a.reason, 'field_review')
+             FROM albums a, json_each(a.proposal, '$.tracks') p
+             JOIN tracks t ON t.id=json_extract(CASE WHEN p.type='object' THEN p.value ELSE '{}' END, '$.localTrackId') AND t.release_id=a.release_id
+             JOIN json_each(CASE WHEN p.type='object' THEN p.value ELSE '{}' END, '$.reviewFields') field
+             WHERE t.is_online != 0 AND field.value IN ('track_title','track_artist')
+               AND (field.value!='track_artist' OR NOT EXISTS (SELECT 1 FROM enrichment_track_state e WHERE e.track_id=t.id))
+         ) GROUP BY release_id, track_id, field, status ORDER BY release_id, field, track_id LIMIT ?1 OFFSET ?2",
+    )?;
+    let rows = stmt.query_map(params![limit + 1, offset], |row| {
+        Ok(serde_json::json!({
+            "releaseId": row.get::<_, String>(0)?,
+            "trackId": row.get::<_, Option<String>>(1)?,
+            "field": row.get::<_, String>(2)?,
+            "status": row.get::<_, String>(3)?,
+            "reason": row.get::<_, Option<String>>(4)?
+        }))
+    })?;
+    rows.collect()
+}
+
 pub fn list_enrichment_albums(
     conn: &Connection,
     status_filter: Option<&str>,

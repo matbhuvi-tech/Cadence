@@ -810,6 +810,21 @@ export interface EngineArtistPortraitSummary {
   artworkUrl?: string | null
 }
 
+/** Engine release ID and public track token, matching the catalog transport. */
+export interface EnrichmentReviewItem {
+  releaseId: string
+  trackId?: string | null
+  field: string
+  status: string
+  reason: string | null
+}
+
+export interface EnrichmentReviewPage {
+  snapshotId?: string
+  items: EnrichmentReviewItem[]
+  nextOffset: number | null
+}
+
 export interface EngineEnrichmentAlbumSummary {
   releaseId: string
   title: string
@@ -850,6 +865,10 @@ export interface EngineArtworkTraceStep {
 
 export interface EngineEnrichmentAlbumDetail {
   releaseId: string
+  decisionRevision?: string
+  sourceSignature?: string
+  lastDecisionId?: string | null
+  rejectedFields?: string[]
   rawTitle: string
   rawArtist: string
   rawAlbumArtist?: string | null
@@ -877,6 +896,13 @@ export interface EngineEnrichmentAlbumDetail {
   enrichmentRoute?: string
   folderEvidence?: Record<string, unknown> | null
   scanCoverHash?: string | null
+}
+
+export interface EnrichmentDecisionChange {
+  trackId?: string
+  field: string
+  operation: 'set' | 'clear' | 'reject' | 'protect' | 'unlock' | 'restore' | 'undo'
+  value?: string
 }
 
 export interface UserTrackOverlayEdit {

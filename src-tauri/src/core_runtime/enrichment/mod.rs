@@ -29,6 +29,21 @@ use std::path::Path;
 use std::sync::Arc;
 use worker::EnrichmentIdleGate;
 
+// One bounded read window per runtime. The database mutex is always acquired first.
+struct ReviewWindow {
+    version: (i64, i64),
+    token: String,
+    start: i64,
+    rows: Vec<Value>,
+    last: bool,
+}
+
+fn review_version(conn: &rusqlite::Connection) -> rusqlite::Result<(i64, i64)> {
+    // Local writes change total_changes. Other connections advance data_version.
+    conn.query_row("SELECT total_changes(), data_version FROM pragma_data_version", [],
+        |row| Ok((row.get(0)?, row.get(1)?)))
+}
+
 pub fn handle_enrichment_request(
     db: &AppDb,
     gate: &Arc<EnrichmentIdleGate>,
@@ -234,6 +249,57 @@ pub fn handle_enrichment_request(
                 }
                 Err(e) => fail("invalid_payload", e.to_string()),
             }
+        }
+        "enrichment.review.list" => {
+            // Check before acquiring the database mutex, and again after a contended lock.
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Enrichment review requires idle transport and cooldown".into());
+            }
+            let (Some(offset), Some(limit)) = (req.get("offset").and_then(Value::as_i64), req.get("limit").and_then(Value::as_u64)) else {
+                return fail("invalid_payload", "Expected non-negative offset and positive limit".into());
+            };
+            if offset < 0 || limit == 0 {
+                return fail("invalid_payload", "Expected non-negative offset and positive limit".into());
+            }
+            let limit = limit.min(200);
+            let conn = db.conn.lock();
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Enrichment review requires idle transport and cooldown".into());
+            }
+            let mut cache = gate.review_window.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(version) = review_version(&conn) else {
+                return fail("not_ready", "Review version unavailable".into());
+            };
+            let current = cache.as_ref().filter(|w| w.version == version);
+            if let Some(expected) = req.get("snapshotId") {
+                if !current.is_some_and(|w| Some(w.token.as_str()) == expected.as_str()) {
+                    return fail("not_ready", "Review changed. Reload from the first page.".into());
+                }
+            }
+            const WINDOW: u64 = 2000;
+            if !current.is_some_and(|w| offset >= w.start &&
+                (w.last || offset - w.start <= (WINDOW - limit) as i64)) {
+                let token = current.map(|w| w.token.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let rows = match schema::list_enrichment_review_items(&conn, WINDOW, offset) {
+                    Ok(rows) => rows,
+                    Err(e) => return fail("invalid_payload", e.to_string()),
+                };
+                if !gate.is_transport_storage_idle() {
+                    return fail("transport_busy", "Review deferred during playback".into());
+                }
+                if review_version(&conn).ok() != Some(version) {
+                    return fail("not_ready", "Review changed during read".into());
+                }
+                *cache = Some(ReviewWindow { version, token, start: offset,
+                    last: rows.len() <= WINDOW as usize, rows });
+            }
+            let window = cache.as_ref().expect("review window initialized");
+            let start = ((offset - window.start) as usize).min(window.rows.len());
+            let end = (start + limit as usize).min(window.rows.len());
+            let next_offset = (end < window.rows.len()).then(|| offset + limit as i64);
+            (json!({ "ok": true, "data": { "items": &window.rows[start..end],
+                "snapshotId": window.token, "nextOffset": next_offset } }), false)
         }
         "enrichment.albums.list" => {
             let status_filter = req.get("status").and_then(Value::as_str);

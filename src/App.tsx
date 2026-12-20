@@ -1958,7 +1958,8 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                   setTopMode('library')
                 }}
                 showToast={showToast}
-                isPlaying={isPlaying || isPaused}
+                isPlaying={isPlaying || isPaused ||
+                  (isCoreActive && activeCoreSnapshot?.playback.activity !== 'idle')}
               />
             ) : focusedWorkbenchTrack ? (
               <FocusedWorkbench

@@ -13,6 +13,7 @@ import {
   type EngineCurateDraftSummary,
   type EngineEnrichmentAlbumDetail,
   type EngineEnrichmentAlbumSummary,
+  type EnrichmentReviewPage,
   type EngineEnrichmentStatus,
   type EngineEventRecord,
   type EngineFolderRecord,
@@ -147,6 +148,7 @@ export interface EngineClient {
     onlyDuplicates?: boolean
     acoustidApiKey?: string
   }): Promise<EngineEnrichmentStatus>
+  listEnrichmentReview(input: { offset: number; limit: number; snapshotId?: string }): Promise<EnrichmentReviewPage>
   listEnrichmentAlbums(input?: {
     status?: string
     folderId?: string
@@ -155,6 +157,13 @@ export interface EngineClient {
   }): Promise<EngineEnrichmentAlbumSummary[]>
   listEnrichmentArtists(): Promise<EngineArtistPortraitSummary[]>
   getEnrichmentAlbumDetail(releaseId: string): Promise<EngineEnrichmentAlbumDetail>
+  saveEnrichmentDecisions(input: {
+    releaseId: string
+    expectedRevision: string
+    sourceSignature: string
+    idempotencyKey: string
+    changes: import('../core/coreProtocol').EnrichmentDecisionChange[]
+  }): Promise<EngineEnrichmentAlbumDetail>
   applyEnrichmentAlbumAction(input: {
     releaseId: string
     action: EnrichmentAlbumAction
@@ -455,6 +464,11 @@ export function createEngineClient(
         ...(input.acoustidApiKey !== undefined ? { acoustidApiKey: input.acoustidApiKey } : {}),
       }),
 
+    listEnrichmentReview: ({ offset, limit, snapshotId }) =>
+      call<EnrichmentReviewPage>('enrichment.review.list', {
+        offset, limit, ...(snapshotId ? { snapshotId } : {}),
+      }),
+
     listEnrichmentAlbums: async (input) => {
       const res = await call<{ albums: EngineEnrichmentAlbumSummary[] }>('enrichment.albums.list', {
         ...(input?.status ? { status: input.status } : {}),
@@ -473,6 +487,12 @@ export function createEngineClient(
     getEnrichmentAlbumDetail: (releaseId) =>
       call<EngineEnrichmentAlbumDetail>('enrichment.album.detail', {
         releaseId: stripCoreReleasePrefix(releaseId),
+      }),
+
+    saveEnrichmentDecisions: (input) =>
+      call<EngineEnrichmentAlbumDetail>('enrichment.decisions.save', {
+        ...input,
+        releaseId: stripCoreReleasePrefix(input.releaseId),
       }),
 
     applyEnrichmentAlbumAction: (input) =>
