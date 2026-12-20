@@ -10,6 +10,8 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 | **`18890`** | TCP (`HTTP`) | Adaptive paced UPnP / DLNA audio media stream | Private LAN only (reachable by UPnP renderers) |
 | **`1900`** | UDP (`SSDP`) | UPnP renderer discovery (`M-SEARCH` / `NOTIFY`) | Private LAN multicast/broadcast |
 | **`5353`** | UDP (`mDNS`) | Engine & Desktop LAN advertisement (`_cadence-core._tcp.local.` on Windows) | Private LAN multicast |
+| **`8443`** | TCP (`HTTPS`) | Optional Recommendation Engine API (`/v1/*` queries, voice transcription, ingest) | Private LAN only (`Configure-CadenceRecommendationFirewall.ps1`) |
+| **`8444`** | TCP (`HTTP`) | Optional Recommendation Engine **Setup & AI Models Dashboard** | Loopback-only (`127.0.0.1`, never exposed to LAN) |
 
 ## Data Directory Layout
 
@@ -18,6 +20,7 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 | **Windows (Tray & Installer Service)** | `%LOCALAPPDATA%\CadenceEngine` | `cadence.db`, `cadence.db-wal`, `node-identity.json`, `pairing-token`, `tls-cert.pem`, `tls-key.pem`, `tls-cert.json`, `localhost-pairing.json`, `renderer-profiles.json`, `service.log`, `backups\` |
 | **Windows Service (CLI Default)** | `%ProgramData%\CadenceEngine` | Same layout when `cadence-engine service install` is invoked without `--data-dir` |
 | **Linux (`systemd` / Docker / TrueNAS)** | `/var/lib/cadence` | Same layout (`0700` dir, `0600` secret files) |
+| **Recommendation Engine (Windows)** | `%LOCALAPPDATA%\CadenceRecommendation` | `config.json`, `certs\server.pem`, `certs\server.key`, `ingest.key`, `query.key`, `audio_index.sqlite3`, staged audio & logs |
 
 ## Environment Variables (`CADENCE_*`)
 
@@ -54,6 +57,19 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 - `CADENCE_HOST_MUSIC_DIR` — Existing readable host music directory bound to `/music` (optional in Standard SMB profile)
 - Internal app data (`/var/lib/cadence`) is stored automatically in the Docker-managed `cadence_data` persistent volume.
 
+### Recommendation Sync & Audio Export Variables (`cadence-engine` & `cadence-headless`)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CADENCE_REC_URL` | Unset (`disabled`) | Base HTTPS origin of the Recommendation Engine (e.g., `https://<windows-lan-ip>:8443`). |
+| `CADENCE_REC_INGEST_TOKEN` | Unset (`disabled`) | Bearer ingest token copied from `http://127.0.0.1:8444/` (never used on phones or browsers). |
+| `CADENCE_REC_CERT` | System trust store | Path to the Recommendation Engine's public `server.pem` certificate for TLS pinning. |
+| `CADENCE_REC_REL_ROOT` | Unset | Optional root path prefix used to compute relative path digests during catalogue reconciliation. |
+| `CADENCE_DISABLE_REC_SYNC` | Unset (`enabled` when URL/token set) | Set to `1` to disable idle-only catalogue and listening-history sync to the Recommendation Engine. |
+| `CADENCE_ENABLE_AUDIO_EXPORT` | Unset (`disabled`) | Set to `1` to opt into idle-only staged audio chunk uploads for MERT/CLAP/Essentia extraction. Independent of `CADENCE_DISABLE_REC_SYNC`. |
+| `CADENCE_AUDIO_EXPORT_CHUNK_BYTES` | `262144` (`256 KiB`) | Chunk size for staged audio uploads (clamped to `16 KiB`–`512 KiB`). |
+| `CADENCE_AUDIO_EXPORT_MAX_BPS` | `2097152` (`2 MiB/s`) | Maximum read/send pacing rate for idle-only audio export (minimum `16 KiB/s`, no catch-up bursts). |
+
 ## CLI Flags
 
 ### `cadence-engine` (Windows)
@@ -89,3 +105,13 @@ cadence-headless --version | --help
 ```
 
 `--app-data-dir` and `--control-port` are accepted as aliases for `--data-dir` and `--port`.
+
+### `cadence-recommendation` (Windows)
+
+```text
+cadence-recommendation [--data-dir <path>] [--port <8443>] [--setup-port <8444>] [--no-tray] [--autostart]
+cadence-recommendation --stop
+cadence-recommendation --doctor [--data-dir <path>]
+cadence-recommendation service <install|start|stop|uninstall> [--data-dir <path>] [--port <8443>] [--setup-port <8444>]
+cadence-recommendation --version | --help
+```

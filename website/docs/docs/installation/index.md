@@ -19,11 +19,15 @@ This applies to local Windows engines and engines on separate Windows, Linux, Do
 
 On mobile, open the Remote at its usual address or install the updated Android APK over the existing app. Keep the existing app and browser data to retain locally stored preferences and pairing information.
 
+::: tip Optional AI Recommendation Engine (Windows)
+Running your Playback Engine on Linux or TrueNAS? You can pair it with the standalone **`Cadence.RecommendationEngine_<ver>_x64-setup.exe`** installer on a Windows PC to unlock bilingual voice/text search and acoustic **More Like This** similarity. See the [Recommendation Engine Guide](/docs/usage/recommendation-engine).
+:::
+
 <div class="cadence-platform-grid">
   <a class="cadence-platform-card" href="./windows">
     <div>
       <h3>Windows 10 / 11</h3>
-      <p>All-in-One <code>Cadence_&lt;ver&gt;_x64-setup.exe</code> suite installer with Desktop controller, WASAPI Exclusive/UPnP engine, Firewall helper, and optional Windows Service mode.</p>
+      <p>All-in-One <code>Cadence_&lt;ver&gt;_x64-setup.exe</code> suite installer with Desktop controller, WASAPI Exclusive/UPnP engine, optional AI Recommendation Engine, Firewall helper, and optional Windows Service mode.</p>
     </div>
     <div class="cadence-platform-meta">
       <span class="cadence-platform-badge">Recommended for PCs</span>

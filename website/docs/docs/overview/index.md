@@ -18,6 +18,7 @@ Cadence separates audio ownership from control surfaces so your library, queue, 
 | **Playback Engine (Linux / NAS)** | `cadence-headless` *(OCI container, `.deb`/`.rpm`, or `.tar.gz`)* | Tauri-free headless core for Linux and TrueNAS SCALE, serving **UPnP/DLNA** (paced PCM/DSD), local/host-mounted library scanning, embedded **Mobile Remote Web PWA**, and LAN controllers. |
 | **Desktop Controller** | `Cadence Core` *(Windows Tauri v2 + React)* | Thin browsing, listening, telemetry, in-app SMB mounting, and idle-only Curate UI connecting locally (`127.0.0.1:4040`) or across the LAN (`https://<engine-ip>:4040`). |
 | **Mobile Remote** | Embedded **Web PWA** or `Cadence.Remote_<ver>.apk` | Direct Wi-Fi control on iOS & Android (`https://<engine-ip>:4040` or Desktop QR), watched-folder management, UPnP renderer selection, Ethernet/Wi-Fi pacing presets, and gapless queue control. |
+| **Recommendation Engine *(Windows, Optional)*** | `cadence-recommendation.exe` *(Tray or Windows Service)* | Isolated local AI companion for bilingual voice/text search (**Ask for music**), **More Like This** acoustic similarity (MERT, CLAP, optional Essentia), and guided AI model setup (`http://127.0.0.1:8444/`). |
 
 ## Choose Your Setup
 
@@ -41,6 +42,7 @@ You can run Cadence completely headless on Linux or TrueNAS using only a phone o
 | **Mount remote SMB shares dynamically inside the UI** | No *(mount shares on the Linux/NAS host instead)* | Yes *(Standard Docker profile)* | Host OS (`/etc/fstab` / NAS dataset) |
 | **Curate workbench (tag editing, federated candidates, artwork commits)** | No | Yes *(while playback is idle)* | — |
 | **Health diagnostics, atomic backup & restore** | Connection diagnostics & redacted support report | Engine telemetry & diagnostics | Yes (`--doctor`, `--backup`, `--restore`, `backup.py`) |
+| **AI search, voice & *More Like This*** | Yes *(with optional [Recommendation Engine](/docs/usage/recommendation-engine))* | Yes *(with optional [Recommendation Engine](/docs/usage/recommendation-engine))* | — |
 
 ## Supported Formats & Privacy
 

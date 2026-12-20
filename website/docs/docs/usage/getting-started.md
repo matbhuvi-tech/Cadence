@@ -75,3 +75,15 @@ When playback is stopped (and the 30-second storage cooldown has elapsed), open 
 ::: warning Playback Storage Silence
 Tag commits, folder scans, UPnP renderer scans, pacing saves, and online metadata enrichment are strictly paused or deferred (`deferred_until_idle`) whenever music is playing, paused, loading, or within the 30-second post-playback cooldown window.
 :::
+
+---
+
+## 5. Enable Local AI Recommendations & Voice Search *(Optional)*
+
+To unlock bilingual Tamil/English voice & text search (**Ask for music**) and acoustic **More Like This** similarity without sending data to the cloud:
+
+1. Install **Cadence Recommendation Engine** via the All-in-One Windows installer or the standalone `Cadence.RecommendationEngine_<ver>_x64-setup.exe`.
+2. Open the local **Setup & AI Models Dashboard** at `http://127.0.0.1:8444/` to download optional AI capability packs (Whisper `large-v3`, Ollama + `qwen2.5:7b`, MERT + CLAP, and Essentia via WSL2).
+3. Copy the Recommendation Address, Ingest Token, and `server.pem` to your Playback Engine, and add your controller origins (e.g., `https://localhost`, `https://<engine-lan-ip>:4040`).
+
+See the [Recommendation Engine Guide](/docs/usage/recommendation-engine) for step-by-step setup and [Recommendation Engine Architecture](/docs/architecture/recommendation-engine) for isolation details.

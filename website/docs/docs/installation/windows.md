@@ -10,6 +10,7 @@ Cadence publishes a unified suite installer alongside standalone Desktop and Pla
    - **Cadence Local Playback Engine (This PC)** *(Checked by default)* — Installs `cadence-engine.exe` for WASAPI Exclusive and UPnP playback. **Uncheck** this only if you are using Windows solely as a controller for a Linux or TrueNAS engine.
    - **Configure Windows Firewall for LAN & Mobile Remote** *(Optional)* — Requests Administrator approval once to add Windows Defender Firewall (Private profile) allow rules for TCP `4040`/`18890` and UDP `1900`/`5353`.
    - **Run Local Engine as Windows Service (Headless)** *(Optional)* — Registers and starts `CadencePlaybackEngine` as an automatic Windows Service (`LocalSystem`) instead of a tray app.
+   - **Cadence Recommendation Engine (AI Search & Voice)** *(Optional)* — Installs the local AI companion (`cadence-recommendation.exe`) for Whisper voice search, Ollama + Qwen `7B` intent parsing, and **More Like This** acoustic similarity, with a guided Setup UI at `http://127.0.0.1:8444/`.
 
 Both **Cadence Core** and **Cadence Playback Engine** register in **Windows Settings → Apps → Installed apps**.
 
@@ -44,6 +45,12 @@ If you want a Windows machine to act purely as a headless/tray audio host withou
   - **Uninstall Cadence Playback Engine** (cleanly stops/removes the tray process, optional Windows Service, and Cadence firewall rules)
 
 Silent automation flags accepted by `cadence-engine-setup.exe`: `/S`, `/FIREWALL`, `/SERVICE`, `/TRAY`.
+
+## Standalone Recommendation Engine Installer (`cadence-recommendation-setup.exe`)
+
+If you want to run local AI search, voice requests, and **More Like This** similarity on a Windows PC (paired with either a local Windows engine or a remote Linux/TrueNAS engine), run **`Cadence.RecommendationEngine_<ver>_x64-setup.exe`** (`cadence-recommendation-setup.exe`). It installs to `%LOCALAPPDATA%\Programs\CadenceRecommendation` with data in `%LOCALAPPDATA%\CadenceRecommendation`, optional Windows Service mode (`CadenceRecommendationEngine`), and guided on-demand downloads for Whisper `large-v3`, Ollama (`qwen2.5:7b`), MERT/CLAP, and Essentia (WSL2).
+
+See the [Recommendation Engine Guide](/docs/usage/recommendation-engine) for capability packs, firewall rules (TCP `8443`), and pairing instructions.
 
 ## Managing Windows Service & Firewall via CLI
 
