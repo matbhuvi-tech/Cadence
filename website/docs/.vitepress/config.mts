@@ -64,6 +64,7 @@ export default defineConfig({
             { text: 'First Steps & Pairing', link: '/docs/usage/getting-started' },
             { text: 'Configuration & CLI Reference', link: '/docs/usage/configuration' },
             { text: 'UPnP Renderer Pacing', link: '/docs/usage/renderer-pacing' },
+            { text: 'Recommendation Engine', link: '/docs/usage/recommendation-engine' },
             { text: 'Backup, Restore & Upgrades', link: '/docs/usage/backup-restore' },
             { text: 'Diagnostics & Troubleshooting', link: '/docs/usage/troubleshooting' },
           ],
@@ -73,6 +74,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: 'Audiophile Engine Principles', link: '/docs/architecture/audio-engine' },
+            { text: 'Recommendation Engine Architecture', link: '/docs/architecture/recommendation-engine' },
             { text: 'Frequently Asked Questions', link: '/docs/faq' },
           ],
         },

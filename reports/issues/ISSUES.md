@@ -642,3 +642,12 @@
 
 ## Unified search and scalable Tracks (2026-12-16)
 Desktop mounts all expanded tracks, mobile search truncates results, and artwork misses need the full playback idle gate. Target 100k+ tracks with bounded rendering and one library search per device.
+
+## GitHub #90 — Android APK build fails due to Gradle 9.7.1 / AGP 8.13.0 incompatibility
+
+- [Issue #90](https://github.com/matbhuvi-tech/Cadence/issues/90)
+- **Branch:** `fix/90-restore-gradle-wrapper`
+- **Reported behavior:** Android APK builds on `origin/main` (`40e96b6`) fail with `Plugin 'com.android.internal.application' relies on 'org.gradle.api.problems.internal.InternalProblems', a Gradle internal API that was removed in Gradle 9.6.0`, blocking `v0.1.0-rc.8` release packaging.
+- **Root cause:** Commit `b34e4f8` bumped `pwa/android/gradle/wrapper/gradle-wrapper.properties` to `gradle-9.7.1-bin.zip`, while `pwa/android/build.gradle` uses `com.android.tools.build:gradle:8.13.0`.
+- **Fix:** Restored `distributionUrl` in `pwa/android/gradle/wrapper/gradle-wrapper.properties` to `gradle-8.14.3-all.zip` (matching `v0.1.0-rc.7`).
+- **Status:** Fix applied on `fix/90-restore-gradle-wrapper`; awaiting verification.
