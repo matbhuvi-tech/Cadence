@@ -165,12 +165,23 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     setRecSavedOrigin(savedRec);
     setRecHostInput(formatRecommendationHostDisplay(savedRec));
     setRecStatus(null);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     let cancelled = false;
     void onRunDiagnostics().then((res) => {
       if (!cancelled) {
         setDiagResult(res);
       }
     });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, activeProfile?.baseUrl, activeProfile?.token, onRunDiagnostics]);
+
+  useEffect(() => {
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -179,10 +190,9 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
-      cancelled = true;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen, activeProfile?.baseUrl, activeProfile?.token, onRunDiagnostics, onClose]);
+  }, [isOpen, onClose]);
 
   useEffect(() => {
     if (!isOpen || !isCoreEngine || !isConnected || !activeUpnpRendererId || !onGetRendererPacing) {

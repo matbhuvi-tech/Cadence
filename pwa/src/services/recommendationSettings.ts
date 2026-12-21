@@ -225,10 +225,20 @@ export async function postRecommendation<T = Record<string, unknown>>(
     const effectiveAllowTofu = Boolean(allowTofu) || !savedFp;
     const fingerprint = allowTofu ? '' : savedFp;
 
+    const nativeHeaders: Record<string, string> = { ...(headers ?? {}) };
+    if (!getHeaderValue(nativeHeaders, 'Origin')) {
+      nativeHeaders.Origin =
+        typeof window !== 'undefined' &&
+        window.location?.origin &&
+        window.location.origin !== 'null'
+          ? window.location.origin
+          : 'https://localhost';
+    }
+
     const res = await nativeRecommendationRequest({
       url: endpoint,
       method: 'POST',
-      headers,
+      headers: nativeHeaders,
       body: typeof body === 'string' ? body : undefined,
       bodyBase64: body instanceof ArrayBuffer ? arrayBufferToBase64(body) : undefined,
       contentType,

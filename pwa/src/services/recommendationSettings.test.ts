@@ -67,7 +67,7 @@ describe('recommendationSettings TLS pinning & transport', () => {
     expect(mockNativeRecommendationRequest).toHaveBeenCalledWith({
       url: `${origin}/v1/pair`,
       method: 'POST',
-      headers: undefined,
+      headers: { Origin: window.location.origin },
       body: undefined,
       bodyBase64: undefined,
       contentType: 'application/octet-stream',
@@ -95,7 +95,7 @@ describe('recommendationSettings TLS pinning & transport', () => {
     expect(mockNativeRecommendationRequest).toHaveBeenCalledWith({
       url: `${origin}/v1/query`,
       method: 'POST',
-      headers: undefined,
+      headers: { Origin: window.location.origin },
       body: payload,
       bodyBase64: undefined,
       contentType: 'application/json',
@@ -167,7 +167,7 @@ describe('recommendationSettings TLS pinning & transport', () => {
     expect(mockNativeRecommendationRequest).toHaveBeenCalledWith({
       url: `${origin}/v1/transcribe`,
       method: 'POST',
-      headers: { 'X-Language': 'en' },
+      headers: { 'X-Language': 'en', Origin: window.location.origin },
       body: undefined,
       bodyBase64: btoa(String.fromCharCode(...pcmBytes)),
       contentType: 'application/octet-stream',
@@ -175,5 +175,28 @@ describe('recommendationSettings TLS pinning & transport', () => {
       allowTofu: false,
       timeoutMs: 60000,
     });
+  });
+
+  it('preserves explicit Origin header when caller provides one', async () => {
+    mockIsNativeAndroid.mockReturnValue(true);
+    writeRecommendationCertFingerprint(origin, fp1);
+    mockNativeRecommendationRequest.mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      body: JSON.stringify({ library: 'demo', voice: true, llm: true }),
+      errorKind: 'ok',
+      observedFingerprint: fp1,
+    });
+
+    await postRecommendation(origin, 'pair', {
+      headers: { origin: 'https://localhost' },
+    });
+
+    expect(mockNativeRecommendationRequest).toHaveBeenCalledWith(
+      expect.objectContaining({
+        headers: { origin: 'https://localhost' },
+      }),
+    );
   });
 });

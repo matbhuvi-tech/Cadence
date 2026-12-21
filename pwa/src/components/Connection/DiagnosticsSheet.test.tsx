@@ -323,4 +323,56 @@ describe('DiagnosticsSheet offline support export', () => {
 
     fetchSpy.mockRestore();
   });
+
+  it('keeps Recommendation Engine Save & Test status across parent re-renders with a new onClose reference', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ library: 'lib-tamil', voice: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const onRunDiagnostics = vi.fn().mockResolvedValue({
+      network: {
+        isWifi: true,
+        isCellular: false,
+        isVpn: false,
+        localIpv4s: ['192.168.1.147'],
+        isBatteryOptimized: false,
+      },
+      probe: null,
+      diagnostic: null,
+    });
+    const baseProps = {
+      isOpen: true,
+      activeProfile: null,
+      isConnected: false,
+      isConnecting: false,
+      connectionDiagnostic: null,
+      lockScreenControls: false,
+      onToggleLockScreenControls: vi.fn(),
+      onRunDiagnostics,
+      onProbeAlternateEndpoints: vi.fn().mockResolvedValue(false),
+      onRetryConnection: vi.fn(),
+      onUpdatePin: vi.fn(),
+      onTrustFingerprint: vi.fn(),
+      onSwitchDesktop: vi.fn(),
+      onDisconnectDesktop: vi.fn(),
+    };
+
+    const { rerender } = render(<DiagnosticsSheet {...baseProps} onClose={() => {}} />);
+
+    await user.type(
+      screen.getByRole('textbox', { name: /Recommendation Engine IP address/i }),
+      '192.168.1.120'
+    );
+    await user.click(screen.getByRole('button', { name: /Save & Test/i }));
+    expect(await screen.findByText(/Connected · Library: lib-tamil/i)).toBeInTheDocument();
+
+    rerender(<DiagnosticsSheet {...baseProps} onClose={() => {}} />);
+    expect(screen.getByText(/Connected · Library: lib-tamil/i)).toBeInTheDocument();
+
+    fetchSpy.mockRestore();
+  });
 });

@@ -420,15 +420,22 @@ public class CadenceRemotePlugin extends Plugin {
             JSObject out = new JSObject();
             try {
                 Request.Builder reqBuilder = new Request.Builder().url(trimmedUrl);
+                boolean hasOriginHeader = false;
                 if (headersObj != null) {
                     Iterator<String> keys = headersObj.keys();
                     while (keys.hasNext()) {
                         String k = keys.next();
                         String v = headersObj.getString(k);
                         if (v != null) {
+                            if ("origin".equalsIgnoreCase(k)) {
+                                hasOriginHeader = true;
+                            }
                             reqBuilder.header(k, v);
                         }
                     }
+                }
+                if (!hasOriginHeader) {
+                    reqBuilder.header("Origin", "https://localhost");
                 }
 
                 String ct = contentTypeArg != null && !contentTypeArg.trim().isEmpty()
