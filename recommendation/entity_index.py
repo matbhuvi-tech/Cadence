@@ -8,7 +8,7 @@ from difflib import SequenceMatcher
 import re
 import unicodedata
 
-from engine import key
+from engine import _transliterate_tamil, has_tamil, key, unified_phonetic
 
 _EDITION_PAREN_RE = re.compile(
     r"\s*[\(\[](?:"
@@ -24,36 +24,6 @@ _TRAILING_EDITION_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"[0-9a-z\u0b80-\u0bff]+", flags=re.IGNORECASE)
-
-_TAMIL_VOWELS = {
-    "அ": "a", "ஆ": "a", "இ": "i", "ஈ": "i",
-    "உ": "u", "ஊ": "u", "எ": "e", "ஏ": "e",
-    "ஐ": "ai", "ஒ": "o", "ஓ": "o", "ஔ": "av",
-}
-_TAMIL_VOWEL_SIGNS = {
-    "\u0bbe": "a",   # ா
-    "\u0bbf": "i",   # ி
-    "\u0bc0": "i",   # ீ
-    "\u0bc1": "u",   # ு
-    "\u0bc2": "u",   # ூ
-    "\u0bc6": "e",   # ெ
-    "\u0bc7": "e",   # ே
-    "\u0bc8": "ai",  # ை
-    "\u0bca": "o",   # ொ
-    "\u0bcb": "o",   # ோ
-    "\u0bcc": "av",  # ௌ
-}
-_TAMIL_CONSONANTS = {
-    "க": "k", "ங": "n", "ச": "s", "ஞ": "n",
-    "ட": "t", "ண": "n", "த": "t", "ந": "n",
-    "ப": "p", "ம": "m", "ய": "y", "ர": "r",
-    "ல": "l", "வ": "v", "ழ": "l", "ள": "l",
-    "ற": "r", "ன": "n",
-    # Grantha consonants
-    "ஜ": "j", "ஷ": "s", "ஸ": "s", "ஹ": "h", "ஶ": "s",
-}
-_TAMIL_PULLI = "\u0bcd"
-_TAMIL_AYTHAM = "ஃ"
 
 _WHISPER_CONFUSION_PAIRS = frozenset({
     frozenset(("s", "t")),
@@ -74,10 +44,6 @@ _DSD_FORMATS = ("DSD", "DSF", "DFF")
 _LOSSLESS_FORMATS = frozenset({"FLAC", "WAV", "AIFF", "AIF", "ALAC", "APE", "WV", "PCM"})
 
 
-def has_tamil(value):
-    return any("\u0b80" <= ch <= "\u0bff" for ch in (value or ""))
-
-
 def strip_edition_suffix(value):
     """Strip soundtrack/remaster/format edition suffixes while preserving base title/film."""
     if not value:
@@ -96,98 +62,6 @@ def norm_tokens(value):
         return []
     folded = unicodedata.normalize("NFC", value).casefold().replace("’", "'")
     return _TOKEN_RE.findall(folded)
-
-
-def _transliterate_tamil(text):
-    """Convert Tamil Unicode script into a compact phonetic Latin skeleton."""
-    out = []
-    n = len(text)
-    i = 0
-    while i < n:
-        ch = text[i]
-        # ஸ்ரீ -> sri
-        if text.startswith("ஸ்ரீ", i):
-            out.append("sri")
-            i += 4
-            continue
-        # க்ஷ -> ks
-        if text.startswith("க்ஷ", i):
-            out.append("ks")
-            i += 3
-            if i < n and text[i] in _TAMIL_VOWEL_SIGNS:
-                out.append(_TAMIL_VOWEL_SIGNS[text[i]])
-                i += 1
-            elif i < n and text[i] == _TAMIL_PULLI:
-                i += 1
-            else:
-                out.append("a")
-            continue
-        if ch in _TAMIL_VOWELS:
-            out.append(_TAMIL_VOWELS[ch])
-            i += 1
-            continue
-        if ch == _TAMIL_AYTHAM:
-            i += 1
-            continue
-        if ch in _TAMIL_CONSONANTS:
-            cons = _TAMIL_CONSONANTS[ch]
-            if i + 1 < n and text[i + 1] == _TAMIL_PULLI:
-                out.append(cons)
-                i += 2
-            elif i + 1 < n and text[i + 1] in _TAMIL_VOWEL_SIGNS:
-                out.append(cons)
-                out.append(_TAMIL_VOWEL_SIGNS[text[i + 1]])
-                i += 2
-            else:
-                out.append(cons)
-                out.append("a")
-                i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def unified_phonetic(value):
-    """Fold Tamil Unicode and Romanized Tanglish into a shared phonetic string."""
-    if not value:
-        return ""
-    text = unicodedata.normalize("NFC", value).casefold()
-    if has_tamil(text):
-        text = _transliterate_tamil(text)
-    text = re.sub(r"[^0-9a-z]+", "", text)
-    if not text:
-        return ""
-    # Fold diphthongs and South-Indian English/Tamil ASR variants
-    text = (
-        text.replace("au", "av")
-        .replace("ou", "av")
-        .replace("ow", "av")
-        .replace("ei", "ai")
-        .replace("ph", "f")
-        .replace("zh", "l")
-        .replace("sh", "s")
-        .replace("ch", "s")
-        .replace("th", "t")
-        .replace("dh", "t")
-        .replace("bh", "b")
-        .replace("gh", "g")
-        .replace("kh", "k")
-        .replace("w", "v")
-        .replace("z", "s")
-        .replace("q", "k")
-        .replace("aa", "a")
-        .replace("ee", "i")
-        .replace("oo", "u")
-        .replace("uu", "u")
-        .replace("ii", "i")
-        .replace("y", "i")
-    )
-    # Collapse Tamil intervocalic voicing / stop variants gently: p~b, k~g, t~d
-    text = re.sub(r"h", "", text)
-    text = text.replace("b", "p").replace("g", "k").replace("d", "t")
-    text = re.sub(r"(.)\1+", r"\1", text)
-    return text
 
 
 def _weighted_edit_similarity(a, b):

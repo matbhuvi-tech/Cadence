@@ -35,6 +35,11 @@ MUSIC_CONTEXT = (
     "Ilaiyaraaja, A.R. Rahman, S.P. Balasubrahmanyam, SPB, Yesudas, Janaki, Chitra, "
     "Chinmayi, PBS, MSV, TMS. இளையராஜா, ரஹ்மான், எஸ்.பி.பி, ஜானகி, சித்ரா, டி.எம்.எஸ்."
 )
+MUSIC_CONTEXT_EN = (
+    "Tamil and English music requests in English script. "
+    "Ilaiyaraaja, A.R. Rahman, S.P. Balasubrahmanyam, SPB, Yesudas, Janaki, Chitra, "
+    "Chinmayi, PBS, MSV, TMS, Anirudh, Yuvan Shankar Raja, Harris Jayaraj, Sai Abhyankar."
+)
 
 
 def transcriber(model_path, device="cpu", music_context=False):
@@ -60,11 +65,12 @@ def transcriber(model_path, device="cpu", music_context=False):
         samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
         if not samples.any():
             return {"transcript": "", "language": language, "language_prob": 0.0, "low_confidence": True}
+        active_prompt = (MUSIC_CONTEXT_EN if language == "en" else MUSIC_CONTEXT) if music_context else None
         segments, info = model.transcribe(
             samples,
             language=language,
             beam_size=3,
-            initial_prompt=MUSIC_CONTEXT if music_context else None,
+            initial_prompt=active_prompt,
             condition_on_previous_text=False,
             max_new_tokens=128,
         )
@@ -88,7 +94,7 @@ def transcriber(model_path, device="cpu", music_context=False):
                 kept.append(txt)
         text = " ".join(kept).strip()
         # Whisper sometimes repeats a list from its prompt on uncertain audio.
-        if music_context and text.count(",") >= 2 and text.rstrip(".") in MUSIC_CONTEXT:
+        if active_prompt and text.count(",") >= 2 and text.rstrip(".") in active_prompt:
             text = ""
             low_conf = True
         detected_lang = getattr(info, "language", None) if info is not None else language

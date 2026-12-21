@@ -32,6 +32,7 @@ const metrics = { header: 106, columns: 38, row: 58, gap: 16 }
 
 interface VirtualDataTableProps {
   query?: string
+  sortBy?: 'year_desc' | 'year_asc' | 'artist_asc' | 'title_asc'
   tracks: Track[]
   releases?: Release[]
   albumDisplayMode?: AlbumDisplayMode
@@ -84,6 +85,7 @@ interface ReleaseGroup {
 export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
   tracks,
   query = '',
+  sortBy = 'year_desc',
   releases = [],
   albumDisplayMode = 'album_first',
   selectedTrackId,
@@ -228,8 +230,26 @@ export const VirtualDataTable: React.FC<VirtualDataTableProps> = ({
       })
     })
 
+    // Sort album groups according to active Sort selector (default Year Newest First).
+    // Tracks within each album remain sorted by disc/track number above.
+    groups.sort((a, b) => {
+      if (sortBy === 'year_desc') {
+        return (b.releaseYear || 0) - (a.releaseYear || 0) || a.title.localeCompare(b.title)
+      }
+      if (sortBy === 'year_asc') {
+        return (a.releaseYear || 9999) - (b.releaseYear || 9999) || a.title.localeCompare(b.title)
+      }
+      if (sortBy === 'artist_asc') {
+        return (
+          (a.composerName || a.artistCredit).localeCompare(b.composerName || b.artistCredit) ||
+          a.title.localeCompare(b.title)
+        )
+      }
+      return a.title.localeCompare(b.title)
+    })
+
     return groups
-  }, [sortedTracks, lookup])
+  }, [sortedTracks, lookup, sortBy])
 
   // Track collapsed groups (all folders expanded by default across any number of albums)
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set())

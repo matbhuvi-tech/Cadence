@@ -3,12 +3,26 @@ import { ChevronDown, MoreHorizontal, Play, Plus } from 'lucide-react'
 import { useTrackWindow } from '../../../../src/core/trackWindow'
 import { getArtworkUrl, searchLocalTracks } from '../../services/api'
 import type { DbRelease, DbTrack, EngineKind } from '../../types/remote'
+import type { SortBy } from './catalogFilters'
+
+export type AiFallbackTrack = {
+  id: string
+  title: string
+  album?: string
+  seconds?: number | null
+  format?: string | null
+  sample_rate?: number | null
+  bit_depth?: number | null
+}
 
 type Page = { releases: DbRelease[]; tracksByRelease: Map<string, DbTrack[]>; total: number }
 export type SearchPage = (query: string, offset: number) => Promise<Page>
 type Props = {
   query: string; token: string; baseUrl?: string; engineKind?: EngineKind
   releases: DbRelease[]; tracks?: Map<string, DbTrack[]>; searchPage?: SearchPage
+  aiMatchedTrackIds?: ReadonlySet<string> | null
+  aiFallbackTracks?: AiFallbackTrack[]
+  sortBy?: SortBy
   active?: string | null; pending?: boolean; incomplete?: boolean
   resultSelection?: (ids: string[], play: boolean) => Promise<boolean>
   onToast?: (msg: string) => void
@@ -19,8 +33,9 @@ const metrics = { header: 92, columns: 0, row: 64, gap: 12 }
 const normalize = (text: string) => text.toLowerCase().replace(/[\s.,\-_–—'"()/\\&:]+/g, '')
 const time = (s: number) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0')
 
-export function MobileTracks({ query, token, baseUrl, engineKind, releases, tracks, searchPage, active, pending, incomplete, open, act, resultSelection, onToast }: Props) {
-  const remote = engineKind !== 'core' || !!searchPage
+export function MobileTracks({ query, token, baseUrl, engineKind, releases, tracks, searchPage, aiMatchedTrackIds, aiFallbackTracks, sortBy = 'year_desc', active, pending, incomplete, open, act, resultSelection, onToast }: Props) {
+  const aiActive = Boolean(aiMatchedTrackIds)
+  const remote = !aiActive && (engineKind !== 'core' || !!searchPage)
   const [history, setHistory] = useState([0])
   const offset = history[history.length - 1]
   const [page, setPage] = useState<Page>()
@@ -75,15 +90,77 @@ export function MobileTracks({ query, token, baseUrl, engineKind, releases, trac
   }, [query, token, baseUrl, remote, searchPage, offset, attempt])
 
   const groups = useMemo(() => {
-    const match = normalize(query)
-    const source = remote ? page?.tracksByRelease : tracks
-    return (remote ? page?.releases ?? [] : releases).flatMap(release => {
-      const all = source?.get(release.id) ?? []
-      const rows = remote || !match || normalize([release.title, release.composerName, release.artistCredit].join('|')).includes(match)
-        ? all : all.filter(t => normalize([t.title,t.artistCredit,t.format,t.releaseYear].join('|')).includes(match))
-      return rows.length ? [{ id: release.id, release, tracks: rows, extraHeader: canBatch && rows.length > 1 && rows.length <= 200 ? 48 : 0 }] : []
-    })
-  }, [remote, releases, tracks, page, query, canBatch])
+    let result: Array<{ id: string; release: DbRelease; tracks: DbTrack[]; extraHeader: number }>
+    if (aiActive && aiMatchedTrackIds) {
+      const seenIds = new Set<string>()
+      const byRelease = new Map<string, { release: DbRelease; tracks: DbTrack[] }>()
+      const releaseById = new Map(releases.map(r => [r.id, r]))
+      if (tracks) {
+        for (const [relId, relTracks] of tracks.entries()) {
+          const matched = relTracks.filter(t => aiMatchedTrackIds.has(t.id))
+          if (!matched.length) continue
+          const release = releaseById.get(relId) ?? {
+            id: relId, title: matched[0].albumTitle || 'Unknown album', artistCredit: matched[0].artistCredit,
+            folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: false,
+          }
+          byRelease.set(relId, { release, tracks: matched })
+          matched.forEach(t => seenIds.add(t.id))
+        }
+      }
+      if (aiFallbackTracks?.length) {
+        for (const ft of aiFallbackTracks) {
+          if (!aiMatchedTrackIds.has(ft.id) || seenIds.has(ft.id)) continue
+          const relKey = `ai_${(ft.album || 'unknown').toLowerCase().replace(/[^a-z0-9]+/g, '_')}`
+          const existing = byRelease.get(relKey) ?? {
+            release: {
+              id: relKey, title: ft.album || 'Unknown album', artistCredit: '',
+              folderPath: '', folderName: '', isCompilation: false,
+              hasDsd: /dsd/i.test(ft.format || ''), hasHighRes: (ft.bit_depth || 0) > 16 || (ft.sample_rate || 0) > 48000,
+              hasFlac: /flac/i.test(ft.format || ''),
+            },
+            tracks: [],
+          }
+          existing.tracks.push({
+            id: ft.id, releaseId: relKey, filePath: ft.id, fileName: ft.title,
+            title: ft.title, artistCredit: '', albumTitle: ft.album || '',
+            durationSecs: ft.seconds ?? 0, format: ft.format || 'FLAC',
+            bitDepth: ft.bit_depth ?? undefined, sampleRate: ft.sample_rate ?? undefined,
+            hasEmbeddedArt: false, isOnline: true,
+          })
+          byRelease.set(relKey, existing)
+        }
+      }
+      result = Array.from(byRelease.entries()).map(([id, g]) => ({
+        id, release: g.release, tracks: g.tracks,
+        extraHeader: canBatch && g.tracks.length > 1 && g.tracks.length <= 200 ? 48 : 0,
+      }))
+    } else {
+      const match = normalize(query)
+      const source = remote ? page?.tracksByRelease : tracks
+      result = (remote ? page?.releases ?? [] : releases).flatMap(release => {
+        const all = source?.get(release.id) ?? []
+        const rows = remote || !match || normalize([release.title, release.composerName, release.artistCredit].join('|')).includes(match)
+          ? all : all.filter(t => normalize([t.title,t.artistCredit,t.format,t.releaseYear].join('|')).includes(match))
+        return rows.length ? [{ id: release.id, release, tracks: rows, extraHeader: canBatch && rows.length > 1 && rows.length <= 200 ? 48 : 0 }] : []
+      })
+    }
+    if (!remote) {
+      result.sort((a, b) => {
+        if (sortBy === 'year_desc') {
+          return (b.release.releaseYear || 0) - (a.release.releaseYear || 0) || a.release.title.localeCompare(b.release.title)
+        }
+        if (sortBy === 'year_asc') {
+          return (a.release.releaseYear || 9999) - (b.release.releaseYear || 9999) || a.release.title.localeCompare(b.release.title)
+        }
+        if (sortBy === 'artist_asc') {
+          return (a.release.composerName || a.release.artistCredit).localeCompare(b.release.composerName || b.release.artistCredit)
+            || a.release.title.localeCompare(b.release.title)
+        }
+        return a.release.title.localeCompare(b.release.title)
+      })
+    }
+    return result
+  }, [aiActive, aiMatchedTrackIds, aiFallbackTracks, remote, releases, tracks, page, query, canBatch, sortBy])
   const count = useMemo(() => groups.reduce((n, g) => n + g.tracks.length, 0), [groups])
   const { ref: scrollRef, total: heightTotal, items } = useTrackWindow(groups, closed, metrics, query + ':' + offset)
   const total = page?.total ?? count

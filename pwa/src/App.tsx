@@ -11,7 +11,10 @@ import { MiniPlayer } from './components/Navigation/MiniPlayer';
 import { NowPlayingView } from './components/NowPlaying/NowPlayingView';
 import { MoreLikeThisView } from './components/NowPlaying/MoreLikeThisView';
 import { HomeView } from './components/Home/HomeView';
-import { MusicRequest } from './MusicRequest';
+import { MusicRequest, SavedMixesPanel, shouldAutoExecutePreview, type Preview, type RecTrack } from './MusicRequest';
+import { deleteCachedMix, loadCachedMixes, type CachedMix } from './services/cachedMixes';
+import { postRecommendation, readRecommendationHost } from './services/recommendationSettings';
+import type { SortBy } from './components/Catalog/catalogFilters';
 import { CatalogView } from './components/Catalog/CatalogView';
 import { AlbumModal } from './components/Catalog/AlbumModal';
 import { projectCoreCatalogToReleases } from './services/coreRemoteClient';
@@ -41,6 +44,18 @@ export function App() {
   const [selectedRelease, setSelectedRelease] = useState<DbRelease | null>(null);
   const [librarySelectedRelease, setLibrarySelectedRelease] = useState<DbRelease | null>(null);
   const [libraryArtistFilter, setLibraryArtistFilter] = useState<string | null>(null);
+  const [librarySearchQuery, setLibrarySearchQuery] = useState<string>('');
+  const [librarySortBy, setLibrarySortBy] = useState<SortBy>('year_desc');
+  const [aiSearchFilter, setAiSearchFilter] = useState<{
+    query: string;
+    trackIds: Set<string>;
+    fallbackTracks: RecTrack[];
+    version: number;
+  } | null>(null);
+  const [isSavedMixesOpen, setIsSavedMixesOpen] = useState<boolean>(false);
+  const [savedMixes, setSavedMixes] = useState<CachedMix[]>([]);
+  const [savedMixBusy, setSavedMixBusy] = useState<string>('');
+  const [savedMixMsg, setSavedMixMsg] = useState<string>('');
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const isNowPlayingOpenRef = useRef(isNowPlayingOpen);
@@ -160,7 +175,18 @@ export function App() {
     setSelectedRelease(null);
     setLibrarySelectedRelease(null);
     setLibraryArtistFilter(null);
+    setLibrarySearchQuery('');
+    setAiSearchFilter(null);
+    setLibrarySortBy('year_desc');
   }, [sharedCatalog.cacheKey]);
+
+  useEffect(() => {
+    if (coreSnapshot?.libraryId) {
+      setSavedMixes(loadCachedMixes(coreSnapshot.libraryId));
+    } else {
+      setSavedMixes([]);
+    }
+  }, [coreSnapshot?.libraryId, isSavedMixesOpen]);
 
   // Browser fallback MediaSession (no-op on native Android where CadenceMediaService handles lock screen)
   useMediaSession({
@@ -360,6 +386,12 @@ export function App() {
               onOpenNowPlaying={() => setIsNowPlayingOpen(true)}
               onOpenQueue={() => setIsQueueOpen(true)}
               onOpenLibrary={() => handleSelectTab('library')}
+              savedMixesCount={activeProfile.engineKind === 'core' ? savedMixes.length : 0}
+              onOpenSavedMixes={() => {
+                if (coreSnapshot?.libraryId) setSavedMixes(loadCachedMixes(coreSnapshot.libraryId));
+                setSavedMixMsg('');
+                setIsSavedMixesOpen(true);
+              }}
               onManageFolders={canManageFolders ? () => setIsFoldersOpen(true) : undefined}
             />
           </div>
@@ -368,6 +400,62 @@ export function App() {
             <CatalogView
               key={sharedCatalog.cacheKey}
               searchPage={activeProfile.engineKind === "core" && activeProfile.capabilities?.includes("catalog.paged_search") && sharedCatalog.catalogIncomplete ? searchCoreTracks : undefined}
+              searchQuery={librarySearchQuery}
+              onSearchQueryChange={(q) => {
+                setLibrarySearchQuery(q);
+                if (!q.trim()) setAiSearchFilter(null);
+              }}
+              aiMatchedTrackIds={
+                aiSearchFilter && librarySearchQuery.trim() && librarySearchQuery.trim() === aiSearchFilter.query.trim()
+                  ? aiSearchFilter.trackIds
+                  : null
+              }
+              aiFallbackTracks={aiSearchFilter?.fallbackTracks}
+              aiFilterVersion={aiSearchFilter?.version ?? 0}
+              sortBy={librarySortBy}
+              onChangeSortBy={setLibrarySortBy}
+              onSubmitNaturalSearch={
+                isConnected && coreSnapshot && activeProfile.engineKind === 'core' && recAvailability.paired
+                  ? async (queryText) => {
+                      const recHost = readRecommendationHost();
+                      if (!recHost) return;
+                      try {
+                        const current = coreSnapshot.queue.entries.find(e => e.entryId === coreSnapshot.queue.currentEntryId);
+                        const data = await postRecommendation<Preview>(recHost, 'query', {
+                          body: JSON.stringify({
+                            version: 1,
+                            text: queryText,
+                            current: current?.trackId,
+                            exclude: [],
+                          }),
+                          timeoutMs: 60000,
+                        });
+                        const allTracks = [...data.results, ...(data.other_editions ?? [])];
+                        const ids = Array.from(new Set(allTracks.map(r => r.id)));
+                        setLibrarySelectedRelease(null);
+                        setLibraryArtistFilter(null);
+                        setLibrarySearchQuery(queryText);
+                        setLibrarySortBy('year_desc');
+                        setAiSearchFilter(prev =>
+                          ids.length > 0
+                            ? {
+                                query: queryText,
+                                trackIds: new Set(ids),
+                                fallbackTracks: allTracks,
+                                version: (prev?.version ?? 0) + 1,
+                              }
+                            : null,
+                        );
+                        if (shouldAutoExecutePreview(data) && data.library === coreSnapshot.libraryId && ids.length > 0) {
+                          const execMode = data.action === 'queue_append' ? 'append' : data.action === 'play_next' ? 'play_next' : 'play_now';
+                          await queueSession(coreSnapshot, data.results.map(r => r.id), { mode: execMode });
+                        }
+                      } catch {
+                        // Keep local search active if recommendation query fails.
+                      }
+                    }
+                  : undefined
+              }
               loadFullCatalog={loadFullCatalog}
               resultSelection={activeProfile.engineKind === 'core' ? resultSelection : undefined}
               askMusic={
@@ -379,6 +467,29 @@ export function App() {
                         snapshot={coreSnapshot}
                         enqueue={queuePreview}
                         submitSession={queueSession}
+                        onApplySearchFilter={({ query: resolvedQuery, response, trackIds, sortBy }) => {
+                          setActiveTab('library');
+                          setLibrarySelectedRelease(null);
+                          setLibraryArtistFilter(null);
+                          setLibrarySearchQuery(resolvedQuery);
+                          setLibrarySortBy(sortBy);
+                          setAiSearchFilter(prev =>
+                            trackIds.length > 0
+                              ? {
+                                  query: resolvedQuery,
+                                  trackIds: new Set(trackIds),
+                                  fallbackTracks: [...response.results, ...(response.other_editions ?? [])],
+                                  version: (prev?.version ?? 0) + 1,
+                                }
+                              : null,
+                          );
+                          if (trackIds.length === 0) {
+                            requestAnimationFrame(() => {
+                              const input = document.getElementById('remote-library-search') as HTMLInputElement | null;
+                              input?.focus();
+                            });
+                          }
+                        }}
                         onTriggerToast={showToast}
                         onOpenSettings={() => setIsDiagnosticsOpen(true)}
                       />
@@ -675,6 +786,45 @@ export function App() {
                 Cancel
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Offline Saved Mixes Dialog (accessible from Home when cached mixes exist) */}
+      {isSavedMixesOpen && coreSnapshot && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-[#14171D] border border-zinc-800 p-5 flex flex-col gap-3 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-zinc-100">Saved mixes</h2>
+              <button
+                type="button"
+                onClick={() => setIsSavedMixesOpen(false)}
+                className="min-h-9 rounded-lg px-3 text-xs text-zinc-400 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+            <SavedMixesPanel
+              snapshot={coreSnapshot}
+              cachedMixes={savedMixes}
+              busy={savedMixBusy}
+              message={savedMixMsg}
+              onDeleteMix={(id) => setSavedMixes(deleteCachedMix(coreSnapshot.libraryId, id))}
+              onSubmitTracks={async (tracks, mode) => {
+                setSavedMixBusy(mode === 'replace' ? 'Replacing…' : 'Adding…');
+                try {
+                  const res = await queueSession(coreSnapshot, tracks.map(t => t.id), { mode });
+                  if (res.ok) {
+                    setSavedMixMsg(mode === 'replace' ? 'Queue replaced.' : `Added ${tracks.length} tracks to queue.`);
+                    return true;
+                  }
+                  setSavedMixMsg(res.error || 'Could not update queue.');
+                  return false;
+                } finally {
+                  setSavedMixBusy('');
+                }
+              }}
+            />
           </div>
         </div>
       )}

@@ -3,7 +3,42 @@ import { isNativeAndroid, nativeRecommendationRequest } from '../platform/cadenc
 export const RECOMMENDATION_HOST_STORAGE_KEY = 'cadence.recommendation.host.v1';
 export const RECOMMENDATION_CERT_FP_STORAGE_KEY = 'cadence.recommendation.cert_fp.v1';
 export const RECOMMENDATION_HOST_CHANGED_EVENT = 'cadence:recommendation-host-changed';
+export const RECOMMENDATION_VOICE_LANG_STORAGE_KEY = 'cadence.recommendation.voice_lang.v1';
+export const RECOMMENDATION_VOICE_LANG_CHANGED_EVENT = 'cadence:recommendation-voice-lang-changed';
 export const DEFAULT_RECOMMENDATION_PORT = 8443;
+
+export type RecommendationVoiceLanguage = '' | 'ta' | 'en';
+
+function emitRecommendationVoiceLanguageChanged(language: RecommendationVoiceLanguage): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(
+        new CustomEvent(RECOMMENDATION_VOICE_LANG_CHANGED_EVENT, { detail: { language } }),
+      );
+    }
+  } catch {
+    // Ignore event dispatch errors in restricted environments.
+  }
+}
+
+export function readRecommendationVoiceLanguage(): RecommendationVoiceLanguage {
+  return 'en';
+}
+
+export function writeRecommendationVoiceLanguage(
+  _language: string,
+): RecommendationVoiceLanguage {
+  const normalized: RecommendationVoiceLanguage = 'en';
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(RECOMMENDATION_VOICE_LANG_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // Ignore storage write failures.
+  }
+  emitRecommendationVoiceLanguageChanged(normalized);
+  return normalized;
+}
 
 function emitRecommendationHostChanged(origin: string): void {
   try {

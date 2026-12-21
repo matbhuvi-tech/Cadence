@@ -3,7 +3,7 @@ import re
 import unicodedata
 from difflib import get_close_matches
 
-from engine import aliases, handle, key
+from engine import aliases, handle, key, resolve_phonetic_person
 from entity_index import (
     _format_edition_entry,
     format_edition_badge,
@@ -81,6 +81,29 @@ def _clean_trailing_action(words):
     return words
 
 
+def _compute_resolution_mode(q, results, action, parse_kind, confidence_tier, choose_one=False):
+    if not results:
+        return "empty"
+    if confidence_tier != "high" or action == "find" or choose_one:
+        return "browse_results"
+    if (
+        len(results) == 1
+        and (parse_kind in ("exact_title", "song_from_film", "grounded_entity") or bool(q.get("title")))
+    ):
+        return "direct_track"
+    if parse_kind == "songs_from_film":
+        albums = {(r.get("album") or "").strip().casefold() for r in results}
+        if len(albums) == 1:
+            return "direct_album"
+    if (
+        q.get("mode") in ("mix", "similar", "rediscover", "recommend")
+        or bool(q.get("seconds"))
+        or bool(q.get("limit"))
+    ):
+        return "curated_session"
+    return "browse_results"
+
+
 def _build_direct_result(snapshot, q, clusters, action, parse_kind, confidence_tier,
                          confidence_score, exclude_ids, resolved_from=None):
     """Construct a preview response directly from resolved entity clusters,
@@ -145,6 +168,9 @@ def _build_direct_result(snapshot, q, clusters, action, parse_kind, confidence_t
     )
     if len(results) > 1 and (q.get("title") or parse_kind in ("song_from_film", "grounded_entity")):
         out["choose_one"] = True
+    out["resolution_mode"] = _compute_resolution_mode(
+        q, results, action, parse_kind, confidence_tier, choose_one=bool(out.get("choose_one"))
+    )
     if resolved_from:
         out["resolved_from"] = resolved_from
     return out
@@ -314,8 +340,11 @@ def parse_with_meta(text, snapshot, current=None, exclude=None):
             break
     if take("recommend|mix|playlist|session|பரிந்துரை"):
         q.setdefault("mode", "mix" if "seconds" in q else "recommend")
+    if take(r"latest|newest|recent|new|புதிய|புது|லேட்டஸ்ட்"):
+        q["sort"] = "latest"
+    had_facet_cue = False
     while take("songs?|tracks?|and|by|from|of|with|find|play|queue|enqueue|give|me|some|a|for|in|the|music|sung|composed|please|next|பாடல்கள்|சாங்ஸ்|சாங்க்ஸ்|இசையில்|பாடிய|மற்றும்"):
-        pass
+        had_facet_cue = True
     index = aliases(snapshot)
     tokens = words.split()
     while tokens:
@@ -326,6 +355,14 @@ def parse_with_meta(text, snapshot, current=None, exclude=None):
                        for variant in variants for person in table.get(variant, ())}
             if matches:
                 break
+        if not matches and (had_facet_cue or len(q) > 2 or len(tokens) >= 2):
+            for size in range(min(5, len(tokens)), 0, -1):
+                if size < 2 and not (had_facet_cue or len(q) > 2):
+                    continue
+                name = "".join(tokens[:size])
+                matches = resolve_phonetic_person(index, name)
+                if matches:
+                    break
         if not matches:
             if len(q) == 2:
                 candidate_title = " ".join(tokens)
@@ -568,6 +605,14 @@ def preview(snapshot, request):
     result["parse_kind"] = parse_kind
     result["confidence_tier"] = confidence_tier
     result["confidence_score"] = round(float(confidence_score), 4)
+    result["resolution_mode"] = _compute_resolution_mode(
+        q,
+        result.get("results") or [],
+        action,
+        parse_kind,
+        confidence_tier,
+        choose_one=bool(result.get("choose_one")),
+    )
     result["other_editions"] = other_editions
     if meta and meta.get("resolved_from"):
         result["resolved_from"] = meta["resolved_from"]

@@ -289,7 +289,74 @@ class VoiceNluTests(unittest.TestCase):
         snap = build_voice_snapshot()
         res = preview(snap, {"version": 1, "text": "Play Shape of You from Divide"})
         self.assertEqual(res["confidence_tier"], "low")
+        self.assertEqual(res["resolution_mode"], "empty")
         self.assertEqual(res["results"], [])
+
+    def test_latest_songs_by_sai_abhyankar_clusters_spelling_matches_both_roles_and_browses(self):
+        snap = build_voice_snapshot()
+        snap["tracks"].extend([
+            {
+                "id": "karuppu_1",
+                "recording": "rec_karuppu_1",
+                "title": "God Mode",
+                "album": "Karuppu",
+                "film": "Karuppu",
+                "composer": "Sai Abhyankar",
+                "singers": ["Sai Abhyankar", "Santhosh Narayanan"],
+                "year": 2026,
+                "seconds": 215,
+                "format": "FLAC",
+                "sample_rate": 48000,
+                "bit_depth": 24,
+            },
+            {
+                "id": "aasa_kooda",
+                "recording": "rec_aasa",
+                "title": "Aasa Kooda",
+                "album": "Aasa Kooda - Single",
+                "film": None,
+                "composer": "Other Composer",
+                "singers": ["Sai Abhyankkar"],
+                "year": 2024,
+                "seconds": 210,
+                "format": "FLAC",
+                "sample_rate": 44100,
+                "bit_depth": 16,
+            },
+            {
+                "id": "katchi_sera",
+                "recording": "rec_katchi",
+                "title": "Katchi Sera",
+                "album": "Katchi Sera - Single",
+                "film": None,
+                "composer": "Sai Abhyankkar",
+                "singers": ["Sai Abhyankkar"],
+                "year": 2024,
+                "seconds": 182,
+                "format": "FLAC",
+                "sample_rate": 44100,
+                "bit_depth": 16,
+            },
+        ])
+        res = preview(snap, {"version": 1, "text": "latest songs by Sai Abhyankar"})
+        self.assertEqual(res["interpretation"].get("sort"), "latest")
+        self.assertEqual(res["resolution_mode"], "browse_results")
+        ids = [r["id"] for r in res["results"]]
+        self.assertEqual(ids[0], "karuppu_1")
+        self.assertCountEqual(ids, ["karuppu_1", "aasa_kooda", "katchi_sera"])
+        self.assertIn("Latest (2026)", res["results"][0]["reasons"])
+
+        # Exact single song still resolves to direct_track
+        single = preview(snap, {"version": 1, "text": "Play Magale from Batha."})
+        self.assertEqual(single["resolution_mode"], "direct_track")
+
+        # Single-album soundtrack play resolves to direct_album
+        album = preview(snap, {"version": 1, "text": "Play songs from Thalapathi"})
+        self.assertEqual(album["resolution_mode"], "direct_album")
+
+        # Explicit duration mix resolves to curated_session
+        mix = preview(snap, {"version": 1, "text": "Ilaiyaraaja mix 10 minutes"})
+        self.assertEqual(mix["resolution_mode"], "curated_session")
 
     def test_prompt_and_schema_hardening(self):
         snap = build_voice_snapshot()

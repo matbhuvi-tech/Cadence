@@ -27,6 +27,129 @@ def _is_usable_credit(raw):
     return True
 
 
+_TAMIL_VOWELS = {
+    "அ": "a", "ஆ": "a", "இ": "i", "ஈ": "i",
+    "உ": "u", "ஊ": "u", "எ": "e", "ஏ": "e",
+    "ஐ": "ai", "ஒ": "o", "ஓ": "o", "ஔ": "av",
+}
+_TAMIL_VOWEL_SIGNS = {
+    "\u0bbe": "a",   # ா
+    "\u0bbf": "i",   # ி
+    "\u0bc0": "i",   # ீ
+    "\u0bc1": "u",   # ு
+    "\u0bc2": "u",   # ூ
+    "\u0bc6": "e",   # ெ
+    "\u0bc7": "e",   # ே
+    "\u0bc8": "ai",  # ை
+    "\u0bca": "o",   # ொ
+    "\u0bcb": "o",   # ோ
+    "\u0bcc": "av",  # ௌ
+}
+_TAMIL_CONSONANTS = {
+    "க": "k", "ங": "n", "ச": "s", "ஞ": "n",
+    "ட": "t", "ண": "n", "த": "t", "ந": "n",
+    "ப": "p", "ம": "m", "ய": "y", "ர": "r",
+    "ல": "l", "வ": "v", "ழ": "l", "ள": "l",
+    "ற": "r", "ன": "n",
+    # Grantha consonants
+    "ஜ": "j", "ஷ": "s", "ஸ": "s", "ஹ": "h", "ஶ": "s",
+}
+_TAMIL_PULLI = "\u0bcd"
+_TAMIL_AYTHAM = "ஃ"
+
+
+def has_tamil(value):
+    return any("\u0b80" <= ch <= "\u0bff" for ch in (value or ""))
+
+
+def _transliterate_tamil(text):
+    """Convert Tamil Unicode script into a compact phonetic Latin skeleton."""
+    out = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if text.startswith("ஸ்ரீ", i):
+            out.append("sri")
+            i += 4
+            continue
+        if text.startswith("க்ஷ", i):
+            out.append("ks")
+            i += 3
+            if i < n and text[i] in _TAMIL_VOWEL_SIGNS:
+                out.append(_TAMIL_VOWEL_SIGNS[text[i]])
+                i += 1
+            elif i < n and text[i] == _TAMIL_PULLI:
+                i += 1
+            else:
+                out.append("a")
+            continue
+        if ch in _TAMIL_VOWELS:
+            out.append(_TAMIL_VOWELS[ch])
+            i += 1
+            continue
+        if ch == _TAMIL_AYTHAM:
+            i += 1
+            continue
+        if ch in _TAMIL_CONSONANTS:
+            cons = _TAMIL_CONSONANTS[ch]
+            if i + 1 < n and text[i + 1] == _TAMIL_PULLI:
+                out.append(cons)
+                i += 2
+            elif i + 1 < n and text[i + 1] in _TAMIL_VOWEL_SIGNS:
+                out.append(cons)
+                out.append(_TAMIL_VOWEL_SIGNS[text[i + 1]])
+                i += 2
+            else:
+                out.append(cons)
+                out.append("a")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def unified_phonetic(value):
+    """Fold Tamil Unicode and Romanized Tanglish into a shared phonetic string."""
+    if not value:
+        return ""
+    text = unicodedata.normalize("NFC", value).casefold()
+    if has_tamil(text):
+        text = _transliterate_tamil(text)
+    text = re.sub(r"[^0-9a-z]+", "", text)
+    if not text:
+        return ""
+    text = (
+        text.replace("au", "av")
+        .replace("ou", "av")
+        .replace("ow", "av")
+        .replace("ei", "ai")
+        .replace("ph", "f")
+        .replace("zh", "l")
+        .replace("sh", "s")
+        .replace("ch", "s")
+        .replace("th", "t")
+        .replace("dh", "t")
+        .replace("bh", "b")
+        .replace("gh", "g")
+        .replace("kh", "k")
+        .replace("w", "v")
+        .replace("z", "s")
+        .replace("q", "k")
+        .replace("aa", "a")
+        .replace("ee", "i")
+        .replace("oo", "u")
+        .replace("uu", "u")
+        .replace("ii", "i")
+        .replace("y", "i")
+    )
+    text = re.sub(r"h", "", text)
+    text = text.replace("b", "p").replace("g", "k").replace("d", "t")
+    text = re.sub(r"(.)\1+", r"\1", text)
+    return text
+
+
 def aliases(snapshot=None):
     result = {"composer": {}, "singer": {}}
     for filename in ("aliases.json", "aliases_auto.json"):
@@ -39,18 +162,49 @@ def aliases(snapshot=None):
                 for variant in [name, *variants]:
                     table.setdefault(key(variant), set()).add(name)
     if snapshot and isinstance(snapshot.get("tracks"), list):
+        role_counts = {"composer": Counter(), "singer": Counter()}
         for t in snapshot["tracks"]:
             comp = t.get("composer")
             if _is_usable_credit(comp):
-                k = key(comp)
-                if k not in result["composer"]:
-                    result["composer"][k] = {comp.strip()}
+                role_counts["composer"][comp.strip()] += 1
             for s in (t.get("singers") or []):
                 if _is_usable_credit(s):
-                    k = key(s)
-                    if k not in result["singer"]:
-                        result["singer"][k] = {s.strip()}
+                    role_counts["singer"][s.strip()] += 1
+        for role in ("composer", "singer"):
+            table = result[role]
+            # Cluster unmapped dynamic spellings that share a phonetic key (len >= 6),
+            # e.g. "Sai Abhyankar" and "Sai Abhyankkar" -> single canonical spelling.
+            phon_groups = defaultdict(list)
+            for raw_name, count in role_counts[role].items():
+                k = key(raw_name)
+                if k in table:
+                    continue
+                pk = unified_phonetic(raw_name)
+                if len(pk) >= 6:
+                    phon_groups[pk].append((raw_name, count))
+                else:
+                    table[k] = {raw_name}
+            for members in phon_groups.values():
+                members.sort(key=lambda item: (-item[1], item[0].casefold(), item[0]))
+                canonical = members[0][0]
+                for raw_name, _ in members:
+                    table.setdefault(key(raw_name), set()).add(canonical)
     return result
+
+
+def resolve_phonetic_person(index, raw):
+    """Find (role, canonical_name) pairs matching a phonetic spelling (len >= 6)."""
+    pk = unified_phonetic(raw)
+    if len(pk) < 6:
+        return set()
+    matches = set()
+    for role in ("composer", "singer"):
+        table = index.get(role, {})
+        for alias_key, targets in table.items():
+            if len(alias_key) >= 4 and unified_phonetic(alias_key) == pk:
+                for target in targets:
+                    matches.add((role, target))
+    return matches
 
 
 def resolve(index, role, raw):
@@ -140,9 +294,11 @@ def interpret(request, index):
     mode = q.setdefault("mode", "search")
     if mode not in ("search", "similar", "rediscover", "mix", "recommend") or set(q) - {
         "mode", "title", "film", "composer", "singers", "years", "duet",
-        "seconds", "limit", "seed", "exclude", "min_days", "mood"
+        "seconds", "limit", "seed", "exclude", "min_days", "mood", "sort"
     }:
         raise ValueError("Unsupported intent or filter")
+    if "sort" in q and q["sort"] != "latest":
+        raise ValueError("Unsupported sort")
     for field in ("singers", "exclude"):
         values = q.setdefault(field, [])
         if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
@@ -177,11 +333,30 @@ def interpret(request, index):
 
 def _passes_filters(t, q, reasons):
     """Check explicit filter constraints (excluding history window) and append data-backed reasons."""
-    for field in ("title", "film", "composer", "mood"):
+    for field in ("title", "film", "mood"):
         if field in q:
             if key(t.get(field) or "") != key(q[field]):
                 return False
             reasons.append(f"{field}: {t[field]}")
+    if "composer" in q:
+        comp_key = key(q["composer"])
+        comp_phon = unified_phonetic(q["composer"])
+        is_composer = key(t.get("composer") or "") == comp_key
+        is_dual_role_singer = (
+            not is_composer
+            and q.get("mode", "search") == "search"
+            and not q.get("singers")
+            and any(
+                key(s) == comp_key or (len(comp_phon) >= 6 and unified_phonetic(s) == comp_phon)
+                for s in t["singers"]
+            )
+        )
+        if not is_composer and not is_dual_role_singer:
+            return False
+        if is_composer:
+            reasons.append(f"composer: {t['composer']}")
+        else:
+            reasons.append(q["composer"])
     if not t["singers"].issuperset(q["singers"]):
         return False
     if q.get("duet") and (not t["complete"] or len(t["singers"]) != 2):
@@ -193,6 +368,8 @@ def _passes_filters(t, q, reasons):
         if not year or not q["years"][0] <= year <= q["years"][1]:
             return False
         reasons.append(f"Film {year}" if t.get("year") else f"Release {year}")
+    elif q.get("sort") == "latest" and year:
+        reasons.append(f"Latest ({year})")
     return True
 
 
@@ -321,7 +498,18 @@ def sequence(candidates, blocked, target, q=None):
     fixed_film = bool(q.get("film"))
     fixed_composer = bool(q.get("composer"))
 
-    pool = sorted(candidates, key=lambda row: (-row[0], row[1]["id"]))
+    if q.get("sort") == "latest" and not use_variety:
+        pool = sorted(
+            candidates,
+            key=lambda row: (
+                -(row[1].get("era_year") or 0),
+                -(row[1].get("release_year") or 0),
+                -row[0],
+                row[1]["id"],
+            ),
+        )
+    else:
+        pool = sorted(candidates, key=lambda row: (-row[0], row[1]["id"]))
     selected = []
     total = 0
 

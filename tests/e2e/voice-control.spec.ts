@@ -42,7 +42,7 @@ async function fetchCoreCurrentTrackId(stack: CadenceE2eStack): Promise<string |
   return body.data?.playback?.trackId ?? body.data?.playback?.track?.id ?? currentEntry?.trackId
 }
 
-test('PWA voice control: gated on rec engine, Hold-to-Talk -> /v1/voice-query -> immediate auto-play + Undo toast', async ({
+test('PWA Ask Cadence: 2-state flow, clean header, filter replacement, auto-play + Undo, and browse_results non-hijack', async ({
   browser,
 }) => {
   const stack = await startCadenceStack()
@@ -54,8 +54,8 @@ test('PWA voice control: gated on rec engine, Hold-to-Talk -> /v1/voice-query ->
   })
   const page = await context.newPage()
 
-  let voiceQueryBytes = 0
-  let voiceQueryContentType = ''
+  let transcribeBytes = 0
+  let transcribeMode: 'direct' | 'browse' = 'direct'
   let pairCount = 0
 
   await context.route(`${MOCK_REC_ORIGIN}/v1/**`, async (route) => {
@@ -81,36 +81,69 @@ test('PWA voice control: gated on rec engine, Hold-to-Talk -> /v1/voice-query ->
       })
       return
     }
-    if (req.url().endsWith('/v1/voice-query')) {
+    if (req.url().endsWith('/v1/transcribe')) {
       const buf = req.postDataBuffer()
-      voiceQueryBytes = buf ? buf.byteLength : 0
-      voiceQueryContentType = req.headers()['content-type'] || ''
+      transcribeBytes = buf ? buf.byteLength : 0
+      const transcript =
+        transcribeMode === 'direct' ? 'Play Variation 02' : 'latest Goldberg Variations'
       await route.fulfill({
         status: 200,
         headers: corsHeaders,
-        body: JSON.stringify({
-          library: stack.coreLibraryId,
-          as_of: '2026-12-21',
-          transcript: 'Play Variation 02',
-          action: 'play_now',
-          parse_kind: 'grounded_entity',
-          confidence_tier: 'high',
-          confidence_score: 0.95,
-          parser: 'rules',
-          interpretation: { mode: 'search', title: 'Variation 02' },
-          results: [
-            {
-              id: 'trk_gb_3',
-              title: 'Variation 02',
-              album: 'Goldberg Variations',
-              edition_badge: 'DSD64',
-              reasons: ['title: Variation 02', 'DSD64'],
-            },
-          ],
-          other_editions: [],
-          alternatives: [],
-        }),
+        body: JSON.stringify({ transcript }),
       })
+      return
+    }
+    if (req.url().endsWith('/v1/query')) {
+      if (transcribeMode === 'direct') {
+        await route.fulfill({
+          status: 200,
+          headers: corsHeaders,
+          body: JSON.stringify({
+            library: stack.coreLibraryId,
+            as_of: '2026-12-21',
+            action: 'play_now',
+            parse_kind: 'grounded_entity',
+            resolution_mode: 'direct_track',
+            confidence_tier: 'high',
+            confidence_score: 0.95,
+            parser: 'rules',
+            interpretation: { mode: 'search', title: 'Variation 02' },
+            results: [
+              {
+                id: 'trk_gb_3',
+                title: 'Variation 02',
+                album: 'Goldberg Variations',
+                edition_badge: 'DSD64',
+                reasons: ['title: Variation 02', 'DSD64'],
+              },
+            ],
+            other_editions: [],
+            alternatives: [],
+          }),
+        })
+      } else {
+        await route.fulfill({
+          status: 200,
+          headers: corsHeaders,
+          body: JSON.stringify({
+            library: stack.coreLibraryId,
+            as_of: '2026-12-21',
+            action: 'play_now',
+            parse_kind: 'facets',
+            resolution_mode: 'browse_results',
+            confidence_tier: 'high',
+            confidence_score: 0.96,
+            parser: 'rules',
+            interpretation: { mode: 'search', sort: 'latest' },
+            results: [
+              { id: 'trk_gb_2', title: 'Variation 01', album: 'Goldberg Variations', reasons: ['Latest'] },
+              { id: 'trk_gb_3', title: 'Variation 02', album: 'Goldberg Variations', reasons: ['Latest'] },
+            ],
+            other_editions: [],
+            alternatives: [],
+          }),
+        })
+      }
       return
     }
     await route.fulfill({ status: 404, headers: corsHeaders, body: '{"error":"not found"}' })
@@ -129,9 +162,8 @@ test('PWA voice control: gated on rec engine, Hold-to-Talk -> /v1/voice-query ->
     await expect(page.locator('body')).toContainText('ROSE-RS130')
 
     // Gating: without a paired Recommendation Engine, the voice mic button is NOT shown.
-    await expect(page.getByRole('button', { name: /Ask for music/i })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /Ask Cadence/i })).toHaveCount(0)
 
-    // Configure Recommendation Engine origin and fire the event-driven host change event.
     await page.evaluate((origin) => {
       window.localStorage.setItem('cadence.recommendation.host.v1', origin)
       window.dispatchEvent(
@@ -139,51 +171,45 @@ test('PWA voice control: gated on rec engine, Hold-to-Talk -> /v1/voice-query ->
       )
     }, MOCK_REC_ORIGIN)
 
-    // Voice button becomes visible once paired.
-    const askBtn = page.getByRole('button', { name: /Ask for music/i })
+    const askBtn = page.getByRole('button', { name: /Ask Cadence/i })
     await expect(askBtn).toBeVisible()
     expect(pairCount).toBeGreaterThanOrEqual(1)
 
-    // Start Variation 01 (trk_gb_2) through the PWA so coreSnapshot.revision is current,
-    // enabling Undo verification after immediate voice auto-play interrupts it.
+    // Start Variation 01 (trk_gb_2) so Undo verification works cleanly.
     const mobileSearch = page.getByLabel('Search library')
     await mobileSearch.fill('Variation 01')
     await page.getByRole('button', { name: 'Play Variation 01', exact: true }).first().click()
     await expect.poll(() => fetchCoreCurrentTrackId(stack), { timeout: 15_000 }).toBe('trk_gb_2')
     await expect.poll(() => stack.rs130.getState().transportState, { timeout: 15_000 }).toBe('PLAYING')
-    await expect(page.getByRole('button', { name: 'Expand Now Playing' })).toBeVisible()
-    await mobileSearch.clear()
 
-    // Open voice request sheet and perform a Hold-to-Talk gesture (>= 350ms).
+    // 1. Direct single-song voice request: opens directly into Listening without clutter.
     await askBtn.click()
-    const micBtn = page.getByRole('button', { name: 'Hold to talk' })
-    await expect(micBtn).toBeVisible()
+    await expect(page.getByText('Listening...')).toBeVisible()
+    await expect(page.getByRole('button', { name: /Change IP/i })).toHaveCount(0)
+    await expect(page.getByText(/Mixed speech/i)).toHaveCount(0)
+    const finishBtn = page.getByRole('button', { name: 'Tap to finish' })
+    await page.waitForTimeout(600)
+    await finishBtn.click()
 
-    const box = await micBtn.boundingBox()
-    expect(box).not.toBeNull()
-    await page.mouse.move(box!.x + box!.width / 2, box!.y + box!.height / 2)
-    await page.mouse.down()
-    await page.waitForTimeout(650)
-    await page.mouse.up()
-
-    // Verify binary PCM audio reached single-round-trip /v1/voice-query
-    await expect.poll(() => voiceQueryBytes, { timeout: 15_000 }).toBeGreaterThan(100)
-    expect(voiceQueryContentType).toContain('application/octet-stream')
-
-    // Verify immediate auto-play on cadence-headless + reversible Undo / Not this? toast
-    await expect
-      .poll(() => fetchCoreCurrentTrackId(stack), { timeout: 15_000 })
-      .toBe('trk_gb_3')
-    await expect(page.locator('body')).toContainText('Playing Variation 02')
+    await expect.poll(() => transcribeBytes, { timeout: 15_000 }).toBeGreaterThan(100)
+    await expect.poll(() => fetchCoreCurrentTrackId(stack), { timeout: 15_000 }).toBe('trk_gb_3')
+    await expect(mobileSearch).toHaveValue('Play Variation 02')
     const undoBtn = page.getByRole('button', { name: 'Undo' })
     await expect(undoBtn).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Not this?' })).toBeVisible()
-
-    // Clicking Undo restores the previously playing track (trk_gb_2)
     await undoBtn.click()
-    await expect
-      .poll(() => fetchCoreCurrentTrackId(stack), { timeout: 15_000 })
-      .toBe('trk_gb_2')
+    await expect.poll(() => fetchCoreCurrentTrackId(stack), { timeout: 15_000 }).toBe('trk_gb_2')
+
+    // 2. Browse multi-result voice request: replaces search filter without hijacking playback.
+    transcribeMode = 'browse'
+    await askBtn.click()
+    await expect(page.getByText('Listening...')).toBeVisible()
+    await page.waitForTimeout(600)
+    await page.getByRole('button', { name: 'Tap to finish' }).click()
+
+    await expect(mobileSearch).toHaveValue('latest Goldberg Variations')
+    await expect(page.locator('body')).toContainText('Variation 01')
+    await expect(page.locator('body')).toContainText('Variation 02')
+    expect(await fetchCoreCurrentTrackId(stack)).toBe('trk_gb_2')
   } finally {
     await context.close()
     await stack.stop()

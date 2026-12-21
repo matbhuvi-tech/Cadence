@@ -13,7 +13,7 @@ import {
 } from './catalogFilters';
 import { AlbumDetailPane, AlbumModal } from './AlbumModal';
 
-import { MobileTracks, type SearchPage } from './MobileTracks';
+import { MobileTracks, type AiFallbackTrack, type SearchPage } from './MobileTracks';
 
 type BrowseBy = 'tracks' | 'albums' | 'artists' | 'composers' | 'performers';
 
@@ -22,6 +22,14 @@ const EMPTY_DIRECTORY: { name: string; count: number }[] = [];
 interface CatalogViewProps {
   askMusic?: (query: string) => React.ReactNode;
   searchPage?: SearchPage;
+  searchQuery?: string;
+  onSearchQueryChange?: (q: string) => void;
+  aiMatchedTrackIds?: ReadonlySet<string> | null;
+  aiFallbackTracks?: AiFallbackTrack[];
+  aiFilterVersion?: number;
+  sortBy?: SortBy;
+  onChangeSortBy?: (sort: SortBy) => void;
+  onSubmitNaturalSearch?: (query: string) => void;
   resultSelection?: (ids: string[], play: boolean) => Promise<boolean>;
   loadFullCatalog?: () => Promise<void>;
   token: string;
@@ -89,7 +97,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   activeTrackPath = null,
   isPlaybackPlaying = false,
   selectedRelease: controlledSelectedRelease,
-  onSelectRelease, askMusic, searchPage, loadFullCatalog, resultSelection,
+  onSelectRelease, askMusic, searchPage, searchQuery: controlledSearchQuery, onSearchQueryChange,
+  aiMatchedTrackIds = null, aiFallbackTracks, aiFilterVersion = 0,
+  sortBy: controlledSortBy, onChangeSortBy, onSubmitNaturalSearch,
+  loadFullCatalog, resultSelection,
   artistFilter: controlledArtistFilter,
   onChangeArtistFilter,
   onPlayRelease,
@@ -130,7 +141,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [browseBy, setBrowseBy] = useState<BrowseBy>('albums');
   const [selectedPerformer, setSelectedPerformer] = useState<string | null>(null);
   const [trackAction, setTrackAction] = useState<{ key: string; pending: boolean; message: string; error: boolean } | null>(null);
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [internalSearchQuery, setInternalSearchQuery] = useState<string>('');
+  const searchQuery = controlledSearchQuery !== undefined ? controlledSearchQuery : internalSearchQuery;
+  const setSearchQuery = onSearchQueryChange ?? setInternalSearchQuery;
   const beforeSearch = React.useRef<BrowseBy>('albums');
   const [loadingFull, setLoadingFull] = useState(false);
   const changeSearch = (value: string) => {
@@ -142,8 +155,18 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     setSearchQuery(value);
   };
   const [facets, setFacets] = useState<CatalogFacets>({});
-  const [sortBy, setSortBy] = useState<SortBy>('year_desc');
+  const [internalSortBy, setInternalSortBy] = useState<SortBy>('year_desc');
+  const sortBy = controlledSortBy !== undefined ? controlledSortBy : internalSortBy;
+  const setSortBy = onChangeSortBy ?? setInternalSortBy;
   const [isFilterShelfOpen, setIsFilterShelfOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (aiFilterVersion > 0) {
+      setBrowseBy('tracks');
+      setSelectedPerformer(null);
+      setFacets({});
+    }
+  }, [aiFilterVersion]);
   const [internalSelectedRelease, setInternalSelectedRelease] = useState<DbRelease | null>(null);
   const [internalArtistFilter, setInternalArtistFilter] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(100);
@@ -357,7 +380,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               id="remote-library-search" aria-label="Search library" placeholder="Search tracks, albums, artists…"
               value={searchQuery}
               onChange={(e) => changeSearch(e.target.value)}
-              onKeyDown={e => { if (e.key === "Escape") changeSearch("") }}
+              onKeyDown={e => {
+                if (e.key === 'Escape') changeSearch('');
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && searchQuery.trim() && onSubmitNaturalSearch) {
+                  e.preventDefault();
+                  onSubmitNaturalSearch(searchQuery.trim());
+                }
+              }}
               className="min-h-12 w-full bg-zinc-900/90 border border-zinc-800 rounded-xl pl-9 pr-28 py-2 text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-[#D4AF37]/60"
             />
             <div className="absolute right-2 flex items-center gap-1">
@@ -453,6 +482,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           {trackAction?.error && <p role="alert" className="px-3 text-rose-300">{trackAction.message}</p>}
           <MobileTracks key={searchQuery} query={searchQuery} token={token} baseUrl={baseUrl} engineKind={engineKind}
             releases={releases} tracks={coreTracksByRelease} searchPage={searchPage} incomplete={catalogIncomplete}
+            aiMatchedTrackIds={aiMatchedTrackIds} aiFallbackTracks={aiFallbackTracks} sortBy={sortBy}
             resultSelection={resultSelection} onToast={onTriggerToast}
             open={setSelectedRelease} act={runTrackAction} pending={trackAction?.pending} active={activeTrackPath} />
         </> : (

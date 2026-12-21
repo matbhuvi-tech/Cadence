@@ -35,14 +35,15 @@ import { IngestionResult } from './services/libraryImporter'
 import { LeftRail } from './components/LeftRail/LeftRail'
 import { FacetSelections } from './components/LeftRail/FacetedFilters'
 import { DataCanvas, CanvasViewMode } from './components/CenterStage/DataCanvas'
-import { EntityTab } from './components/CenterStage/AlbumCoverGrid'
+import { EntityTab, type SortBy } from './components/CenterStage/AlbumCoverGrid'
 import { resolveCurateTargetTrack } from './core/scopeUtils'
 import { RightPanelTab } from './components/RightPanel/RightPanel'
 import { UnifiedRightSidebar } from './components/RightPanel/UnifiedRightSidebar'
 import { OmniCommandBar, CommandItem } from './components/CommandBar/OmniCommandBar'
 import { TwoPhaseCommitModal } from './components/Modals/TwoPhaseCommitModal'
 import { BatchRuleModal } from './components/Modals/BatchRuleModal'
-import { AskMusicModal, type PreviewResponse } from './components/Modals/AskMusicModal'
+import { AskMusicModal, shouldAutoExecutePreview, type PreviewResponse } from './components/Modals/AskMusicModal'
+import { postRecommendationService, readRecommendationHost } from './services/recommendationSettings'
 import { SidecarExportModal } from './components/Modals/SidecarExportModal'
 import { ImportLibraryModal } from './components/Modals/ImportLibraryModal'
 import { BatchDiffTracksModal } from './components/Modals/BatchDiffTracksModal'
@@ -338,6 +339,8 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   const [albumDisplayMode, setAlbumDisplayMode] = useState<AlbumDisplayMode>('album_first')
   const [searchQuery, setSearchQuery] = useState('')
   const libraryQuery = React.useDeferredValue(searchQuery)
+  const [aiSearchFilter, setAiSearchFilter] = useState<{ query: string; trackIds: Set<string> } | null>(null)
+  const [canvasSortBy, setCanvasSortBy] = useState<SortBy>('year_desc')
   const [facets, setFacets] = useState<FacetSelections>({})
   const [activeTriageFilter, setActiveTriageFilter] = useState<string | undefined>()
   const [selectedMountId, setSelectedMountId] = useState<string | undefined>()
@@ -361,6 +364,8 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     setSelectedMountId(undefined)
     setSelectedFolderFilter(undefined)
     setSearchQuery('')
+    setAiSearchFilter(null)
+    setCanvasSortBy('year_desc')
     setFacets({})
     setActiveCoverTab('albums')
   }, [activeEngineKey, engineState.view.session.activeEpoch])
@@ -1015,19 +1020,27 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
         storageMounts,
       })
     }
-    const filterState: FacetFilterState = {
-      searchQuery: libraryQuery,
-      formatFilter: facets.format,
-      eraFilter: facets.era,
-      composerFilter: facets.composer,
-      languageFilter: facets.language,
-      genreFilter: facets.genre,
-      genreExact: facets.genreExact,
-      ensembleFilter: facets.ensemble,
-      masteringFilter: facets.mastering,
-      storageMountFilter: selectedMountId,
+    let result: Track[]
+    if (aiSearchFilter && libraryQuery.trim() && libraryQuery.trim() === aiSearchFilter.query.trim()) {
+      result = tracks.filter((t) => aiSearchFilter.trackIds.has(t.id))
+      if (selectedMountId) {
+        result = result.filter((t) => t.storageMountId === selectedMountId)
+      }
+    } else {
+      const filterState: FacetFilterState = {
+        searchQuery: libraryQuery,
+        formatFilter: facets.format,
+        eraFilter: facets.era,
+        composerFilter: facets.composer,
+        languageFilter: facets.language,
+        genreFilter: facets.genre,
+        genreExact: facets.genreExact,
+        ensembleFilter: facets.ensemble,
+        masteringFilter: facets.mastering,
+        storageMountFilter: selectedMountId,
+      }
+      result = graphEngine.filterTracks(filterState, tracks, releases)
     }
-    let result = graphEngine.filterTracks(filterState, tracks, releases)
     if (selectedFolderFilter) {
       result = result.filter((t) => (t.filePath || '').replace(/\\/g, '/').startsWith(selectedFolderFilter))
     }
@@ -1045,7 +1058,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       result = result.filter((t) => favoriteReleaseIds.has(t.releaseId))
     }
     return result
-  }, [isCoreActive, topMode, libraryQuery, facets, selectedMountId, selectedFolderFilter, tracks, releases, works, auditIssues, storageMounts, stagedReleaseIds])
+  }, [isCoreActive, topMode, libraryQuery, aiSearchFilter, facets, selectedMountId, selectedFolderFilter, tracks, releases, works, auditIssues, storageMounts, stagedReleaseIds])
 
   // 2. Dynamic hygiene diagnostics & health score scoped to the active grid slice
   const scopedAuditResult = useMemo(() => {
@@ -2232,7 +2245,60 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                   onAlbumDisplayModeChange={setAlbumDisplayMode}
                   searchQuery={searchQuery}
                   resultsQuery={libraryQuery}
-                  onSearchChange={setSearchQuery}
+                  sortBy={canvasSortBy}
+                  onSortByChange={setCanvasSortBy}
+                  onSearchChange={(q) => {
+                    setSearchQuery(q)
+                    if (!q.trim()) setAiSearchFilter(null)
+                  }}
+                  onSubmitNaturalSearch={
+                    isCoreActive && activeCoreSnapshot && recAvailability.paired
+                      ? async (queryText) => {
+                          const recHost = readRecommendationHost()
+                          if (!recHost) return
+                          try {
+                            const currentId = activeCoreSnapshot.queue.entries.find(
+                              (e) => e.entryId === activeCoreSnapshot.queue.currentEntryId,
+                            )?.trackId
+                            const data = await postRecommendationService<PreviewResponse>(recHost, 'query', {
+                              body: JSON.stringify({
+                                version: 1,
+                                text: queryText,
+                                current: currentId,
+                                exclude: [],
+                              }),
+                            })
+                            const ids = Array.from(
+                              new Set([
+                                ...data.results.map((r) => r.id),
+                                ...(data.other_editions ?? []).map((e) => e.id),
+                              ]),
+                            )
+                            setSearchQuery(queryText)
+                            setAiSearchFilter(ids.length > 0 ? { query: queryText, trackIds: new Set(ids) } : null)
+                            setFacets({})
+                            setActiveTriageFilter(undefined)
+                            setSelectedAlbumId(null)
+                            setSelectedArtist(null)
+                            setSelectedComposer(null)
+                            setCanvasSortBy('year_desc')
+                            setViewMode('virtual_table')
+                            if (shouldAutoExecutePreview(data) && data.library === activeCoreSnapshot.libraryId) {
+                              const byId = new Map(coreCatalogTracks.map((t) => [t.id, t]))
+                              const matched = data.results.map((r) => byId.get(r.id)).filter((t): t is Track => Boolean(t))
+                              if (matched.length === data.results.length && matched.length > 0) {
+                                const action = data.action ?? 'play_now'
+                                if (action === 'play_now') void playTrack(matched[0], matched)
+                                else if (action === 'play_next') playNext(matched)
+                                else if (action === 'queue_append') addToQueue(matched)
+                              }
+                            }
+                          } catch {
+                            // Keep local substring search active if recommendation query fails.
+                          }
+                        }
+                      : undefined
+                  }
                   onAskMusic={
                     isCoreActive && activeCoreSnapshot && recAvailability.paired
                       ? () => setIsAskMusicOpen(true)
@@ -2277,6 +2343,8 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                     setSelectedMountId(undefined)
                     setSelectedFolderFilter(undefined)
                     setSearchQuery('')
+                    setAiSearchFilter(null)
+                    setCanvasSortBy('year_desc')
                     if (tracks.length > 0 && graphEngine.getAllTracks().length === 0) {
                       graphEngine.loadCustomLibrary({
                         tracks: catalogTracks,
@@ -2742,8 +2810,24 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
               (e) => e.entryId === activeCoreSnapshot.queue.currentEntryId,
             )?.trackId
           }
-          queuedTrackIds={activeCoreSnapshot.queue.entries.map((e) => e.trackId)}
           catalogTracks={coreCatalogTracks}
+          onApplySearchFilter={({ query, trackIds, sortBy }) => {
+            setSearchQuery(query)
+            setAiSearchFilter(trackIds.length > 0 ? { query, trackIds: new Set(trackIds) } : null)
+            setFacets({})
+            setActiveTriageFilter(undefined)
+            setSelectedAlbumId(null)
+            setSelectedArtist(null)
+            setSelectedComposer(null)
+            setCanvasSortBy(sortBy)
+            setViewMode('virtual_table')
+            if (trackIds.length === 0) {
+              requestAnimationFrame(() => {
+                const input = document.getElementById('library-search') as HTMLInputElement | null
+                input?.focus()
+              })
+            }
+          }}
           onAddToQueue={(tracksToQueue) => addToQueue(tracksToQueue)}
           onPlayNow={(tracksToPlay) => {
             if (tracksToPlay.length > 0) {

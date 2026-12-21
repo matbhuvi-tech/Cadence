@@ -10,11 +10,14 @@ vi.mock('../platform/cadenceBridge', () => ({
 
 import {
   RECOMMENDATION_CERT_FP_STORAGE_KEY,
+  RECOMMENDATION_VOICE_LANG_STORAGE_KEY,
   pairRecommendationService,
   postRecommendation,
   readRecommendationCertFingerprint,
+  readRecommendationVoiceLanguage,
   writeRecommendationCertFingerprint,
   writeRecommendationHost,
+  writeRecommendationVoiceLanguage,
 } from './recommendationSettings';
 
 describe('recommendationSettings TLS pinning & transport', () => {
@@ -49,6 +52,15 @@ describe('recommendationSettings TLS pinning & transport', () => {
     writeRecommendationCertFingerprint('https://192.168.1.50:8443', fp2);
     writeRecommendationHost('');
     expect(window.localStorage.getItem(RECOMMENDATION_CERT_FP_STORAGE_KEY)).toBeNull();
+  });
+
+  it('always defaults and normalizes spoken voice recognition language to English', () => {
+    expect(readRecommendationVoiceLanguage()).toBe('en');
+    expect(writeRecommendationVoiceLanguage('ta')).toBe('en');
+    expect(window.localStorage.getItem(RECOMMENDATION_VOICE_LANG_STORAGE_KEY)).toBe('en');
+    expect(readRecommendationVoiceLanguage()).toBe('en');
+    expect(writeRecommendationVoiceLanguage('')).toBe('en');
+    expect(readRecommendationVoiceLanguage()).toBe('en');
   });
 
   it('uses TOFU on first native Android /v1/pair and pins the observed certificate', async () => {

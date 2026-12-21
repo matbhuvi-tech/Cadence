@@ -35,7 +35,10 @@ import {
   formatRecommendationHostDisplay,
   pairRecommendationService,
   readRecommendationHost,
+  readRecommendationVoiceLanguage,
   writeRecommendationHost,
+  writeRecommendationVoiceLanguage,
+  type RecommendationVoiceLanguage,
 } from '../../services/recommendationSettings';
 import {
   buildMobileSupportReport,
@@ -144,6 +147,9 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
   );
   const [recTesting, setRecTesting] = useState(false);
   const [recStatus, setRecStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [voiceLanguage, setVoiceLanguage] = useState<RecommendationVoiceLanguage>(() =>
+    readRecommendationVoiceLanguage(),
+  );
 
   const runChecks = useCallback(async () => {
     setIsChecking(true);
@@ -164,6 +170,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     const savedRec = readRecommendationHost();
     setRecSavedOrigin(savedRec);
     setRecHostInput(formatRecommendationHostDisplay(savedRec));
+    setVoiceLanguage(readRecommendationVoiceLanguage());
     setRecStatus(null);
   }, [isOpen]);
 
@@ -949,6 +956,24 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
                 </p>
               )}
             </form>
+            <div className="border-t border-zinc-800/80 pt-3 flex flex-col gap-1.5">
+              <label htmlFor="mobile-rec-voice-lang" className="text-xs font-medium text-zinc-200">
+                Voice Recognition Language
+              </label>
+              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                Voice requests are transcribed in English (Latin script) to match library tags and movie names.
+              </p>
+              <select
+                id="mobile-rec-voice-lang"
+                aria-label="Spoken language"
+                value={voiceLanguage}
+                disabled
+                onChange={(e) => setVoiceLanguage(writeRecommendationVoiceLanguage(e.target.value))}
+                className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-700 px-3 text-xs text-zinc-200 disabled:opacity-80 focus:outline-none focus:border-[#D4AF37]"
+              >
+                <option value="en">English (Latin script)</option>
+              </select>
+            </div>
           </div>
 
           {/* Android Lock-Screen & Battery Controls */}

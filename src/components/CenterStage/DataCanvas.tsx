@@ -45,7 +45,10 @@ interface DataCanvasProps {
   onAlbumDisplayModeChange?: (mode: AlbumDisplayMode) => void
   resultsQuery?: string
   searchQuery: string
+  sortBy?: SortBy
+  onSortByChange?: (sort: SortBy) => void
   onAskMusic?: () => void
+  onSubmitNaturalSearch?: (query: string) => void
   onSearchChange: (q: string) => void
 
   works: Work[]
@@ -257,7 +260,10 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   onAlbumDisplayModeChange,
   searchQuery,
   resultsQuery = searchQuery,
+  sortBy: controlledSortBy,
+  onSortByChange,
   onAskMusic,
+  onSubmitNaturalSearch,
   onSearchChange,
   works,
   releases,
@@ -315,7 +321,9 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
   const activeCoverTab = propActiveCoverTab ?? internalActiveCoverTab
   const setActiveCoverTab = onActiveCoverTabChange ?? setInternalActiveCoverTab
 
-  const [coverSortBy, setCoverSortBy] = useState<SortBy>('year_desc')
+  const [internalCoverSortBy, setInternalCoverSortBy] = useState<SortBy>('year_desc')
+  const coverSortBy = controlledSortBy ?? internalCoverSortBy
+  const setCoverSortBy = onSortByChange ?? setInternalCoverSortBy
   const [coverCardSize, setCoverCardSize] = useState<CardSize>('standard')
   const previousBrowse = useRef<{ mode: CanvasViewMode; tab: EntityTab; album?: string | null } | null>(null)
   const changeQuery = (text: string) => {
@@ -544,12 +552,17 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
             onChange={e => changeQuery(e.target.value)}
             onKeyDown={e => {
               if (e.key === 'Escape') { e.stopPropagation(); if (searchQuery) changeQuery(''); else e.currentTarget.blur() }
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing && searchQuery.trim()) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && searchQuery.trim()) {
                 const intent = parseFacetTokens(searchQuery)
-                if (intent && onFacetChange) {
+                if (intent && onFacetChange && !onSubmitNaturalSearch) {
                   onFacetChange({ ...facets, ...intent.facets })
                   onSearchChange(intent.residualQuery)
-                } else if (onAskMusic && resultsQuery === searchQuery && !tracks.length) onAskMusic()
+                } else if (onSubmitNaturalSearch) {
+                  e.preventDefault()
+                  onSubmitNaturalSearch(searchQuery.trim())
+                } else if (onAskMusic && resultsQuery === searchQuery && !tracks.length) {
+                  onAskMusic()
+                }
               }
             }} />
           {searchQuery ? <button title="Clear search" onClick={() => changeQuery('')}><X className="w-4" /></button> :
@@ -917,6 +930,7 @@ export const DataCanvas: React.FC<DataCanvasProps> = ({
               <div className="w-full h-full max-w-[2000px] mx-auto flex flex-col min-h-0">
                 <VirtualDataTable
                   query={resultsQuery}
+                  sortBy={coverSortBy}
                   tracks={tracks}
                   releases={releases}
                   albumDisplayMode={albumDisplayMode}

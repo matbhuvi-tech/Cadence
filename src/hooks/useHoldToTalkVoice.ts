@@ -219,6 +219,13 @@ export function useHoldToTalkVoice({
     }
   }, [cancel, clearCapTimer, maxDurationMs, stopRecorderAndStream, updateMode])
 
+  const startLatched = useCallback(() => {
+    if (modeRef.current !== 'idle') return;
+    pointerActiveRef.current = false;
+    pendingStopOnStartRef.current = false;
+    void startCapture();
+  }, [startCapture]);
+
   const finishRecording = useCallback(() => {
     pointerActiveRef.current = false
     if (modeRef.current === 'starting') {
@@ -282,6 +289,7 @@ export function useHoldToTalkVoice({
     isBusy: mode !== 'idle',
     onMicPointerDown,
     onMicPointerUp,
+    startLatched,
     finishRecording,
     cancel,
   }

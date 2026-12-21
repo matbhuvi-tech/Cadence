@@ -1,5 +1,21 @@
 # Issue Log
 
+## Ask Cadence 2-State Voice UX, Settings Consolidation & Native Album-Grouped Search Filtering
+
+- **Branch:** `feat/ask-cadence-voice-search-ux`
+- **Reported behavior:**
+  1. The `Ask for music` modal cluttered voice input with `Settings`, `Change IP`, raw `lib_<hash>` IDs, and an `Auto · Mixed speech` dropdown (even though Recommendation Engine IP mapping already lives in Settings).
+  2. Asking `"latest songs by Sai Abhyankar"` auto-played a single song from `"Karuppu"` instead of showing all matching albums sorted newest-first in the existing Album-Grouped view.
+  3. The Desktop toolbar showed `Sort: Year (Newest First)`, but `VirtualDataTable` ignored `coverSortBy` and grouped albums in raw scan order; Mobile `MobileTracks` similarly lacked `year_desc` album sorting and AI filter binding.
+- **Root cause:**
+  1. `intent.py` and `llm_intent.py` did not parse `"latest"`/`"newest"`/`"recent"` recency modifiers, `engine.py` did not sort `search` results by `era_year`/`release_year` descending or cluster phonetic artist spellings / match composer+singer cross-role, and `preview()` did not emit a `resolution_mode` distinguishing single-song / single-album / curated-session auto-play from multi-album browse queries.
+  2. Desktop/Mobile voice UIs used a cramped custom dialog with inline settings, tokens, and flat result lists instead of a clean 2-state `Listening...` → `Finding your music` card that always populates and replaces the original search bar filter in the native Album-Grouped view.
+- **Expected behavior:**
+  1. Settings holds Recommendation Engine IP and `Spoken Language` (`Auto · Mixed speech`, `தமிழ்`, `English`).
+  2. Tapping the Search bar mic icon launches `Ask Cadence` directly into State 1 (`Listening...` / `Tap to finish`) → State 2 (`Finding your music` + live transcript + `✓ Voice captured`).
+  3. Every resolved voice request replaces the original search bar filter; multi-album / `"latest"` / artist queries never hijack playback and instead display in the native Album-Grouped view sorted `Year (Newest First)`.
+- **Status:** Verified and merged to `main`.
+
 ## Voice Control v2 — Closed-Catalogue Entity Linking, LLM Guardrails & Hold-to-Talk UX
 
 - **Branch:** `feat/voice-control-v2`

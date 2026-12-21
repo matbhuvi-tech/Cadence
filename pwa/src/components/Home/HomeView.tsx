@@ -20,6 +20,8 @@ interface HomeViewProps {
   onOpenNowPlaying: () => void;
   onOpenQueue: () => void;
   onOpenLibrary: () => void;
+  savedMixesCount?: number;
+  onOpenSavedMixes?: () => void;
   onManageFolders?: () => void;
 }
 
@@ -114,6 +116,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onOpenNowPlaying,
   onOpenQueue,
   onOpenLibrary,
+  savedMixesCount = 0,
+  onOpenSavedMixes,
   onManageFolders,
 }) => {
   const releaseById = useMemo(
@@ -172,13 +176,24 @@ export const HomeView: React.FC<HomeViewProps> = ({
               : 'Your listening room'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onOpenLibrary}
-          className="min-h-[44px] px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
-        >
-          Browse Library
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {savedMixesCount > 0 && onOpenSavedMixes && (
+            <button
+              type="button"
+              onClick={onOpenSavedMixes}
+              className="min-h-[44px] px-3 rounded-xl bg-zinc-900 border border-[#D4AF37]/40 hover:bg-zinc-800 text-xs font-medium text-[#D4AF37]"
+            >
+              Saved mixes ({savedMixesCount})
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenLibrary}
+            className="min-h-[44px] px-3.5 rounded-xl bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-xs font-medium text-zinc-200"
+          >
+            Browse Library
+          </button>
+        </div>
       </div>
 
       {/* Session / Up Next Card */}

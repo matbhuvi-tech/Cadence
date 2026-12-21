@@ -76,6 +76,11 @@ INTENT_SCHEMA = {
             "enum": ["calm", "happy", "sad", "romantic", "melody", None],
             "description": "Explicitly requested mood, or null.",
         },
+        "sort": {
+            "type": ["string", "null"],
+            "enum": ["latest", None],
+            "description": "Set to 'latest' only when the user asks for latest, newest, or recent songs.",
+        },
         "use_current_seed": {
             "type": "boolean",
             "description": "True only for 'like this' / 'similar to current' requests.",
@@ -167,6 +172,7 @@ def build_system_prompt(snapshot=None):
         "- If the user asks for songs not heard in N months/days or 'rediscover', set mode='rediscover' and min_days.\n"
         "- If the user asks for a mix/playlist/session or specifies duration/limit without a specific title, use mode='mix'.\n"
         "- For decades (e.g. 80s / eighties), set years=[1980, 1989].\n"
+        "- If the user asks for latest, newest, or recent songs, set sort='latest'.\n"
         f"{_FEW_SHOT_EXAMPLES}"
     )
 
@@ -321,6 +327,9 @@ def normalize_llm_intent(parsed, current=None, exclude=None, raw_text=None, snap
     min_days = parsed.get("min_days")
     if type(min_days) is int and min_days >= 1:
         q["min_days"] = min_days
+
+    if parsed.get("sort") == "latest":
+        q["sort"] = "latest"
 
     if q["mode"] == "mix" and "seconds" not in q and "limit" not in q:
         q["mode"] = "recommend"

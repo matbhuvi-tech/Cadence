@@ -11,7 +11,10 @@ import {
   formatRecommendationHostDisplay,
   postRecommendationService,
   readRecommendationHost,
+  readRecommendationVoiceLanguage,
   writeRecommendationHost,
+  writeRecommendationVoiceLanguage,
+  type RecommendationVoiceLanguage,
 } from '../../services/recommendationSettings'
 import { LocalRecommendationManager } from './LocalRecommendationManager'
 import {
@@ -79,6 +82,9 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
   )
   const [recTesting, setRecTesting] = useState(false)
   const [recStatus, setRecStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
+  const [voiceLanguage, setVoiceLanguage] = useState<RecommendationVoiceLanguage>(() =>
+    readRecommendationVoiceLanguage(),
+  )
 
   useEffect(() => {
     if (isOpen) {
@@ -86,6 +92,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
       const saved = readRecommendationHost()
       setRecSavedOrigin(saved)
       setRecHostInput(formatRecommendationHostDisplay(saved))
+      setVoiceLanguage(readRecommendationVoiceLanguage())
       setRecStatus(null)
     }
   }, [isOpen, engine?.artworkMemoryCapacity])
@@ -486,6 +493,28 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                     </p>
                   )}
                 </form>
+
+                <div className="mt-4 border-t border-white/[0.08] pt-4">
+                  <label
+                    htmlFor={`${baseId}-voice-lang`}
+                    className="mb-1 block text-xs font-medium text-white/80"
+                  >
+                    Voice Recognition Language
+                  </label>
+                  <p className="mb-2 text-[11px] text-white/45">
+                    Voice requests are transcribed in English (Latin script) to match library tags and movie names.
+                  </p>
+                  <select
+                    id={`${baseId}-voice-lang`}
+                    aria-label="Spoken language"
+                    value={voiceLanguage}
+                    disabled
+                    onChange={(e) => setVoiceLanguage(writeRecommendationVoiceLanguage(e.target.value))}
+                    className="w-full rounded-xl border border-white/15 bg-black/50 px-3 py-2 text-xs text-white/80 disabled:opacity-80 focus:border-[#D4AF37]/60 focus:outline-none"
+                  >
+                    <option value="en">English (Latin script)</option>
+                  </select>
+                </div>
               </div>
               <LocalRecommendationManager
                 active={isOpen && activeTab === 'recommendation'}
