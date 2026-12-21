@@ -43,6 +43,17 @@ interface CadenceRemoteNativePlugin {
     body?: string;
     timeoutMs?: number;
   }): Promise<NativeHttpResponse>;
+  recommendationRequest(options: {
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    bodyBase64?: string;
+    contentType?: string;
+    fingerprint?: string;
+    allowTofu?: boolean;
+    timeoutMs?: number;
+  }): Promise<NativeHttpResponse>;
   connectSocket(options: {
     baseUrl: string;
     token: string;
@@ -444,6 +455,20 @@ export async function nativeOrFetchHttp(
       window.clearTimeout(timer);
     }
   }
+}
+
+export async function nativeRecommendationRequest(options: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  bodyBase64?: string;
+  contentType?: string;
+  fingerprint?: string;
+  allowTofu?: boolean;
+  timeoutMs?: number;
+}): Promise<NativeHttpResponse> {
+  return CadenceRemote.recommendationRequest(options);
 }
 
 export async function discoverLanDesktops(

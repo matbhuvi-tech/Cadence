@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.util.Base64;
 import androidx.core.app.NotificationManagerCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -375,6 +376,104 @@ public class CadenceRemotePlugin extends Plugin {
                 out.put("body", "");
                 out.put("errorKind", CadenceRemoteStateHolder.classifyThrowable(e, 0));
                 out.put("observedFingerprint", CadenceRemoteStateHolder.extractObservedFingerprint(e));
+                out.put("errorMessage", e.getMessage() == null ? "Network request failed" : e.getMessage());
+                call.resolve(out);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void recommendationRequest(PluginCall call) {
+        String url = call.getString("url", "");
+        String method = call.getString("method", "POST");
+        JSObject headersObj = call.getObject("headers", new JSObject());
+        String bodyStr = call.getString("body", null);
+        String bodyBase64 = call.getString("bodyBase64", null);
+        String contentTypeArg = call.getString("contentType", null);
+        String fingerprint = call.getString("fingerprint", "");
+        boolean allowTofu = Boolean.TRUE.equals(call.getBoolean("allowTofu", false));
+        int timeoutMs = call.getInt("timeoutMs", 15000);
+
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("url is required");
+            return;
+        }
+        String trimmedUrl = url.trim();
+        Uri uri = Uri.parse(trimmedUrl);
+        String scheme = uri != null && uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+        if (!"https".equals(scheme)) {
+            call.reject("Recommendation Engine requests must use https://.");
+            return;
+        }
+
+        executor.execute(() -> {
+            AtomicReference<String> observedFp = new AtomicReference<>("");
+            String normalizedFp = CadencePinnedStore.normalizeFingerprint(fingerprint);
+            boolean effectiveTofu = CadencePinnedStore.canUseRecommendationTofu(uri, normalizedFp, allowTofu);
+            OkHttpClient client = CadencePinnedStore.buildClient(
+                normalizedFp,
+                effectiveTofu,
+                observedFp,
+                timeoutMs
+            );
+
+            JSObject out = new JSObject();
+            try {
+                Request.Builder reqBuilder = new Request.Builder().url(trimmedUrl);
+                if (headersObj != null) {
+                    Iterator<String> keys = headersObj.keys();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        String v = headersObj.getString(k);
+                        if (v != null) {
+                            reqBuilder.header(k, v);
+                        }
+                    }
+                }
+
+                String ct = contentTypeArg != null && !contentTypeArg.trim().isEmpty()
+                    ? contentTypeArg.trim()
+                    : (bodyStr != null ? "application/json; charset=utf-8" : "application/octet-stream");
+                MediaType mediaType = MediaType.parse(ct);
+                if (mediaType == null) {
+                    mediaType = MediaType.get("application/octet-stream");
+                }
+
+                String upperMethod = method == null ? "POST" : method.toUpperCase(Locale.US);
+                if ("POST".equals(upperMethod)) {
+                    RequestBody rb;
+                    if (bodyBase64 != null && !bodyBase64.isEmpty()) {
+                        byte[] decoded = Base64.decode(bodyBase64, Base64.DEFAULT);
+                        rb = RequestBody.create(decoded, mediaType);
+                    } else if (bodyStr != null) {
+                        rb = RequestBody.create(bodyStr, mediaType);
+                    } else {
+                        rb = RequestBody.create(new byte[0], mediaType);
+                    }
+                    reqBuilder.post(rb);
+                } else {
+                    reqBuilder.get();
+                }
+
+                try (Response resp = client.newCall(reqBuilder.build()).execute()) {
+                    out.put("ok", resp.isSuccessful());
+                    out.put("status", resp.code());
+                    out.put("statusText", resp.message());
+                    out.put("body", resp.body() != null ? resp.body().string() : "");
+                    out.put("errorKind", resp.isSuccessful() ? "ok" : (resp.code() == 401 ? "unauthorized" : "http_error"));
+                    out.put("observedFingerprint", observedFp.get());
+                    call.resolve(out);
+                }
+            } catch (Exception e) {
+                String fp = !observedFp.get().isEmpty()
+                    ? observedFp.get()
+                    : CadenceRemoteStateHolder.extractObservedFingerprint(e);
+                out.put("ok", false);
+                out.put("status", 0);
+                out.put("statusText", "");
+                out.put("body", "");
+                out.put("errorKind", CadenceRemoteStateHolder.classifyThrowable(e, 0));
+                out.put("observedFingerprint", fp);
                 out.put("errorMessage", e.getMessage() == null ? "Network request failed" : e.getMessage());
                 call.resolve(out);
             }

@@ -111,6 +111,24 @@ public final class CadencePinnedStore {
         return false;
     }
 
+    public static boolean canUseRecommendationTofu(Uri uri, String expectedFingerprint, boolean allowTofu) {
+        if (uri == null) return false;
+        return canUseRecommendationTofu(uri.getScheme(), uri.getHost(), expectedFingerprint, allowTofu);
+    }
+
+    public static boolean canUseRecommendationTofu(
+        String scheme,
+        String host,
+        String expectedFingerprint,
+        boolean allowTofu
+    ) {
+        if (!allowTofu) return false;
+        if (!normalizeFingerprint(expectedFingerprint).isEmpty()) return false;
+        String normalizedScheme = scheme == null ? "" : scheme.toLowerCase(Locale.US);
+        String normalizedHost = host == null ? "" : host.toLowerCase(Locale.US);
+        return "https".equals(normalizedScheme) && isPrivateOrLocalHost(normalizedHost);
+    }
+
     public static boolean isPrivateOrLocalHost(String host) {
         if (host == null || host.isEmpty()) return false;
         String h = host.toLowerCase(Locale.US);
@@ -285,10 +303,11 @@ public final class CadencePinnedStore {
             SSLSocketFactory sslSocketFactory = sslContext.getSocketFactory();
 
             long timeout = Math.max(1500L, timeoutMs);
+            long connectTimeout = Math.min(timeout, 10000L);
             return new OkHttpClient.Builder()
                 .sslSocketFactory(sslSocketFactory, pinnedTm)
                 .hostnameVerifier(verifier)
-                .connectTimeout(timeout, TimeUnit.MILLISECONDS)
+                .connectTimeout(connectTimeout, TimeUnit.MILLISECONDS)
                 .readTimeout(timeout, TimeUnit.MILLISECONDS)
                 .writeTimeout(timeout, TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(false)

@@ -14,6 +14,7 @@ import { GuidedVoiceTest } from './GuidedVoiceTest';
 import {
   formatRecommendationHostDisplay,
   normalizeRecommendationHost,
+  postRecommendation,
   readRecommendationHost,
 } from './services/recommendationSettings';
 
@@ -193,26 +194,39 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
   }
 
   async function request(path: string, signal: AbortSignal, body?: string | ArrayBuffer, hostOverride?: string) {
-    let base = '/voice-local';
     if (!localTest) {
       const targetHost = (hostOverride ?? host).trim();
-      const url = new URL(targetHost);
-      if (url.protocol !== 'https:' || url.href !== url.origin + '/')
+      let url: URL;
+      try {
+        url = new URL(targetHost);
+      } catch {
         throw Error('Set your Recommendation Engine IP address in Settings.');
-      base = url.origin;
+      }
+      if (url.protocol !== 'https:' || url.href !== url.origin + '/') {
+        throw Error('Set your Recommendation Engine IP address in Settings.');
+      }
+      const data = await postRecommendation<any>(url.origin, path, {
+        signal,
+        body,
+        headers: path === 'transcribe' && language ? { 'X-Language': language } : undefined,
+        timeoutMs: path === 'pair' ? 15000 : 60000,
+      });
+      signal.throwIfAborted();
+      return data;
     }
+    const base = '/voice-local';
     const headers: Record<string, string> = {
       ...(path === 'transcribe' && language ? { 'X-Language': language } : {}),
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
     };
-    if (localTest && token.trim()) {
+    if (token.trim()) {
       headers.Authorization = 'Bearer ' + token.trim();
     }
     const response = await fetch(base + '/v1/' + path, {
       method: 'POST', body, signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
       headers,
     });
-    if (localTest && response.status >= 500)
+    if (response.status >= 500)
       throw Error('Check that Start-Voice-Test.cmd is running and the model has loaded.');
     const data = await response.json();
     if (!response.ok) throw Error(data.error || 'Check the Windows connection.');

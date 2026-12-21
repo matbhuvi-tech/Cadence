@@ -41,5 +41,20 @@ public class CadencePinnedStoreTest {
         assertEquals("cert_mismatch", CadenceRemoteStateHolder.classifyThrowable(certErr, 0));
         assertEquals(fp.toLowerCase(), CadenceRemoteStateHolder.extractObservedFingerprint(certErr));
     }
+
+    @Test
+    public void recommendationTofuIsRestrictedToUnpinnedPrivateHttps() {
+        assertTrue(CadencePinnedStore.canUseRecommendationTofu("https", "192.168.1.120", "", true));
+        assertTrue(CadencePinnedStore.canUseRecommendationTofu("HTTPS", "studio-pc.local", "   ", true));
+        assertTrue(CadencePinnedStore.canUseRecommendationTofu("https", "10.0.0.5", null, true));
+
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("https", "192.168.1.120", "abcdef", true));
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("https", "192.168.1.120", "", false));
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("https", "example.com", "", true));
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("https", "8.8.8.8", "", true));
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("http", "192.168.1.120", "", true));
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("", "192.168.1.120", "", true));
+        assertFalse(CadencePinnedStore.canUseRecommendationTofu("https", "", "", true));
+    }
 }
 

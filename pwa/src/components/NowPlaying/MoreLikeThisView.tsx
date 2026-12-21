@@ -5,7 +5,7 @@ import type { QueueSessionOptions, QueueSessionResult } from '../../hooks/useRem
 import type { EngineKind, PlaybackStatus } from '../../types/remote';
 import { getArtworkUrl } from '../../services/api';
 import { validateCachedMix } from '../../services/cachedMixes';
-import { readRecommendationHost } from '../../services/recommendationSettings';
+import { postRecommendation, readRecommendationHost } from '../../services/recommendationSettings';
 
 export interface SimilarTrackItem {
   id: string;
@@ -176,13 +176,9 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
     const excludeIds = Array.from(new Set([...queuedIds, ...seenTrackIdsRef.current]));
 
     const querySimilar = async (exclude: string[]): Promise<SimilarPreviewResponse> => {
-      const resp = await fetch(`${host}/v1/query`, {
-        method: 'POST',
+      const typed = await postRecommendation<SimilarPreviewResponse>(host, 'query', {
         signal: controller.signal,
-        credentials: 'omit',
-        redirect: 'error',
-        referrerPolicy: 'no-referrer',
-        headers: { 'Content-Type': 'application/json' },
+        timeoutMs: 60000,
         body: JSON.stringify({
           version: 1,
           mode: 'similar',
@@ -193,11 +189,6 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
           prefer_dsd: true,
         }),
       });
-      const data = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(typeof data.error === 'string' ? data.error : 'Could not load related songs.');
-      }
-      const typed = data as SimilarPreviewResponse;
       if (typed.library && typed.library !== snapshot.libraryId) {
         throw new Error('Library mismatch. Check your Recommendation Engine connection.');
       }

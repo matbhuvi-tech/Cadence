@@ -33,6 +33,7 @@ import { CadenceRemote, isNativeAndroid } from '../../platform/cadenceBridge';
 import { PacingSettings } from './PacingSettings';
 import {
   formatRecommendationHostDisplay,
+  pairRecommendationService,
   readRecommendationHost,
   writeRecommendationHost,
 } from '../../services/recommendationSettings';
@@ -306,20 +307,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     setRecTesting(true);
     setRecStatus(null);
     try {
-      const response = await fetch(`${origin}/v1/pair`, {
-        method: 'POST',
-        credentials: 'omit',
-        redirect: 'error',
-        referrerPolicy: 'no-referrer',
-        headers: { 'Content-Type': 'application/octet-stream' },
-      });
-      const data = (await response.json().catch(() => ({}))) as {
-        library?: string;
-        error?: string;
-      };
-      if (!response.ok) {
-        throw new Error(data.error || `HTTP ${response.status}`);
-      }
+      const data = await pairRecommendationService(origin, undefined, { allowTofu: true });
       setRecStatus({
         kind: 'success',
         text: `Connected · Library: ${data.library || 'ready'} (${origin})`,

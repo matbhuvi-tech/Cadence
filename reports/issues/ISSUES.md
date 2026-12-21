@@ -1,5 +1,14 @@
 # Issue Log
 
+## GitHub #94 — Android APK cannot connect to Windows Recommendation Engine (:8443) due to self-signed TLS rejection
+
+- [Issue #94](https://github.com/matbhuvi-tech/Cadence/issues/94)
+- **Branch:** `fix/94-android-recommendation-tls`
+- **Reported behavior:** The Cadence Remote Android APK fails to connect to the Windows Recommendation Engine at `https://<lan-ip>:8443` (Settings -> Recommendation Engine Save & Test, More Like This, and Voice/Music Request).
+- **Expected behavior:** The Android APK trusts and pins the private-LAN Recommendation Engine's self-signed TLS certificate and completes `/v1/pair`, `/v1/query`, and `/v1/transcribe` requests cleanly.
+- **Root cause:** WebView `fetch()` rejects the Recommendation Engine's self-signed certificate because `CadenceWebViewClient.onReceivedSslError` only permits the single Playback Engine certificate stored in `CadencePinnedStore`, and the PWA sent recommendation requests directly via `fetch()` instead of a native OkHttp bridge with separate origin-scoped SHA-256 pinning and private-LAN TOFU.
+- **Status:** In progress on `fix/94-android-recommendation-tls`.
+
 ## GitHub #93 — Apple track selection resets during catalog refresh
 
 - A changed catalog baseline rebuilt unstaged album items and discarded explicitly selected track fields. Preserve those selections through draft migration and flag the changed baseline for review.
