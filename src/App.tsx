@@ -42,7 +42,7 @@ import { UnifiedRightSidebar } from './components/RightPanel/UnifiedRightSidebar
 import { OmniCommandBar, CommandItem } from './components/CommandBar/OmniCommandBar'
 import { TwoPhaseCommitModal } from './components/Modals/TwoPhaseCommitModal'
 import { BatchRuleModal } from './components/Modals/BatchRuleModal'
-import { AskMusicModal } from './components/Modals/AskMusicModal'
+import { AskMusicModal, type PreviewResponse } from './components/Modals/AskMusicModal'
 import { SidecarExportModal } from './components/Modals/SidecarExportModal'
 import { ImportLibraryModal } from './components/Modals/ImportLibraryModal'
 import { BatchDiffTracksModal } from './components/Modals/BatchDiffTracksModal'
@@ -410,6 +410,13 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   const [compilationModalRelease, setCompilationModalRelease] = useState<Release | null>(null)
   const [navigationAnchor, setNavigationAnchor] = useState<NavigationAnchor | null>(null)
   const [isAskMusicOpen, setIsAskMusicOpen] = useState(false)
+  const [askMusicInitialResult, setAskMusicInitialResult] = useState<PreviewResponse | null>(null)
+  const [voiceUndoToast, setVoiceUndoToast] = useState<{
+    message: string
+    onUndo: () => void
+    onNotThis?: () => void
+  } | null>(null)
+  const voiceUndoTimerRef = useRef<number | null>(null)
   const recAvailability = useRecommendationAvailability({
     enabled: isCoreActive && Boolean(activeCoreSnapshot),
     coreLibraryId: activeCoreSnapshot?.libraryId ?? null,
@@ -419,6 +426,13 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       setIsAskMusicOpen(false)
     }
   }, [recAvailability.paired, isAskMusicOpen])
+  useEffect(() => {
+    return () => {
+      if (voiceUndoTimerRef.current !== null) {
+        window.clearTimeout(voiceUndoTimerRef.current)
+      }
+    }
+  }, [])
   const [sidecarTrackId, setSidecarTrackId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [isActivityPopoverOpen, setIsActivityPopoverOpen] = useState(false)
@@ -501,8 +515,15 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
   }, [])
 
   const {
+    currentTrack: playerCurrentTrack,
+    queue: playerQueue,
+    queueIndex: playerQueueIndex,
     isPlaying,
     isPaused,
+    playTrack,
+    playNext,
+    stop,
+    setFullQueue,
     togglePlayPause,
     nextTrack,
     prevTrack,
@@ -514,6 +535,20 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     toggleRightSidebar,
     addToQueue,
   } = useAudioPlayer()
+
+  const showVoiceUndoToast = useCallback(
+    (message: string, onUndo: () => void, onNotThis?: () => void) => {
+      if (voiceUndoTimerRef.current !== null) {
+        window.clearTimeout(voiceUndoTimerRef.current)
+      }
+      setVoiceUndoToast({ message, onUndo, onNotThis })
+      voiceUndoTimerRef.current = window.setTimeout(() => {
+        setVoiceUndoToast(null)
+        voiceUndoTimerRef.current = null
+      }, 5000)
+    },
+    [],
+  )
 
   // Audiophile Transport Synchronization: Immediately notify background artwork service
   useEffect(() => {
@@ -1592,6 +1627,20 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
       icon: <Activity className="w-4 h-4 text-[#D4AF37]" />,
       action: () => openSettings('diagnostics'),
     },
+    ...(isCoreActive && activeCoreSnapshot && recAvailability.paired
+      ? [
+          {
+            id: 'cmd-ask-music-voice',
+            title: 'Ask for Music (Voice / Hold to Talk)',
+            category: 'ACTION' as const,
+            icon: <Sparkles className="w-4 h-4 text-[#D4AF37]" />,
+            action: () => {
+              setAskMusicInitialResult(null)
+              setIsAskMusicOpen(true)
+            },
+          },
+        ]
+      : []),
     {
       id: 'cmd-settings-recommendation',
       title: 'Settings: Recommendation Engine (IP Address)',
@@ -2288,6 +2337,46 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
         actions={tutorialActions}
       />
 
+      {/* Voice Auto-Play Reversible Undo Toast (5 seconds) */}
+      {voiceUndoToast && (
+        <div
+          role="status"
+          className="fixed bottom-24 right-6 z-[101] px-4 py-3 rounded-xl bg-[#16171C] border border-[#D4AF37]/40 text-xs text-[#EDEDED] shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-bottom-3 duration-150"
+        >
+          <span className="max-w-xs truncate font-medium">{voiceUndoToast.message}</span>
+          <button
+            type="button"
+            onClick={() => {
+              if (voiceUndoTimerRef.current !== null) {
+                window.clearTimeout(voiceUndoTimerRef.current)
+                voiceUndoTimerRef.current = null
+              }
+              voiceUndoToast.onUndo()
+              setVoiceUndoToast(null)
+            }}
+            className="px-2.5 py-1 rounded-lg bg-[#D4AF37] text-black font-semibold hover:bg-[#E0BE52] cursor-pointer shrink-0"
+          >
+            Undo
+          </button>
+          {voiceUndoToast.onNotThis && (
+            <button
+              type="button"
+              onClick={() => {
+                if (voiceUndoTimerRef.current !== null) {
+                  window.clearTimeout(voiceUndoTimerRef.current)
+                  voiceUndoTimerRef.current = null
+                }
+                voiceUndoToast.onNotThis?.()
+                setVoiceUndoToast(null)
+              }}
+              className="px-2.5 py-1 rounded-lg bg-white/[0.08] text-[#D4D4D8] hover:bg-white/[0.14] cursor-pointer shrink-0"
+            >
+              Not this?
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Global Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-6 right-6 z-[100] px-4 py-2.5 rounded-xl bg-[#12151D] border border-[#00F5FF]/40 text-xs font-mono text-[#00F5FF] shadow-2xl flex items-center gap-2 glow-cyan animate-in fade-in slide-in-from-bottom-3 duration-200">
@@ -2634,11 +2723,15 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
         showToast={showToast}
       />
 
-      {isCoreActive && activeCoreSnapshot && (
+      {isCoreActive && activeCoreSnapshot && recAvailability.paired && (
         <AskMusicModal
           isOpen={isAskMusicOpen}
           initialText={searchQuery}
-          onClose={() => setIsAskMusicOpen(false)}
+          initialResult={askMusicInitialResult}
+          onClose={() => {
+            setIsAskMusicOpen(false)
+            setAskMusicInitialResult(null)
+          }}
           onOpenSettings={() => {
             setIsAskMusicOpen(false)
             openSettings('recommendation')
@@ -2652,6 +2745,47 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
           queuedTrackIds={activeCoreSnapshot.queue.entries.map((e) => e.trackId)}
           catalogTracks={coreCatalogTracks}
           onAddToQueue={(tracksToQueue) => addToQueue(tracksToQueue)}
+          onPlayNow={(tracksToPlay) => {
+            if (tracksToPlay.length > 0) {
+              void playTrack(tracksToPlay[0], tracksToPlay)
+            }
+          }}
+          onPlayNext={(tracksToQueue) => playNext(tracksToQueue)}
+          onAutoExecuted={({ action, label, tracks: matchedTracks, response }) => {
+            const prevQueue = [...playerQueue]
+            const prevQueueIndex = playerQueueIndex
+            const prevTrack = playerCurrentTrack
+            const prevWasPlaying = isPlaying
+
+            if (action === 'play_now' && matchedTracks.length > 0) {
+              void playTrack(matchedTracks[0], matchedTracks)
+            } else if (action === 'play_next') {
+              playNext(matchedTracks)
+            } else {
+              addToQueue(matchedTracks)
+            }
+
+            const verb =
+              action === 'play_now' ? 'Playing' : action === 'play_next' ? 'Playing next' : 'Queued'
+            showVoiceUndoToast(
+              `${verb} ${label}`,
+              () => {
+                if (prevWasPlaying && prevTrack) {
+                  const rest = prevQueueIndex >= 0 ? prevQueue.slice(prevQueueIndex) : prevQueue
+                  void playTrack(prevTrack, rest.length > 0 ? rest : [prevTrack])
+                } else {
+                  setFullQueue(prevQueue, Math.max(0, prevQueueIndex))
+                  if (!prevWasPlaying && prevTrack === null) {
+                    void stop()
+                  }
+                }
+              },
+              () => {
+                setAskMusicInitialResult(response)
+                setIsAskMusicOpen(true)
+              },
+            )
+          }}
         />
       )}
 

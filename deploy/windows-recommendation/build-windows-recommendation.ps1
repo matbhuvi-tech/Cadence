@@ -44,6 +44,7 @@ New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 $RuntimeFiles = @(
   "server.py",
   "engine.py",
+  "entity_index.py",
   "intent.py",
   "ingest.py",
   "guided.py",

@@ -54,21 +54,131 @@ def transcriber(model_path, device="cpu", music_context=False):
     if not model.model.is_multilingual:
         raise ValueError("Use a multilingual Whisper model")
 
-    def recognize(data, language):
+    def recognize_with_metadata(data, language):
         if not data or len(data) % 2 or len(data) > MAX_AUDIO:
             raise ValueError("Record up to 15 seconds")
         samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
         if not samples.any():
-            return ""
-        segments, _ = model.transcribe(samples, language=language, beam_size=3,
-                                       initial_prompt=MUSIC_CONTEXT if music_context else None,
-                                       condition_on_previous_text=False, max_new_tokens=128)
-        text = " ".join(s.text.strip() for s in segments).strip()
+            return {"transcript": "", "language": language, "language_prob": 0.0, "low_confidence": True}
+        segments, info = model.transcribe(
+            samples,
+            language=language,
+            beam_size=3,
+            initial_prompt=MUSIC_CONTEXT if music_context else None,
+            condition_on_previous_text=False,
+            max_new_tokens=128,
+        )
+        kept = []
+        low_conf = False
+        for s in segments:
+            no_speech = getattr(s, "no_speech_prob", None)
+            avg_logprob = getattr(s, "avg_logprob", None)
+            if (
+                isinstance(no_speech, (int, float))
+                and isinstance(avg_logprob, (int, float))
+                and no_speech > 0.85
+                and avg_logprob < -1.0
+            ):
+                low_conf = True
+                continue
+            if isinstance(avg_logprob, (int, float)) and avg_logprob < -1.1:
+                low_conf = True
+            txt = s.text.strip()
+            if txt:
+                kept.append(txt)
+        text = " ".join(kept).strip()
         # Whisper sometimes repeats a list from its prompt on uncertain audio.
         if music_context and text.count(",") >= 2 and text.rstrip(".") in MUSIC_CONTEXT:
-            return ""
-        return text
+            text = ""
+            low_conf = True
+        detected_lang = getattr(info, "language", None) if info is not None else language
+        lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0) if info is not None else 0.0
+        return {
+            "transcript": text,
+            "language": detected_lang or language,
+            "language_prob": round(lang_prob, 3),
+            "low_confidence": bool(low_conf or not text),
+        }
+
+    def recognize(data, language):
+        return recognize_with_metadata(data, language)["transcript"]
+
+    recognize.with_metadata = recognize_with_metadata
     return recognize
+
+
+def _parse_exclude_header(raw_header):
+    if not raw_header or not raw_header.strip():
+        return []
+    text = raw_header.strip()
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+            if isinstance(items, list):
+                return [s.strip() for s in items if isinstance(s, str) and s.strip()][:4096]
+        except ValueError:
+            pass
+    return [s.strip() for s in text.split(",") if s.strip()][:4096]
+
+
+async def _execute_text_or_structured_query(active_snap, body, llm_parser=None, gpu_coord=None):
+    used_llm = False
+    rule_result = None
+    try:
+        rule_result = preview(active_snap, body)
+    except ValueError:
+        if not llm_parser or not isinstance(body, dict) or "text" not in body:
+            raise
+    # Strict LLM gate: only escalate when deterministic rules failed OR fell through
+    # to an unmatched catch-all phrase with >= 3 words. NEVER escalate explicit
+    # song_from_film, songs_from_film, exact_title, grounded_entity, or facet parses.
+    needs_llm = (
+        llm_parser is not None
+        and isinstance(body, dict)
+        and isinstance(body.get("text"), str)
+        and (
+            rule_result is None
+            or (
+                rule_result.get("parse_kind") == "catchall_title"
+                and not rule_result["results"]
+                and len(body["text"].split()) >= 3
+            )
+        )
+    )
+    if needs_llm:
+        try:
+            if gpu_coord:
+                with gpu_coord.interactive_scope("qwen"):
+                    structured = await asyncio.to_thread(
+                        llm_parser,
+                        body["text"],
+                        body.get("current"),
+                        body.get("exclude"),
+                        active_snap,
+                    )
+            else:
+                structured = await asyncio.to_thread(
+                    llm_parser,
+                    body["text"],
+                    body.get("current"),
+                    body.get("exclude"),
+                    active_snap,
+                )
+            llm_result = preview(active_snap, structured)
+            if rule_result is None or llm_result["results"] or not rule_result["results"]:
+                result = llm_result
+                used_llm = True
+            else:
+                result = rule_result
+        except Exception as exc:
+            print(f"[llm] fallback skipped: {exc}", flush=True)
+            if rule_result is None:
+                raise
+            result = rule_result
+    else:
+        result = rule_result
+    result["parser"] = "ollama" if used_llm else "rules"
+    return result
 
 
 def application(snapshot, origins, digest=None, recognize=None, guided=None,
@@ -245,7 +355,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
 
         if request.method == "OPTIONS":
             headers.update({"Access-Control-Allow-Methods": "POST",
-                            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Language",
+                            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Language, X-Current-Track, X-Exclude-Tracks",
                             "Access-Control-Allow-Private-Network": "true"})
             return reply()
         if digest:
@@ -269,7 +379,8 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
         if request.path == "/v1/test":
             return reply(**session.status(), filmTest=True, personalTest=True)
         saving = request.path == "/v1/test/save"
-        voice = request.path == "/v1/transcribe"
+        voice_query = request.path == "/v1/voice-query"
+        voice = request.path == "/v1/transcribe" or voice_query
         binary = voice or saving
         if request.content_type != ("application/octet-stream" if binary else "application/json"):
             return reply(415, error="Unsupported format")
@@ -286,7 +397,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                     return reply(saved=True)
                 default_hint = "auto" if session.personal else "en"
                 return reply(**session.evaluate(key, recognize, request.query.get("hint", default_hint)))
-            if voice:
+            if voice and not voice_query:
                 if not recognize:
                     return reply(503, error="Voice unavailable. Type your request.")
                 language = request.headers.get("X-Language")
@@ -298,6 +409,89 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 else:
                     transcript = await asyncio.to_thread(recognize, data, language)
                 return reply(transcript=transcript)
+            if voice_query:
+                if not recognize:
+                    return reply(503, error="Voice unavailable. Type your request.")
+                language = request.headers.get("X-Language")
+                if language not in (None, "ta", "en"):
+                    return reply(400, error="Unknown language")
+                current_track = (request.headers.get("X-Current-Track") or "").strip() or None
+                exclude_ids = _parse_exclude_header(request.headers.get("X-Exclude-Tracks"))
+                with_meta = getattr(recognize, "with_metadata", None)
+                if gpu_coord:
+                    with gpu_coord.interactive_scope("whisper"):
+                        if with_meta is not None:
+                            asr_info = await asyncio.to_thread(with_meta, data, language)
+                        else:
+                            t_text = await asyncio.to_thread(recognize, data, language)
+                            asr_info = {"transcript": t_text, "language": language, "language_prob": 0.0, "low_confidence": not bool(t_text)}
+                else:
+                    if with_meta is not None:
+                        asr_info = await asyncio.to_thread(with_meta, data, language)
+                    else:
+                        t_text = await asyncio.to_thread(recognize, data, language)
+                        asr_info = {"transcript": t_text, "language": language, "language_prob": 0.0, "low_confidence": not bool(t_text)}
+                transcript = (asr_info.get("transcript") or "").strip()
+                asr_meta = {
+                    "language": asr_info.get("language"),
+                    "language_prob": asr_info.get("language_prob", 0.0),
+                    "low_confidence": bool(asr_info.get("low_confidence", False)),
+                }
+                if store:
+                    active_snap = store.current_snapshot()
+                elif memory_feedback:
+                    active_snap = dict(
+                        snapshot,
+                        tracks=[
+                            dict(t, favorite=True) if memory_feedback.get(t["id"]) == "favorite"
+                            else dict(t, favorite=False) if memory_feedback.get(t["id"]) == "dislike"
+                            else t
+                            for t in snapshot["tracks"]
+                        ],
+                    )
+                else:
+                    active_snap = snapshot
+                if not transcript:
+                    empty_resp = {
+                        "version": active_snap["version"],
+                        "library": active_snap["library"],
+                        "generation": active_snap["generation"],
+                        "revision": active_snap["revision"],
+                        "as_of": active_snap["as_of"],
+                        "transcript": "",
+                        "asr": asr_meta,
+                        "action": "play_now",
+                        "parse_kind": "empty",
+                        "confidence_tier": "low",
+                        "confidence_score": 0.0,
+                        "parser": "rules",
+                        "interpretation": {"mode": "search", "singers": [], "exclude": exclude_ids},
+                        "results": [],
+                        "other_editions": [],
+                        "alternatives": [],
+                        "suggestion": "No speech detected. Hold the mic and try again.",
+                    }
+                    if store:
+                        empty_resp["freshness"] = store.freshness()
+                    return reply(**empty_resp)
+                q_body = {"version": 1, "text": transcript, "exclude": exclude_ids}
+                if current_track:
+                    q_body["current"] = current_track
+                result = await _execute_text_or_structured_query(
+                    active_snap, q_body, llm_parser=llm_parser, gpu_coord=gpu_coord
+                )
+                result["transcript"] = transcript
+                result["asr"] = asr_meta
+                if store:
+                    fresh = store.freshness()
+                    result["freshness"] = fresh
+                    if (result["interpretation"].get("min_days") or result["interpretation"].get("mode") == "rediscover"):
+                        status = fresh["history"]["coverage_status"]
+                        if status == "unknown_after_unclean_shutdown":
+                            result["notice"] = "History coverage is uncertain after an unclean NAS shutdown. Results are provisional."
+                        elif status != "complete":
+                            result["notice"] = "Listening history coverage is incomplete. Unobserved tracks are not treated as never played."
+                return reply(**result)
             body = json.loads(data)
             if request.path == "/v1/feedback":
                 if store:
@@ -341,59 +535,9 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 if store:
                     result["freshness"] = store.freshness()
                 return reply(**result)
-            used_llm = False
-            rule_result = None
-            try:
-                rule_result = preview(active_snap, body)
-            except ValueError:
-                if not llm_parser or not isinstance(body, dict) or "text" not in body:
-                    raise
-            needs_llm = (
-                llm_parser is not None
-                and isinstance(body, dict)
-                and isinstance(body.get("text"), str)
-                and (
-                    rule_result is None
-                    or (
-                        not rule_result["results"]
-                        and bool(rule_result["interpretation"].get("title"))
-                        and len(body["text"].split()) >= 3
-                    )
-                )
+            result = await _execute_text_or_structured_query(
+                active_snap, body, llm_parser=llm_parser, gpu_coord=gpu_coord
             )
-            if needs_llm:
-                try:
-                    if gpu_coord:
-                        with gpu_coord.interactive_scope("qwen"):
-                            structured = await asyncio.to_thread(
-                                llm_parser,
-                                body["text"],
-                                body.get("current"),
-                                body.get("exclude"),
-                                active_snap,
-                            )
-                    else:
-                        structured = await asyncio.to_thread(
-                            llm_parser,
-                            body["text"],
-                            body.get("current"),
-                            body.get("exclude"),
-                            active_snap,
-                        )
-                    llm_result = preview(active_snap, structured)
-                    if rule_result is None or llm_result["results"] or not rule_result["results"]:
-                        result = llm_result
-                        used_llm = True
-                    else:
-                        result = rule_result
-                except Exception as exc:
-                    print(f"[llm] fallback skipped: {exc}", flush=True)
-                    if rule_result is None:
-                        raise
-                    result = rule_result
-            else:
-                result = rule_result
-            result["parser"] = "ollama" if used_llm else "rules"
             if store:
                 fresh = store.freshness()
                 result["freshness"] = fresh
@@ -411,7 +555,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
             return reply(500, error="Request failed. Try typing instead.")
 
     app = web.Application(client_max_size=max(MAX_AUDIO, MAX_INGEST) + 1, handler_args={"auto_decompress": False})
-    routes = ["/v1/pair", "/v1/query", "/v1/transcribe", "/v1/feedback"]
+    routes = ["/v1/pair", "/v1/query", "/v1/transcribe", "/v1/voice-query", "/v1/feedback"]
     if guided:
         routes.extend(["/v1/test", "/v1/test/save", "/v1/test/score"])
     for path in routes:

@@ -191,4 +191,67 @@ describe('MusicRequest Phase 4 session delivery', () => {
 
     fetchSpy.mockRestore();
   });
+
+  it('auto-executes HIGH-confidence play_now immediately and wires Undo + Not this? toast', async () => {
+    window.localStorage.setItem('cadence.recommendation.host.v1', 'https://192.168.1.50:8443');
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/v1/pair')) {
+        return new Response(JSON.stringify({ library: 'lib-tamil', voice: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          library: 'lib-tamil',
+          as_of: '2026-12-21',
+          action: 'play_now',
+          confidence_tier: 'high',
+          confidence_score: 0.95,
+          interpretation: { mode: 'search', title: 'Song One', film: 'Film 1' },
+          results: [{ id: 't1', title: 'Song One', album: 'Film 1', seconds: 1800, edition_badge: 'DSD64', reasons: ['title: Song One'] }],
+          alternatives: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+
+    const submitSession = vi.fn().mockResolvedValue({
+      ok: true,
+      mode: 'play_now',
+      submittedCount: 1,
+      staleTrackIds: [],
+      duplicateTrackIds: [],
+      commandId: 'play_1',
+    });
+    const onTriggerToast = vi.fn();
+
+    render(
+      <MusicRequest
+        snapshot={makeSnapshot()}
+        submitSession={submitSession}
+        onTriggerToast={onTriggerToast}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Ask for music/i }));
+    const input = await screen.findByLabelText('Music request');
+    fireEvent.change(input, { target: { value: 'Play Song One from Film 1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }));
+
+    await waitFor(() => expect(submitSession).toHaveBeenCalledTimes(1));
+    expect(submitSession).toHaveBeenCalledWith(
+      expect.objectContaining({ revision: 7 }),
+      ['t1'],
+      expect.objectContaining({ mode: 'play_now' }),
+    );
+    expect(onTriggerToast).toHaveBeenCalledTimes(1);
+    expect(onTriggerToast.mock.calls[0][0]).toContain('Playing Song One');
+    // Invoking Undo restores the previous track t0 immediately
+    onTriggerToast.mock.calls[0][1]();
+    await waitFor(() => expect(submitSession).toHaveBeenCalledTimes(2));
+    expect(submitSession.mock.calls[1][1]).toEqual(['t0']);
+    expect(submitSession.mock.calls[1][2].mode).toBe('play_now');
+  });
 });

@@ -452,6 +452,10 @@ pub struct RecProxyRequest {
     #[serde(default)]
     pub token: Option<String>,
     pub language: Option<String>,
+    #[serde(default)]
+    pub current_track: Option<String>,
+    #[serde(default)]
+    pub exclude_tracks: Option<String>,
     pub body_json: Option<String>,
     pub body_base64: Option<String>,
 }
@@ -472,7 +476,7 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.path() != "/" {
         return Err("Enter an exact HTTPS origin (e.g. https://192.168.1.50:8443).".to_string());
     }
-    if !matches!(req.path.as_str(), "pair" | "query" | "transcribe" | "feedback") {
+    if !matches!(req.path.as_str(), "pair" | "query" | "transcribe" | "voice-query" | "feedback") {
         return Err("Unsupported recommendation endpoint.".to_string());
     }
 
@@ -516,6 +520,14 @@ pub async fn rec_proxy_request(req: RecProxyRequest) -> Result<RecProxyResponse,
 
     if let Some(lang) = req.language.as_deref().filter(|s| !s.is_empty()) {
         call = call.header("X-Language", lang);
+    }
+
+    if let Some(current) = req.current_track.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        call = call.header("X-Current-Track", current);
+    }
+
+    if let Some(exclude) = req.exclude_tracks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        call = call.header("X-Exclude-Tracks", exclude);
     }
 
     if let Some(b64) = req.body_base64 {

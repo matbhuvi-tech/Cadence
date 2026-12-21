@@ -77,7 +77,7 @@ const CORE_PASSIVE_SYNC_INTERVAL_MS = 5000;
 const CORE_LOADING_SETTLE_DELAY_MS = 700;
 const MAX_CORE_LOADING_SETTLE_ATTEMPTS = 8;
 
-export type QueueSessionMode = 'append' | 'replace';
+export type QueueSessionMode = 'append' | 'replace' | 'play_now' | 'play_next';
 
 export type QueueSessionOptions = {
   mode?: QueueSessionMode;
@@ -1615,7 +1615,14 @@ export function useRemoteSocket() {
         }
 
         if (action === 'queue_preview') {
-          const mode: QueueSessionMode = cmd.mode === 'replace' ? 'replace' : 'append';
+          const mode: QueueSessionMode =
+            cmd.mode === 'replace'
+              ? 'replace'
+              : cmd.mode === 'play_now'
+                ? 'play_now'
+                : cmd.mode === 'play_next'
+                  ? 'play_next'
+                  : 'append';
           if (cmd.engine !== snap.engineId || cmd.library !== snap.libraryId ||
               cmd.revision !== snap.revision || !Array.isArray(cmd.ids) || !cmd.ids.length ||
               new Set(cmd.ids).size !== cmd.ids.length) {
@@ -1643,6 +1650,69 @@ export function useRemoteSocket() {
             entryId: commandId + '_' + i,
             trackId,
           }));
+          if (mode === 'play_now') {
+            const boundedEntries = addedEntries.slice(0, 200);
+            try {
+              const updated = await client.execute({
+                operation: 'playback.control',
+                action: 'play_selection',
+                entries: boundedEntries,
+                commandId,
+                expectedRevision: snap.revision,
+              });
+              if (coreClientRef.current !== client || manualDisconnectRef.current) return false;
+              confirmCoreCommand(updated, profile);
+              setConflictEvent(null);
+              return true;
+            } catch (err) {
+              if (
+                err instanceof CoreClientError &&
+                err.code === 'stale_revision' &&
+                err.snapshot &&
+                err.snapshot.libraryId === snap.libraryId
+              ) {
+                confirmCoreCommand(err.snapshot, profile);
+                return Boolean(await runCoreCommand({
+                  operation: 'playback.control',
+                  action: 'play_selection',
+                  entries: boundedEntries,
+                  commandId: `${commandId}_r1`,
+                  expectedRevision: err.snapshot.revision,
+                }));
+              }
+              return Boolean(await runCoreCommand({
+                operation: 'playback.control',
+                action: 'play_selection',
+                entries: boundedEntries,
+                commandId,
+                expectedRevision: snap.revision,
+              }));
+            }
+          }
+          if (mode === 'play_next') {
+            if (snap.queue.entries.length === 0) {
+              return Boolean(await runCoreCommand({
+                operation: 'playback.control',
+                action: 'play_selection',
+                entries: addedEntries.slice(0, 200),
+                commandId,
+                expectedRevision: snap.revision,
+              }));
+            }
+            const curIdx = snap.queue.entries.findIndex(e => e.entryId === snap.queue.currentEntryId);
+            const insertAt = curIdx >= 0 ? curIdx + 1 : 0;
+            const nextEntries = [
+              ...snap.queue.entries.slice(0, insertAt),
+              ...addedEntries,
+              ...snap.queue.entries.slice(insertAt),
+            ];
+            return Boolean(await runCoreCommand({
+              operation: 'queue.replace',
+              entries: nextEntries,
+              commandId,
+              expectedRevision: snap.revision,
+            }));
+          }
           const entries = mode === 'replace'
             ? addedEntries
             : [...snap.queue.entries, ...addedEntries];

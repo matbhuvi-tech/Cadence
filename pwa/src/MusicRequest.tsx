@@ -1,7 +1,8 @@
-import { Mic } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Mic, Play, Square, ChevronDown } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CoreSnapshot } from './services/coreRemoteClient';
 import type { QueueSessionMode, QueueSessionOptions, QueueSessionResult } from './hooks/useRemoteSocket';
+import { useHoldToTalkVoice } from './hooks/useHoldToTalkVoice';
 import {
   deleteCachedMix,
   loadCachedMixes,
@@ -18,11 +19,26 @@ import {
   readRecommendationHost,
 } from './services/recommendationSettings';
 
-type Track = CachedMixTrack & { score?: number };
+type VoiceAction = 'play_now' | 'play_next' | 'queue_append' | 'find';
+type ConfidenceTier = 'high' | 'medium' | 'low';
+
+type Track = CachedMixTrack & {
+  score?: number;
+  format?: string | null;
+  sample_rate?: number | null;
+  bit_depth?: number | null;
+  edition_badge?: string;
+};
 type Preview = {
   library: string;
   as_of: string;
+  transcript?: string;
+  action?: VoiceAction;
+  parse_kind?: string;
+  confidence_tier?: ConfidenceTier;
+  confidence_score?: number;
   results: Track[];
+  other_editions?: Track[];
   little_evidence?: Track[];
   known_seconds?: number;
   target_seconds?: number;
@@ -46,6 +62,7 @@ type Props = {
   initialHost?: string;
   libraryQuery?: string;
   onOpenSettings?: () => void;
+  onTriggerToast?: (message: string, onUndo?: () => void, onNotThis?: () => void) => void;
 };
 
 const DURATION_PRESETS = [
@@ -119,7 +136,7 @@ function resolveInitialRecommendationHost(initialHost: string): string {
   }
 }
 
-export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, initialHost = '', onOpenSettings }: Props) {
+export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, initialHost = '', onOpenSettings, onTriggerToast }: Props) {
   const localTest = import.meta.env.DEV && import.meta.env.MODE === 'voice-test' && !snapshot;
   const dialog = useRef<HTMLDialogElement>(null);
   const [host, setHost] = useState(() => resolveInitialRecommendationHost(initialHost));
@@ -128,9 +145,11 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
   const [testing, setTesting] = useState(false);
   const [text, setText] = useState('');
   const [language, setLanguage] = useState('');
+  const [showLanguagePicker, setShowLanguagePicker] = useState(false);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState('');
   const [result, setResult] = useState<Preview>();
+  const [showOtherEditions, setShowOtherEditions] = useState(false);
   const [choice, setChoice] = useState('');
   const [revision, setRevision] = useState(-1);
   const [confirmReplace, setConfirmReplace] = useState(false);
@@ -146,6 +165,13 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
   const timeout = useRef<number | undefined>(undefined);
   const submitCmdRef = useRef<{ key: string; commandId: string } | null>(null);
   const submittingRef = useRef(false);
+  const snapshotRef = useRef(snapshot);
+  useEffect(() => {
+    snapshotRef.current = snapshot;
+  }, [snapshot]);
+  const applyResolvedPreviewRef = useRef<(data: Preview, fromVoice: boolean) => Promise<void>>(
+    async () => {},
+  );
 
   useEffect(() => {
     if (snapshot) {
@@ -193,7 +219,17 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
     return active.current.signal;
   }
 
-  async function request(path: string, signal: AbortSignal, body?: string | ArrayBuffer, hostOverride?: string) {
+  async function request(
+    path: string,
+    signal: AbortSignal,
+    body?: string | ArrayBuffer,
+    hostOverride?: string,
+    extraHeaders?: Record<string, string>,
+  ) {
+    const voiceHeaders: Record<string, string> = {
+      ...((path === 'transcribe' || path === 'voice-query') && language ? { 'X-Language': language } : {}),
+      ...(extraHeaders ?? {}),
+    };
     if (!localTest) {
       const targetHost = (hostOverride ?? host).trim();
       let url: URL;
@@ -208,7 +244,7 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
       const data = await postRecommendation<any>(url.origin, path, {
         signal,
         body,
-        headers: path === 'transcribe' && language ? { 'X-Language': language } : undefined,
+        headers: Object.keys(voiceHeaders).length > 0 ? voiceHeaders : undefined,
         timeoutMs: path === 'pair' ? 15000 : 60000,
       });
       signal.throwIfAborted();
@@ -216,7 +252,7 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
     }
     const base = '/voice-local';
     const headers: Record<string, string> = {
-      ...(path === 'transcribe' && language ? { 'X-Language': language } : {}),
+      ...voiceHeaders,
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
     };
     if (token.trim()) {
@@ -255,29 +291,141 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
     }
   }
 
-  async function preview() {
-    const signal = begin(pair ? 'Searching…' : 'Connecting…');
+  async function applyResolvedPreview(data: Preview, fromVoice: boolean) {
+    if (!pair) return;
+    if (data.library !== pair.library) throw Error('Library changed. Pair again.');
+    if (data.transcript) setText(data.transcript);
+    const snap = snapshotRef.current;
+    if (!snap) {
+      setResult(data);
+      setShowOtherEditions(false);
+      return;
+    }
+    setRevision(snap.revision);
+    setSelectedMixId(null);
+    setShowOtherEditions(false);
+
+    const sameLib = pair.library === snap.libraryId;
+    const action: VoiceAction = data.action ?? (fromVoice ? 'play_now' : 'find');
+    const tier: ConfidenceTier =
+      data.confidence_tier ??
+      (data.results.length === 0 ? 'low' : data.choose_one ? 'medium' : 'high');
+    const validated = validateCachedMix(
+      { tracks: data.results },
+      snap.catalog.tracks,
+      snap.queue.entries.map(e => e.trackId),
+    );
+    const canAuto =
+      sameLib &&
+      (submitSession || enqueue) &&
+      tier === 'high' &&
+      action !== 'find' &&
+      validated.validTracks.length > 0 &&
+      validated.validTracks.length === data.results.length &&
+      (action !== 'queue_append' || validated.appendableTracks.length > 0);
+
+    if (canAuto) {
+      const prevEntries = [...snap.queue.entries];
+      const prevCurrentEntryId = snap.queue.currentEntryId;
+      const prevWasPlaying = snap.playback.activity === 'playing' || snap.playback.activity === 'loading';
+      const targetTracks = action === 'queue_append' ? validated.appendableTracks : validated.validTracks;
+      const execMode: QueueSessionMode =
+        action === 'queue_append' ? 'append' : action === 'play_next' ? 'play_next' : 'play_now';
+      const ok = await submitTracks(
+        targetTracks,
+        execMode,
+        data.results.length > 1 ? (data.transcript || text.trim() || 'Saved mix') : undefined,
+        data.as_of,
+        data.target_seconds,
+      );
+      if (ok) {
+        const primary = data.results[0];
+        const verb = action === 'play_now' ? 'Playing' : action === 'play_next' ? 'Playing next' : 'Queued';
+        const label =
+          data.results.length === 1
+            ? `${verb} ${primary.title}${primary.album ? ` · ${primary.album}` : ''}${primary.edition_badge ? ` (${primary.edition_badge})` : ''}`
+            : `${verb} ${targetTracks.length} tracks`;
+        const restorePrev = () => {
+          const latest = snapshotRef.current;
+          if (!latest) return;
+          const prevIdx = prevEntries.findIndex(e => e.entryId === prevCurrentEntryId);
+          const orderedIds = prevIdx >= 0
+            ? prevEntries.slice(prevIdx).map(e => e.trackId)
+            : prevEntries.map(e => e.trackId);
+          const uniqueIds = Array.from(new Set(orderedIds));
+          if (!uniqueIds.length) return;
+          const undoMode: QueueSessionMode = prevWasPlaying ? 'play_now' : 'replace';
+          const cmdId = `undo_${Date.now().toString(36)}`;
+          if (submitSession) {
+            void submitSession(latest, uniqueIds, { mode: undoMode, commandId: cmdId });
+          } else if (enqueue) {
+            void enqueue(latest, uniqueIds, { mode: undoMode, commandId: cmdId });
+          }
+        };
+        const reopenChoices = () => {
+          setResult(data);
+          setShowOtherEditions(Boolean(data.other_editions?.length));
+          dialog.current?.showModal();
+        };
+        if (onTriggerToast) {
+          onTriggerToast(label, prevEntries.length > 0 ? restorePrev : undefined, reopenChoices);
+          dialog.current?.close();
+        } else {
+          setMessage(label);
+          setResult(data);
+        }
+        return;
+      }
+    }
+    setResult(data);
+  }
+  applyResolvedPreviewRef.current = applyResolvedPreview;
+
+  async function preview(overrideText?: string) {
+    const queryText = (overrideText ?? text).trim();
+    const signal = begin(pair ? 'Matching…' : 'Connecting…');
     try {
       if (!pair) {
         const connection = await request('pair', signal);
         if (!snapshot && !connection.guided) throw Error('Enable guided testing on Windows first.');
         setPair(connection);
         if (!snapshot) setTesting(true);
-      } else if (snapshot) {
+      } else if (snapshot && queryText) {
         const same = pair.library === snapshot.libraryId;
         const current = snapshot.queue.entries.find(e => e.entryId === snapshot.queue.currentEntryId);
         const data: Preview = await request('query', signal, JSON.stringify({
-          version: 1, text, current: same ? current?.trackId : undefined,
+          version: 1, text: queryText, current: same ? current?.trackId : undefined,
           exclude: same ? snapshot.queue.entries.map(e => e.trackId) : [],
         }));
-        if (data.library !== pair.library) throw Error('Library changed. Pair again.');
-        setRevision(snapshot.revision);
-        setResult(data);
-        setSelectedMixId(null);
+        await applyResolvedPreview(data, false);
       }
       cancel();
     } catch (error) { fail(signal, error); }
   }
+
+  const handleHoldToTalkAudio = useCallback(async (audio: ArrayBuffer, signal: AbortSignal) => {
+    if (!pair) throw Error('Pair with Recommendation Engine first.');
+    setBusy('Listening & matching…');
+    const snap = snapshotRef.current;
+    const sameLib = Boolean(snap && pair.library === snap.libraryId);
+    const current = snap?.queue.entries.find(e => e.entryId === snap.queue.currentEntryId);
+    const extraHeaders: Record<string, string> = {};
+    if (sameLib && current?.trackId) extraHeaders['X-Current-Track'] = current.trackId;
+    if (sameLib && snap?.queue.entries.length) {
+      extraHeaders['X-Exclude-Tracks'] = JSON.stringify(snap.queue.entries.map(e => e.trackId));
+    }
+    const data: Preview = await request('voice-query', signal, audio, undefined, extraHeaders);
+    setBusy('');
+    await applyResolvedPreviewRef.current(data, true);
+  }, [pair, host, language, localTest, token]);
+
+  const voice = useHoldToTalkVoice({
+    onAudioReady: handleHoldToTalkAudio,
+    onError: (msg) => {
+      setBusy('');
+      setMessage(msg);
+    },
+  });
 
   async function sendFeedback(trackId: string, targetPref: 'favorite' | 'dislike') {
     if (!pair) return;
@@ -349,42 +497,45 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
     return commandId;
   }
 
-  async function submitTracks(tracksToQueue: CachedMixTrack[], mode: QueueSessionMode, mixLabel?: string, asOf?: string, targetSeconds?: number) {
-    if (!snapshot || (!submitSession && !enqueue) || submittingRef.current) return;
-    if (!tracksToQueue.length) return;
+  async function submitTracks(tracksToQueue: CachedMixTrack[], mode: QueueSessionMode, mixLabel?: string, asOf?: string, targetSeconds?: number): Promise<boolean> {
+    const liveSnap = snapshotRef.current;
+    if (!liveSnap || (!submitSession && !enqueue) || submittingRef.current) return false;
+    if (!tracksToQueue.length) return false;
     submittingRef.current = true;
     const ids = tracksToQueue.map(t => t.id);
-    const commandId = stableCommandId(mode, ids, snapshot.revision);
-    const signal = begin(mode === 'replace' ? 'Replacing…' : 'Adding…', true);
+    const commandId = stableCommandId(mode, ids, liveSnap.revision);
+    const signal = begin(mode === 'replace' ? 'Replacing…' : mode === 'play_now' ? 'Playing…' : 'Adding…', true);
     try {
       let ok = false;
       let errMsg: string | undefined;
       if (submitSession) {
-        const res = await submitSession(snapshot, ids, { mode, commandId });
+        const res = await submitSession(liveSnap, ids, { mode, commandId });
         ok = res.ok;
         errMsg = res.error;
       } else if (enqueue) {
-        ok = await enqueue(snapshot, ids, { mode, commandId });
+        ok = await enqueue(liveSnap, ids, { mode, commandId });
       }
       if (!signal.aborted) {
         if (ok) {
           if (mixLabel) {
             const knownSeconds = tracksToQueue.reduce((acc, t) => acc + (t.seconds || 0), 0);
             saveCachedMix({
-              libraryId: snapshot.libraryId,
+              libraryId: liveSnap.libraryId,
               label: mixLabel,
               asOf: asOf || new Date().toISOString().slice(0, 10),
               knownSeconds,
               targetSeconds,
               tracks: tracksToQueue,
             });
-            setCachedMixes(loadCachedMixes(snapshot.libraryId));
+            setCachedMixes(loadCachedMixes(liveSnap.libraryId));
           }
           setConfirmReplace(false);
           setMessage(
             mode === 'replace'
               ? `Replaced queue with ${ids.length} track${ids.length === 1 ? '' : 's'}.`
-              : `Added ${ids.length} track${ids.length === 1 ? '' : 's'} to queue.`
+              : mode === 'play_now'
+                ? `Playing ${ids.length} track${ids.length === 1 ? '' : 's'}.`
+                : `Added ${ids.length} track${ids.length === 1 ? '' : 's'} to queue.`
           );
           submitCmdRef.current = null;
         } else {
@@ -392,8 +543,10 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
         }
         cancel();
       }
+      return ok;
     } catch (error) {
       fail(signal, error);
+      return false;
     } finally {
       submittingRef.current = false;
     }
@@ -652,14 +805,62 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
             ))}
           </div>
           {pair.voice && !busy && <>
-            <select className={field} aria-label="Spoken language" value={language}
-              onChange={e => setLanguage(e.target.value)}>
-              <option value="">Auto · Mixed speech</option>
-              <option value="ta">தமிழ்</option>
-              <option value="en">English</option>
-            </select>
-            <button className={button} onClick={() => record()}>Record up to 15 seconds · Sent to Windows</button>
-            {pair.guided && <button className={button} onClick={() => {
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-label={
+                  voice.mode === 'holding'
+                    ? 'Listening… Release to play'
+                    : voice.mode === 'latched'
+                      ? 'Listening… Tap to finish'
+                      : voice.mode === 'starting'
+                        ? 'Starting mic…'
+                        : 'Hold to talk'
+                }
+                aria-pressed={voice.isRecording}
+                disabled={voice.mode === 'processing'}
+                onPointerDown={(e) => { e.preventDefault(); voice.onMicPointerDown(); }}
+                onPointerUp={(e) => { e.preventDefault(); voice.onMicPointerUp(); }}
+                onPointerCancel={() => voice.cancel()}
+                className={`min-h-12 flex-1 rounded-xl px-4 text-sm font-semibold select-none touch-none flex items-center justify-center gap-2 disabled:opacity-50 ${
+                  voice.isRecording ? 'bg-amber-400 text-black' : 'bg-[#D4AF37] text-black'
+                }`}
+              >
+                {voice.isRecording ? <Square className="h-4 w-4 fill-current" /> : <Mic className="h-4 w-4" />}
+                {voice.mode === 'holding'
+                  ? 'Listening… Release to play'
+                  : voice.mode === 'latched'
+                    ? 'Listening… Tap to finish'
+                    : voice.mode === 'starting'
+                      ? 'Starting mic…'
+                      : 'Hold to talk'}
+              </button>
+              {voice.isRecording ? (
+                <button type="button" className={button} onClick={() => voice.cancel()}>Cancel</button>
+              ) : (
+                <button
+                  type="button"
+                  className={smallBtn}
+                  aria-expanded={showLanguagePicker}
+                  aria-label="Spoken language override"
+                  onClick={() => setShowLanguagePicker(v => !v)}
+                >
+                  <span className="inline-flex items-center gap-1">
+                    {language === 'ta' ? 'தமிழ்' : language === 'en' ? 'EN' : 'Auto'}
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </span>
+                </button>
+              )}
+            </div>
+            {showLanguagePicker && !voice.isRecording && (
+              <select className={field} aria-label="Spoken language" value={language}
+                onChange={e => setLanguage(e.target.value)}>
+                <option value="">Auto · Mixed speech</option>
+                <option value="ta">தமிழ்</option>
+                <option value="en">English</option>
+              </select>
+            )}
+            {pair.guided && !voice.isRecording && <button className={button} onClick={() => {
               setResult(undefined); setMessage(''); setTesting(true);
             }}>Guided voice test</button>}
           </>}
@@ -669,9 +870,9 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
           {busy === 'Recording' && <button className={button} onClick={() => {
             if (recorder.current?.state === 'recording') recorder.current.stop();
           }}>Finish</button>}
-          {busy !== 'Adding…' && busy !== 'Replacing…' && <button className={button} onClick={cancel}>Cancel</button>}
-        </div> : !testing && (pair || localTest) && <button className={button} disabled={pair ? !text.trim() : !token.trim()}
-          onClick={preview}>{pair ? 'Preview' : 'Pair with Windows'}</button>)}
+          {busy !== 'Adding…' && busy !== 'Replacing…' && busy !== 'Playing…' && <button className={button} onClick={() => { cancel(); voice.cancel(); }}>Cancel</button>}
+        </div> : !testing && (pair || localTest) && !voice.isRecording && <button className={button} disabled={pair ? !text.trim() : !token.trim()}
+          onClick={() => void preview()}>{pair ? 'Preview' : 'Pair with Windows'}</button>)}
 
         {!showSavedMixes && <p role="status" className="text-sm">{message}</p>}
 
@@ -690,8 +891,8 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
             </p>
           )}
           {result.alternatives.map(a => <button key={a} className={button}
-            onClick={() => { setText(a); setResult(undefined); }}>Try {a}</button>)}
-          {result.choose_one && <p>Which recording?</p>}
+            onClick={() => { setText(a); void preview(a); }}>Try {a}</button>)}
+          {result.choose_one && <p className="text-xs text-zinc-400">Tap a match to play immediately:</p>}
           {liveValidation.staleTracks.length > 0 && (
             <p className="text-sm text-amber-300" role="alert">
               {liveValidation.staleTracks.length} stale track(s) not on NAS: {liveValidation.staleTracks.map(t => t.title).join(', ')}.
@@ -703,12 +904,26 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
               const isStale = liveValidation.staleTracks.some(s => s.id === t.id);
               return (
                 <div key={t.id} className="min-h-12 border-t border-zinc-800 py-2 flex items-start justify-between gap-2">
-                  <label className="flex-1">
-                    {result.choose_one && <input type="radio" name="track" checked={choice === t.id}
-                      onChange={() => setChoice(t.id)} />} {t.title}{t.album ? ` · ${t.album}` : ''}
-                    {isStale && <span className="ml-2 text-xs text-amber-400">(Stale)</span>}
-                    <div className="text-xs text-zinc-400">{t.reasons.join(' · ')}</div>
-                  </label>
+                  <button
+                    type="button"
+                    disabled={!same || isStale || !!busy}
+                    onClick={() => void submitTracks([t], 'play_now')}
+                    className="flex-1 text-left flex items-start gap-2 disabled:opacity-50"
+                  >
+                    <Play className="h-4 w-4 text-[#D4AF37] shrink-0 mt-0.5 fill-current" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span>{t.title}{t.album ? ` · ${t.album}` : ''}</span>
+                        {t.edition_badge && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-[#D4AF37] border border-amber-500/30">
+                            {t.edition_badge}
+                          </span>
+                        )}
+                        {isStale && <span className="text-xs text-amber-400">(Stale)</span>}
+                      </div>
+                      <div className="text-xs text-zinc-400">{t.reasons.join(' · ')}</div>
+                    </div>
+                  </button>
                   {pair && (
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -735,6 +950,33 @@ export function MusicRequest({ libraryQuery, snapshot, enqueue, submitSession, i
               );
             })}
           </div>
+          {result.other_editions && result.other_editions.length > 0 && (
+            <div className="border-t border-zinc-800 pt-2">
+              <button
+                type="button"
+                className="text-xs text-zinc-400 underline"
+                onClick={() => setShowOtherEditions(v => !v)}
+              >
+                {showOtherEditions ? 'Hide' : 'Show'} other editions ({result.other_editions.length})
+              </button>
+              {showOtherEditions && (
+                <div className="mt-2 flex flex-col gap-1">
+                  {result.other_editions.map(ed => (
+                    <button
+                      key={ed.id}
+                      type="button"
+                      disabled={!same || !!busy}
+                      onClick={() => void submitTracks([ed], 'play_now')}
+                      className="text-left text-xs rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2 flex items-center justify-between gap-2 disabled:opacity-50"
+                    >
+                      <span className="truncate">{ed.title}{ed.album ? ` · ${ed.album}` : ''}</span>
+                      {ed.edition_badge && <span className="font-mono text-[10px] text-[#D4AF37] shrink-0">{ed.edition_badge}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {result.little_evidence && result.little_evidence.length > 0 && (
             <div className="border-t border-zinc-800 pt-2">
               <button

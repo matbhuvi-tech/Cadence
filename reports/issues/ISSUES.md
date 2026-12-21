@@ -1,5 +1,17 @@
 # Issue Log
 
+## Voice Control v2 — Closed-Catalogue Entity Linking, LLM Guardrails & Hold-to-Talk UX
+
+- **Branch:** `feat/voice-control-v2`
+- **Reported behavior:** Testing `"Play Magale from Batha."` with `qwen2.5:7b` parsed the request into generic filters (`composer: "Ilaiyaraaja"`, `singers: ["K.S. Chithra"]`) instead of looking up that song/album title directly.
+- **Root cause:**
+  1. `intent.py` matched `song_from_film`, which missed exact equality in `engine._passes_filters()` (no edition-suffix stripping or Tamil/Tanglish phonetic/prefix matching).
+  2. `server.py` had an overbroad `needs_llm` fallback (`not results and title and len(words) >= 3`) that fired on explicit `song_from_film` queries and unconditionally overwrote the rule result and alternatives.
+  3. `llm_intent.py` lacked `title`/`film` extraction rules, invited world-knowledge guessing (`"explicitly implied"`), and lacked a lexical grounding verifier to strip unmentioned composers/singers.
+  4. Desktop & Mobile Remote voice UIs required multi-step manual recording/preview/radio/enqueue taps without immediate auto-play, undo, or highest-resolution edition tie-breaking.
+- **Expected behavior:** Closed-catalogue entity linking with Tamil/Tanglish phonetics, guarded literal LLM slot extraction with lexical grounding verification, single-round-trip `POST /v1/voice-query`, Recommendation-Engine-gated Hold-to-Talk UX on Desktop & Mobile Remote, immediate auto-play on high-confidence matches selecting the highest-resolution edition, and a 5-second reversible `[Undo]` / `[Not this?]` toast.
+- **Status:** Verified and merged to `main`.
+
 ## GitHub #94 — Android APK cannot connect to Windows Recommendation Engine (:8443) due to self-signed TLS rejection
 
 - [Issue #94](https://github.com/matbhuvi-tech/Cadence/issues/94)

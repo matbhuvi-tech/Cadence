@@ -106,10 +106,12 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 
 export async function postRecommendationService<T = Record<string, unknown>>(
   hostOrigin: string,
-  path: 'pair' | 'query' | 'transcribe' | 'feedback',
+  path: 'pair' | 'query' | 'transcribe' | 'voice-query' | 'feedback',
   options?: {
     signal?: AbortSignal
     language?: string
+    currentTrackId?: string
+    excludeTrackIds?: string[]
     body?: string | ArrayBuffer
   },
 ): Promise<T> {
@@ -120,6 +122,12 @@ export async function postRecommendationService<T = Record<string, unknown>>(
 
   const signal = options?.signal
   const language = options?.language
+  const isVoicePath = path === 'transcribe' || path === 'voice-query'
+  const currentTrack = path === 'voice-query' && options?.currentTrackId ? options.currentTrackId.trim() : ''
+  const excludeTracks =
+    path === 'voice-query' && options?.excludeTrackIds?.length
+      ? JSON.stringify(options.excludeTrackIds.slice(0, 4096))
+      : ''
   const body = options?.body
 
   if (tauriBridge.isTauri()) {
@@ -127,7 +135,9 @@ export async function postRecommendationService<T = Record<string, unknown>>(
       req: {
         host: url.origin,
         path,
-        language: path === 'transcribe' && language ? language : null,
+        language: isVoicePath && language ? language : null,
+        currentTrack: currentTrack || null,
+        excludeTracks: excludeTracks || null,
         bodyJson: typeof body === 'string' ? body : null,
         bodyBase64: body instanceof ArrayBuffer ? arrayBufferToBase64(body) : null,
       },
@@ -147,7 +157,9 @@ export async function postRecommendationService<T = Record<string, unknown>>(
     redirect: 'error',
     referrerPolicy: 'no-referrer',
     headers: {
-      ...(path === 'transcribe' && language ? { 'X-Language': language } : {}),
+      ...(isVoicePath && language ? { 'X-Language': language } : {}),
+      ...(currentTrack ? { 'X-Current-Track': currentTrack } : {}),
+      ...(excludeTracks ? { 'X-Exclude-Tracks': excludeTracks } : {}),
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
     },
   })

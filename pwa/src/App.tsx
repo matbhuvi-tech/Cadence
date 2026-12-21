@@ -26,6 +26,7 @@ interface ToastState {
   id: number;
   message: string;
   onUndo?: () => void;
+  onNotThis?: () => void;
 }
 
 export function App() {
@@ -218,20 +219,21 @@ export function App() {
     };
   }, []);
 
-  // Auto-dismiss toast after 4.5 seconds
+  // Auto-dismiss toast after 5 seconds
   useEffect(() => {
     if (!toast) return;
     const timer = setTimeout(() => {
       setToast(null);
-    }, 4500);
+    }, 5000);
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const showToast = (message: string, onUndo?: () => void) => {
+  const showToast = (message: string, onUndo?: () => void, onNotThis?: () => void) => {
     setToast({
       id: Date.now(),
       message,
       onUndo,
+      onNotThis,
     });
   };
 
@@ -377,6 +379,7 @@ export function App() {
                         snapshot={coreSnapshot}
                         enqueue={queuePreview}
                         submitSession={queueSession}
+                        onTriggerToast={showToast}
                         onOpenSettings={() => setIsDiagnosticsOpen(true)}
                       />
                     )
@@ -457,19 +460,33 @@ export function App() {
       {/* Non-blocking Transient Action Toast with [Undo] */}
       {toast && (
         <div className="fixed bottom-24 left-4 right-4 z-[60] bg-zinc-900/95 border border-amber-500/30 text-zinc-100 px-4 py-2.5 rounded-2xl shadow-xl flex items-center justify-between backdrop-blur-md animate-in fade-in slide-in-from-bottom-2 duration-200">
-          <span className="text-xs font-medium line-clamp-2">{toast.message}</span>
-          {toast.onUndo && (
-            <button
-              type="button"
-              onClick={() => {
-                toast.onUndo?.();
-                setToast(null);
-              }}
-              className="ml-3 px-2.5 py-1 rounded-lg bg-amber-500/20 text-[#D4AF37] font-semibold text-xs hover:bg-amber-500/30 active:scale-95 transition-all shrink-0"
-            >
-              Undo
-            </button>
-          )}
+          <span className="text-xs font-medium line-clamp-2 flex-1">{toast.message}</span>
+          <div className="ml-3 flex items-center gap-1.5 shrink-0">
+            {toast.onUndo && (
+              <button
+                type="button"
+                onClick={() => {
+                  toast.onUndo?.();
+                  setToast(null);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 text-[#D4AF37] font-semibold text-xs hover:bg-amber-500/30 active:scale-95 transition-all"
+              >
+                Undo
+              </button>
+            )}
+            {toast.onNotThis && (
+              <button
+                type="button"
+                onClick={() => {
+                  toast.onNotThis?.();
+                  setToast(null);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-zinc-800 text-zinc-200 font-medium text-xs hover:bg-zinc-700 active:scale-95 transition-all"
+              >
+                Not this?
+              </button>
+            )}
+          </div>
         </div>
       )}
 
