@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef } from 'react'
-import { getCurateCommitPreviewTracks } from '../../core/curateCommit'
+import { getExplicitCurateCommitPreviewTracks } from '../../core/curateCommit'
 import type { CurateDraft } from '../../core/curateDraft'
 import type { Release, Track } from '../../core/types'
 
@@ -16,7 +16,7 @@ export interface CommitPreviewAlbumInput {
 interface PreviewAlbum {
   albumId: string
   title: string
-  tracks: ReturnType<typeof getCurateCommitPreviewTracks>
+  tracks: ReturnType<typeof getExplicitCurateCommitPreviewTracks>
   warning?: string
 }
 
@@ -32,7 +32,7 @@ export function buildCommitPreviewSummary(
       album.warning = 'Local tags have changed. Review this album before committing.'
     } else {
       try {
-        album.tracks = getCurateCommitPreviewTracks(draft, rawTracks, rawRelease)
+        album.tracks = getExplicitCurateCommitPreviewTracks(draft, rawTracks, rawRelease)
       } catch (error) {
         album.warning = error instanceof Error ? error.message : 'Review this album before committing.'
       }

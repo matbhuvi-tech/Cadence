@@ -18,7 +18,7 @@ function makeDraft(overrides: Partial<CurateDraft> = {}): CurateDraft {
     baseline: 'baseline-v1',
     fields: { albumTitle: {}, albumArtist: {}, composer: {}, year: {}, coverArt: {}, genre: {} },
     tracks: [
-      { trackId: 'track-1', matchedTitle: 'New Title' },
+      { trackId: 'track-1', matchedTitle: 'New Title', selectedOverrides: ['matchedTitle'] },
       { trackId: 'track-2', matchedTitle: 'Unchanged' },
     ],
     ...overrides,

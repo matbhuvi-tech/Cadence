@@ -376,8 +376,49 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             completed_at TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS enrichment_decisions (
+            id TEXT PRIMARY KEY,
+            release_id TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            before_json TEXT NOT NULL,
+            after_revision TEXT NOT NULL DEFAULT '',
+            undone_at TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE INDEX IF NOT EXISTS idx_enrichment_decisions_release
+            ON enrichment_decisions(release_id, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS enrichment_field_rejections (
+            release_id TEXT NOT NULL,
+            entity_type TEXT NOT NULL CHECK(entity_type IN ('release', 'track')),
+            entity_id TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            evidence_signature TEXT NOT NULL DEFAULT '',
+            rejected_value TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (release_id, entity_type, entity_id, field_name)
+        );
         ",
     )?;
+    for (col_name, col_type) in [
+        ("after_revision", "TEXT NOT NULL DEFAULT ''"),
+        ("undone_at", "TEXT"),
+    ] {
+        let has_col: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('enrichment_decisions') WHERE name = ?1)",
+                params![col_name],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_col {
+            conn.execute(
+                &format!("ALTER TABLE enrichment_decisions ADD COLUMN {col_name} {col_type}"),
+                [],
+            )?;
+        }
+    }
     let has_override_url: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artwork_queue') WHERE name = 'override_url')",

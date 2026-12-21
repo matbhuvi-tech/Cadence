@@ -50,13 +50,19 @@ import {
   SemanticConventions,
   ConsensusFieldSource,
 } from '../../core/types'
-import { getCurateChange, isReconciledCurateDraft, matchesCurateConfirmation, makeCurateCommitItems, projectCurateCommits, curateReviewKeys, type CurateCommitRow, type CurateValueChange } from '../../core/curateCommit'
+import { getCurateChange, isReconciledCurateDraft, matchesCurateConfirmation, makeCurateCommitItems, makeExplicitCurateCommitItems, projectCurateCommits, curateReviewKeys, type CurateCommitRow, type CurateValueChange } from '../../core/curateCommit'
 import { stepFilteredAlbumSelection, resolvePostCommitNavigation, applyAcceptedSuggestionsToDraft, resolveStagedAlbumIds, resolveAlbumSelectionDraftState } from '../../core/curateWorkflow'
 import { CurateFilterBar } from './CurateFilterBar'
 import { reviewDispositions, selectCurateQueue, type ReviewDisposition } from '../../core/curateQueue'
+import { CuratePartialSaveError, saveCurateSelection } from '../../services/curateSparseSave'
 import { loadQueueState, queueScopeKey, saveQueueState } from '../../core/curateQueueState'
 import { loadEnrichmentReview } from '../../services/enrichmentReview'
-import type { EnrichmentReviewItem } from '../../core/coreProtocol'
+import {
+  buildSparseDecisionChanges,
+  makeDecisionIdempotencyKey,
+  mergeDetailPreservingManualEdits,
+} from '../../core/curateDecisionSafety'
+import type { EnrichmentDecisionChange, EnrichmentRejectedField, EnrichmentReviewItem } from '../../core/coreProtocol'
 import { CurateCommitPreviewModal, type CommitPreviewAlbumInput } from './CurateCommitPreviewModal'
 import { labels } from './curateProblemLabels'
 import type { EnqueueBatchPayload } from '../../types/commit'
@@ -129,6 +135,10 @@ export interface UnifiedCurateCockpitProps {
 interface AlbumWorkItem {
   id: string
   userOverridden?: boolean
+  decisionRevision?: string
+  sourceSignature?: string
+  lastDecisionId?: string | null
+  rejectedFields?: EnrichmentRejectedField[]
   leadTrackId?: string
   folderName: string
   currentTitle: string
@@ -572,7 +582,7 @@ function applyEnrichmentDetailToAlbumItem(
       ? cachedArtUrl
       : album.coverArt.selected
 
-  return {
+  return mergeDetailPreservingManualEdits({
     ...album,
     draftBasedOn: undefined,
     rawRelease: anchoredRelease,
@@ -621,16 +631,19 @@ function applyEnrichmentDetailToAlbumItem(
       const tOv = trackOverlays.get(t.trackId)
       const localTitle = dt?.title ?? t.localTitle
       const localArtists = dt?.artist ?? t.localArtists
-      const keepUser = Boolean(t.userOverridden || t.selectedOverrides?.length)
+      const overrides = new Set(t.selectedOverrides ?? [])
+      const keepAll = Boolean(t.userOverridden && overrides.size === 0)
+      const keepTitle = keepAll || overrides.has('matchedTitle')
+      const keepArtists = keepAll || overrides.has('matchedArtists')
       return {
         ...t,
         localTitle,
         localArtists,
-        matchedTitle: keepUser ? t.matchedTitle : (tOv?.get('track_title') ?? t.matchedTitle),
-        matchedArtists: keepUser ? t.matchedArtists : (tOv?.get('track_artist') ?? t.matchedArtists),
+        matchedTitle: keepTitle ? t.matchedTitle : (tOv?.get('track_title') ?? t.matchedTitle),
+        matchedArtists: keepArtists ? t.matchedArtists : (tOv?.get('track_artist') ?? t.matchedArtists),
       }
     }),
-  }
+  }, detail)
 }
 
 function mergeConsensusTrackStates(
@@ -892,6 +905,13 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const [savedAppleEvidence, setSavedAppleEvidence] = useState<{ albumId: string; title?: string; artist?: string; composer?: string; year?: number; genre?: string; artworkUrl?: string; trackCount?: number; releaseId?: string; rejectionReason?: string; trackRows: ReturnType<typeof restoreAppleTrackCandidates> } | null>(null)
   const initialSteering = useRef<{ albumId: string; title: string; artist: string; year: string }>(undefined)
   const [stagingAlbumId, setStagingAlbumId] = useState<string | null>(null)
+  const [lastUndoableDecision, setLastUndoableDecision] = useState<{
+    releaseId: string
+    decisionId: string
+    revision: string
+    title: string
+  } | null>(null)
+  const [undoingDecision, setUndoingDecision] = useState(false)
   const [queuingAlbumId, setQueuingAlbumId] = useState<string | null>(null)
   const [queuingProgress, setQueuingProgress] = useState<{ current: number; total: number } | null>(null)
   const recentSelfMutationIdsRef = useRef<Set<string>>(new Set())
@@ -1039,7 +1059,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             rawTracks: albTracks,
             draftBasedOn: undefined,
           })
-        } else if (draft.staged && loadedDrafts.current.get(albumId)?.draft.revision) {
+        } else if (draft.staged || draft.tracks.some(track => track.selectedOverrides?.length) ||
+          Object.values(draft.fields).some(field => field.userOverridden)) {
           next.set(albumId, {
             ...restoreCurateDraft(baseline, migrateCurateDraft(draft, fresh)),
             draftBasedOn: draft.baseline,
@@ -1172,6 +1193,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       cachedEnrichmentDetail.rawComposer,
       cachedEnrichmentDetail.rawGenre,
       cachedEnrichmentDetail.rawYear,
+      cachedEnrichmentDetail.decisionRevision,
       cachedEnrichmentDetail.artworkStatus,
       cachedEnrichmentDetail.artworkSource,
       cachedEnrichmentDetail.pendingArtworkUrl,
@@ -1179,7 +1201,11 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       cachedEnrichmentDetail.overlays.map((o) => `${o.entityType}:${o.entityId}:${o.fieldName}:${o.valueText}`),
       cachedEnrichmentDetail.tracks.map((t) => `${t.trackId}:${t.title}:${t.artist}`),
     ])
-    if (lastAppliedAnchorKeyRef.current === anchorKey) return
+    // A catalog refresh can rebuild the work item without changing the cached
+    // evidence. Reattach its revision even when the evidence itself is unchanged.
+    if (lastAppliedAnchorKeyRef.current === anchorKey &&
+        selectedAlbum.decisionRevision === cachedEnrichmentDetail.decisionRevision &&
+        selectedAlbum.sourceSignature === cachedEnrichmentDetail.sourceSignature) return
     lastAppliedAnchorKeyRef.current = anchorKey
 
     let updatedForSync: AlbumWorkItem | null = null
@@ -1209,7 +1235,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         return next
       })
     }
-  }, [selectedAlbum?.id, cachedEnrichmentDetail])
+  }, [selectedAlbum?.id, selectedAlbum?.decisionRevision, selectedAlbum?.sourceSignature, cachedEnrichmentDetail])
   const cachedProposal = useMemo(
     () => (selectedAlbum ? extractCachedEnrichmentProposal(selectedAlbum.id, cachedEnrichmentDetail) : null),
     [selectedAlbum?.id, cachedEnrichmentDetail],
@@ -1946,19 +1972,32 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     try {
       if (engineClient) {
         const overlayPayload = buildSaveOverlayPayload(selectedAlbum)
-        const savedDetail = await engineClient.applyEnrichmentAlbumAction({
-          releaseId: selectedAlbum.id,
-          action: 'save_overlay',
-          fields: overlayPayload.fields,
-          tracks: overlayPayload.tracks,
-          ...(overlayPayload.coverArtUrl ? { coverArtUrl: overlayPayload.coverArtUrl } : {}),
-        })
-        anchoredAlbum = applyEnrichmentDetailToAlbumItem(selectedAlbum, savedDetail)
-        markSelfMutatedAlbum(selectedAlbum.id)
-        if (overlayPayload.coverArtUrl) {
-          engine?.invalidateCoreArtwork?.(selectedAlbum.id)
+        const { detail: savedDetail, artworkSaved } = await saveCurateSelection(
+          engineClient, selectedAlbum, cachedEnrichmentDetail,
+          selectedAlbum.coverArt.userOverridden ? overlayPayload.coverArtUrl : undefined,
+        )
+        if (savedDetail) {
+          if (savedDetail.lastDecisionId && savedDetail.decisionRevision) {
+            setLastUndoableDecision({
+              releaseId: selectedAlbum.id,
+              decisionId: savedDetail.lastDecisionId,
+              revision: savedDetail.decisionRevision,
+              title: selectedAlbum.albumTitle.selected || selectedAlbum.currentTitle,
+            })
+          }
+          anchoredAlbum = applyEnrichmentDetailToAlbumItem(selectedAlbum, savedDetail)
+          markSelfMutatedAlbum(selectedAlbum.id)
+          if (artworkSaved) {
+            engine?.invalidateCoreArtwork?.(selectedAlbum.id)
+          }
+          setEnrichmentRefreshNonce((n) => n + 1)
+        } else {
+          showToast('No explicit changes selected — skipping without altering existing values.')
+          const successor = filteredAlbums[filteredAlbums.findIndex(album => album.id === selectedAlbum.id) + 1]
+          if (!successor) setQueueFinished(true)
+          setSelectedAlbumId(current => current === selectedAlbum.id ? successor?.id ?? null : current)
+          return
         }
-        setEnrichmentRefreshNonce((n) => n + 1)
       }
       if (!isDsdOnly && !isEngineReadOnly) {
         await saveAlbumDraft({ ...anchoredAlbum, userOverridden: true })
@@ -1967,8 +2006,19 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         loadedDrafts.current.delete(selectedAlbum.id)
       }
     } catch (err) {
+      if (err instanceof CuratePartialSaveError) {
+        setCachedEnrichmentDetail(err.savedDetail)
+        setAlbumItems(prev => {
+          const current = prev.get(selectedAlbum.id)
+          if (!current) return prev
+          const next = new Map(prev)
+          next.set(selectedAlbum.id, mergeDetailPreservingManualEdits(current, err.savedDetail))
+          return next
+        })
+        void engine?.coreRefreshCatalog().catch(() => {})
+      }
       console.warn('[UnifiedCurateCockpit] Stage cache save failed:', err)
-      showToast('Could not save to Cadence Cache. Try Stage & Next again.')
+      showToast(`Could not finish saving: ${String(err instanceof Error ? err.message : err)}`)
       return
     } finally {
       setStagingAlbumId(null)
@@ -2020,7 +2070,49 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     refreshEnrichmentState,
     filteredAlbums,
     showToast,
+    cachedEnrichmentDetail,
   ])
+
+  const activeUndoDecision = useMemo(() => {
+    if (lastUndoableDecision) return lastUndoableDecision
+    if (selectedAlbum?.lastDecisionId && selectedAlbum.decisionRevision) {
+      return {
+        releaseId: selectedAlbum.id,
+        decisionId: selectedAlbum.lastDecisionId,
+        revision: selectedAlbum.decisionRevision,
+        title: selectedAlbum.albumTitle.selected || selectedAlbum.currentTitle,
+      }
+    }
+    return null
+  }, [lastUndoableDecision, selectedAlbum])
+
+  const handleUndoLastDecision = useCallback(async () => {
+    if (!activeUndoDecision || !engineClient?.undoEnrichmentDecision || undoingDecision) return
+    setUndoingDecision(true)
+    try {
+      const restored = await engineClient.undoEnrichmentDecision({
+        releaseId: activeUndoDecision.releaseId,
+        expectedRevision: activeUndoDecision.revision,
+        decisionId: activeUndoDecision.decisionId,
+      })
+      setAlbumItems((prev) => {
+        const cur = prev.get(activeUndoDecision.releaseId)
+        if (!cur) return prev
+        const next = new Map(prev)
+        next.set(activeUndoDecision.releaseId, applyEnrichmentDetailToAlbumItem(cur, restored))
+        return next
+      })
+      setLastUndoableDecision(null)
+      setEnrichmentRefreshNonce((n) => n + 1)
+      void engine?.coreRefreshCatalog().catch(() => {})
+      void refreshEnrichmentState()
+      showToast(`Undid last saved decision for "${activeUndoDecision.title}".`)
+    } catch (err) {
+      showToast(`Could not undo decision: ${String(err instanceof Error ? err.message : err)}`)
+    } finally {
+      setUndoingDecision(false)
+    }
+  }, [activeUndoDecision, engineClient, undoingDecision, engine, refreshEnrichmentState, showToast])
 
   const markDraftsQueued = (drafts: NonNullable<EnqueueBatchPayload['curateDrafts']>) => {
     const queued = new Set(drafts.map(({ albumId }) => albumId))
@@ -2057,17 +2149,14 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       }
 
       const overlayPayload = buildSaveOverlayPayload(selectedAlbum)
-      const savedDetail = await engineClient.applyEnrichmentAlbumAction({
-        releaseId: selectedAlbum.id,
-        action: 'save_overlay',
-        fields: overlayPayload.fields,
-        tracks: overlayPayload.tracks,
-        ...(overlayPayload.coverArtUrl ? { coverArtUrl: overlayPayload.coverArtUrl } : {}),
-      })
-      markSelfMutatedAlbum(selectedAlbum.id)
-      if (overlayPayload.coverArtUrl) {
-        engine?.invalidateCoreArtwork?.(selectedAlbum.id)
-      }
+      const { detail: decisionDetail, artworkSaved } = await saveCurateSelection(
+        engineClient, selectedAlbum, cachedEnrichmentDetail,
+        selectedAlbum.coverArt.userOverridden ? overlayPayload.coverArtUrl : undefined,
+      )
+      const savedDetail = decisionDetail ?? cachedEnrichmentDetail
+      if (!savedDetail) throw new Error('Album evidence is unavailable. Refresh and retry.')
+      if (decisionDetail) markSelfMutatedAlbum(selectedAlbum.id)
+      if (artworkSaved) engine?.invalidateCoreArtwork?.(selectedAlbum.id)
 
       const anchoredAlbum = applyEnrichmentDetailToAlbumItem(selectedAlbum, savedDetail)
       const anchoredRelease = anchoredAlbum.rawRelease
@@ -2075,7 +2164,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       const rawBaseline = rawBaselineFromEnrichmentDetail(savedDetail)
 
       const draft = await saveAlbumDraft(anchoredAlbum, true, selectedCommitRows.some(row => row.lineageChanged))
-      const items = makeCurateCommitItems(draft, anchoredTracks, anchoredRelease)
+      const items = makeExplicitCurateCommitItems(draft, anchoredTracks, anchoredRelease)
 
       const { submittedJobs, blockedReasons } = items.length > 0
         ? await submitCurateItemsToEngine({
@@ -2120,6 +2209,17 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       void engine?.coreRefreshCatalog().catch(() => {})
       void refreshEnrichmentState()
     } catch (err) {
+      if (err instanceof CuratePartialSaveError) {
+        setCachedEnrichmentDetail(err.savedDetail)
+        setAlbumItems(prev => {
+          const current = prev.get(selectedAlbum.id)
+          if (!current) return prev
+          const next = new Map(prev)
+          next.set(selectedAlbum.id, mergeDetailPreservingManualEdits(current, err.savedDetail))
+          return next
+        })
+        void engine?.coreRefreshCatalog().catch(() => {})
+      }
       showToast(`Could not queue album: ${String(err)}`)
     } finally {
       setQueuingAlbumId(null)
@@ -2221,7 +2321,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         }
         if (matchesCurateConfirmation(entry.draft, commitsByTrack, false, entry.rawTracks, entry.rawRelease)) continue
         const draft = { ...entry.draft, revision: entry.draft.revision ?? crypto.randomUUID(), staged: false }
-        const changed = makeCurateCommitItems(draft, entry.rawTracks, entry.rawRelease)
+        const changed = makeExplicitCurateCommitItems(draft, entry.rawTracks, entry.rawRelease)
         if (!changed.length) continue
         markSelfMutatedAlbum(entry.albumId)
         drafts.push({ albumId: entry.albumId, draft })
@@ -3037,6 +3137,18 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 </button>
 
                 {/* Stage Button (writes to Cadence Cache, keeps writable albums queued, and advances) */}
+                {activeUndoDecision && engineClient?.undoEnrichmentDecision && (
+                  <button
+                    onClick={handleUndoLastDecision}
+                    disabled={undoingDecision}
+                    data-testid="btn-undo-last-decision"
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 font-medium text-xs border border-amber-400/30 transition-all cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                    title={`Undo last saved decision on "${activeUndoDecision.title}"`}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{undoingDecision ? 'Undoing…' : 'Undo'}</span>
+                  </button>
+                )}
                 <button
                   onClick={handleStage}
                   disabled={Boolean(selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}

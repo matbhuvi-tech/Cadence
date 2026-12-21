@@ -1,8 +1,37 @@
 import assert from 'node:assert/strict'
 import { test  } from 'vitest'
 import type { Release, Track } from '../core/types'
-import { getCurateChange, isReconciledCurateDraft, makeCurateCommitItems, makeStagedCurateCommitItems, prepareTier1Commit, projectCurateCommits, reconcileCurateReviewState } from '../core/curateCommit'
+import { getCurateChange, isReconciledCurateDraft, makeCurateCommitItems, makeExplicitCurateCommitItems, makeStagedCurateCommitItems, prepareTier1Commit, projectCurateCommits, reconcileCurateReviewState } from '../core/curateCommit'
 import type { CurateDraft } from '../core/curateDraft'
+
+test('direct commit writes only the explicitly selected title and artwork', () => {
+  const draft = {
+    fields: {
+      albumTitle: { selected: 'Automatic album' }, albumArtist: { selected: 'Automatic artist' },
+      composer: { selected: '' }, year: { selected: 2004 }, genre: { selected: 'Automatic genre' },
+      coverArt: { selected: 'https://example.org/cover.jpg', userOverridden: true },
+    },
+    tracks: [
+      { trackId: 'one', matchedTitle: 'Correct title', matchedArtists: 'Automatic singer', selectedOverrides: ['matchedTitle'] },
+      { trackId: 'two', matchedTitle: 'Automatic title', matchedArtists: 'Automatic singer' },
+    ],
+  } as CurateDraft
+  const tracks = [
+    { id: 'one', title: 'Track 1', artistCredit: 'Singer', filePath: 'one.flac', storageMountId: 'disk' },
+    { id: 'two', title: 'Track 2', artistCredit: 'Singer', filePath: 'two.flac', storageMountId: 'disk' },
+  ] as Track[]
+  const items = makeExplicitCurateCommitItems(draft, tracks)
+  assert.equal(items.length, 2)
+  const first = JSON.parse(items[0].payloadJson)
+  const second = JSON.parse(items[1].payloadJson)
+  assert.equal(first.title, 'Correct title')
+  assert.equal(first.coverArtUrl, 'https://example.org/cover.jpg')
+  assert.equal(first.artist, undefined)
+  assert.equal(first.album, undefined)
+  assert.equal(second.title, undefined)
+  assert.equal(second.coverArtUrl, 'https://example.org/cover.jpg')
+  assert.equal(second.curateTrackCount, 2)
+})
 
 test('shows proposed replacements and additions without treating missing selections as clears', () => {
   assert.deepEqual(getCurateChange('Tamil Film Soundtrack', 'Tamil Soundtrack'), { previous: 'Tamil Film Soundtrack' })

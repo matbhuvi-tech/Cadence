@@ -13,7 +13,7 @@ const rawTracks = ['Old', 'Unchanged'].map((title, i) => ({
 const draft = {
   version: 1, staged: true, baseline: 'fixture',
   fields: { albumTitle: {}, albumArtist: {}, composer: {}, year: {}, coverArt: {}, genre: {} },
-  tracks: [{ trackId: '0', matchedTitle: 'New' }, { trackId: '1', matchedTitle: 'Unchanged' }],
+  tracks: [{ trackId: '0', matchedTitle: 'New', selectedOverrides: ['matchedTitle'] }, { trackId: '1', matchedTitle: 'Unchanged' }],
 } as CurateDraft
 const input = { albumId: 'a', title: rawRelease.title, draft, rawTracks, rawRelease, currentBaseline: 'fixture' }
 

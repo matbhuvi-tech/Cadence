@@ -977,8 +977,15 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             return response;
         }
         if operation.starts_with("enrichment.") {
-            if operation == "enrichment.review.list" && self.ensure_storage_idle_at(now).is_err() {
-                return json!({ "ok": false, "error": { "code": "transport_busy", "message": "Enrichment review requires idle transport and cooldown" } });
+            if matches!(
+                operation.as_str(),
+                "enrichment.review.list"
+                    | "enrichment.decisions.save"
+                    | "enrichment.decisions.undo"
+                    | "enrichment.restore.preview"
+            ) && self.ensure_storage_idle_at(now).is_err()
+            {
+                return json!({ "ok": false, "error": { "code": "transport_busy", "message": "Enrichment operation requires idle transport and cooldown" } });
             }
             let Some(db) = self.db.as_ref() else {
                 return json!({ "ok": false, "error": { "code": "not_ready" } });
@@ -2747,6 +2754,90 @@ mod tests {
         assert_eq!(rt.request_v2_at(request(0), Instant::now())["error"]["code"], "transport_busy");
         rt.idle_gate.set_transport_active(false);
         assert_eq!(rt.request_v2_at(request(0), Instant::now())["error"]["code"], "transport_busy");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn headless_decisions_project_public_track_tokens_and_enforce_idle_guard() {
+        let dir = std::env::temp_dir().join(format!("cadence_decisions_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = HeadlessCoreRuntime::open(HeadlessConfig {
+            db_path: dir.join("cadence.db"),
+            engine_id: "dec".into(),
+            library_id: "library".into(),
+            label: "Dec".into(),
+            output: None,
+            headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        }, TestRenderer).unwrap();
+        {
+            let conn = rt.db.as_ref().unwrap().conn.lock();
+            conn.execute_batch("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root','/music','local','native',CURRENT_TIMESTAMP);
+                INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','7G','/music','7G','Yuvan',CURRENT_TIMESTAMP);
+                INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES('raw-t2','r','m','/music','7G','/music/02.wav','02.wav',100,1,'Track 2','Harish','7G',2,1,180.0,'WAV',1,CURRENT_TIMESTAMP);").unwrap();
+        }
+        let pub_t2 = {
+            rt.reload_catalog().unwrap();
+            rt.public_track_ids
+                .get("raw-t2")
+                .cloned()
+                .unwrap_or_else(|| {
+                    rt.public_track_ids.insert("raw-t2".into(), "pub-t2".into());
+                    rt.track_db_ids.insert("pub-t2".into(), "raw-t2".into());
+                    "pub-t2".into()
+                })
+        };
+
+        let detail = rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.album.detail","releaseId":"r"
+        }), Instant::now());
+        assert_eq!(detail["ok"], true, "{detail}");
+        let rev = detail["data"]["decisionRevision"].clone();
+        let sig = detail["data"]["sourceSignature"].clone();
+
+        let saved = rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.decisions.save",
+            "releaseId":"r","expectedRevision":rev,"sourceSignature":sig,"idempotencyKey":"hl-t2",
+            "changes":[{"trackId": pub_t2,"field":"track_title","operation":"set","value":"Kanaa Kaanum"}]
+        }), Instant::now());
+        assert_eq!(saved["ok"], true, "{saved}");
+
+        let preview = rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.restore.preview",
+            "releaseId":"r","scope":"album"
+        }), Instant::now());
+        assert_eq!(preview["ok"], true, "{preview}");
+        let expected_pub = rt.public_track_ids.get("raw-t2").map(String::as_str).unwrap_or("raw-t2");
+        assert_eq!(preview["data"]["items"][0]["trackId"], expected_pub);
+        assert_eq!(preview["data"]["affectedCount"], 1);
+
+        let undone = rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.decisions.undo",
+            "releaseId":"r","expectedRevision":saved["data"]["decisionRevision"],
+            "decisionId":saved["data"]["lastDecisionId"]
+        }), Instant::now());
+        assert_eq!(undone["ok"], true, "{undone}");
+        assert_eq!(undone["data"]["overlays"].as_array().unwrap().len(), 0);
+
+        // Active playback and cooldown block decision writes and restore previews.
+        rt.idle_gate.set_transport_active(true);
+        let blocked = rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.decisions.save",
+            "releaseId":"r","expectedRevision":undone["data"]["decisionRevision"],"sourceSignature":sig,"idempotencyKey":"hl-blocked",
+            "changes":[{"trackId":"pub-t2","field":"track_title","operation":"set","value":"Nope"}]
+        }), Instant::now());
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["error"]["code"], "transport_busy");
+        assert_eq!(rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.restore.preview",
+            "releaseId":"r","scope":"album"
+        }), Instant::now())["error"]["code"], "transport_busy");
+        rt.idle_gate.set_transport_active(false);
+        assert_eq!(rt.request_v2_at(json!({
+            "engineId":"dec","libraryId":"library","operation":"enrichment.decisions.undo",
+            "releaseId":"r","expectedRevision":undone["data"]["decisionRevision"]
+        }), Instant::now())["error"]["code"], "transport_busy");
+
         drop(rt);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -13,6 +13,7 @@ import {
   type EngineCurateDraftSummary,
   type EngineEnrichmentAlbumDetail,
   type EngineEnrichmentAlbumSummary,
+  type EnrichmentRestorePreview,
   type EnrichmentReviewPage,
   type EngineEnrichmentStatus,
   type EngineEventRecord,
@@ -164,6 +165,17 @@ export interface EngineClient {
     idempotencyKey: string
     changes: import('../core/coreProtocol').EnrichmentDecisionChange[]
   }): Promise<EngineEnrichmentAlbumDetail>
+  undoEnrichmentDecision(input: {
+    releaseId: string
+    expectedRevision: string
+    decisionId?: string
+  }): Promise<EngineEnrichmentAlbumDetail>
+  previewEnrichmentRestore(input: {
+    releaseId: string
+    scope: 'album' | 'field'
+    field?: string
+    trackId?: string
+  }): Promise<EnrichmentRestorePreview>
   applyEnrichmentAlbumAction(input: {
     releaseId: string
     action: EnrichmentAlbumAction
@@ -491,6 +503,18 @@ export function createEngineClient(
 
     saveEnrichmentDecisions: (input) =>
       call<EngineEnrichmentAlbumDetail>('enrichment.decisions.save', {
+        ...input,
+        releaseId: stripCoreReleasePrefix(input.releaseId),
+      }),
+
+    undoEnrichmentDecision: (input) =>
+      call<EngineEnrichmentAlbumDetail>('enrichment.decisions.undo', {
+        ...input,
+        releaseId: stripCoreReleasePrefix(input.releaseId),
+      }),
+
+    previewEnrichmentRestore: (input) =>
+      call<EnrichmentRestorePreview>('enrichment.restore.preview', {
         ...input,
         releaseId: stripCoreReleasePrefix(input.releaseId),
       }),

@@ -1,4 +1,5 @@
 pub mod artwork_worker;
+mod decisions;
 pub mod forensics;
 pub mod gate;
 mod grounded;
@@ -338,9 +339,113 @@ pub fn handle_enrichment_request(
                 return fail("invalid_payload", e.to_string());
             }
             match get_enrichment_album_detail(&conn, rid) {
-                Ok(Some(detail)) => (json!({ "ok": true, "data": detail }), false),
+                Ok(Some(detail)) => {
+                    let mut detail_json = match serde_json::to_value(detail) {
+                        Ok(v) => v,
+                        Err(e) => return fail("invalid_payload", e.to_string()),
+                    };
+                    if let Err(e) = decisions::decorate(&conn, rid, &mut detail_json) {
+                        return fail("invalid_payload", e);
+                    }
+                    (json!({ "ok": true, "data": detail_json }), false)
+                }
                 Ok(None) => fail("not_found", "Release not found".into()),
                 Err(e) => fail("invalid_payload", e.to_string()),
+            }
+        }
+        "enrichment.decisions.save" => {
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Saving decisions requires idle transport and cooldown".into());
+            }
+            let Some(raw_rid) = req.get("releaseId").and_then(Value::as_str) else {
+                return fail("invalid_payload", "Missing releaseId".into());
+            };
+            let rid = strip_core_release_prefix(raw_rid).to_string();
+            let mut conn = db.conn.lock();
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Saving decisions requires idle transport and cooldown".into());
+            }
+            if let Err(e) = schema::ensure_schema(&conn) {
+                return fail("invalid_payload", e.to_string());
+            }
+            if let Err(e) = decisions::save(&mut conn, &rid, req, track_db_ids) {
+                return fail("invalid_payload", e);
+            }
+            gate.push_event(
+                "enrichment.updated",
+                json!({ "releaseId": rid, "action": "decisions_save" }),
+            );
+            match get_enrichment_album_detail(&conn, &rid) {
+                Ok(Some(detail)) => {
+                    let mut detail_json = match serde_json::to_value(detail) {
+                        Ok(v) => v,
+                        Err(e) => return fail("invalid_payload", e.to_string()),
+                    };
+                    if let Err(e) = decisions::decorate(&conn, &rid, &mut detail_json) {
+                        return fail("invalid_payload", e);
+                    }
+                    (json!({ "ok": true, "data": detail_json }), true)
+                }
+                Ok(None) => fail("not_found", "Release not found".into()),
+                Err(e) => fail("invalid_payload", e.to_string()),
+            }
+        }
+        "enrichment.decisions.undo" => {
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Undoing decisions requires idle transport and cooldown".into());
+            }
+            let Some(raw_rid) = req.get("releaseId").and_then(Value::as_str) else {
+                return fail("invalid_payload", "Missing releaseId".into());
+            };
+            let rid = strip_core_release_prefix(raw_rid).to_string();
+            let mut conn = db.conn.lock();
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Undoing decisions requires idle transport and cooldown".into());
+            }
+            if let Err(e) = schema::ensure_schema(&conn) {
+                return fail("invalid_payload", e.to_string());
+            }
+            let decision_id = match decisions::undo(&mut conn, &rid, req) {
+                Ok(id) => id,
+                Err(e) => return fail("invalid_payload", e),
+            };
+            gate.push_event(
+                "enrichment.updated",
+                json!({ "releaseId": rid, "action": "decisions_undo", "decisionId": decision_id }),
+            );
+            match get_enrichment_album_detail(&conn, &rid) {
+                Ok(Some(detail)) => {
+                    let mut detail_json = match serde_json::to_value(detail) {
+                        Ok(v) => v,
+                        Err(e) => return fail("invalid_payload", e.to_string()),
+                    };
+                    if let Err(e) = decisions::decorate(&conn, &rid, &mut detail_json) {
+                        return fail("invalid_payload", e);
+                    }
+                    (json!({ "ok": true, "data": detail_json }), true)
+                }
+                Ok(None) => fail("not_found", "Release not found".into()),
+                Err(e) => fail("invalid_payload", e.to_string()),
+            }
+        }
+        "enrichment.restore.preview" => {
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Restore preview requires idle transport and cooldown".into());
+            }
+            let Some(raw_rid) = req.get("releaseId").and_then(Value::as_str) else {
+                return fail("invalid_payload", "Missing releaseId".into());
+            };
+            let rid = strip_core_release_prefix(raw_rid).to_string();
+            let conn = db.conn.lock();
+            if !gate.is_transport_storage_idle() {
+                return fail("transport_busy", "Restore preview requires idle transport and cooldown".into());
+            }
+            if let Err(e) = schema::ensure_schema(&conn) {
+                return fail("invalid_payload", e.to_string());
+            }
+            match decisions::restore_preview(&conn, &rid, req, track_db_ids) {
+                Ok(preview) => (json!({ "ok": true, "data": preview }), false),
+                Err(e) => fail("invalid_payload", e),
             }
         }
         "enrichment.album.action" => {

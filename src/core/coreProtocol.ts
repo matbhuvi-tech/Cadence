@@ -863,12 +863,42 @@ export interface EngineArtworkTraceStep {
   detail: string
 }
 
+export interface EnrichmentRejectedField {
+  entityType: 'release' | 'track'
+  trackId?: string
+  fieldName: string
+  evidenceSignature: string
+  rejectedValue?: string | null
+}
+
+export interface EnrichmentRestorePreviewItem {
+  entityType: 'release' | 'track'
+  trackId?: string
+  fieldName: string
+  currentValue?: string | null
+  fileValue?: string | null
+  origin: 'user' | 'auto'
+  locked: boolean
+}
+
+export interface EnrichmentRestorePreview {
+  releaseId: string
+  decisionRevision: string
+  sourceSignature: string
+  scope: 'album' | 'field'
+  affectedCount: number
+  manualOverlayCount: number
+  autoOverlayCount: number
+  lockedCount: number
+  items: EnrichmentRestorePreviewItem[]
+}
+
 export interface EngineEnrichmentAlbumDetail {
   releaseId: string
   decisionRevision?: string
   sourceSignature?: string
   lastDecisionId?: string | null
-  rejectedFields?: string[]
+  rejectedFields?: EnrichmentRejectedField[]
   rawTitle: string
   rawArtist: string
   rawAlbumArtist?: string | null

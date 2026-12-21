@@ -3,16 +3,23 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import type { EnrichmentReviewPage, EngineEnrichmentAlbumSummary } from '../../core/coreProtocol'
 import { reviewFixture } from '../../test/enrichmentReviewFixture'
 import { UnifiedCurateCockpit } from './UnifiedCurateCockpit'
+import type { EngineEnrichmentAlbumDetail } from '../../core/coreProtocol'
 
 const { controller } = vi.hoisted(() => ({
   controller: {
     state: { activeProfile: { engineId: 'test', libraryId: 'synthetic' } },
+    coreRefreshCatalog: vi.fn(async () => {}),
     subscribeEngineEvents: () => () => {},
     engineClient: {
       getEnrichmentStatus: vi.fn(async () => null),
       listEnrichmentAlbums: vi.fn(async (): Promise<EngineEnrichmentAlbumSummary[]> => []),
       listEnrichmentReview: vi.fn(async (): Promise<EnrichmentReviewPage> => ({ items: [], nextOffset: null })),
-      getEnrichmentAlbumDetail: vi.fn(async () => null),
+      getEnrichmentAlbumDetail: vi.fn(async (): Promise<EngineEnrichmentAlbumDetail | null> => null),
+      saveEnrichmentDecisions: vi.fn(),
+      applyEnrichmentAlbumAction: vi.fn(),
+      saveCurateDraft: vi.fn(),
+      dryRunCurateDraft: vi.fn(),
+      approveCurateDraft: vi.fn(),
     },
   },
 }))
@@ -26,6 +33,69 @@ beforeEach(() => {
   vi.clearAllMocks()
   controller.engineClient.listEnrichmentAlbums.mockResolvedValue([])
   controller.engineClient.listEnrichmentReview.mockResolvedValue({ items: [], nextOffset: null })
+})
+
+test.each(['btn-stage-next', 'btn-commit-album'])('%s submits an explicit title edit', async buttonId => {
+  const { tracks, releases, raw } = reviewFixture()
+  const fileTracks = raw.map(track => ({ ...track, filePath: `C:/fixture/${track.id}.flac`, storageMountId: 'disk', format: 'FLAC' as const }))
+  const detail = {
+    releaseId: 'r0', rawTitle: 'Fixture 00', rawArtist: 'Ensemble', rawAlbumArtist: 'Ensemble',
+    rawYear: 2004, rawComposer: 'Composer', rawGenre: 'Soundtrack', status: 'needs_review',
+    provider: null, externalReleaseId: null, distance: null, runnerUpDistance: null,
+    vetoes: [], proposal: null, overlays: [], tracks: fileTracks.filter(t => t.releaseId === 'r0').map(t => ({
+      trackId: t.id, title: t.title, artist: t.artistCredit,
+    })), artworkStatus: null, artworkSource: null, artworkWidth: null, artworkHeight: null,
+    artworkTrace: [], userActions: [], decisionRevision: 'rev', sourceSignature: 'sig',
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue(detail)
+  controller.engineClient.saveCurateDraft.mockResolvedValue({ revision: 1 })
+  controller.engineClient.dryRunCurateDraft.mockResolvedValue({ applyAvailable: true, readOnly: false, approvalHash: 'hash' })
+  controller.engineClient.approveCurateDraft.mockResolvedValue({ jobId: 'job', draftId: 'curate_r0-1', status: 'approved_waiting_idle' })
+  Object.assign(controller.engineClient, { listCurateDrafts: vi.fn().mockResolvedValue([]) })
+  const showToast = vi.fn()
+  render(<UnifiedCurateCockpit tracks={tracks} rawTracks={fileTracks} releases={releases} showToast={showToast} onBackToLibrary={vi.fn()} />)
+  const cell = await screen.findByTestId('track-cell-1-selected')
+  fireEvent.click(within(cell).getByTitle('Edit Title'))
+  fireEvent.change(within(cell).getByPlaceholderText('Edit title'), { target: { value: 'Correct title' } })
+  fireEvent.click(within(cell).getByText('Save'))
+  fireEvent.click(screen.getByTestId(buttonId))
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
+  expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
+    { trackId: 'r0-1', field: 'track_title', operation: 'set', value: 'Correct title' },
+  ])
+  if (buttonId === 'btn-commit-album') {
+    await waitFor(() => expect(controller.engineClient.saveCurateDraft).toHaveBeenCalled())
+    expect(controller.engineClient.saveCurateDraft.mock.calls[0][0].changes).toEqual([
+      { field: 'title', before: 'Track 2', after: 'Correct title' },
+    ])
+    expect(controller.engineClient.dryRunCurateDraft).toHaveBeenCalled()
+    expect(controller.engineClient.approveCurateDraft).toHaveBeenCalled()
+  } else {
+    expect(controller.engineClient.saveCurateDraft).not.toHaveBeenCalled()
+  }
+})
+
+test('an Apple performer selection survives a changed catalog baseline', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const detail = {
+    releaseId: 'r0', rawTitle: 'Fixture 00', rawArtist: 'Ensemble', rawAlbumArtist: 'Ensemble',
+    rawYear: 2004, rawComposer: 'Composer', rawGenre: 'Soundtrack', status: 'needs_review',
+    provider: 'apple_music', vetoes: [], overlays: [], tracks: [],
+    proposal: { provider: 'apple_music', tracks: [{ localTrackId: 'r0-0', candidateTitle: 'Overture', candidateArtist: 'Selected Singer' }] },
+    artworkStatus: null, artworkSource: null, artworkTrace: [], userActions: [],
+    decisionRevision: 'rev', sourceSignature: 'sig',
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  const props = { tracks, rawTracks: raw, releases, showToast: vi.fn(), onBackToLibrary: vi.fn() }
+  const view = render(<UnifiedCurateCockpit {...props} />)
+  const apple = await screen.findByTestId('track-cell-0-apple')
+  await waitFor(() => expect(apple).toHaveTextContent('Selected Singer'))
+  fireEvent.click(apple)
+  expect(screen.getByTestId('track-cell-0-selected')).toHaveTextContent('Selected Singer')
+  const changed = raw.map(track => track.id === 'r0-1' ? { ...track, title: 'Changed on disk' } : track)
+  view.rerender(<UnifiedCurateCockpit {...props} rawTracks={changed} />)
+  await waitFor(() => expect(screen.getByTestId('track-cell-0-selected')).toHaveTextContent('Selected Singer'))
 })
 
 function openCockpit() {

@@ -148,6 +148,43 @@ export function makeCurateCommitItems(
   }))
 }
 
+/** Limit a direct album commit to fields the reviewer explicitly selected. */
+export function makeExplicitCurateCommitItems(
+  draft: CurateDraft, rawTracks: Track[], rawRelease?: Release,
+): NewCommitItemPayload[] {
+  const candidates = makeCurateCommitItems(draft, rawTracks, rawRelease)
+  const tracks = new Map(draft.tracks.map(track => [track.trackId, track]))
+  const fields = draft.fields
+  const explicit = new Map<string, keyof Tags>([
+    ['albumTitle', 'album'], ['albumArtist', 'albumArtist'], ['composer', 'composer'],
+    ['year', 'year'], ['genre', 'genre'], ['coverArt', 'coverArtUrl'],
+  ])
+  const filtered = candidates.flatMap(item => {
+    const original = JSON.parse(item.payloadJson) as Record<string, unknown>
+    const payload: Record<string, unknown> = {}
+    for (const [field, key] of explicit) {
+      if (fields[field as keyof typeof fields].userOverridden && original[key] !== undefined) payload[key] = original[key]
+    }
+    const track = tracks.get(item.trackId)
+    const overrides = new Set(track?.selectedOverrides ?? [])
+    for (const [field, key] of [['matchedTitle', 'title'], ['matchedArtists', 'artist'],
+      ['originalAlbum', 'originalAlbum'], ['originalYear', 'originalYear']] as const) {
+      if (overrides.has(field) && original[key] !== undefined) payload[key] = original[key]
+    }
+    const raw = JSON.parse(item.backupJson) as Record<string, string | number | undefined>
+    for (const key of Object.keys(payload)) {
+      if (!getCurateChange(raw[key], payload[key] as string | number | undefined)) delete payload[key]
+    }
+    if (!Object.keys(payload).length) return []
+    return [{ ...item, payloadJson: JSON.stringify({ ...payload, curate: true,
+      curateReviewId: original.curateReviewId, curateDraftRevision: original.curateDraftRevision,
+      destination: 'embedded' }) }]
+  })
+  return filtered.map(item => ({ ...item, payloadJson: JSON.stringify({
+    ...JSON.parse(item.payloadJson), curateTrackCount: filtered.length,
+  }) }))
+}
+
 function coverSource(draft: CurateDraft): string | undefined {
   const artwork = draft.fields.coverArt.selected
   if (typeof artwork !== 'string' || !artwork || artwork === draft.localCoverArt) return
@@ -234,6 +271,23 @@ export function getCurateCommitPreviewTracks(draft: CurateDraft, rawTracks: Trac
   return prepareCurateCommitTracks(draft, rawTracks, rawRelease).map(({ track, selection }) => {
     const raw = physicalTags(track, rawRelease)
     const selected = selectedTags(draft, selection)
+    return {
+      trackId: track.id,
+      title: track.title,
+      changes: (Object.keys(commitFieldLabels) as (keyof Tags)[]).flatMap(key => {
+        const change = getCurateChange(raw[key], selected[key])
+        return change ? [{ field: commitFieldLabels[key], previous: change.previous, selected: selected[key] }] : []
+      }),
+    }
+  })
+}
+
+export function getExplicitCurateCommitPreviewTracks(draft: CurateDraft, rawTracks: Track[], rawRelease?: Release) {
+  const byId = new Map(rawTracks.map(track => [track.id, track]))
+  return makeExplicitCurateCommitItems(draft, rawTracks, rawRelease).map(item => {
+    const selected = JSON.parse(item.payloadJson) as Tags
+    const track = byId.get(item.trackId)!
+    const raw = physicalTags(track, rawRelease)
     return {
       trackId: track.id,
       title: track.title,

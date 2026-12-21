@@ -2146,31 +2146,6 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                       </div>
                     </div>
                   )}
-                {isCoreActive &&
-                  engineState.view.session.connected &&
-                  activeCoreSnapshot?.playback.takeoverRequired && (
-                    <div
-                      role="status"
-                      aria-live="polite"
-                      className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-4 text-xs font-medium shrink-0"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
-                        <span className="text-amber-200 truncate">
-                          {engineState.view.session.active.label}: {activeCoreSnapshot.output?.label || 'UPnP renderer'} is currently playing via an external controller (
-                          {activeCoreSnapshot.playback.externalPlayback?.transportState || 'PLAYING'}
-                          ). External playback remains undisturbed until you confirm takeover.
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void coreRefreshSnapshot()}
-                        className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-500/40 text-[11px] font-medium cursor-pointer shrink-0"
-                      >
-                        Refresh status
-                      </button>
-                    </div>
-                  )}
                 {/* If some mounts are offline, render top alert banner */}
                 {offlineMounts.length > 0 && (
                   <div className="px-4 py-2 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-4 text-xs font-medium shrink-0 animate-in fade-in duration-200">

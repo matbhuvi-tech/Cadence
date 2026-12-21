@@ -5058,3 +5058,225 @@ fn phase6_audit_returns_track_artist_metrics_and_bounded_samples_without_forbidd
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn sparse_decision_preserves_siblings_replays_and_rejects_stale_sources() {
+    let dir = temp_dir("cadence-sparse-decisions");
+    let path = dir.join("cadence.db");
+    let db = AppDb::new(path.clone()).unwrap();
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute_batch("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Fixture Root','/fixture','local','native',CURRENT_TIMESTAMP);
+            INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,release_year,composer_name,genre_tags,created_at) VALUES('r','Synthetic 7G','/fixture','Album','Ensemble',2004,'Composer','Soundtrack',CURRENT_TIMESTAMP);
+            INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES
+            ('t01','r','m','/fixture','Album','/fixture/01.wav','01.wav',100,1,'Opening','Singer A','Synthetic 7G',1,1,180,'WAV',1,CURRENT_TIMESTAMP),
+            ('t02','r','m','/fixture','Album','/fixture/02.wav','02.wav',100,1,'Track 2','Singer B','Synthetic 7G',2,1,180,'WAV',1,CURRENT_TIMESTAMP);
+            INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked) VALUES('track','t02','track_artist','Automatic singer','auto','apple_music',0),('track','t01','track_title','Protected title','user',NULL,1),('release','r','genre','Film score','auto','apple_music',0);").unwrap();
+    }
+    let gates = Arc::new(GateRegistry::new());
+    let gate = Arc::new(EnrichmentIdleGate::new(gates));
+    let track_ids = std::collections::HashMap::from([("public-02".to_string(), "t02".to_string())]);
+    let request = |db: &AppDb, op: &str, input: &serde_json::Value| {
+        super::handle_enrichment_request(db, &gate, op, input, &track_ids).0
+    };
+    let detail = |db: &AppDb| {
+        let response = request(db, "enrichment.album.detail", &json!({"releaseId":"r"}));
+        assert_eq!(response["ok"], true, "{response}");
+        response["data"].clone()
+    };
+    let save = |before: &serde_json::Value, key: &str, changes: serde_json::Value| {
+        json!({"releaseId":"r","expectedRevision":before["decisionRevision"],"sourceSignature":before["sourceSignature"],"idempotencyKey":key,"changes":changes})
+    };
+    let before = detail(&db);
+    assert!(before["decisionRevision"].is_string(), "{before}");
+    assert!(before["sourceSignature"].is_string(), "{before}");
+    let correction = save(&before, "title-02", json!([{"trackId":"public-02","field":"track_title","operation":"set","value":"Verified title"}]));
+    let start = Instant::now();
+    let response = request(&db, "enrichment.decisions.save", &correction);
+    assert_eq!(response["ok"], true, "{response}");
+    eprintln!("Synthetic scoped decision save: {:?}", start.elapsed());
+    let after = detail(&db);
+    assert_ne!(before["decisionRevision"], after["decisionRevision"]);
+    assert_eq!(before["tracks"], after["tracks"], "raw tags changed");
+    assert_eq!(before["rawGenre"], after["rawGenre"]);
+    assert_eq!(before["rawComposer"], after["rawComposer"]);
+    assert_eq!(before["artworkStatus"], after["artworkStatus"]);
+    let unrelated = |data: &serde_json::Value| data["overlays"].as_array().unwrap().iter()
+        .filter(|overlay| !(overlay["entityId"] == "t02" && overlay["fieldName"] == "track_title"))
+        .cloned().collect::<Vec<_>>();
+    assert_eq!(unrelated(&before), unrelated(&after), "unrelated automatic and locked overlays changed");
+    assert!(after["overlays"].as_array().unwrap().iter().any(|row| row["fieldName"] == "track_title" && row["valueText"] == "Verified title"));
+    // The first response can be lost. Retry from another database connection with the exact key.
+    let other = AppDb::new(path).unwrap();
+    let replay = request(&other, "enrichment.decisions.save", &correction);
+    assert_eq!(replay["ok"], true, "{replay}");
+    assert_eq!(detail(&other)["decisionRevision"], after["decisionRevision"]);
+    let concurrent = save(&before, "concurrent", json!([{"trackId":"public-02","field":"track_artist","operation":"set","value":"Conflicting singer"}]));
+    assert_eq!(request(&other, "enrichment.decisions.save", &concurrent)["ok"], false);
+    assert_eq!(detail(&db)["overlays"], after["overlays"]);
+    // A source change with no explicit user action still invalidates a pending decision.
+    other.conn.lock().execute("UPDATE tracks SET mtime=2 WHERE id='t02'", []).unwrap();
+    let drifted = save(&after, "drift", json!([{"trackId":"public-02","field":"track_title","operation":"set","value":"Stale title"}]));
+    assert_eq!(request(&db, "enrichment.decisions.save", &drifted)["ok"], false);
+    assert_eq!(detail(&db)["overlays"], after["overlays"]);
+    drop(other);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn decision_safety_scopes_restore_preview_undo_and_idle_guard() {
+    let dir = temp_dir("cadence-decision-scopes");
+    let path = dir.join("cadence.db");
+    let db = AppDb::new(path).unwrap();
+    {
+        let conn = db.conn.lock();
+        ensure_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root','/fixture','local','native',CURRENT_TIMESTAMP);
+             INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,release_year,composer_name,genre_tags,created_at) VALUES('r','7G','/fixture','7G','Yuvan',2004,'Yuvan','Soundtrack',CURRENT_TIMESTAMP);
+             INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES
+             ('t01','r','m','/fixture','7G','/fixture/01.wav','01.wav',100,1,'Opening','Shreya','7G',1,1,180,'WAV',1,CURRENT_TIMESTAMP),
+             ('t02','r','m','/fixture','7G','/fixture/02.wav','02.wav',100,1,'Track 2','Harish','7G',2,1,180,'WAV',1,CURRENT_TIMESTAMP);
+             INSERT INTO enrichment_album_state(release_id,status,provider,external_release_id,raw_signature) VALUES('r','needs_review','apple_music','1702623692','sig1');
+             INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked) VALUES
+             ('release','r','genre','Tamil Soundtrack','auto','apple_music',0),
+             ('track','t02','track_artist','Automatic Singer','auto','apple_music',0);"
+        ).unwrap();
+    }
+    let gates = Arc::new(GateRegistry::new());
+    let gate = Arc::new(EnrichmentIdleGate::new(gates));
+    let track_ids = std::collections::HashMap::from([
+        ("pub-01".to_string(), "t01".to_string()),
+        ("pub-02".to_string(), "t02".to_string()),
+    ]);
+    let req = |op: &str, input: serde_json::Value| {
+        super::handle_enrichment_request(&db, &gate, op, &input, &track_ids).0
+    };
+    let detail = || {
+        let r = req("enrichment.album.detail", json!({"releaseId":"r"}));
+        assert_eq!(r["ok"], true, "{r}");
+        r["data"].clone()
+    };
+
+    // 1. Reject candidate field without locking or altering overlays.
+    let d0 = detail();
+    let rej = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d0["decisionRevision"],
+        "sourceSignature": d0["sourceSignature"],
+        "idempotencyKey": "rej-02",
+        "changes": [{"trackId":"pub-02","field":"track_title","operation":"reject","value":"Wrong Extended Title"}]
+    }));
+    assert_eq!(rej["ok"], true, "{rej}");
+    let d1 = rej["data"].clone();
+    assert_eq!(d1["overlays"], d0["overlays"], "reject must not alter overlays");
+    assert_eq!(d1["rejectedFields"].as_array().unwrap().len(), 1);
+    assert_eq!(d1["rejectedFields"][0]["trackId"], "t02");
+    assert_eq!(d1["rejectedFields"][0]["fieldName"], "track_title");
+
+    // 2. Protect single field, then unlock keeping value intact.
+    let prot = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d1["decisionRevision"],
+        "sourceSignature": d1["sourceSignature"],
+        "idempotencyKey": "prot-genre",
+        "changes": [{"field":"genre","operation":"protect"}]
+    }));
+    assert_eq!(prot["ok"], true, "{prot}");
+    let d2 = prot["data"].clone();
+    let genre_locked = d2["overlays"].as_array().unwrap().iter()
+        .find(|o| o["entityType"] == "release" && o["fieldName"] == "genre").unwrap();
+    assert_eq!(genre_locked["locked"], true);
+
+    let unl = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d2["decisionRevision"],
+        "sourceSignature": d2["sourceSignature"],
+        "idempotencyKey": "unl-genre",
+        "changes": [{"field":"genre","operation":"unlock"}]
+    }));
+    assert_eq!(unl["ok"], true, "{unl}");
+    let d3 = unl["data"].clone();
+    let genre_unlocked = d3["overlays"].as_array().unwrap().iter()
+        .find(|o| o["entityType"] == "release" && o["fieldName"] == "genre").unwrap();
+    assert_eq!(genre_unlocked["locked"], false);
+    assert_eq!(genre_unlocked["valueText"], "Tamil Soundtrack");
+
+    // 3. Explicit manual set on Track 02 title clears its own rejection; add a rejection on track_artist so restore+undo verifies restoration.
+    let set_t2 = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d3["decisionRevision"],
+        "sourceSignature": d3["sourceSignature"],
+        "idempotencyKey": "set-t2",
+        "changes": [{"trackId":"pub-02","field":"track_title","operation":"set","value":"Kanaa Kaanum Kaalangal"}]
+    }));
+    assert_eq!(set_t2["ok"], true, "{set_t2}");
+    let d4a = set_t2["data"].clone();
+    assert_eq!(d4a["rejectedFields"].as_array().unwrap().len(), 0, "explicit set clears rejection on same field");
+
+    let rej_art = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d4a["decisionRevision"],
+        "sourceSignature": d4a["sourceSignature"],
+        "idempotencyKey": "rej-art-t1",
+        "changes": [{"trackId":"pub-01","field":"track_artist","operation":"reject","value":"Wrong Credit"}]
+    }));
+    assert_eq!(rej_art["ok"], true, "{rej_art}");
+    let d4 = rej_art["data"].clone();
+    assert_eq!(d4["rejectedFields"].as_array().unwrap().len(), 1);
+
+    let prev = req("enrichment.restore.preview", json!({"releaseId":"r","scope":"album"}));
+    assert_eq!(prev["ok"], true, "{prev}");
+    assert_eq!(prev["data"]["affectedCount"], 3);
+    assert_eq!(prev["data"]["manualOverlayCount"], 1);
+    assert_eq!(prev["data"]["autoOverlayCount"], 2);
+    assert_eq!(prev["data"]["lockedCount"], 1);
+
+    let restored = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d4["decisionRevision"],
+        "sourceSignature": d4["sourceSignature"],
+        "idempotencyKey": "restore-all",
+        "changes": [{"field":"album_all","operation":"restore"}]
+    }));
+    assert_eq!(restored["ok"], true, "{restored}");
+    let d5 = restored["data"].clone();
+    assert_eq!(d5["overlays"].as_array().unwrap().len(), 0);
+    assert_eq!(d5["rejectedFields"].as_array().unwrap().len(), 0);
+
+    // 4. Undo with stale revision fails; undo with current revision restores overlays + rejection!
+    let stale_undo = req("enrichment.decisions.undo", json!({
+        "releaseId":"r",
+        "expectedRevision": d3["decisionRevision"]
+    }));
+    assert_eq!(stale_undo["ok"], false);
+
+    let undo_ok = req("enrichment.decisions.undo", json!({
+        "releaseId":"r",
+        "expectedRevision": d5["decisionRevision"],
+        "decisionId": d5["lastDecisionId"]
+    }));
+    assert_eq!(undo_ok["ok"], true, "{undo_ok}");
+    let d6 = undo_ok["data"].clone();
+    assert_eq!(d6["overlays"].as_array().unwrap().len(), 3);
+    assert_eq!(d6["rejectedFields"].as_array().unwrap().len(), 1);
+
+    // 5. Playback idle guard blocks save, undo, and restore preview with transport_busy.
+    gate.set_transport_active(true);
+    let busy_save = req("enrichment.decisions.save", json!({
+        "releaseId":"r",
+        "expectedRevision": d6["decisionRevision"],
+        "sourceSignature": d6["sourceSignature"],
+        "idempotencyKey": "busy-save",
+        "changes": [{"trackId":"pub-02","field":"track_title","operation":"set","value":"Blocked"}]
+    }));
+    assert_eq!(busy_save["ok"], false);
+    assert_eq!(busy_save["error"]["code"], "transport_busy");
+    assert_eq!(req("enrichment.restore.preview", json!({"releaseId":"r","scope":"album"}))["error"]["code"], "transport_busy");
+    assert_eq!(req("enrichment.decisions.undo", json!({"releaseId":"r","expectedRevision": d6["decisionRevision"]}))["error"]["code"], "transport_busy");
+    gate.set_transport_active(false);
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

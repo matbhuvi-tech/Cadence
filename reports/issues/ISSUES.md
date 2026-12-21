@@ -1,5 +1,19 @@
 # Issue Log
 
+## GitHub #93 — Apple track selection resets during catalog refresh
+
+- A changed catalog baseline rebuilt unstaged album items and discarded explicitly selected track fields. Preserve those selections through draft migration and flag the changed baseline for review.
+
+## GitHub #92 — Stage & Next rejects album evidence
+
+- A catalog refresh can rebuild an album item without its decision revision while the corresponding cached evidence remains available. The save path now accepts matching cached evidence and leaves concurrency validation to the engine.
+- The live TrueNAS cause remains unconfirmed. An older engine can also omit decision evidence, which is now reported separately.
+
+## GitHub #91 — Curate metadata save scope
+
+- Stage & Next and Commit Album now use the same sparse catalog save helper. Explicit artwork is saved separately with no text or track fields.
+- Direct and batch file submissions use explicit-field payloads. Batch preview uses the same selection. Mounted cockpit tests exercise Stage & Next and Commit Album through mocked engine decision, draft, dry-run and approval calls. Live engine and hardware verification remain outstanding.
+
 ## Auto Enrichment and Curate handoff
 
 - The selected issue, enrichment status and navigation can lead to different album sets. A title correction can also select performer changes. Catalog saves and queued file updates have different scopes.

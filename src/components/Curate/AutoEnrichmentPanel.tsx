@@ -16,7 +16,9 @@ import type {
   EngineEnrichmentAlbumDetail,
   EngineEnrichmentStatus,
   EngineMetadataUserActionRecord,
+  EnrichmentRestorePreview,
 } from '../../core/coreProtocol'
+import { makeDecisionIdempotencyKey } from '../../core/curateDecisionSafety'
 import { stripCoreReleasePrefix, type EngineClient } from '../../services/engineClient'
 import { formatEnrichmentStateLabel } from '../Modals/StorageManagerModal'
 
@@ -502,6 +504,7 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
   const [detail, setDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
   const [loading, setLoading] = useState(false)
   const [actionPending, setMutating] = useState(false)
+  const [restorePreview, setRestorePreview] = useState<EnrichmentRestorePreview | null>(null)
   const mutating = actionPending || transportBusy
   const onDetailChangeRef = useRef(onDetailChange)
   onDetailChangeRef.current = onDetailChange
@@ -509,6 +512,7 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
   const scopeRef = useRef(0)
   useEffect(() => {
     setMutating(false)
+    setRestorePreview(null)
     return () => { scopeRef.current++ }
   }, [albumId, engineClient, transportBusy])
   const lastAlbumIdRef = useRef<string | null>(null)
@@ -694,23 +698,94 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
             </button>
           )}
 
-          {detail && detail.overlays.length > 0 && (
+          {detail && detail.overlays.length > 0 && !restorePreview && (
             <button
               type="button"
               disabled={mutating}
-              onClick={() =>
-                void runAction('Cleared cached changes and restored embedded file tags.', () =>
-                  engineClient.applyEnrichmentAlbumAction({
-                    releaseId: albumId,
-                    action: 'revert_to_file',
-                  }),
-                )
-              }
+              data-testid="btn-revert-to-file-tags"
+              onClick={() => {
+                if (engineClient.previewEnrichmentRestore) {
+                  void (async () => {
+                    const scope = scopeRef.current
+                    setMutating(true)
+                    try {
+                      const preview = await engineClient.previewEnrichmentRestore({
+                        releaseId: albumId,
+                        scope: 'album',
+                      })
+                      if (scope === scopeRef.current) setRestorePreview(preview)
+                    } catch (err) {
+                      showToast(`Could not preview restore: ${String(err instanceof Error ? err.message : err)}`)
+                    } finally {
+                      if (scope === scopeRef.current) setMutating(false)
+                    }
+                  })()
+                } else {
+                  void runAction('Cleared cached changes and restored embedded file tags.', () =>
+                    engineClient.applyEnrichmentAlbumAction({
+                      releaseId: albumId,
+                      action: 'revert_to_file',
+                    }),
+                  )
+                }
+              }}
               className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/15 text-white/75 text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-40"
             >
               <RotateCcw className="w-3 h-3" />
               <span>Revert to File Tags</span>
             </button>
+          )}
+
+          {restorePreview && (
+            <div
+              data-testid="restore-preview-banner"
+              className="w-full mt-1.5 px-2.5 py-2 rounded-lg bg-amber-500/10 border border-amber-400/30 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-100"
+            >
+              <span>
+                {`Restore ${restorePreview.affectedCount} cached overlay${restorePreview.affectedCount === 1 ? '' : 's'} (${restorePreview.manualOverlayCount} manual, ${restorePreview.autoOverlayCount} auto, ${restorePreview.lockedCount} locked)?`}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={mutating}
+                  data-testid="btn-restore-confirm"
+                  onClick={() => {
+                    const preview = restorePreview
+                    setRestorePreview(null)
+                    if (engineClient.saveEnrichmentDecisions && preview.decisionRevision && preview.sourceSignature) {
+                      const changes = [{ field: 'album_all', operation: 'restore' as const }]
+                      void runAction('Cleared cached changes and restored embedded file tags.', () =>
+                        engineClient.saveEnrichmentDecisions({
+                          releaseId: albumId,
+                          expectedRevision: preview.decisionRevision,
+                          sourceSignature: preview.sourceSignature,
+                          idempotencyKey: makeDecisionIdempotencyKey(albumId, preview.decisionRevision, changes),
+                          changes,
+                        }),
+                      )
+                    } else {
+                      void runAction('Cleared cached changes and restored embedded file tags.', () =>
+                        engineClient.applyEnrichmentAlbumAction({
+                          releaseId: albumId,
+                          action: 'revert_to_file',
+                        }),
+                      )
+                    }
+                  }}
+                  className="px-2 py-0.5 rounded bg-amber-400 text-black font-semibold cursor-pointer disabled:opacity-40"
+                >
+                  Confirm Restore
+                </button>
+                <button
+                  type="button"
+                  data-testid="btn-restore-cancel"
+                  onClick={() => setRestorePreview(null)}
+                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </span>
+            </div>
           )}
 
           {detail?.status === 'user_locked' ? (
