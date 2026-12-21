@@ -265,7 +265,13 @@ pub(crate) fn parse(input: &[u8], engine: &str, library: &str) -> Result<Operati
                     }
                     ("playback.control", "pause") => Action::Pause,
                     ("playback.control", "resume") => Action::Resume,
-                    ("playback.control", "stop") => Action::Stop,
+                    ("playback.control", "stop") => {
+                        if let Some(flag) = object.get("immediateIdle") {
+                            keys.push("immediateIdle");
+                            let _ = flag.as_bool().ok_or(ErrorCode::InvalidPayload)?;
+                        }
+                        Action::Stop
+                    }
                     ("playback.control", "seek") => {
                         keys.push("positionSeconds");
                         let position = object

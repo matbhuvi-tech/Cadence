@@ -141,6 +141,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     reconnectCore,
     coreRefreshSnapshot,
     coreRefreshCatalog,
+    coreStop,
     subscribeEngineEvents,
   } = useEngineController()
 
@@ -554,6 +555,13 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     },
     [],
   )
+
+  const handleStopPlayback = useCallback(async () => {
+    if (isCoreActive && activeCoreSnapshot?.playback.activity !== 'idle') {
+      await coreStop({ immediateIdle: true })
+    }
+    await stop()
+  }, [isCoreActive, activeCoreSnapshot?.playback.activity, coreStop, stop])
 
   // Audiophile Transport Synchronization: Immediately notify background artwork service
   useEffect(() => {
@@ -2022,6 +2030,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
                 showToast={showToast}
                 isPlaying={isPlaying || isPaused ||
                   (isCoreActive && activeCoreSnapshot?.playback.activity !== 'idle')}
+                onStopPlayback={handleStopPlayback}
               />
             ) : focusedWorkbenchTrack ? (
               <FocusedWorkbench

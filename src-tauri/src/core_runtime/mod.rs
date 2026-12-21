@@ -558,10 +558,17 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             }
         }
         let was_active = self.current_activity() != "idle";
-        let playback_action = serde_json::from_slice::<Value>(input)
+        let parsed_ctrl = serde_json::from_slice::<Value>(input)
             .ok()
-            .filter(|v| v.get("operation").and_then(Value::as_str) == Some("playback.control"))
+            .filter(|v| v.get("operation").and_then(Value::as_str) == Some("playback.control"));
+        let playback_action = parsed_ctrl
+            .as_ref()
             .and_then(|v| v.get("action").and_then(Value::as_str).map(ToString::to_string));
+        let immediate_idle = parsed_ctrl
+            .as_ref()
+            .and_then(|v| v.get("immediateIdle"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let response = self.owner.request(input);
         self.track_activity_change(was_active, now);
         if response.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -577,7 +584,13 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                     }
                     "pause" => self.listening_events.on_paused(now),
                     "resume" => self.listening_events.on_resumed(now),
-                    "stop" => self.listening_events.on_stopped("remote", "stop", now),
+                    "stop" => {
+                        self.listening_events.on_stopped("remote", "stop", now);
+                        if immediate_idle && self.current_activity() == "idle" {
+                            self.last_stopped_at = None;
+                            self.idle_gate.clear_cooldown();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2638,6 +2651,97 @@ mod tests {
         let mut bad = request;
         bad["libraryId"] = json!("wrong");
         assert_eq!(rt.request_v2_at(bad,Instant::now())["error"]["code"],"identity_mismatch");
+        drop(rt);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playback_stop_immediate_idle_clears_cooldown_while_normal_stop_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("cadence_stop_idle_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = HeadlessConfig {
+            db_path: dir.join("cadence.db"),
+            engine_id: "eng_stop".into(),
+            library_id: "lib_stop".into(),
+            label: "Stop test".into(),
+            output: Some(Output {
+                id: "out1".into(),
+                label: "Test Out".into(),
+                transport: "upnp".into(),
+            }),
+            headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        };
+        let mut rt = HeadlessCoreRuntime::open(config, TestRenderer).unwrap();
+        rt.owner.replace_catalog(vec![CatalogTrack {
+            id: "t1".into(),
+            title: "Song 1".into(),
+            album: "Album".into(),
+            artist: "Artist".into(),
+            duration_seconds: 10.0,
+            ..Default::default()
+        }]).unwrap();
+        rt.renderer.admitted_ids.lock().unwrap().insert("t1".into());
+        let now = Instant::now();
+        let snap = rt.owner.request(br#"{"protocolVersion":1,"engineId":"eng_stop","libraryId":"lib_stop","operation":"session.snapshot"}"#);
+        let mut rev = snap["data"]["revision"].as_u64().unwrap();
+
+        let play_req = json!({
+            "protocolVersion": 1,
+            "engineId": "eng_stop",
+            "libraryId": "lib_stop",
+            "operation": "playback.control",
+            "commandId": "cmd_play_1",
+            "expectedRevision": rev,
+            "action": "play",
+            "trackId": "t1"
+        });
+        let play_res = rt.request_at(&serde_json::to_vec(&play_req).unwrap(), now);
+        assert_eq!(play_res["ok"], true, "play failed: {play_res}");
+        rev = play_res["data"]["revision"].as_u64().unwrap();
+
+        let normal_stop = json!({
+            "protocolVersion": 1,
+            "engineId": "eng_stop",
+            "libraryId": "lib_stop",
+            "operation": "playback.control",
+            "commandId": "cmd_stop_1",
+            "expectedRevision": rev,
+            "action": "stop"
+        });
+        let stop_res = rt.request_at(&serde_json::to_vec(&normal_stop).unwrap(), now);
+        assert_eq!(stop_res["ok"], true, "normal stop failed: {stop_res}");
+        assert!(matches!(rt.ensure_storage_idle_at(now), Err(RuntimeError::CooldownActive { .. })));
+        assert!(rt.idle_gate.cooldown_remaining_ms() > 0);
+        rev = stop_res["data"]["revision"].as_u64().unwrap();
+
+        let play_req_2 = json!({
+            "protocolVersion": 1,
+            "engineId": "eng_stop",
+            "libraryId": "lib_stop",
+            "operation": "playback.control",
+            "commandId": "cmd_play_2",
+            "expectedRevision": rev,
+            "action": "play",
+            "trackId": "t1"
+        });
+        let play_res_2 = rt.request_at(&serde_json::to_vec(&play_req_2).unwrap(), now);
+        assert_eq!(play_res_2["ok"], true, "second play failed: {play_res_2}");
+        rev = play_res_2["data"]["revision"].as_u64().unwrap();
+
+        let immediate_stop = json!({
+            "protocolVersion": 1,
+            "engineId": "eng_stop",
+            "libraryId": "lib_stop",
+            "operation": "playback.control",
+            "commandId": "cmd_stop_2",
+            "expectedRevision": rev,
+            "action": "stop",
+            "immediateIdle": true
+        });
+        let imm_res = rt.request_at(&serde_json::to_vec(&immediate_stop).unwrap(), now);
+        assert_eq!(imm_res["ok"], true, "immediate stop failed: {imm_res}");
+        assert!(rt.ensure_storage_idle_at(now).is_ok());
+        assert_eq!(rt.idle_gate.cooldown_remaining_ms(), 0);
         drop(rt);
         std::fs::remove_dir_all(dir).unwrap();
     }

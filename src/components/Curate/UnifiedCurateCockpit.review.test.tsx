@@ -230,3 +230,132 @@ test('playback cancels an in-flight projection and suppresses further page reads
     vi.useRealTimers()
   }
 })
+
+test('Stop Playback button replaces Bus Silent badge and unlocks Curate immediately without cooldown', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const onStopPlayback = vi.fn(async () => {})
+  const showToast = vi.fn()
+  const props = { tracks, rawTracks: raw, releases, showToast, onBackToLibrary: vi.fn(), onStopPlayback }
+  const view = render(<UnifiedCurateCockpit {...props} isPlaying />)
+  const stopBtn = await screen.findByTestId('btn-stop-playback')
+  expect(stopBtn).toHaveTextContent('Stop Playback')
+  expect(screen.getByTestId('btn-stage-next')).toBeDisabled()
+  expect(screen.getByTestId('btn-stage-next')).toHaveAttribute(
+    'title',
+    'Stop playback to unlock Curate (Bus Silent protects active/paused playback)',
+  )
+  expect(screen.getByTestId('btn-commit-album')).toBeDisabled()
+  expect(screen.getByTestId('btn-commit-album')).toHaveAttribute(
+    'title',
+    'Stop playback to unlock Curate (Bus Silent protects active/paused playback)',
+  )
+  fireEvent.click(stopBtn)
+  await waitFor(() => expect(onStopPlayback).toHaveBeenCalledTimes(1))
+  expect(showToast).toHaveBeenCalledWith('Playback stopped — Curate is ready.')
+  view.rerender(<UnifiedCurateCockpit {...props} isPlaying={false} />)
+  expect(screen.queryByTestId('curate-transport-cooldown')).not.toBeInTheDocument()
+  expect(screen.getByText('Engine Idle')).toBeInTheDocument()
+  expect(screen.getByTestId('btn-stage-next')).toBeEnabled()
+  expect(screen.getByTestId('btn-commit-album')).toBeEnabled()
+})
+
+test('Bus Cooldown (30s) displays after stopping and re-enables Stage/Commit after 30s', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const props = { tracks, rawTracks: raw, releases, showToast: vi.fn(), onBackToLibrary: vi.fn() }
+  const view = render(<UnifiedCurateCockpit {...props} isPlaying />)
+  await screen.findByTestId('btn-stage-next')
+  vi.useFakeTimers()
+  try {
+    view.rerender(<UnifiedCurateCockpit {...props} isPlaying={false} />)
+    expect(screen.getByTestId('curate-transport-cooldown')).toHaveTextContent('Bus Cooldown (30s)')
+    expect(screen.getByTestId('btn-stage-next')).toBeDisabled()
+    expect(screen.getByTestId('btn-commit-album')).toBeDisabled()
+    await act(async () => vi.advanceTimersByTimeAsync(29_999))
+    expect(screen.getByTestId('curate-transport-cooldown')).toBeInTheDocument()
+    expect(screen.getByTestId('btn-commit-album')).toBeDisabled()
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(screen.getByText('Engine Idle')).toBeInTheDocument()
+    expect(screen.getByTestId('btn-stage-next')).toBeEnabled()
+    expect(screen.getByTestId('btn-commit-album')).toBeEnabled()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('idle Commit Album fetches album evidence on demand when detail has not loaded yet', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const fileTracks = raw.map(track => ({
+    ...track,
+    filePath: `C:/fixture/${track.id}.flac`,
+    storageMountId: 'disk',
+    format: 'FLAC' as const,
+  }))
+  const detail = {
+    releaseId: 'r0',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    rawAlbumArtist: 'Ensemble',
+    rawYear: 2004,
+    rawComposer: 'Composer',
+    rawGenre: 'Soundtrack',
+    status: 'needs_review',
+    provider: null,
+    externalReleaseId: null,
+    distance: null,
+    runnerUpDistance: null,
+    vetoes: [],
+    proposal: null,
+    overlays: [],
+    tracks: fileTracks.filter(t => t.releaseId === 'r0').map(t => ({
+      trackId: t.id,
+      title: t.title,
+      artist: t.artistCredit,
+    })),
+    artworkStatus: null,
+    artworkSource: null,
+    artworkWidth: null,
+    artworkHeight: null,
+    artworkTrace: [],
+    userActions: [],
+    decisionRevision: 'rev',
+    sourceSignature: 'sig',
+  } as unknown as EngineEnrichmentAlbumDetail
+  let resolveInitialDetail!: (value: EngineEnrichmentAlbumDetail | null) => void
+  controller.engineClient.getEnrichmentAlbumDetail
+    .mockImplementationOnce(() => new Promise(resolve => { resolveInitialDetail = resolve }))
+    .mockResolvedValueOnce(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue(detail)
+  controller.engineClient.saveCurateDraft.mockResolvedValue({ revision: 1 })
+  controller.engineClient.dryRunCurateDraft.mockResolvedValue({
+    applyAvailable: true,
+    readOnly: false,
+    approvalHash: 'hash',
+  })
+  controller.engineClient.approveCurateDraft.mockResolvedValue({
+    jobId: 'job',
+    draftId: 'curate_r0-1',
+    status: 'approved_waiting_idle',
+  })
+  Object.assign(controller.engineClient, { listCurateDrafts: vi.fn().mockResolvedValue([]) })
+  const showToast = vi.fn()
+  render(
+    <UnifiedCurateCockpit
+      tracks={tracks}
+      rawTracks={fileTracks}
+      releases={releases}
+      showToast={showToast}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  const cell = await screen.findByTestId('track-cell-1-selected')
+  fireEvent.click(within(cell).getByTitle('Edit Title'))
+  fireEvent.change(within(cell).getByPlaceholderText('Edit title'), { target: { value: 'On demand title' } })
+  fireEvent.click(within(cell).getByText('Save'))
+  fireEvent.click(screen.getByTestId('btn-commit-album'))
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
+  expect(controller.engineClient.getEnrichmentAlbumDetail.mock.calls.length).toBeGreaterThanOrEqual(2)
+  expect(controller.engineClient.getEnrichmentAlbumDetail.mock.invocationCallOrder[1])
+    .toBeLessThan(controller.engineClient.saveEnrichmentDecisions.mock.invocationCallOrder[0])
+  expect(showToast).not.toHaveBeenCalledWith(expect.stringContaining('Album evidence has not loaded'))
+  await act(async () => resolveInitialDetail(null))
+})

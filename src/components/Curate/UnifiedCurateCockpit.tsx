@@ -20,6 +20,7 @@ import {
   BookOpen,
   Volume2,
   Pause,
+  Square,
   X,
   Edit2,
   Check,
@@ -130,6 +131,7 @@ export interface UnifiedCurateCockpitProps {
   onDraftSaved?: (draft: CurateDraft) => void
   supersededCommitIds?: ReadonlySet<string>
   isPlaying?: boolean
+  onStopPlayback?: () => void | Promise<void>
 }
 
 interface AlbumWorkItem {
@@ -701,6 +703,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   onDraftSaved,
   supersededCommitIds,
   isPlaying = false,
+  onStopPlayback,
 }) => {
   const engine = useOptionalEngineController()
   const engineClient = engine?.engineClient ?? null
@@ -736,9 +739,15 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const [skippedIds, setSkippedIds] = useState<ReadonlySet<string>>(new Set())
   const [queueFinished, setQueueFinished] = useState(false)
   const [cooldown, setCooldown] = useState(false)
+  const skipNextCooldownRef = useRef(false)
   useEffect(() => {
     if (isPlaying) {
       setCooldown(true)
+      return
+    }
+    if (skipNextCooldownRef.current) {
+      skipNextCooldownRef.current = false
+      setCooldown(false)
       return
     }
     if (!cooldown) return
@@ -746,6 +755,22 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     return () => clearTimeout(timer)
   }, [isPlaying, cooldown])
   const transportBusy = isPlaying || cooldown
+  const [stoppingPlayback, setStoppingPlayback] = useState(false)
+  const handleStopPlayback = useCallback(async () => {
+    if (!onStopPlayback || stoppingPlayback) return
+    setStoppingPlayback(true)
+    skipNextCooldownRef.current = true
+    try {
+      await onStopPlayback()
+      setCooldown(false)
+      showToast('Playback stopped — Curate is ready.')
+    } catch (err) {
+      skipNextCooldownRef.current = false
+      showToast(err instanceof Error ? err.message : 'Could not stop playback.')
+    } finally {
+      setStoppingPlayback(false)
+    }
+  }, [onStopPlayback, stoppingPlayback, showToast])
   const [enrichmentBusy, setEnrichmentBusy] = useState(false)
   const [enrichmentRefreshNonce, setEnrichmentRefreshNonce] = useState(0)
   const [cachedEnrichmentDetail, setCachedEnrichmentDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
@@ -1965,15 +1990,30 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   // keeps writable PCM albums queued for Commit All (N), and advances to the next album.
   const handleStage = useCallback(async () => {
     if (!selectedAlbum || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || batchAbort.current) return
+    if (transportBusy) {
+      showToast(
+        isPlaying
+          ? 'Stop playback first to stage or commit metadata (Bus Silent protects active/paused playback).'
+          : 'Waiting for the 30s post-playback bus-silence cooldown to finish before saving.',
+      )
+      return
+    }
 
     setStagingAlbumId(selectedAlbum.id)
     let anchoredAlbum = selectedAlbum
     const isDsdOnly = selectedAlbum.tracks.length > 0 && selectedAlbum.tracks.every(t => t.format === 'DSD')
     try {
       if (engineClient) {
+        let activeDetail = cachedEnrichmentDetail
+        if (!activeDetail) {
+          activeDetail = await engineClient.getEnrichmentAlbumDetail(selectedAlbum.id)
+          if (activeDetail && stripCoreReleasePrefix(activeDetail.releaseId) === stripCoreReleasePrefix(selectedAlbum.id)) {
+            setCachedEnrichmentDetail(activeDetail)
+          }
+        }
         const overlayPayload = buildSaveOverlayPayload(selectedAlbum)
         const { detail: savedDetail, artworkSaved } = await saveCurateSelection(
-          engineClient, selectedAlbum, cachedEnrichmentDetail,
+          engineClient, selectedAlbum, activeDetail,
           selectedAlbum.coverArt.userOverridden ? overlayPayload.coverArtUrl : undefined,
         )
         if (savedDetail) {
@@ -2071,6 +2111,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     filteredAlbums,
     showToast,
     cachedEnrichmentDetail,
+    transportBusy,
+    isPlaying,
   ])
 
   const activeUndoDecision = useMemo(() => {
@@ -2140,6 +2182,14 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   // then diffs staged metadata against the true raw embedded file tags and writes to disk.
   const handleCommitAlbum = async () => {
     if (!selectedAlbum || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || batchAbort.current) return
+    if (transportBusy) {
+      showToast(
+        isPlaying
+          ? 'Stop playback first to stage or commit metadata (Bus Silent protects active/paused playback).'
+          : 'Waiting for the 30s post-playback bus-silence cooldown to finish before saving.',
+      )
+      return
+    }
     setQueuingAlbumId(selectedAlbum.id)
     try {
       if (!engineClient) throw new Error('Connect to a Playback Engine to queue tag writes.')
@@ -2148,12 +2198,19 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         throw new Error('DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Stage & Next to save in Cadence Cache.')
       }
 
+      let activeDetail = cachedEnrichmentDetail
+      if (!activeDetail) {
+        activeDetail = await engineClient.getEnrichmentAlbumDetail(selectedAlbum.id)
+        if (activeDetail && stripCoreReleasePrefix(activeDetail.releaseId) === stripCoreReleasePrefix(selectedAlbum.id)) {
+          setCachedEnrichmentDetail(activeDetail)
+        }
+      }
       const overlayPayload = buildSaveOverlayPayload(selectedAlbum)
       const { detail: decisionDetail, artworkSaved } = await saveCurateSelection(
-        engineClient, selectedAlbum, cachedEnrichmentDetail,
+        engineClient, selectedAlbum, activeDetail,
         selectedAlbum.coverArt.userOverridden ? overlayPayload.coverArtUrl : undefined,
       )
-      const savedDetail = decisionDetail ?? cachedEnrichmentDetail
+      const savedDetail = decisionDetail ?? activeDetail
       if (!savedDetail) throw new Error('Album evidence is unavailable. Refresh and retry.')
       if (decisionDetail) markSelfMutatedAlbum(selectedAlbum.id)
       if (artworkSaved) engine?.invalidateCoreArtwork?.(selectedAlbum.id)
@@ -2237,7 +2294,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const previewSourceRefs = useRef<Map<string, { tracks: Track[]; release?: Release }>>(new Map())
 
   const openCommitPreview = async () => {
-    if (stagingAlbumId || queuingAlbumId || isPlaying || batchAbort.current) return
+    if (stagingAlbumId || queuingAlbumId || transportBusy || batchAbort.current) return
     const controller = new AbortController()
     batchAbort.current = controller
     setIsBatchCommitting(true)
@@ -2784,18 +2841,47 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               }
             }}
           />
-          {/* Audiophile Transport Status Indicator */}
-          <div
-            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 ${
-              isPlaying
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                : 'bg-white/[0.04] text-white/60 border-white/[0.08]'
-            }`}
-            title={isPlaying ? 'Audio Playback Active (Zero Disk I/O)' : 'Audio Engine Idle'}
-          >
-            {isPlaying ? <Volume2 className="w-3.5 h-3.5 animate-pulse text-amber-400" /> : <Pause className="w-3.5 h-3.5" />}
-            <span className="text-[11px]">{isPlaying ? 'Playing (Bus Silent)' : 'Engine Idle'}</span>
-          </div>
+          {/* Audiophile Transport Status / Control */}
+          {isPlaying ? (
+            onStopPlayback ? (
+              <button
+                type="button"
+                data-testid="btn-stop-playback"
+                onClick={handleStopPlayback}
+                disabled={stoppingPlayback}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border-amber-500/40 cursor-pointer disabled:opacity-60"
+                title="Playback is active or paused (Bus Silent — zero disk I/O). Click to stop playback and unlock Curate immediately."
+              >
+                <Square className="w-3 h-3 fill-current text-amber-300" />
+                <span className="text-[11px]">{stoppingPlayback ? 'Stopping…' : 'Stop Playback'}</span>
+              </button>
+            ) : (
+              <div
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 bg-amber-500/20 text-amber-300 border-amber-500/40"
+                title="Playback is active or paused (Bus Silent — zero disk I/O)."
+              >
+                <Volume2 className="w-3.5 h-3.5 text-amber-400" />
+                <span className="text-[11px]">Playing (Bus Silent)</span>
+              </div>
+            )
+          ) : cooldown ? (
+            <div
+              data-testid="curate-transport-cooldown"
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 bg-amber-500/10 text-amber-200 border-amber-500/30"
+              title="Waiting 30s after stopping playback before resuming disk I/O."
+            >
+              <Pause className="w-3.5 h-3.5 text-amber-300" />
+              <span className="text-[11px]">Bus Cooldown (30s)</span>
+            </div>
+          ) : (
+            <div
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors flex items-center gap-1.5 bg-white/[0.04] text-white/60 border-white/[0.08]"
+              title="Audio Engine Idle"
+            >
+              <Pause className="w-3.5 h-3.5" />
+              <span className="text-[11px]">Engine Idle</span>
+            </div>
+          )}
 
           <button
             onClick={() => setIsRulesModalOpen(true)}
@@ -2856,7 +2942,14 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           <div className="p-3 border-b border-white/[0.06] flex items-center justify-end">
             <button
               onClick={openCommitPreview}
-              disabled={isBatchCommitting || isPlaying || Boolean(stagingAlbumId || queuingAlbumId)}
+              disabled={isBatchCommitting || transportBusy || Boolean(stagingAlbumId || queuingAlbumId)}
+              title={
+                isPlaying
+                  ? 'Stop playback to unlock Curate (Bus Silent protects active/paused playback)'
+                  : cooldown
+                    ? 'Waiting for the 30s post-playback bus-silence cooldown to finish'
+                    : undefined
+              }
               className={`px-2.5 py-1 rounded font-semibold text-[11px] cursor-pointer transition-colors shadow-sm disabled:opacity-50 ${
                 stagedIds.size > 0
                   ? 'bg-emerald-500 hover:bg-emerald-400 text-black'
@@ -3151,10 +3244,16 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 )}
                 <button
                   onClick={handleStage}
-                  disabled={Boolean(selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
+                  disabled={Boolean(transportBusy || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
                   data-testid="btn-stage-next"
                   className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-white font-medium text-xs border border-white/20 transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-                  title="Save to Cadence Cache (live in Listen; audio files untouched)"
+                  title={
+                    isPlaying
+                      ? 'Stop playback to unlock Curate (Bus Silent protects active/paused playback)'
+                      : cooldown
+                        ? 'Waiting for the 30s post-playback bus-silence cooldown to finish'
+                        : 'Save to Cadence Cache (live in Listen; audio files untouched)'
+                  }
                 >
                   <Check className="w-3.5 h-3.5 text-emerald-400" />
                   <span>{stagingAlbumId === selectedAlbum.id ? 'Staging…' : 'Stage & Next'}</span>
@@ -3163,15 +3262,19 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 {/* Commit staged/selected metadata directly to audio files */}
                 <button
                   onClick={handleCommitAlbum}
-                  disabled={Boolean(isEngineReadOnly || isSelectedAlbumDsdOnly || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || isBatchCommitting)}
+                  disabled={Boolean(transportBusy || isEngineReadOnly || isSelectedAlbumDsdOnly || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || isBatchCommitting)}
                   data-testid="btn-commit-album"
                   className="px-4 py-1.5 rounded-lg bg-[#D4AF37] hover:bg-[#c29e2f] text-black font-semibold text-xs transition-colors cursor-pointer shadow-md flex items-center gap-1.5 disabled:opacity-50"
                   title={
-                    isEngineReadOnly
-                      ? 'Read-Only Media Root — Tag writes disabled on this Engine'
-                      : isSelectedAlbumDsdOnly
-                        ? 'DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Stage & Next to save in Cadence Cache'
-                        : 'Write the staged/selected metadata into embedded audio file tags'
+                    isPlaying
+                      ? 'Stop playback to unlock Curate (Bus Silent protects active/paused playback)'
+                      : cooldown
+                        ? 'Waiting for the 30s post-playback bus-silence cooldown to finish'
+                        : isEngineReadOnly
+                          ? 'Read-Only Media Root — Tag writes disabled on this Engine'
+                          : isSelectedAlbumDsdOnly
+                            ? 'DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Stage & Next to save in Cadence Cache'
+                            : 'Write the staged/selected metadata into embedded audio file tags'
                   }
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />

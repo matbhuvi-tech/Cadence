@@ -166,7 +166,8 @@ export interface CoreSnapshot {
 
 type Mutation = { commandId: string; expectedRevision: number }
 export type CoreCommand = Mutation & (
-  | { operation: 'playback.control'; action: 'pause' | 'resume' | 'stop' }
+  | { operation: 'playback.control'; action: 'pause' | 'resume' }
+  | { operation: 'playback.control'; action: 'stop'; immediateIdle?: boolean }
   | { operation: 'playback.control'; action: 'play'; trackId: string; forceTakeover?: boolean }
   | { operation: 'playback.control'; action: 'seek'; positionSeconds: number }
   | { operation: 'queue.replace'; entries: readonly CoreQueueEntry[] }
@@ -604,13 +605,18 @@ export function parseCoreRequest(value: unknown, expected: Readonly<EngineContex
           ? (Object.hasOwn(object, 'forceTakeover') ? ['trackId', 'forceTakeover'] : ['trackId'])
           : object.action === 'seek'
             ? ['positionSeconds']
-            : []
+            : object.action === 'stop' && Object.hasOwn(object, 'immediateIdle')
+              ? ['immediateIdle']
+              : []
       fields(object, [...base, 'commandId', 'expectedRevision', 'action', ...extra])
       token(object.commandId); revision(object.expectedRevision)
       requireValue(['play', 'pause', 'resume', 'stop', 'seek'].includes(object.action as string))
       if (object.action === 'play') {
         token(object.trackId)
         if (Object.hasOwn(object, 'forceTakeover')) requireValue(typeof object.forceTakeover === 'boolean')
+      }
+      if (object.action === 'stop' && Object.hasOwn(object, 'immediateIdle')) {
+        requireValue(typeof object.immediateIdle === 'boolean')
       }
       if (object.action === 'seek') seconds(object.positionSeconds)
       break

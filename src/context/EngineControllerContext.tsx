@@ -82,7 +82,7 @@ export interface EngineControllerContextValue {
   removeSavedCore: (engineId: string, libraryId: string) => void
   corePlayTrack: (trackId: string, queueTrackIds?: string[]) => Promise<void>
   coreTogglePlayPause: () => Promise<void>
-  coreStop: () => Promise<void>
+  coreStop: (options?: { immediateIdle?: boolean }) => Promise<void>
   coreNextTrack: () => Promise<void>
   corePrevTrack: () => Promise<void>
   coreSeek: (seconds: number) => Promise<void>
@@ -1183,7 +1183,11 @@ export const EngineControllerProvider: React.FC<{
           await commitCoreQueueAndPlayRef.current(snap.catalog.tracks[0].id, undefined, false)
         }
       },
-      coreStop: () => exec({ operation: 'playback.control', action: 'stop' }),
+      coreStop: (options) => exec({
+        operation: 'playback.control',
+        action: 'stop',
+        ...(options?.immediateIdle ? { immediateIdle: true } : {}),
+      }),
       coreNextTrack: async () => {
         const entries = coreQueueEntriesRef.current
         const curIdx = coreCurrentEntryIndexRef.current

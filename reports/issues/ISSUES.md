@@ -1,5 +1,18 @@
 # Issue Log
 
+## GitHub #95 — Curate: Stop Playback button in place of Bus Silent badge and guard Stage/Commit during Bus Silent
+
+- [Issue #95](https://github.com/matbhuvi-tech/Cadence/issues/95)
+- **Branch:** `fix/95-curate-stop-playback`
+- **Reported behavior:**
+  1. Pausing playback for more than 30s kept Curate locked on `Playing (Bus Silent)` with no button to stop playback.
+  2. Clicking `Commit Album` failed with `Could not queue album: Error: Album evidence has not loaded. Reopen this album and retry.`
+- **Root cause:**
+  1. Paused playback keeps the audio transport non-idle (`isPlaying || isPaused || playback.activity !== 'idle'`), so the 30s post-playback cooldown never starts until playback is stopped. The Curate header only displayed a passive status badge.
+  2. `AutoEnrichmentInspectorCard` skips `getEnrichmentAlbumDetail` while `transportBusy` (`isPlaying || cooldown`) is true, leaving `cachedEnrichmentDetail` as `null`. Because `Stage & Next` and `Commit Album` were not disabled on `transportBusy`, clicking them invoked `saveCurateSelection(..., null)`.
+- **Expected behavior:** Replace the passive `Playing (Bus Silent)` badge with a `Stop Playback` button when `onStopPlayback` is provided; clicking it sends `playback.control` `stop` with `immediateIdle: true` to skip the 30s cooldown and transition directly to `Engine Idle` (while passive stops still show `Bus Cooldown (30s)` and wait 30s). Disable `Stage & Next`/`Commit Album`/`Commit All` while `transportBusy` is true with explanatory tooltips, and fetch `getEnrichmentAlbumDetail` on demand when idle if `cachedEnrichmentDetail` is not yet loaded.
+- **Status:** Verified and merged to `main`.
+
 ## Ask Cadence 2-State Voice UX, Settings Consolidation & Native Album-Grouped Search Filtering
 
 - **Branch:** `feat/ask-cadence-voice-search-ux`

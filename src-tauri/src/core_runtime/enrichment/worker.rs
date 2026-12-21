@@ -207,6 +207,12 @@ impl EnrichmentIdleGate {
         self.wake_curate();
     }
 
+    pub fn clear_cooldown(&self) {
+        self.last_stopped_ms.store(0, Ordering::Release);
+        self.wake();
+        self.wake_curate();
+    }
+
     pub fn sync_config(&self, enabled: bool, user_paused: bool) {
         self.enabled.store(enabled, Ordering::Release);
         self.user_paused.store(user_paused, Ordering::Release);
