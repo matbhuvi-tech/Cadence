@@ -1,7 +1,7 @@
 """Single-process interactive LAN preview. No NAS connections or audio files."""
 import argparse
 import asyncio
-from contextlib import closing
+from contextlib import closing, nullcontext, suppress
 import ctypes
 import hashlib
 import ipaddress
@@ -25,6 +25,7 @@ from ingest import IngestConflictError, IngestStore
 from intent import preview
 from guided import GuidedTest, MAX_AUDIO
 from llm_intent import make_ollama_parser
+from credit_review import make_credit_reviewer
 from more_like_this import MoreLikeThisResolver
 from setup_ui import create_setup_app
 
@@ -189,10 +190,55 @@ async def _execute_text_or_structured_query(active_snap, body, llm_parser=None, 
 
 def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 ingest_digest=None, store=None, llm_parser=None,
-                audio_stage=None, gpu_coord=None, similar_resolver=None):
+                audio_stage=None, gpu_coord=None, similar_resolver=None, credit_reviewer=None):
     validate(snapshot)
     sessions = {"original": guided}
     memory_feedback = {}
+    credit_lock = asyncio.Lock()
+
+    async def serve_credit_review(request):
+        headers = {"Cache-Control": "no-store"}
+        def reply(status=200, **body):
+            return web.json_response(body, status=status, headers=headers)
+        auth = request.headers.get("Authorization", "")
+        if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
+                hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
+            return reply(401, error="Check your Windows ingest token")
+        if request.content_type != "application/json" or request.content_length is None or request.content_length > 65536:
+            return reply(400, error="Invalid credit review request")
+        try:
+            body = json.loads(await asyncio.wait_for(request.read(), 10))
+            rows = body.get("rows") if isinstance(body, dict) else None
+            if not isinstance(rows, list) or not 0 < len(rows) <= 64 or any(
+                    not isinstance(row, dict) or row.get("index") != i or
+                    not isinstance(row.get("title"), str) or not isinstance(row.get("artist"), str)
+                    for i, row in enumerate(rows)):
+                return reply(400, error="Invalid credit evidence")
+            if credit_lock.locked() or (gpu_coord and gpu_coord.interactive_status()["active_kinds"]):
+                headers["Retry-After"] = "30"
+                return reply(503, error="Recommendation Engine is busy")
+            async with credit_lock:
+                with gpu_coord.interactive_scope("qwen", ttl_secs=90) if gpu_coord else nullcontext():
+                    task = asyncio.create_task(credit_reviewer(body))
+                    try:
+                        while not task.done():
+                            if request.transport is None or request.transport.is_closing():
+                                return reply(499, error="Credit review cancelled")
+                            await asyncio.wait({task}, timeout=0.25)
+                        selected = task.result()
+                        if selected is not None and (type(selected) is not int or not 0 <= selected < len(rows)):
+                            return reply(502, error="Invalid model evidence index")
+                        return reply(index=selected)
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task
+        except (ValueError, TypeError, TimeoutError):
+            return reply(400, error="Invalid credit review request or response")
+        except Exception:
+            headers["Retry-After"] = "60"
+            return reply(503, error="Qwen is unavailable")
 
     async def serve_audio_chunk(request):
         headers = {"Cache-Control": "no-store"}
@@ -573,6 +619,8 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
         app.router.add_post("/v1/audio/needed", serve_audio_needed)
     if ingest_digest and audio_stage:
         app.router.add_post("/v1/audio/chunks", serve_audio_chunk)
+    if ingest_digest and credit_reviewer:
+        app.router.add_post("/v1/enrichment/credit-review", serve_credit_review)
     return app
 
 
@@ -722,6 +770,7 @@ def main():
             quota_bytes=quota_mib * 1024 * 1024,
         )
     llm_parser = make_ollama_parser(llm_model, llm_url) if llm_model else None
+    credit_reviewer = make_credit_reviewer(llm_model, llm_url) if llm_model else None
     index_path = args.audio_index or (data_dir / "audio_index.sqlite3")
     default_collection = (data_dir / "collection") if args.data_dir else (ROOT / "tamil_collection")
     ready_path = args.ready_manifest or (default_collection / "ready.json")
@@ -744,7 +793,7 @@ def main():
                       rec,
                       guided, ingest_digest=ingest_digest, store=store, llm_parser=llm_parser,
                       audio_stage=audio_stage, gpu_coord=gpu_coord,
-                      similar_resolver=similar_resolver)
+                      similar_resolver=similar_resolver, credit_reviewer=credit_reviewer)
     if audio_stage is not None and audio_worker_enabled:
         worker_cmd = [
             sys.executable,

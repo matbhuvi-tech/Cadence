@@ -8,6 +8,8 @@ pub mod matcher;
 pub mod providers;
 pub mod schema;
 mod schedule;
+mod qwen;
+mod wikimedia;
 pub mod worker;
 
 #[cfg(test)]

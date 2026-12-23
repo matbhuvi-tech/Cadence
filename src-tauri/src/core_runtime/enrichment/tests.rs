@@ -5668,10 +5668,9 @@ fn continuous_quick_queue_reserves_actual_oldest_due_album() {
     for (id,reason,due) in [("old","ordinary",0),("new","historical_transient_recovery",0),("future","ordinary",i64::MAX),("offline","ordinary",0)] {
         conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status,reason_code,next_retry_at,updated_at) VALUES(?1,?1,'pending',?2,?3,CASE WHEN ?1='old' THEN '2020-01-01 00:00:00' ELSE '2021-01-01 00:00:00' END)",params![id,reason,due]).unwrap();
     }
-    assert_eq!(super::worker::next_scheduled_track(&conn,false).unwrap().0,"new");
-    assert_eq!(super::worker::next_scheduled_track(&conn,true).unwrap().0,"old");
+    assert_eq!(super::worker::next_pending_track(&conn).unwrap().0,"old");
     let audit=super::schedule::scheduler_audit(&conn,epoch_secs()).unwrap();
-    assert_eq!(audit["trackQueue"],serde_json::json!({"pending":4,"dueOnline":2,"dueBeforeDeepIdle":1,"dueRequiringDeepIdle":1,"futureOnline":1,"offlineOrMissing":1}));
+    assert_eq!(audit["trackQueue"],serde_json::json!({"pending":4,"dueOnline":2,"dueBeforeDeepIdle":2,"dueRequiringDeepIdle":0,"futureOnline":1,"offlineOrMissing":1}));
     // Age-based reconsideration must not reopen an offline or protected release.
     let now=3_000_000;
     for id in ["old","new","offline","future"] {
@@ -6016,12 +6015,16 @@ fn continuous_strong_apple_track_resolves_without_musicbrainz() {
     let gate=EnrichmentIdleGate::new(gates.clone());
     gates.set_pass(false,true);
     gate.set_test_idle_elapsed(super::schedule::DEEP_IDLE_MS+1000);
-    let providers:Vec<Arc<dyn MetadataProvider>>=vec![Arc::new(StepB2MockProvider{transient_left:AtomicUsize::new(1)}),Arc::new(StrongAppleTrackProvider)];
+    let fallback_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![Arc::new(StepB2MockProvider{transient_left:AtomicUsize::new(1)}),Arc::new(StrongAppleTrackProvider),
+        Arc::new(OrderedFallbackFixture { name: "wikimedia", calls: fallback_calls.clone() }),
+        Arc::new(OrderedFallbackFixture { name: "qwen", calls: fallback_calls.clone() })];
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     assert!(rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t","r",&providers,None,&gate,true,Some(&dir))));
     assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='t'",[],|r|r.get::<_,String>(0)).unwrap(),"resolved_auto");
     assert_eq!(conn.query_row("SELECT value_text FROM metadata_overlays WHERE entity_id='t' AND field_name='track_artist'",[],|r|r.get::<_,String>(0)).unwrap(),"Minmini");
     assert_eq!(conn.query_row("SELECT provider FROM metadata_overlays WHERE entity_id='t' AND field_name='track_artist'",[],|r|r.get::<_,String>(0)).unwrap(),"apple_music");
+    assert!(fallback_calls.lock().unwrap().is_empty());
     assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE track_id='t' AND strategy='recording_search' AND provider='musicbrainz'",[],|r|r.get::<_,String>(0)).unwrap(),"superseded");
     drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
 }
@@ -6083,6 +6086,196 @@ fn continuous_apple_album_auto_applied_keeps_sibling_retry_eligible() {
 }
 
 struct ReviewAppleTrackProvider;
+
+struct WikimediaFixtureProvider(AtomicUsize);
+
+struct OrderedFallbackFixture {
+    name: &'static str,
+    calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl MetadataProvider for OrderedFallbackFixture {
+    fn name(&self) -> &'static str { self.name }
+    fn supports_recording_search(&self) -> bool { matches!(self.name, "apple_music" | "musicbrainz") }
+    fn supports_soundtrack_credits(&self) -> bool { self.name == "wikimedia" }
+    fn supports_model_credit_review(&self) -> bool { self.name == "qwen" }
+    fn lookup_album<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> { Box::pin(async { Ok(Vec::new()) }) }
+    fn search_recordings_by_evidence<'a>(&'a self, _: &'a str, _: Option<&'a str>, _: Option<&'a str>, _: f64, _: &'a Notify) -> BoxFuture<'a, Result<Vec<RecordingCandidate>, ProviderError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(self.name);
+            Err(ProviderError::CircuitOpen(Duration::from_secs(21600)))
+        })
+    }
+    fn lookup_soundtrack_credits<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(self.name);
+            Ok(vec![super::wikimedia::SoundtrackCredit { track_id: String::new(), title: "Kadhal Rojave".into(),
+                artist: "S. P. Balasubrahmanyam & Sujatha".into(), source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into() }])
+        })
+    }
+    fn review_track_credits<'a>(&'a self, _: &'a LocalAlbum, track: &'a LocalTrack, evidence: &'a [super::wikimedia::SoundtrackCredit], _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(self.name);
+            let mut credit = evidence[0].clone();
+            credit.track_id = track.track_id.clone();
+            Ok(vec![credit])
+        })
+    }
+}
+
+impl MetadataProvider for WikimediaFixtureProvider {
+    fn name(&self) -> &'static str { "wikimedia" }
+    fn supports_album_lookup(&self) -> bool { false }
+    fn supports_soundtrack_credits(&self) -> bool { true }
+    fn lookup_album<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn lookup_soundtrack_credits<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(ProviderError::RetryLater(Duration::from_secs(60)));
+            }
+            Ok(vec![super::wikimedia::SoundtrackCredit {
+                track_id: "t".into(), title: "Chinna Chinna Aasai".into(), artist: "Minmini".into(),
+                source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+            }])
+        })
+    }
+}
+
+#[test]
+fn wikimedia_scheduler_immediate_idle_review_and_source_projection() {
+    let dir = temp_dir("wikimedia-scheduler");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    for (id, title) in [("t", "Chinna Chinna Aasai"), ("u", "Kadhal Rojave")] {
+        let file = format!("{id}.dsf");
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES(?1,'r','m',?2,'Roja',?3,?4,100,1,?5,'Unknown Artist','Roja',295.0,'DSF',1,CURRENT_TIMESTAMP)", params![id,dir.to_string_lossy(),dir.join(&file).to_string_lossy(),file,title]).unwrap();
+    }
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES('t','r','pending')", []).unwrap();
+    // An existing MusicBrainz retry must not postpone admission of Wikimedia.
+    let now = epoch_secs();
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES('u','r','no_match')", []).unwrap();
+    conn.execute("UPDATE enrichment_track_state SET next_retry_at=?1 WHERE track_id='t'", [now+21600]).unwrap();
+    conn.execute("INSERT INTO enrichment_jobs(release_id,track_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES('r','t','track_artist','deep','recording_search','musicbrainz',10,'pending',?1,'previous',1,?2)", params![now+21600,now]).unwrap();
+    assert!(super::schedule::wake_wikimedia_track_batch(&mut conn, now, || true).unwrap());
+    assert_eq!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='t'", [], |r| r.get::<_, i64>(0)).unwrap(), now);
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz'", [], |r| r.get::<_, i64>(0)).unwrap(), now+21600);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='u'", [], |r| r.get::<_, String>(0)).unwrap(), "pending");
+    let gates = Arc::new(GateRegistry::new());
+    let gate = EnrichmentIdleGate::new(gates.clone());
+    let provider = Arc::new(WikimediaFixtureProvider(AtomicUsize::new(0)));
+    let providers: Vec<Arc<dyn MetadataProvider>> = vec![provider.clone()];
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    gates.set_pass(false, true);
+    gate.set_transport_active(true);
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    gate.set_transport_active(false);
+    gate.set_cooldown_ms(0);
+    gate.set_test_idle_elapsed(super::worker::COOLDOWN_MS + 1000);
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 1);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='soundtrack_credits'", [], |r| r.get::<_, String>(0)).unwrap(), "pending");
+    assert!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='t'", [], |r| r.get::<_, i64>(0)).unwrap() > epoch_secs());
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE strategy='soundtrack_credits'", []).unwrap();
+    conn.execute("UPDATE enrichment_track_state SET next_retry_at=1 WHERE track_id='t'", []).unwrap();
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    let (status, proposal): (String, String) = conn.query_row("SELECT status,proposal_json FROM enrichment_track_state WHERE track_id='t'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(status, "needs_review");
+    assert!(proposal.contains("Minmini"));
+    assert!(proposal.contains("oldid=123"));
+    let detail = get_enrichment_album_detail(&conn, "r").unwrap().unwrap();
+    assert_eq!(detail.tracks.iter().find(|t| t.track_id == "t").unwrap().wikimedia_credit.as_ref().unwrap().artist, "Minmini");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE entity_id='t'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='t'", [], |r| r.get::<_, i64>(0)).unwrap() > epoch_secs());
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='soundtrack_credits'", [], |r| r.get::<_, String>(0)).unwrap(), "completed");
+    gate.set_test_idle_elapsed(super::schedule::EXPENSIVE_IDLE_MS + 1000);
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
+    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='soundtrack_credits'", [], |r| r.get::<_, String>(0)).unwrap(), "consumed");
+    // Ordinary provider outages and a native Wikimedia abstention escalate to
+    // Qwen during the same idle visit, before the fingerprint window.
+    conn.execute("UPDATE enrichment_track_state SET next_retry_at=0 WHERE track_id='u'", []).unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cascade: Vec<Arc<dyn MetadataProvider>> = ["apple_music", "musicbrainz", "wikimedia", "qwen"].into_iter()
+        .map(|name| Arc::new(OrderedFallbackFixture { name, calls: calls.clone() }) as Arc<dyn MetadataProvider>).collect();
+    gate.set_test_idle_elapsed(super::worker::COOLDOWN_MS + 1000);
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "u", "r", &cascade, None, &gate, true, None)));
+    assert_eq!(*calls.lock().unwrap(), vec!["apple_music", "musicbrainz", "wikimedia", "qwen"]);
+    let detail = get_enrichment_album_detail(&conn, "r").unwrap().unwrap();
+    assert_eq!(detail.tracks.iter().find(|t| t.track_id == "u").unwrap().qwen_credit.as_ref().unwrap().artist, "S. P. Balasubrahmanyam & Sujatha");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE entity_id='u'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    drop(conn); drop(db); let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Explicit live evaluation on a disposable metadata-only copy of the frozen
+/// holdout. Uses the native provider and track worker with an accelerated idle
+/// clock; no audio file or running engine database is opened. All provider
+/// pacing and persisted retry limits remain in force.
+#[test]
+#[ignore = "requires the private holdout corpus, network access, and an explicit output path"]
+fn wikimedia_live_holdout_replay() {
+    let input = std::env::var("CADENCE_WIKIMEDIA_HOLDOUT").expect("holdout path");
+    let output = PathBuf::from(std::env::var("CADENCE_WIKIMEDIA_HOLDOUT_OUT").expect("output path"));
+    let corpus: serde_json::Value = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let cases = corpus["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 44);
+    let dir = temp_dir("wikimedia-live-holdout");
+    let db_path = dir.join("cadence.db");
+    let db = AppDb::new(db_path.clone()).unwrap();
+    let mut conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    let string = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let mut families = std::collections::BTreeMap::<String, Vec<&serde_json::Value>>::new();
+    for case in cases { families.entry(string(&case["family"])).or_default().push(case); }
+    for (family, group) in &families {
+        let album = &group[0]["local"];
+        conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES(?1,?2,?3,?1,?4,CURRENT_TIMESTAMP)", params![family,string(&album["album"]),dir.join(family).to_string_lossy(),string(&album["release_artist"])]).unwrap();
+        for (idx, track) in album["album_tracks"].as_array().unwrap().iter().enumerate() {
+            let target = group.iter().find(|c| c["local"]["title"] == track["title"] && c["local"]["duration"] == track["duration"]);
+            let id = target.map(|c| string(&c["id"])).unwrap_or_else(|| format!("{family}-other-{idx}"));
+            let artist = if target.is_some() { "Unknown Artist".into() } else { string(&track["artist"]) };
+            let file = format!("{id}.dsf");
+            conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES(?1,?2,'m',?3,?2,?4,?5,100,1,?6,?7,?8,?9,'DSF',1,CURRENT_TIMESTAMP)", params![id,family,dir.join(family).to_string_lossy(),dir.join(&file).to_string_lossy(),file,string(&track["title"]),artist,string(&album["album"]),track["duration"].as_f64().unwrap()]).unwrap();
+            if target.is_some() {
+                conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES(?1,?2,'pending')", params![id,family]).unwrap();
+            }
+        }
+    }
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_track_state", [], |r| r.get::<_, i64>(0)).unwrap(), 44);
+    let gates = Arc::new(GateRegistry::new());
+    let gate = Arc::new(EnrichmentIdleGate::new(gates.clone()));
+    gates.attach_journal(rusqlite::Connection::open(&db_path).unwrap(), &gate).unwrap();
+    gates.set_pass(false, true);
+    let providers: Vec<Arc<dyn MetadataProvider>> = vec![Arc::new(super::wikimedia::WikimediaProvider::new(gates.clone()))];
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut rows = Vec::new();
+    for (family, group) in families {
+        for case in group {
+            let id = string(&case["id"]);
+            gate.set_test_idle_elapsed(super::worker::COOLDOWN_MS + 1000);
+            let started = Instant::now();
+            assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, &id, &family, &providers, None, &gate, true, None)));
+            let (state, proposal, error): (String, Option<String>, Option<String>) = conn.query_row("SELECT status,proposal_json,last_error FROM enrichment_track_state WHERE track_id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            let proposal: serde_json::Value = proposal.and_then(|p| serde_json::from_str(&p).ok()).unwrap_or(serde_json::Value::Null);
+            rows.push(json!({"id":id,"family":family,"title":case["local"]["title"],"state":state,"credit":proposal["wikimediaCredit"],"error":error,"seconds":started.elapsed().as_secs_f64()}));
+            eprintln!("{}: {} ({:.1}s)", id, state, started.elapsed().as_secs_f64());
+            // Checkpoint the evaluation after each track so a provider outage or
+            // interruption cannot erase the completed observations.
+            std::fs::write(&output, serde_json::to_vec_pretty(&json!({"rows":rows})).unwrap()).unwrap();
+        }
+    }
+    assert_eq!(rows.len(), 44);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    drop(conn); drop(db); drop(rt); drop(gate); drop(gates); let _ = std::fs::remove_dir_all(&dir);
+}
+
 impl MetadataProvider for ReviewAppleTrackProvider {
     fn name(&self)->&'static str {"apple_music"}
     fn supports_recording_search(&self)->bool {true}
@@ -6220,7 +6413,6 @@ fn continuous_provider_recovery_wakes_one_legacy_job_and_parent_after_gate_deadl
     }
     assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now-1,true,||true).unwrap());
     assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,true,||false).unwrap());
-    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,false,||true).unwrap());
     conn.execute("INSERT INTO enrichment_provider_dispatch_fence VALUES('musicbrainz',?1,150)",[now+60]).unwrap();
     assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,true,||true).unwrap());
     conn.execute("DELETE FROM enrichment_provider_dispatch_fence",[]).unwrap();
@@ -6239,7 +6431,7 @@ fn continuous_provider_recovery_wakes_one_legacy_job_and_parent_after_gate_deadl
     // Simulate recovery by the existing gate; only deferred eligible work resumes.
     conn.execute("UPDATE enrichment_jobs SET status='completed' WHERE job_id=?1",[probe.id]).unwrap();
     conn.execute("UPDATE enrichment_provider_state SET deadline=?1,failures=0 WHERE provider='musicbrainz'",[now+300]).unwrap();
-    assert!(wake_provider_recovery(&mut conn,"musicbrainz",now+300,true,||true).unwrap());
+    assert!(wake_provider_recovery(&mut conn,"musicbrainz",now+300,false,||true).unwrap());
     assert_eq!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='track'",[],|r|r.get::<_,i64>(0)).unwrap(),now+300);
     assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now+300,true,||true).unwrap());
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE provider='musicbrainz' AND next_attempt_at=?1",[later-1],|r|r.get::<_,i64>(0)).unwrap(),5);

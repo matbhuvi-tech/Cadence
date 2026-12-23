@@ -52,6 +52,7 @@ $RuntimeFiles = @(
   "film_test.py",
   "personal_test.py",
   "llm_intent.py",
+  "credit_review.py",
   "more_like_this.py",
   "audio_stage.py",
   "audio_index.py",

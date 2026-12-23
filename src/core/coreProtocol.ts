@@ -861,6 +861,8 @@ export interface EngineEnrichmentRawTrackSummary {
   discNumber: number | null
   durationSecs: number
   releaseYear: number | null
+  wikimediaCredit?: { trackId: string; title: string; artist: string; sourceUrl: string }
+  qwenCredit?: { trackId: string; title: string; artist: string; sourceUrl: string }
 }
 
 export interface EngineArtworkTraceStep {

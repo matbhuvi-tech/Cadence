@@ -1505,6 +1505,10 @@ pub struct TrackResolutionDecision {
     pub artist_provenance: CreditProvenance,
     pub structured_credits: Vec<StructuredArtistCredit>,
     pub confidence: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wikimedia_credit: Option<super::wikimedia::SoundtrackCredit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen_credit: Option<super::wikimedia::SoundtrackCredit>,
 }
 
 fn has_soundtrack_title_cue(title: &str) -> bool {
@@ -1554,6 +1558,8 @@ pub fn evaluate_recording_candidates_for_track(
                     artist_provenance: rec.artist_provenance,
                     structured_credits: rec.structured_credits.clone(),
                     confidence: 0.50,
+                    wikimedia_credit: None,
+                    qwen_credit: None,
                 };
             }
             if !is_placeholder_value(&local_track.title)
@@ -1569,6 +1575,8 @@ pub fn evaluate_recording_candidates_for_track(
                     artist_provenance: rec.artist_provenance,
                     structured_credits: rec.structured_credits.clone(),
                     confidence: 0.45,
+                    wikimedia_credit: None,
+                    qwen_credit: None,
                 };
             }
             return TrackResolutionDecision {
@@ -1581,6 +1589,8 @@ pub fn evaluate_recording_candidates_for_track(
                 artist_provenance: rec.artist_provenance,
                 structured_credits: rec.structured_credits.clone(),
                 confidence: 0.96,
+                wikimedia_credit: None,
+                qwen_credit: None,
             };
         }
     }
@@ -1596,6 +1606,8 @@ pub fn evaluate_recording_candidates_for_track(
             artist_provenance: CreditProvenance::Missing,
             structured_credits: Vec::new(),
             confidence: 0.0,
+            wikimedia_credit: None,
+            qwen_credit: None,
         };
     }
 
@@ -1659,6 +1671,8 @@ pub fn evaluate_recording_candidates_for_track(
             artist_provenance: CreditProvenance::Missing,
             structured_credits: Vec::new(),
             confidence: 0.0,
+            wikimedia_credit: None,
+            qwen_credit: None,
         };
     }
 
@@ -1685,6 +1699,8 @@ pub fn evaluate_recording_candidates_for_track(
             artist_provenance: rep.artist_provenance,
             structured_credits: rep.structured_credits.clone(),
             confidence: 0.65,
+            wikimedia_credit: None,
+            qwen_credit: None,
         };
     }
 
@@ -1749,6 +1765,8 @@ pub fn evaluate_recording_candidates_for_track(
         artist_provenance: rep.artist_provenance,
         structured_credits: rep.structured_credits.clone(),
         confidence,
+        wikimedia_credit: None,
+        qwen_credit: None,
     }
 }
 

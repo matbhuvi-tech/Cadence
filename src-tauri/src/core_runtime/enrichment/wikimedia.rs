@@ -1,0 +1,528 @@
+//! Wikimedia soundtrack tables provide review evidence for missing performer credits.
+use super::gate::GateRegistry;
+use super::matcher::{
+    clean_folder_album_title, flexible_text_dist, is_missing_track_artist, is_placeholder_value,
+    normalize_alnum_string, CandidateAlbum, LocalAlbum,
+};
+use super::providers::{gated_get_json, BoxFuture, MetadataProvider, ProviderError};
+use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+
+const API: &str = "https://en.wikipedia.org/w/api.php";
+const USER_AGENT: &str =
+    "CadenceMetadata/1.0 (https://github.com/matbhuvi-tech/Cadence; soundtrack credit enrichment)";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundtrackCredit {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub source_url: String,
+}
+
+#[derive(Default)]
+struct Tables {
+    depth: usize,
+    suppressed: usize,
+    invalid: bool,
+    irregular_row: bool,
+    cell: Option<String>,
+    row: Option<Vec<String>>,
+    rows: Vec<Vec<String>>,
+    tables: Vec<Vec<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct TableSink(RefCell<Tables>);
+
+impl TokenSink for TableSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+        let mut table = self.0.borrow_mut();
+        match token {
+            Token::TagToken(tag) => {
+                let start = tag.kind == TagKind::StartTag;
+                let name = tag.name.as_ref();
+                if name == "table" {
+                    if start {
+                        table.depth += 1;
+                        if table.depth == 1 {
+                            table.rows.clear();
+                            table.invalid = false;
+                        } else {
+                            table.invalid = true;
+                        }
+                    } else if table.depth > 0 {
+                        table.depth -= 1;
+                        if table.depth == 0 {
+                            let rows = std::mem::take(&mut table.rows);
+                            if !table.invalid && table.tables.len() < 64 {
+                                table.tables.push(rows);
+                            }
+                            table.cell = None;
+                            table.row = None;
+                            table.suppressed = 0;
+                        }
+                    }
+                } else if table.depth == 1 {
+                    match (name, start) {
+                        ("tr", true) => {
+                            table.row = Some(Vec::new());
+                            table.irregular_row = false;
+                        }
+                        ("tr", false) => {
+                            if let Some(row) = table.row.take() {
+                                if !table.irregular_row && table.rows.len() < 128 {
+                                    table.rows.push(row);
+                                }
+                            }
+                        }
+                        ("td" | "th", true) => {
+                            for attr in &tag.attrs {
+                                if attr.value.as_ref() != "1" {
+                                    if attr.name.local.as_ref() == "rowspan" {
+                                        table.invalid = true;
+                                    }
+                                    if attr.name.local.as_ref() == "colspan" {
+                                        table.irregular_row = true;
+                                    }
+                                }
+                            }
+                            table.cell = Some(String::new());
+                        }
+                        ("td" | "th", false) => {
+                            if let Some(cell) = table.cell.take() {
+                                if let Some(row) = &mut table.row {
+                                    row.push(cell.split_whitespace().collect::<Vec<_>>().join(" "));
+                                }
+                            }
+                        }
+                        ("sup", true) => table.suppressed += 1,
+                        ("sup", false) => table.suppressed = table.suppressed.saturating_sub(1),
+                        ("br", true) => {
+                            if let Some(cell) = &mut table.cell {
+                                cell.push_str(", ");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Token::CharacterTokens(text) if table.depth == 1 && table.suppressed == 0 => {
+                if let Some(cell) = &mut table.cell {
+                    if cell.len() + text.len() <= 1024 {
+                        cell.push_str(&text);
+                    } else {
+                        table.invalid = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+fn parse_tables(
+    html: &str,
+    current: &impl Fn() -> bool,
+) -> Result<Vec<Vec<Vec<String>>>, ProviderError> {
+    let input = BufferQueue::default();
+    let tokenizer = Tokenizer::new(TableSink::default(), Default::default());
+    let mut start = 0;
+    while start < html.len() {
+        if !current() {
+            return Err(ProviderError::Cancelled);
+        }
+        let mut end = (start + 16 * 1024).min(html.len());
+        while !html.is_char_boundary(end) {
+            end -= 1;
+        }
+        input.push_back(html[start..end].into());
+        let _ = tokenizer.feed(&input);
+        start = end;
+    }
+    tokenizer.end();
+    Ok(tokenizer.sink.0.into_inner().tables)
+}
+
+fn title_matches(a: &str, b: &str) -> bool {
+    if a.len() > 256 || b.len() > 256 {
+        return false;
+    }
+    let left = normalize_alnum_string(a);
+    let right = normalize_alnum_string(b);
+    !left.is_empty()
+        && !right.is_empty()
+        && (left == right || (left.len().min(right.len()) >= 6 && flexible_text_dist(a, b) <= 0.12))
+}
+
+fn collect_credits(
+    local: &LocalAlbum,
+    html: &str,
+    revision: u64,
+    current: &impl Fn() -> bool,
+) -> Result<Vec<SoundtrackCredit>, ProviderError> {
+    let mut credits = Vec::new();
+    for table in parse_tables(html, current)? {
+        let Some((header_idx, title_col, singer_col)) =
+            table.iter().take(4).enumerate().find_map(|(idx, row)| {
+                let title = row.iter().position(|s| {
+                    matches!(
+                        normalize_alnum_string(s).as_str(),
+                        "title" | "track" | "tracktitle" | "song" | "songtitle"
+                    )
+                })?;
+                let singer = row.iter().position(|s| {
+                    matches!(
+                        normalize_alnum_string(s).as_str(),
+                        "singer"
+                            | "singers"
+                            | "vocals"
+                            | "vocalist"
+                            | "vocalists"
+                            | "performer"
+                            | "performers"
+                            | "artist"
+                            | "artists"
+                            | "singersvocals"
+                    )
+                })?;
+                Some((idx, title, singer))
+            })
+        else {
+            continue;
+        };
+        let columns = table[header_idx].len();
+        let mut matched_titles = HashSet::new();
+        let mut matched = Vec::new();
+        let mut contextual_titles = HashSet::new();
+        let mut contextual_rows = Vec::new();
+        for row in table
+            .iter()
+            .skip(header_idx + 1)
+            .filter(|r| r.len() == columns)
+        {
+            if !current() {
+                return Err(ProviderError::Cancelled);
+            }
+            let title = row[title_col].trim_matches('"').trim();
+            let artist = &row[singer_col];
+            if title.is_empty() || is_missing_track_artist(artist) || artist.len() > 512 {
+                continue;
+            }
+            if title.len() <= 256 {
+                for local_track in &local.tracks {
+                    if local_track.title.len() <= 256 && (title_matches(&local_track.title,title)
+                        || (title.len().min(local_track.title.len()) >= 6 && flexible_text_dist(&local_track.title,title) <= 0.28)) {
+                        contextual_titles.insert(normalize_alnum_string(&local_track.title));
+                    }
+                }
+                contextual_rows.push(SoundtrackCredit {
+                    track_id: String::new(), title: title.into(), artist: artist.clone(),
+                    source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
+                });
+            }
+            let matches: Vec<_> = local
+                .tracks
+                .iter()
+                .filter(|t| title_matches(&t.title, title))
+                .collect();
+            if matches.len() != 1 {
+                continue;
+            }
+            let track = matches[0];
+            matched_titles.insert(normalize_alnum_string(&track.title));
+            matched.push(SoundtrackCredit {
+                track_id: track.track_id.clone(),
+                title: title.into(),
+                artist: artist.clone(),
+                source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
+            });
+        }
+        // Require two distinct tracks from the local release. A same-name film
+        // or alternate-language soundtrack must establish its own overlap.
+        if matched_titles.len() >= 2 {
+            credits.extend(matched);
+        }
+        // Keep explicit rows from a plausibly identified soundtrack for the
+        // separate model review; blank track IDs cannot become native proposals.
+        if contextual_titles.len() >= 2 {
+            credits.extend(contextual_rows);
+        }
+        if credits.len() > 256 {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(credits)
+}
+
+pub fn unique_credit<'a>(
+    credits: &'a [SoundtrackCredit],
+    track_id: &str,
+) -> Option<&'a SoundtrackCredit> {
+    let mut matching = credits.iter().filter(|c| c.track_id == track_id);
+    let first = matching.next()?;
+    matching
+        .all(|c| normalize_alnum_string(&c.artist) == normalize_alnum_string(&first.artist))
+        .then_some(first)
+}
+
+type CacheEntry = (String, Instant, Vec<SoundtrackCredit>);
+
+pub struct WikimediaProvider {
+    client: reqwest::Client,
+    gates: Arc<GateRegistry>,
+    cache: Mutex<Option<CacheEntry>>,
+}
+
+impl WikimediaProvider {
+    pub fn new(gates: Arc<GateRegistry>) -> Self {
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Wikimedia client");
+        Self {
+            client,
+            gates,
+            cache: Mutex::new(None),
+        }
+    }
+
+    async fn get(
+        &self,
+        mut params: Vec<(&str, String)>,
+        cancel: &Notify,
+    ) -> Result<Value, ProviderError> {
+        params.extend([
+            ("format", "json".into()),
+            ("formatversion", "2".into()),
+            ("maxlag", "5".into()),
+        ]);
+        gated_get_json(&self.client, &self.gates, "wikimedia", API, &params, cancel).await
+    }
+
+    async fn lookup(
+        &self,
+        local: &LocalAlbum,
+        targeted_title: Option<&str>,
+        cancel: &Notify,
+    ) -> Result<Vec<SoundtrackCredit>, ProviderError> {
+        if local.is_compilation
+            || local.tracks.len() < 2
+            || local.tracks.len() > 128
+            || is_placeholder_value(&local.title)
+        {
+            return Ok(Vec::new());
+        }
+        let key = serde_json::to_string(&(
+            &local.release_id,
+            &local.title,
+            &local.language_hint,
+            targeted_title,
+            local.year,
+            local
+                .tracks
+                .iter()
+                .map(|t| (&t.track_id, &t.title))
+                .collect::<Vec<_>>(),
+        ))
+        .unwrap_or_default();
+        if let Some((_, _, credits)) = self
+            .cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(cached, at, _)| cached == &key && at.elapsed() < Duration::from_secs(3600))
+        {
+            return Ok(credits.clone());
+        }
+        let album = clean_folder_album_title(&local.title).0;
+        if album.is_empty() || album.len() > 256 {
+            return Ok(Vec::new());
+        }
+        let language = local.language_hint.as_deref().unwrap_or("");
+        // Track and release artist tags are precisely the fields under repair.
+        // Search by album and language, then establish identity with track overlap.
+        let query = if let Some(title) = targeted_title.filter(|title| title.len() <= 256) {
+            format!("{album} {language} {title} singer soundtrack")
+        } else { format!("{album} {language} film soundtrack") };
+        let search = self
+            .get(
+                vec![
+                    ("action", "query".into()),
+                    ("list", "search".into()),
+                    ("srsearch", query),
+                    ("srlimit", "5".into()),
+                    ("srprop", "".into()),
+                ],
+                cancel,
+            )
+            .await?;
+        let results = search["query"]["search"].as_array().ok_or_else(|| {
+            ProviderError::Transient("Wikimedia search response missing results".into())
+        })?;
+        let mut credits = Vec::new();
+        for result in results
+            .iter()
+            .filter(|r| {
+                r["title"].as_str().is_some_and(|t| {
+                    let base = t.split('(').next().unwrap_or(t).trim();
+                    title_matches(&album, base)
+                })
+            })
+            .take(2)
+        {
+            let Some(page) = result["pageid"].as_u64() else {
+                continue;
+            };
+            let parsed = self
+                .get(
+                    vec![
+                        ("action", "parse".into()),
+                        ("pageid", page.to_string()),
+                        ("prop", "text|revid".into()),
+                        ("disableeditsection", "1".into()),
+                    ],
+                    cancel,
+                )
+                .await?;
+            let revision = parsed["parse"]["revid"]
+                .as_u64()
+                .filter(|r| *r > 0)
+                .ok_or_else(|| {
+                    ProviderError::Transient("Wikimedia response missing revision".into())
+                })?;
+            let html = parsed["parse"]["text"].as_str().ok_or_else(|| {
+                ProviderError::Transient("Wikimedia response missing HTML".into())
+            })?;
+            credits.extend(collect_credits(local, html, revision, &|| {
+                self.gates.provider_work_current()
+            })?);
+        }
+        if targeted_title.is_none() {
+            *self.cache.lock().unwrap() = Some((key, Instant::now(), credits.clone()));
+        }
+        Ok(credits)
+    }
+}
+
+impl MetadataProvider for WikimediaProvider {
+    fn name(&self) -> &'static str {
+        "wikimedia"
+    }
+    fn supports_album_lookup(&self) -> bool {
+        false
+    }
+    fn supports_soundtrack_credits(&self) -> bool {
+        true
+    }
+    fn lookup_album<'a>(
+        &'a self,
+        _: &'a LocalAlbum,
+        _: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn lookup_soundtrack_credits<'a>(
+        &'a self,
+        local: &'a LocalAlbum,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
+        Box::pin(self.lookup(local, None, cancel))
+    }
+    fn lookup_targeted_soundtrack_credits<'a>(&'a self, local: &'a LocalAlbum, track: &'a super::matcher::LocalTrack, cancel: &'a Notify)
+        -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
+        Box::pin(self.lookup(local, Some(&track.title), cancel))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::matcher::LocalTrack;
+    use super::*;
+
+    fn album() -> LocalAlbum {
+        LocalAlbum {
+            title: "Roja".into(),
+            tracks: [("1", "Chinna Chinna Aasai"), ("2", "Kadhal Rojave")]
+                .into_iter()
+                .map(|(id, title)| LocalTrack {
+                    track_id: id.into(),
+                    title: title.into(),
+                    artist: "Unknown Artist".into(),
+                    album_artist: None,
+                    track_number: None,
+                    disc_number: None,
+                    duration_secs: 200.0,
+                    release_year: None,
+                    mb_recording_id: None,
+                    original_album: None,
+                    is_compilation: false,
+                    locked_fields: HashSet::new(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    const TABLE: &str = r#"<table><tr><th>No.</th><th>Title</th><th>Lyrics</th><th>Singer(s)</th></tr>
+      <tr><td>1</td><td>Chinna Chinna Aasai</td><td>Vairamuthu</td><td><a>Minmini</a><sup>[1]</sup></td></tr>
+      <tr><td>2</td><td>Kadhal Rojave</td><td>Vairamuthu</td><td>S. P. Balasubrahmanyam &amp; Sujatha</td></tr>
+      <tr><td colspan="4">Total length</td></tr></table>"#;
+
+    #[test]
+    fn wikimedia_explicit_credits_keep_revision_and_ignore_lyricists() {
+        let credits = collect_credits(&album(), TABLE, 123, &|| true).unwrap();
+        let first = unique_credit(&credits, "1").unwrap();
+        assert_eq!(first.artist, "Minmini");
+        assert_eq!(
+            first.source_url,
+            "https://en.wikipedia.org/w/index.php?oldid=123"
+        );
+        assert_eq!(
+            unique_credit(&credits, "2").unwrap().artist,
+            "S. P. Balasubrahmanyam & Sujatha"
+        );
+    }
+
+    #[test]
+    fn wikimedia_rejects_unrelated_versions_and_conflicting_credits() {
+        let wrong_version = TABLE.replace("Kadhal Rojave", "Other Song");
+        assert!(collect_credits(&album(), &wrong_version, 123, &|| true)
+            .unwrap()
+            .is_empty());
+        let no_singers = TABLE.replace("Singer(s)", "Composer");
+        assert!(collect_credits(&album(), &no_singers, 123, &|| true)
+            .unwrap()
+            .is_empty());
+        let conflicting = format!("{TABLE}{}", TABLE.replace("Minmini", "Other Singer"));
+        let credits = collect_credits(&album(), &conflicting, 123, &|| true).unwrap();
+        assert!(unique_credit(&credits, "1").is_none());
+        assert!(unique_credit(&credits, "2").is_some());
+    }
+
+    #[test]
+    fn wikimedia_html_parsing_stops_when_idle_work_is_cancelled() {
+        let html = format!("{}{TABLE}", " ".repeat(16 * 1024));
+        let checks = std::cell::Cell::new(0);
+        let result = collect_credits(&album(), &html, 123, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        });
+        assert!(matches!(result, Err(ProviderError::Cancelled)));
+    }
+}

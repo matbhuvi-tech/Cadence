@@ -269,6 +269,9 @@ impl GateRegistry {
         map.insert("gemini".to_string(), ProviderGateState {
             min_interval: Duration::from_secs(10), last_call: None, dispatched: 0, deferrals: 0, completed: 0, in_flight: false, breaker: Breaker::new(),
         });
+        map.insert("qwen".to_string(), ProviderGateState {
+            min_interval: Duration::from_secs(10), last_call: None, dispatched: 0, deferrals: 0, completed: 0, in_flight: false, breaker: Breaker::new(),
+        });
         map.insert("artwork_override".to_string(), ProviderGateState {
             min_interval: Duration::from_secs(2), last_call: None, dispatched: 0, deferrals: 0, completed: 0, in_flight: false, breaker: Breaker::new(),
         });
@@ -396,14 +399,22 @@ impl GateRegistry {
         let Some(job)=*self.active_job.lock() else { return Ok(None); };
         let Some(idle)=journal.idle.upgrade() else { return Err(ProviderError::Cancelled); };
         if !idle.is_idle_now() || !idle.deep_work_current() { return Err(ProviderError::Cancelled); }
-        journal.conn.query_row("SELECT release_id,evidence_signature FROM enrichment_jobs WHERE job_id=?1 AND provider=?2 AND strategy='provider_album_lookup' AND status='leased' AND lease_expiry=?3 AND lease_expiry>?4",rusqlite::params![job.id,provider,job.expiry,super::schema::epoch_secs()],|r|Ok((r.get(0)?,r.get(1)?))).optional()
-            .map_err(|_|ProviderError::Transient("album request checkpoint unavailable".into()))
+        let scope: Option<(String,String)> = journal.conn.query_row("SELECT release_id,evidence_signature FROM enrichment_jobs WHERE job_id=?1 AND provider=?2 AND (strategy='provider_album_lookup' OR (provider='wikimedia' AND strategy IN ('soundtrack_credits','soundtrack_targeted_credits'))) AND status='leased' AND lease_expiry=?3 AND lease_expiry>?4",rusqlite::params![job.id,provider,job.expiry,super::schema::epoch_secs()],|r|Ok((r.get(0)?,r.get(1)?))).optional()
+            .map_err(|_|ProviderError::Transient("album request checkpoint unavailable".into()))?;
+        // The Wikimedia request is album-scoped. Omit the final track MBID
+        // component so sibling track jobs can reuse the same revision response.
+        Ok(scope.map(|(release, signature)| {
+            let signature = if provider == "wikimedia" {
+                signature.rsplit_once(':').map(|(album, _)| album.to_string()).unwrap_or(signature)
+            } else { signature };
+            (release, signature)
+        }))
     }
 
     pub(crate) fn cached_album_request(&self, provider:&str, key:&str) -> Result<Option<Option<serde_json::Value>>,super::providers::ProviderError> {
         use rusqlite::OptionalExtension;
         use super::providers::ProviderError;
-        if !matches!(provider,"musicbrainz"|"apple_music") { return Ok(None); }
+        if !matches!(provider,"musicbrainz"|"apple_music"|"wikimedia") { return Ok(None); }
         let guard=self.journal.lock();
         let Some(journal)=guard.as_ref() else {return Ok(None);};
         let Some((release,signature))=self.album_request_scope(journal,provider)? else {return Ok(None);};
@@ -413,7 +424,7 @@ impl GateRegistry {
 
     pub(crate) fn checkpoint_album_request(&self, provider:&str, key:&str, result:Option<&serde_json::Value>) -> Result<(),super::providers::ProviderError> {
         use super::providers::ProviderError;
-        if !matches!(provider,"musicbrainz"|"apple_music") { return Ok(()); }
+        if !matches!(provider,"musicbrainz"|"apple_music"|"wikimedia") { return Ok(()); }
         let mut guard=self.journal.lock();
         let Some(journal)=guard.as_mut() else {return Ok(());};
         let Some((release,signature))=self.album_request_scope(journal,provider)? else {return Ok(());};
@@ -429,6 +440,13 @@ impl GateRegistry {
         tx.execute("INSERT INTO enrichment_album_request_evidence(release_id,provider,evidence_signature,request_key,not_found,response_json,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(release_id,provider,evidence_signature,request_key) DO UPDATE SET not_found=excluded.not_found,response_json=excluded.response_json,updated_at=excluded.updated_at",rusqlite::params![release,provider,signature,key,result.is_none(),payload,now]).map_err(|_|ProviderError::Transient("album checkpoint write failed".into()))?;
         tx.execute("DELETE FROM enrichment_album_request_evidence WHERE rowid IN (SELECT rowid FROM enrichment_album_request_evidence WHERE release_id=?1 AND provider=?2 AND evidence_signature=?3 ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET 16)",rusqlite::params![release,provider,signature]).map_err(|_|ProviderError::Transient("album checkpoint bound failed".into()))?;
         tx.commit().map_err(|_|ProviderError::Transient("album checkpoint commit failed".into()))
+    }
+
+    /// Check the existing idle boundary during bounded CPU-only provider work.
+    pub(crate) fn provider_work_current(&self) -> bool {
+        self.journal.lock().as_ref().is_none_or(|journal| {
+            journal.idle.upgrade().is_some_and(|idle| idle.is_idle_now())
+        })
     }
 
     pub(crate) fn begin_dispatch(&self, provider: &str) -> bool {

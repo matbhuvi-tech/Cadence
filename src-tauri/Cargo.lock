@@ -598,6 +598,7 @@ dependencies = [
  "chrono-tz",
  "cpal",
  "futures-util",
+ "html5ever",
  "httpdate",
  "image",
  "libc",

@@ -181,6 +181,10 @@ pub struct RawTrackSummary {
     pub disc_number: Option<u32>,
     pub duration_secs: f64,
     pub release_year: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wikimedia_credit: Option<super::wikimedia::SoundtrackCredit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen_credit: Option<super::wikimedia::SoundtrackCredit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2617,9 +2621,14 @@ pub fn get_enrichment_album_detail(
     let mut track_ids = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT id, title, artist_credit, album_artist, track_number, disc_number, duration_secs, release_year
-             FROM tracks WHERE release_id = ?1 AND is_online != 0
-             ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, title ASC",
+            "SELECT t.id, t.title, t.artist_credit, t.album_artist, t.track_number, t.disc_number, t.duration_secs, t.release_year,
+                    CASE WHEN e.status='needs_review' AND json_valid(e.proposal_json)
+                         THEN json_extract(e.proposal_json, '$.wikimediaCredit') END,
+                    CASE WHEN e.status='needs_review' AND json_valid(e.proposal_json)
+                         THEN json_extract(e.proposal_json, '$.qwenCredit') END
+             FROM tracks t LEFT JOIN enrichment_track_state e ON e.track_id=t.id
+             WHERE t.release_id = ?1 AND t.is_online != 0
+             ORDER BY COALESCE(t.disc_number, 1) ASC, COALESCE(t.track_number, 0) ASC, t.title ASC",
         )?;
         for row in stmt.query_map(params![rid], |r| {
             Ok(RawTrackSummary {
@@ -2631,6 +2640,8 @@ pub fn get_enrichment_album_detail(
                 disc_number: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u32),
                 duration_secs: r.get(6)?,
                 release_year: r.get(7)?,
+                wikimedia_credit: r.get::<_, Option<String>>(8)?.and_then(|json| serde_json::from_str(&json).ok()),
+                qwen_credit: r.get::<_, Option<String>>(9)?.and_then(|json| serde_json::from_str(&json).ok()),
             })
         })? {
             let t = row?;

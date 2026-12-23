@@ -182,6 +182,49 @@ pub(crate) fn repair_track_retry_batch(conn: &mut Connection, now: i64) -> Resul
     Ok(complete)
 }
 
+/// Make existing unresolved track parents eligible for the immediate idle
+/// Wikimedia strategy without changing any provider-specific restriction.
+pub(crate) fn wake_wikimedia_track_batch(conn: &mut Connection, now: i64, idle: impl Fn() -> bool) -> Result<bool> {
+    if !idle() { return Ok(false); }
+    const KEY: &str = "wikimedia_track_priority_v2";
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key) VALUES(?1)", [KEY])?;
+    let (cursor, done): (String, Option<String>) = tx.query_row(
+        "SELECT cursor_track_id,completed_at FROM enrichment_migration_checkpoints WHERE migration_key=?1", [KEY],
+        |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if done.is_some() { return Ok(true); }
+    let ids = {
+        let mut stmt = tx.prepare("SELECT e.track_id,e.release_id,COALESCE(NULLIF(TRIM(o.value_text),''),t.artist_credit,'') FROM enrichment_track_state e
+            JOIN tracks t ON t.id=e.track_id
+            LEFT JOIN metadata_overlays o ON o.entity_type='track' AND o.entity_id=t.id AND o.field_name='track_artist'
+            WHERE ((e.status='pending' AND e.next_retry_at>?2)
+              OR (e.status='needs_review' AND (e.next_retry_at=0 OR e.next_retry_at>?2))
+              OR e.status IN ('no_match','failed','unsupported_format')) AND e.track_id>?1
+              AND t.is_online!=0 AND NOT EXISTS(SELECT 1 FROM enrichment_jobs j
+                WHERE j.track_id=e.track_id AND j.provider='wikimedia' AND j.strategy='soundtrack_credits' AND j.strategy_version>=2)
+            ORDER BY e.track_id LIMIT 100")?;
+        let rows = stmt.query_map(params![cursor, now], |r| Ok((r.get::<_, String>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?)))?.collect::<Result<Vec<_>>>()?;
+        rows
+    };
+    for (track,release,artist) in &ids {
+        if !idle() { return Ok(false); }
+        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_field_rejections WHERE entity_type='track' AND entity_id=?1 AND field_name IN ('track_artist','*'))",[track],|r|r.get(0))?;
+        if !rejected && super::matcher::is_missing_track_artist(artist)
+            && !super::schema::is_entity_or_field_user_locked(&tx,"release",release,"*")?
+            && !super::schema::is_entity_or_field_user_locked(&tx,"track",track,"track_artist")? {
+            tx.execute("UPDATE enrichment_track_state SET next_retry_at=?2,
+                status=CASE WHEN status='needs_review' THEN status ELSE 'pending' END WHERE track_id=?1", params![track, now])?;
+        }
+    }
+    let complete = ids.len() < 100;
+    tx.execute("UPDATE enrichment_migration_checkpoints SET cursor_track_id=COALESCE(?2,cursor_track_id),
+        processed_tracks=processed_tracks+?3,completed_at=CASE WHEN ?4 THEN CURRENT_TIMESTAMP ELSE NULL END
+        WHERE migration_key=?1", params![KEY, ids.last().map(|r| &r.0), ids.len() as i64, complete])?;
+    if !idle() { return Ok(false); }
+    tx.commit()?;
+    Ok(complete)
+}
+
 /// Promote legacy blocked quick albums to the deep lane without changing
 /// provider cooldowns. Current source signatures remain lease fences.
 pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Result<bool> {
@@ -279,8 +322,8 @@ pub(crate) fn wake_provider_recovery(
                          WHERE f.provider=j.provider AND f.unknown_until>?2)
           AND substr(j.evidence_signature,1,length(a.raw_signature)+1)=a.raw_signature||':'
           AND a.raw_signature<>''
-          AND ((j.field='track_artist' AND ?3 AND j.pass='deep'
-                AND j.strategy IN ('recording_search','recording_by_id')
+          AND ((j.field='track_artist' AND j.pass='deep'
+                AND j.strategy IN ('recording_search','recording_by_id','soundtrack_credits','soundtrack_targeted_credits','qwen_credit_review')
                 AND (t.status='pending' OR (t.status='needs_review' AND t.next_retry_at>0))
                 AND a.status<>'user_locked'
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.id=j.track_id AND tr.is_online<>0))
@@ -340,7 +383,8 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
 ) -> Result<ProviderAlbumAdmission<T>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Apple v1 recording search was an unsupported no-op.
-    let version = if provider == "apple_music" && strategy == "recording_search" { 2 } else { 1 };
+    let version = if (provider == "apple_music" && strategy == "recording_search")
+        || (provider == "wikimedia" && strategy == "soundtrack_credits") { 2 } else { 1 };
     // Invalidate stale evidence only for this entity/provider/pass, never sibling jobs.
     tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0 WHERE release_id=?1 AND provider=?2 AND pass=?3 AND strategy=?5 AND track_id=?6 AND field=?7 AND (evidence_signature<>?4 OR strategy_version<>?8) AND status IN ('pending','leased','completed')",params![release_id,provider,pass,signature,strategy,track_id,field,version])?;
     tx.execute("INSERT OR IGNORE INTO enrichment_jobs(release_id,track_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,?6,?7,?2,?8,?3,10,'pending',?4,?5,?9,?4)",params![release_id,pass,provider,now,signature,track_id,field,strategy,version])?;
@@ -462,8 +506,8 @@ pub(crate) fn consume_track_provider_evidence(
     signature: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute("UPDATE enrichment_jobs SET status='consumed',updated_at=?3 WHERE track_id=?1 AND field='track_artist' AND (evidence_signature=?2 OR strategy='fingerprint_lookup' OR strategy GLOB 'fingerprint_hydrate_[123]') AND status='completed'",params![track_id,signature,now])?;
-    tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?3 WHERE track_id=?1 AND field='track_artist' AND (evidence_signature=?2 OR strategy='fingerprint_lookup' OR strategy GLOB 'fingerprint_hydrate_[123]') AND status IN ('pending','leased')",params![track_id,signature,now])?;
+    tx.execute("UPDATE enrichment_jobs SET status='consumed',updated_at=?3 WHERE track_id=?1 AND field='track_artist' AND (evidence_signature=?2 OR strategy IN ('fingerprint_lookup','qwen_credit_review') OR strategy GLOB 'fingerprint_hydrate_[123]') AND status='completed'",params![track_id,signature,now])?;
+    tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?3 WHERE track_id=?1 AND field='track_artist' AND (evidence_signature=?2 OR strategy IN ('fingerprint_lookup','qwen_credit_review') OR strategy GLOB 'fingerprint_hydrate_[123]') AND status IN ('pending','leased')",params![track_id,signature,now])?;
     tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN(SELECT job_id FROM enrichment_jobs WHERE track_id=?1 AND field='track_artist' AND status IN ('consumed','superseded'))",[track_id])?;
     Ok(())
 }
@@ -485,7 +529,7 @@ pub(crate) fn scheduler_audit(conn: &Connection, now: i64) -> Result<serde_json:
     let artwork=artwork_stmt.query_map([now],|r|Ok(serde_json::json!({"kind":r.get::<_,String>(0)?,"count":r.get::<_,i64>(1)?,"leased":r.get::<_,i64>(2)?,"nextEligibleAt":r.get::<_,i64>(3)?,"oldestEnqueuedAt":r.get::<_,i64>(4)?,"attempts":r.get::<_,i64>(5)?})))?.collect::<Result<Vec<_>>>()?;
     // Raw queue counts must distinguish due online tracks from future retries,
     // offline tracks, and work intentionally held until ordinary deep idle.
-    let tracks: (i64,i64,i64,i64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at<=?1 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at<=?1 AND e.reason_code='historical_transient_recovery' THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at>?1 THEN 1 ELSE 0 END),0) FROM enrichment_track_state e LEFT JOIN tracks t ON t.id=e.track_id WHERE e.status='pending'", [now], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let tracks: (i64,i64,i64,i64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at<=?1 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at<=?1 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at>?1 THEN 1 ELSE 0 END),0) FROM enrichment_track_state e LEFT JOIN tracks t ON t.id=e.track_id WHERE e.status='pending'", [now], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let review_retries: (i64,i64,i64) = conn.query_row("SELECT COUNT(*),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at<=?1 THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN t.is_online!=0 AND e.next_retry_at>?1 THEN 1 ELSE 0 END),0) FROM enrichment_track_state e LEFT JOIN tracks t ON t.id=e.track_id WHERE e.status='needs_review' AND e.next_retry_at>0", [now], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     Ok(serde_json::json!({"asOf":now,"jobGroups":jobs,"historicalRecovery":recovery,"artworkQueue":artwork,"trackQueue":{"pending":tracks.0,"dueOnline":tracks.1,"dueBeforeDeepIdle":tracks.2,"dueRequiringDeepIdle":tracks.1-tracks.2,"futureOnline":tracks.3,"offlineOrMissing":tracks.0-tracks.1-tracks.3},"reviewRetry":{"total":review_retries.0,"dueOnline":review_retries.1,"futureOnline":review_retries.2,"offlineOrMissing":review_retries.0-review_retries.1-review_retries.2},"groupLimit":100}))
 }

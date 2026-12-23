@@ -406,6 +406,29 @@ export const CurationDecisionTraceDrawer: React.FC<CurationDecisionTraceDrawerPr
         {enrichmentDetail && hasAutomaticMatch && (
           <AutomaticMatchSection detail={enrichmentDetail} />
         )}
+        {enrichmentDetail?.tracks?.some((track) => track.wikimediaCredit || track.qwenCredit) && (
+          <section className="space-y-2 rounded border border-zinc-800 bg-zinc-900/40 p-3 text-xs">
+            <h3 className="font-semibold text-zinc-100">Singer credits for review</h3>
+            {enrichmentDetail.tracks.map((track) => {
+              const credit = track.wikimediaCredit ?? track.qwenCredit
+              if (!credit) return null
+              const validSource = /^https:\/\/en\.wikipedia\.org\/w\/index\.php\?oldid=\d+$|^https:\/\/music\.apple\.com\/song\/\d+$|^https:\/\/musicbrainz\.org\/recording\/[0-9a-f-]{36}$/i.test(credit.sourceUrl)
+              return (
+                <div key={track.trackId} className="border-t border-zinc-800 pt-2 space-y-1">
+                  <div className="text-zinc-400">{track.title} · {track.wikimediaCredit ? 'Wikimedia' : 'Qwen'}</div>
+                  <div className="text-zinc-100 font-medium">{credit.artist}</div>
+                  {credit.title !== track.title && <div className="text-zinc-400">Source track: {credit.title}</div>}
+                  {validSource && (
+                    <button type="button" onClick={() => handleOpenLink(credit.sourceUrl)}
+                      className="text-cyan-400 hover:text-cyan-300 underline underline-offset-2 flex items-center gap-1 cursor-pointer">
+                      View source <ExternalLink className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </section>
+        )}
         {albumId && (
           <EvidenceHistory
             key={albumId}

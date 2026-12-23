@@ -158,6 +158,22 @@ pub struct RecordingCandidate {
 
 pub trait MetadataProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    fn supports_album_lookup(&self) -> bool { true }
+    fn supports_soundtrack_credits(&self) -> bool { false }
+    fn supports_model_credit_review(&self) -> bool { false }
+    fn review_track_credits<'a>(&'a self, _album: &'a LocalAlbum, _track: &'a super::matcher::LocalTrack,
+        _evidence: &'a [super::wikimedia::SoundtrackCredit], _cancel: &'a Notify)
+        -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn lookup_soundtrack_credits<'a>(&'a self, _local: &'a LocalAlbum, _cancel: &'a Notify)
+        -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn lookup_targeted_soundtrack_credits<'a>(&'a self, _local: &'a LocalAlbum, _track: &'a super::matcher::LocalTrack, _cancel: &'a Notify)
+        -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     fn lookup_album<'a>(
         &'a self,
         local: &'a LocalAlbum,
@@ -367,13 +383,29 @@ async fn read_gated_json_body(
     resp: reqwest::Response,
     cancel: &Notify,
 ) -> Result<Value, ProviderError> {
+    let wiki_retry_after = (provider == "wikimedia").then(|| parse_retry_after(resp.headers())).flatten();
+    let read_json = async {
+        if !matches!(provider, "wikimedia" | "qwen") {
+            return resp.json::<Value>().await.map_err(|e| e.to_string());
+        }
+        let max_bytes = if provider == "qwen" { 64 * 1024 } else { 2_000_000 };
+        let mut resp = resp;
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err("Provider response exceeded size limit".into());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<Value>(&body).map_err(|e| e.to_string())
+    };
     let json = tokio::select! {
         biased;
         _ = cancel.notified() => {
             gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
             return Err(ProviderError::Cancelled);
         }
-        parsed = resp.json::<Value>() => {
+        parsed = read_json => {
             match parsed {
                 Ok(v) => v,
                 Err(e) => {
@@ -383,6 +415,18 @@ async fn read_gated_json_body(
             }
         }
     };
+    if provider == "wikimedia" {
+        if let Some(error) = json.get("error") {
+            let code = error.get("code").and_then(Value::as_str).unwrap_or("unknown");
+            let delay = wiki_retry_after.unwrap_or_default().max(Duration::from_secs(60));
+            if matches!(code, "maxlag" | "ratelimited") {
+                gates.record_at(provider, gen, GateOutcome::RetryLater(delay), Instant::now());
+                return Err(ProviderError::RetryLater(delay));
+            }
+            gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
+            return Err(ProviderError::Transient(format!("Wikimedia API error: {code}")));
+        }
+    }
     if provider == "acoustid" && json.get("status").and_then(Value::as_str) == Some("error") {
         let err = parse_acoustid_error_json(reqwest::StatusCode::OK, &json.to_string());
         let outcome = match &err {
@@ -397,7 +441,7 @@ async fn read_gated_json_body(
     Ok(json)
 }
 
-async fn gated_get_json(
+pub(super) async fn gated_get_json(
     client: &Client,
     gates: &GateRegistry,
     provider: &str,
@@ -424,6 +468,23 @@ async fn gated_get_json(
     let value=read_gated_json_body(gates, provider, gen, resp, cancel).await?;
     gates.checkpoint_album_request(provider,&key,Some(&value))?;
     Ok(value)
+}
+
+pub(super) async fn gated_model_json(client: &Client, gates: &GateRegistry, url: &str,
+    token: &str, body: &Value, cancel: &Notify) -> Result<Value, ProviderError> {
+    let provider = "qwen";
+    let (gen, resp) = gated_send_request(gates, provider, client.post(url).bearer_auth(token).json(body), cancel).await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        let delay = Duration::from_secs(300);
+        gates.record_at(provider, gen, GateOutcome::RetryLater(delay), Instant::now());
+        return Err(ProviderError::RetryLater(delay));
+    }
+    if let Some(err) = handle_common_http_status(gates, provider, gen, &resp) { return Err(err); }
+    if !resp.status().is_success() {
+        gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
+        return Err(ProviderError::Transient(format!("Qwen HTTP {}", resp.status())));
+    }
+    read_gated_json_body(gates, provider, gen, resp, cancel).await
 }
 
 async fn gated_post_form_json(
@@ -2241,6 +2302,51 @@ fn album_http_requests_resume_after_failed_hydration_and_restart() {
         assert_eq!(seen,vec!["GET /search HTTP/1.1","GET /hydrate/one HTTP/1.1","GET /hydrate/two HTTP/1.1","GET /hydrate/two HTTP/1.1"]);
     });
     drop(conn); drop(rt); let _=std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn wikimedia_checkpoint_reuses_album_response_across_track_jobs() {
+    use super::{schema::{ensure_schema, epoch_secs}, schedule::{claim_provider_search, finish_provider_album, ProviderAlbumAdmission}, worker::EnrichmentIdleGate};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("cadence-wikimedia-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("test.db");
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    ensure_schema(&conn).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/search", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            socket.read(&mut request).await.unwrap();
+            let body = r#"{"query":{"search":[]}}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+        let cancel = Notify::new();
+        let gates = Arc::new(GateRegistry::new());
+        let idle = Arc::new(EnrichmentIdleGate::new(gates.clone()));
+        gates.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
+        let ProviderAlbumAdmission::Ready(first) = claim_provider_search::<Value>(&mut conn, "r", "t1", "track_artist", "soundtrack_credits", "wikimedia", "deep", "raw:0:standard:mbid1", epoch_secs()).unwrap() else { panic!("first lease missing") };
+        gates.set_active_provider_job(Some(first));
+        let result = gated_get_json(&client, &gates, "wikimedia", &url, &[], &cancel).await.unwrap();
+        server.await.unwrap();
+        assert!(finish_provider_album(&mut conn, first, epoch_secs(), &Ok(vec![result.clone()])).unwrap());
+        let ProviderAlbumAdmission::Ready(second) = claim_provider_search::<Value>(&mut conn, "r", "t2", "track_artist", "soundtrack_credits", "wikimedia", "deep", "raw:0:standard:mbid2", epoch_secs()).unwrap() else { panic!("sibling lease missing") };
+        gates.set_active_provider_job(Some(second));
+        // The server is already closed. The sibling must recover the durable response.
+        assert_eq!(gated_get_json(&client, &gates, "wikimedia", &url, &[], &cancel).await.unwrap(), result);
+        idle.set_transport_active(true);
+        assert_eq!(gated_get_json(&client, &gates, "wikimedia", &url, &[], &cancel).await.unwrap_err(), ProviderError::Cancelled);
+    });
+    drop(conn);
+    drop(rt);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[cfg(test)]

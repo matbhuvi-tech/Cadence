@@ -55,6 +55,10 @@ Use a certificate with a matching hostname trusted by the client. Android uses s
 
 POST /v1/pair, /v1/query and /v1/transcribe require an allowed Origin and Authorization Bearer token. Send JSON v1 text with optional current and exclude track IDs, or structured filters. For similar requests current must identify the seed. Use structured seed for structured requests. History uses min_days (six months approximated as 180 days). Mood matches optional snapshot mood labels exactly. Explicit years require original years. Suggestions never auto-apply. Speech uses application/octet-stream and optional X-Language ta or en. Requests are processed serially during inference. The service has no idle analysis loop.
 
+### Soundtrack credit review
+
+With a configured local Ollama model and ingest credential, the Recommendation Engine exposes `POST /v1/enrichment/credit-review` over its existing HTTPS listener. The Playback Engine uses its existing `CADENCE_REC_URL`, `CADENCE_REC_INGEST_TOKEN`, and optional `CADENCE_REC_CERT` configuration after playback becomes idle and the regular cooldown expires. It sends bounded album/track titles and explicit source credit rows when conventional matching and native Wikimedia review cannot settle the credit. A targeted Wikimedia search attempts to recover usable source evidence when the initial sources contain none. Qwen returns a row index or abstains. The Playback Engine validates the index and retains the original source text and citation for review. The model is released after the request; cancellation closes the local inference request. Upgrade both engines to enable this capability.
+
 ## Repeatable checks
 
 ```powershell
