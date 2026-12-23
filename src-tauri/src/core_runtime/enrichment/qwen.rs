@@ -86,5 +86,5 @@ pub fn recording_evidence(album: &LocalAlbum, track: &LocalTrack, candidate: &Re
             format!("https://musicbrainz.org/recording/{}", candidate.recording_id),
         _ => return None,
     };
-    Some(SoundtrackCredit { track_id: track.track_id.clone(), title: candidate.title.clone(), artist: candidate.artist.clone(), source_url })
+    Some(SoundtrackCredit { track_id: track.track_id.clone(), title: candidate.title.clone(), artist: candidate.artist.clone(), source_url, release_year: None, composer: None })
 }

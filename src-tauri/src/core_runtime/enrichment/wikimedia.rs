@@ -27,6 +27,10 @@ pub struct SoundtrackCredit {
     pub title: String,
     pub artist: String,
     pub source_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_year: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composer: Option<String>,
 }
 
 #[derive(Default)]
@@ -167,6 +171,43 @@ fn title_matches(a: &str, b: &str) -> bool {
         && (left == right || (left.len().min(right.len()) >= 6 && flexible_text_dist(a, b) <= 0.12))
 }
 
+fn extract_infobox_metadata(tables: &[Vec<Vec<String>>]) -> (Option<i64>, Option<String>) {
+    let mut release_year: Option<i64> = None;
+    let mut composer: Option<String> = None;
+    for table in tables.iter().take(4) {
+        for row in table {
+            if row.len() != 2 {
+                continue;
+            }
+            let label = normalize_alnum_string(&row[0]);
+            match label.as_str() {
+                "released" | "releasedate" | "releasedates" if release_year.is_none() => {
+                    release_year = row[1]
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter(|tok| tok.len() == 4)
+                        .filter_map(|tok| tok.parse::<i64>().ok())
+                        .find(|yr| (1920..=2035).contains(yr));
+                }
+                "musicby" | "music" | "composer" | "composers" if composer.is_none() => {
+                    let val = row[1].trim();
+                    if !val.is_empty()
+                        && val.len() <= 128
+                        && !is_missing_track_artist(val)
+                        && !is_placeholder_value(val)
+                    {
+                        composer = Some(val.to_string());
+                    }
+                }
+                _ => {}
+            }
+            if release_year.is_some() && composer.is_some() {
+                return (release_year, composer);
+            }
+        }
+    }
+    (release_year, composer)
+}
+
 fn collect_credits(
     local: &LocalAlbum,
     html: &str,
@@ -174,7 +215,9 @@ fn collect_credits(
     current: &impl Fn() -> bool,
 ) -> Result<Vec<SoundtrackCredit>, ProviderError> {
     let mut credits = Vec::new();
-    for table in parse_tables(html, current)? {
+    let tables = parse_tables(html, current)?;
+    let (release_year, composer) = extract_infobox_metadata(&tables);
+    for table in tables {
         let Some((header_idx, title_col, singer_col)) =
             table.iter().take(4).enumerate().find_map(|(idx, row)| {
                 let title = row.iter().position(|s| {
@@ -229,8 +272,12 @@ fn collect_credits(
                     }
                 }
                 contextual_rows.push(SoundtrackCredit {
-                    track_id: String::new(), title: title.into(), artist: artist.clone(),
+                    track_id: String::new(),
+                    title: title.into(),
+                    artist: artist.clone(),
                     source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
+                    release_year,
+                    composer: composer.clone(),
                 });
             }
             let matches: Vec<_> = local
@@ -248,6 +295,8 @@ fn collect_credits(
                 title: title.into(),
                 artist: artist.clone(),
                 source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
+                release_year,
+                composer: composer.clone(),
             });
         }
         // Require two distinct tracks from the local release. A same-name film
@@ -524,5 +573,19 @@ mod tests {
             checks.get() == 1
         });
         assert!(matches!(result, Err(ProviderError::Cancelled)));
+    }
+
+    #[test]
+    fn wikimedia_extracts_infobox_release_year_and_composer() {
+        let html = format!(
+            r#"<table class="infobox">
+              <tr><th>Released</th><td>15 August 1992<sup>[1]</sup></td></tr>
+              <tr><th>Music by</th><td><a>A. R. Rahman</a></td></tr>
+            </table>{TABLE}"#
+        );
+        let credits = collect_credits(&album(), &html, 456, &|| true).unwrap();
+        let first = unique_credit(&credits, "1").unwrap();
+        assert_eq!(first.release_year, Some(1992));
+        assert_eq!(first.composer.as_deref(), Some("A. R. Rahman"));
     }
 }

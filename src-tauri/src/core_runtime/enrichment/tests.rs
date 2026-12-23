@@ -6110,7 +6110,8 @@ impl MetadataProvider for OrderedFallbackFixture {
         Box::pin(async move {
             self.calls.lock().unwrap().push(self.name);
             Ok(vec![super::wikimedia::SoundtrackCredit { track_id: String::new(), title: "Kadhal Rojave".into(),
-                artist: "S. P. Balasubrahmanyam & Sujatha".into(), source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into() }])
+                artist: "S. P. Balasubrahmanyam & Sujatha".into(), source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+                release_year: None, composer: None }])
         })
     }
     fn review_track_credits<'a>(&'a self, _: &'a LocalAlbum, track: &'a LocalTrack, evidence: &'a [super::wikimedia::SoundtrackCredit], _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
@@ -6138,6 +6139,7 @@ impl MetadataProvider for WikimediaFixtureProvider {
             Ok(vec![super::wikimedia::SoundtrackCredit {
                 track_id: "t".into(), title: "Chinna Chinna Aasai".into(), artist: "Minmini".into(),
                 source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+                release_year: Some(1992), composer: Some("A. R. Rahman".into()),
             }])
         })
     }
@@ -6150,7 +6152,7 @@ fn wikimedia_scheduler_immediate_idle_review_and_source_projection() {
     let mut conn = db.conn.lock();
     ensure_schema(&conn).unwrap();
     conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
-    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','Unknown Artist',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
     for (id, title) in [("t", "Chinna Chinna Aasai"), ("u", "Kadhal Rojave")] {
         let file = format!("{id}.dsf");
         conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES(?1,'r','m',?2,'Roja',?3,?4,100,1,?5,'Unknown Artist','Roja',295.0,'DSF',1,CURRENT_TIMESTAMP)", params![id,dir.to_string_lossy(),dir.join(&file).to_string_lossy(),file,title]).unwrap();
@@ -6194,6 +6196,9 @@ fn wikimedia_scheduler_immediate_idle_review_and_source_projection() {
     let (overlay_artist, overlay_provider): (String, String) = conn.query_row("SELECT value_text, provider FROM metadata_overlays WHERE entity_id='t' AND field_name='track_artist'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(overlay_artist, "Minmini");
     assert_eq!(overlay_provider, "wikimedia");
+    assert_eq!(conn.query_row("SELECT value_text FROM metadata_overlays WHERE entity_type='release' AND entity_id='r' AND field_name='year'", [], |r| r.get::<_, String>(0)).unwrap(), "1992");
+    assert_eq!(conn.query_row("SELECT value_text FROM metadata_overlays WHERE entity_type='release' AND entity_id='r' AND field_name='composer'", [], |r| r.get::<_, String>(0)).unwrap(), "A. R. Rahman");
+    assert_eq!(conn.query_row("SELECT value_text FROM metadata_overlays WHERE entity_type='release' AND entity_id='r' AND field_name='album_artist'", [], |r| r.get::<_, String>(0)).unwrap(), "A. R. Rahman");
     assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='soundtrack_credits'", [], |r| r.get::<_, String>(0)).unwrap(), "consumed");
     // Ordinary provider outages and a native Wikimedia abstention escalate to
     // Qwen during the same idle visit, before the fingerprint window, and
@@ -6228,10 +6233,12 @@ fn wikimedia_and_qwen_stay_review_only_when_artist_known_or_title_loose() {
                     super::wikimedia::SoundtrackCredit {
                         track_id: "known".into(), title: "Chinna Chinna Aasai".into(), artist: "Minmini".into(),
                         source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+                        release_year: None, composer: None,
                     },
                     super::wikimedia::SoundtrackCredit {
                         track_id: String::new(), title: "Kadhal Rojave Reprise".into(), artist: "S. P. Balasubrahmanyam".into(),
                         source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+                        release_year: None, composer: None,
                     },
                 ])
             })
@@ -6253,7 +6260,7 @@ fn wikimedia_and_qwen_stay_review_only_when_artist_known_or_title_loose() {
     let mut conn = db.conn.lock();
     ensure_schema(&conn).unwrap();
     conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
-    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','Unknown Artist',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
     for (id, title, artist) in [
         ("known", "Chinna Chinna Aasai", "Existing Singer"),
         ("loose", "Kadhal Rojave", "Unknown Artist"),

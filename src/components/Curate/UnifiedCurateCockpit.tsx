@@ -261,23 +261,37 @@ async function resolveDirectWikipediaCandidate(inputUrl: string, signal: AbortSi
   coverArtUrl?: string
   tracks: Array<{ trackNumber: number; trackName: string; artistName?: string }>
 } | null> {
-  let slug = inputUrl.trim()
-  const m = inputUrl.match(/wiki\/([^#?]+)/)
+  const trimmedInput = inputUrl.trim()
+  const oldidMatch = trimmedInput.match(/[?&]oldid=(\d+)/i)
+  let slug = trimmedInput
+  const m = trimmedInput.match(/wiki\/([^#?]+)/)
   if (m) slug = m[1]
-  if (!slug) return null
+  if (!oldidMatch && !slug) return null
 
   try {
-    const url = `https://en.wikipedia.org/api/rest_v1/page/html/${encodeURIComponent(slug)}`
-    const r = await fetch(url, { signal, redirect: 'error', headers: { 'User-Agent': 'Cadence/1.0 (Bit-Perfect Music Manager)' } })
-    if (!r.ok) return null
-    const html = await r.text()
+    let html = ''
+    let rawTitle = slug
+    if (oldidMatch) {
+      const apiUrl = `https://en.wikipedia.org/w/api.php?action=parse&oldid=${oldidMatch[1]}&prop=text|displaytitle&format=json&formatversion=2&origin=*`
+      const r = await fetch(apiUrl, { signal, redirect: 'error', headers: { 'User-Agent': 'Cadence/1.0 (Bit-Perfect Music Manager)' } })
+      if (!r.ok) return null
+      const data = await r.json()
+      html = data?.parse?.text || ''
+      rawTitle = data?.parse?.title || ''
+      if (!html) return null
+    } else {
+      const url = `https://en.wikipedia.org/api/rest_v1/page/html/${encodeURIComponent(slug)}`
+      const r = await fetch(url, { signal, redirect: 'error', headers: { 'User-Agent': 'Cadence/1.0 (Bit-Perfect Music Manager)' } })
+      if (!r.ok) return null
+      html = await r.text()
+    }
 
     // 1. Parse Composer, Year, Genre, Artist & Poster from Infobox
     let composer = ''
     let releaseYear: number | undefined
     let genre = 'Film Soundtrack'
     let coverArtUrl = ''
-    let releaseTitle = decodeURIComponent(slug)
+    let releaseTitle = decodeURIComponent(rawTitle)
       .replace(/_/g, ' ')
       .replace(/\(soundtrack\)|\(film\)|\(album\)|\(\d{4}[^)]*\)/gi, '')
       .trim()
@@ -888,6 +902,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const [steerArtist, setSteerArtist] = useState('')
   const [steerYear, setSteerYear] = useState('')
   const [steerGroundingUrl, setSteerGroundingUrl] = useState('')
+  const prefilledWikiAlbumRef = useRef<string | null>(null)
 
   // Inline editing state
   const [editingFieldKey, setEditingFieldKey] = useState<string | null>(null)
@@ -1464,8 +1479,22 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       setSteerArtist(artist)
       setSteerYear(year)
       setSteerGroundingUrl('')
+      prefilledWikiAlbumRef.current = null
     }
   }, [selectedAlbum?.id])
+
+  useEffect(() => {
+    if (!selectedAlbum || !cachedEnrichmentDetail) return
+    if (stripCoreReleasePrefix(cachedEnrichmentDetail.releaseId) !== stripCoreReleasePrefix(selectedAlbum.id)) return
+    if (prefilledWikiAlbumRef.current === selectedAlbum.id) return
+    const wikiUrl = cachedEnrichmentDetail.tracks
+      ?.map((t) => t.wikimediaCredit?.sourceUrl ?? t.qwenCredit?.sourceUrl)
+      .find((u): u is string => Boolean(u && /^https:\/\/en\.wikipedia\.org\/w\/index\.php\?oldid=\d+$/i.test(u)))
+    if (wikiUrl) {
+      prefilledWikiAlbumRef.current = selectedAlbum.id
+      setSteerGroundingUrl((prev) => (prev.trim() ? prev : wikiUrl))
+    }
+  }, [selectedAlbum?.id, cachedEnrichmentDetail])
 
   const isCompilationAlbum = useMemo(() => {
     if (!selectedAlbum) return false
@@ -3395,7 +3424,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                     type="url"
                     value={steerGroundingUrl}
                     onChange={(e) => setSteerGroundingUrl(e.target.value)}
-                    placeholder="Paste Apple Music / Spotify / Discogs / MusicBrainz URL for AI Grounding..."
+                    placeholder="Paste Wikipedia / Apple Music / Spotify / Discogs / MusicBrainz URL for AI Grounding..."
                     className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-white/[0.06] border border-white/10 text-white placeholder:text-white/40 text-xs focus:outline-none focus:border-cyan-400/60"
                   />
                   <Link2 className="w-3.5 h-3.5 text-cyan-400 absolute left-2.5 top-2.5 pointer-events-none" />

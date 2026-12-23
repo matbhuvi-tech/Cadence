@@ -3418,6 +3418,51 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 None,
             );
             if applied_overlay {
+                if let Some(credit) = decision
+                    .wikimedia_credit
+                    .as_ref()
+                    .or(decision.qwen_credit.as_ref())
+                {
+                    if !is_entity_or_field_user_locked(&tx, "release", release_id, "*").unwrap_or(true) {
+                        let provider_name = decision.provider.as_deref().unwrap_or("wikimedia");
+                        let dist = (1.0 - decision.confidence).clamp(0.0, 1.0);
+                        let insert_release_field = |field: &str, value: &str| {
+                            if !is_entity_or_field_user_locked(&tx, "release", release_id, field)
+                                .unwrap_or(true)
+                            {
+                                let _ = tx.execute(
+                                    "INSERT INTO metadata_overlays
+                                        (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
+                                     VALUES('release', ?1, ?2, ?3, 'auto', ?4, ?5, ?6, 0, ?7, CURRENT_TIMESTAMP)
+                                     ON CONFLICT(entity_type, entity_id, field_name) DO NOTHING",
+                                    params![release_id, field, value, provider_name, decision.confidence, dist, sig],
+                                );
+                            }
+                        };
+                        if let Some(yr) = credit.release_year {
+                            if local_album.year.is_none() {
+                                insert_release_field("year", &yr.to_string());
+                            }
+                        }
+                        if let Some(ref comp) = credit.composer {
+                            if !is_missing_track_artist(comp) {
+                                let existing_composer: String = tx
+                                    .query_row(
+                                        "SELECT COALESCE(composer_name, '') FROM releases WHERE id = ?1",
+                                        params![release_id],
+                                        |r| r.get(0),
+                                    )
+                                    .unwrap_or_default();
+                                if is_missing_track_artist(&existing_composer) {
+                                    insert_release_field("composer", comp);
+                                }
+                                if is_missing_track_artist(&local_album.artist) {
+                                    insert_release_field("album_artist", comp);
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = mark_curate_queue_projection_stale(&tx, release_id);
             }
         }
