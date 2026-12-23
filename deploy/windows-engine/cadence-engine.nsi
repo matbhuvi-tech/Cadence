@@ -25,6 +25,12 @@ RequestExecutionLevel user
 
 Var WasServiceInstalled
 
+!macro StopExistingEngineProcesses
+  DetailPrint "Ensuring existing Cadence Playback Engine processes have exited..."
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "function Get-Targets { @(Get-Process -Name $\'cadence-engine$\' -ErrorAction SilentlyContinue) }; function Test-Port4040 { @(Get-NetTCPConnection -LocalPort 4040 -State Listen -ErrorAction SilentlyContinue).Count -gt 0 }; $$deadline = (Get-Date).AddSeconds(5); while ((Get-Targets).Count -gt 0 -and (Get-Date) -lt $$deadline) { Start-Sleep -Milliseconds 200 }; $$rem = Get-Targets; if ($$rem.Count -gt 0) { $$rem | ForEach-Object { Stop-Process -Id $$_.Id -Force -ErrorAction SilentlyContinue } }; $$deadline = (Get-Date).AddSeconds(5); while (((Get-Targets).Count -gt 0 -or (Test-Port4040)) -and (Get-Date) -lt $$deadline) { Start-Sleep -Milliseconds 200 }"'
+  Pop $0
+!macroend
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
@@ -57,6 +63,8 @@ Section "Cadence Playback Engine (Core)" SecEngine
       Pop $0
     after_svc_stop:
   ${EndIf}
+
+  !insertmacro StopExistingEngineProcesses
 
   SetOutPath "$INSTDIR"
   File "..\..\src-tauri\target\release\cadence-engine.exe"
@@ -192,6 +200,7 @@ Section "Uninstall"
     nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\Configure-CadenceHost.ps1" -EngineExe "$INSTDIR\cadence-engine.exe" -UninstallCleanup'
     Pop $0
   skip_host_cleanup:
+  !insertmacro StopExistingEngineProcesses
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CadencePlaybackEngine"
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
   Delete "$SMPROGRAMS\Cadence Playback Engine\Cadence Playback Engine.lnk"

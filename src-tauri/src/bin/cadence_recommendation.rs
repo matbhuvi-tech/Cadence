@@ -458,6 +458,23 @@ fn is_stop_event_signaled(event: &Option<HandleGuard>) -> bool {
 }
 
 #[cfg(windows)]
+fn is_running_instance_present() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = SINGLETON_MUTEX_NAME.encode_utf16().collect();
+    let mtx = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    if mtx.is_null() {
+        false
+    } else {
+        unsafe {
+            CloseHandle(mtx);
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
 fn signal_running_stop() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -474,7 +491,7 @@ fn signal_running_stop() -> bool {
         CloseHandle(ev);
     }
     let mutex_name: Vec<u16> = SINGLETON_MUTEX_NAME.encode_utf16().collect();
-    for _ in 0..80 {
+    for _ in 0..100 {
         let mtx = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
         if mtx.is_null() {
             return true;
@@ -484,7 +501,7 @@ fn signal_running_stop() -> bool {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    true
+    false
 }
 
 #[cfg(windows)]
@@ -1238,7 +1255,13 @@ fn main() {
 
     if stop_only {
         #[cfg(windows)]
-        let _ = signal_running_stop();
+        {
+            let stopped = signal_running_stop();
+            if !stopped && is_running_instance_present() {
+                eprintln!("Timed out waiting for Cadence Recommendation Engine to stop.");
+                std::process::exit(1);
+            }
+        }
         return;
     }
 

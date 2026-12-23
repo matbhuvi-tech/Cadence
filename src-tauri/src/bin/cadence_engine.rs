@@ -177,9 +177,9 @@ fn signal_running_engine_stop() -> bool {
         CloseHandle(ev);
     }
 
-    // Wait up to 8 seconds for the running instance to release its singleton mutex and sockets
+    // Wait up to 10 seconds for the running instance to release its singleton mutex and sockets
     let mutex_name: Vec<u16> = SINGLETON_MUTEX_NAME.encode_utf16().collect();
-    for _ in 0..80 {
+    for _ in 0..100 {
         let mtx = unsafe { OpenMutexW(SYNCHRONIZE, 0, mutex_name.as_ptr()) };
         if mtx.is_null() {
             return true;
@@ -189,7 +189,7 @@ fn signal_running_engine_stop() -> bool {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    true
+    false
 }
 
 #[cfg(not(windows))]
@@ -1146,6 +1146,9 @@ fn main() {
     if stop_only {
         if signal_running_engine_stop() {
             println!("Cadence Playback Engine stopped.");
+        } else if is_engine_running() {
+            eprintln!("Timed out waiting for Cadence Playback Engine to stop.");
+            std::process::exit(1);
         } else if win_service::is_service_running() {
             println!("Cadence Playback Engine is running as a Windows Service. Stop it from an elevated terminal with: cadence-engine service stop");
         } else {

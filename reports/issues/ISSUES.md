@@ -69,6 +69,13 @@
 - The selected issue, enrichment status and navigation can lead to different album sets. A title correction can also select performer changes. Catalog saves and queued file updates have different scopes.
 - [Design and regression plan](../../docs/designs/AUTO_ENRICHMENT_AND_CURATE.md). Phases 0–1 on `feat/enrichment-review-projection` cover the [model-free baseline and review queue](../enrichment-review-baseline.md). Field edits and file persistence remain later phases.
 
+## GitHub #96 — Windows installers do not reliably stop existing engines during upgrade
+
+- [Issue #96](https://github.com/matbhuvi-tech/Cadence/issues/96)
+- **Branch:** `fix/96-installer-stop-existing-engines`
+- **Root cause:** `--stop` in both `cadence_recommendation.rs` and `cadence_engine.rs` returned `true` (exit 0) even after timing out while the singleton mutex remained held, and neither NSIS installer waited for or force-terminated lingering processes (or verified TCP port 4040 was released) before replacing files and relaunching.
+- **Fix:** Increased `--stop` wait timeouts to 10s, returned `false` and exited with status 1 if the singleton mutex is still present, and added targeted pre-install/uninstall PowerShell wait-and-force-stop fallbacks in `cadence-recommendation.nsi` (matching `cadence-recommendation.exe` and `python.exe` under `$INSTDIR` only) and `cadence-engine.nsi` (matching `cadence-engine` and waiting for TCP 4040 to stop listening).
+
 ## Wikimedia soundtrack credit enrichment
 
 - Branch `feat/wikimedia-enrichment-scheduler` admits due track-credit work immediately after the existing playback idle guard and 30-second cooldown. Apple Music and MusicBrainz attempt recording resolution first. An unresolved or low-confidence outcome initiates Wikimedia in the same worker visit, followed by Qwen when Wikimedia abstains and explicit source evidence is available. A bounded migration wakes old unresolved track parents, including eligible historical misses, while preserving provider deadlines and user locks. Wikimedia requires two distinct matching soundtrack tracks for its direct review proposal and keeps contextual source rows available for Qwen.

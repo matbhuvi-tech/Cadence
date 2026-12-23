@@ -28,6 +28,14 @@ RequestExecutionLevel user
 
 Var WasServiceInstalled
 
+!macro StopExistingRecommendationProcesses
+  DetailPrint "Ensuring existing Cadence Recommendation Engine processes have exited..."
+  System::Call 'Kernel32::SetEnvironmentVariable(t "CADENCE_REC_STOP_DIR", t "$INSTDIR")'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$$dir = [string]$$env:CADENCE_REC_STOP_DIR; if ($$dir) { $$dir = $$dir.TrimEnd([char]92) + [char]92 }; function Get-Targets { @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.Name -ieq $\'cadence-recommendation.exe$\' -or ($$dir -and $$_.Name -ieq $\'python.exe$\' -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$dir, [StringComparison]::OrdinalIgnoreCase)) }) }; $$deadline = (Get-Date).AddSeconds(5); while ((Get-Targets).Count -gt 0 -and (Get-Date) -lt $$deadline) { Start-Sleep -Milliseconds 200 }; $$rem = Get-Targets; if ($$rem.Count -gt 0) { $$rem | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; $$deadline = (Get-Date).AddSeconds(5); while ((Get-Targets).Count -gt 0 -and (Get-Date) -lt $$deadline) { Start-Sleep -Milliseconds 200 } }"'
+  Pop $0
+  System::Call 'Kernel32::SetEnvironmentVariable(t "CADENCE_REC_STOP_DIR", i 0)'
+!macroend
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
@@ -62,6 +70,8 @@ Section "Cadence Recommendation Engine (Core)" SecEngine
       Pop $0
     after_svc_stop:
   ${EndIf}
+
+  !insertmacro StopExistingRecommendationProcesses
 
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"
@@ -268,6 +278,7 @@ Section "Uninstall"
     nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\Configure-CadenceRecommendationHost.ps1" -EngineExe "$INSTDIR\cadence-recommendation.exe" -UninstallCleanup'
     Pop $0
   skip_host_cleanup:
+  !insertmacro StopExistingRecommendationProcesses
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CadenceRecommendationEngine"
   DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
   Delete "$SMPROGRAMS\Cadence Recommendation Engine\*.*"
