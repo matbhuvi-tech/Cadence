@@ -2622,9 +2622,9 @@ pub fn get_enrichment_album_detail(
     {
         let mut stmt = conn.prepare(
             "SELECT t.id, t.title, t.artist_credit, t.album_artist, t.track_number, t.disc_number, t.duration_secs, t.release_year,
-                    CASE WHEN e.status='needs_review' AND json_valid(e.proposal_json)
+                    CASE WHEN e.status IN ('needs_review', 'resolved_auto') AND json_valid(e.proposal_json)
                          THEN json_extract(e.proposal_json, '$.wikimediaCredit') END,
-                    CASE WHEN e.status='needs_review' AND json_valid(e.proposal_json)
+                    CASE WHEN e.status IN ('needs_review', 'resolved_auto') AND json_valid(e.proposal_json)
                          THEN json_extract(e.proposal_json, '$.qwenCredit') END
              FROM tracks t LEFT JOIN enrichment_track_state e ON e.track_id=t.id
              WHERE t.release_id = ?1 AND t.is_online != 0

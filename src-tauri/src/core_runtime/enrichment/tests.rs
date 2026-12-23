@@ -6183,33 +6183,102 @@ fn wikimedia_scheduler_immediate_idle_review_and_source_projection() {
     assert!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='t'", [], |r| r.get::<_, i64>(0)).unwrap() > epoch_secs());
     conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE strategy='soundtrack_credits'", []).unwrap();
     conn.execute("UPDATE enrichment_track_state SET next_retry_at=1 WHERE track_id='t'", []).unwrap();
-    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
+    assert!(rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
     assert_eq!(provider.0.load(Ordering::SeqCst), 2);
     let (status, proposal): (String, String) = conn.query_row("SELECT status,proposal_json FROM enrichment_track_state WHERE track_id='t'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!(status, "needs_review");
+    assert_eq!(status, "resolved_auto");
     assert!(proposal.contains("Minmini"));
     assert!(proposal.contains("oldid=123"));
     let detail = get_enrichment_album_detail(&conn, "r").unwrap().unwrap();
     assert_eq!(detail.tracks.iter().find(|t| t.track_id == "t").unwrap().wikimedia_credit.as_ref().unwrap().artist, "Minmini");
-    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE entity_id='t'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-    assert!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='t'", [], |r| r.get::<_, i64>(0)).unwrap() > epoch_secs());
-    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='soundtrack_credits'", [], |r| r.get::<_, String>(0)).unwrap(), "completed");
-    gate.set_test_idle_elapsed(super::schedule::EXPENSIVE_IDLE_MS + 1000);
-    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "t", "r", &providers, None, &gate, true, None)));
-    assert_eq!(provider.0.load(Ordering::SeqCst), 2);
+    let (overlay_artist, overlay_provider): (String, String) = conn.query_row("SELECT value_text, provider FROM metadata_overlays WHERE entity_id='t' AND field_name='track_artist'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(overlay_artist, "Minmini");
+    assert_eq!(overlay_provider, "wikimedia");
     assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='soundtrack_credits'", [], |r| r.get::<_, String>(0)).unwrap(), "consumed");
     // Ordinary provider outages and a native Wikimedia abstention escalate to
-    // Qwen during the same idle visit, before the fingerprint window.
+    // Qwen during the same idle visit, before the fingerprint window, and
+    // auto-apply a high-confidence match for a missing track artist.
     conn.execute("UPDATE enrichment_track_state SET next_retry_at=0 WHERE track_id='u'", []).unwrap();
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let cascade: Vec<Arc<dyn MetadataProvider>> = ["apple_music", "musicbrainz", "wikimedia", "qwen"].into_iter()
         .map(|name| Arc::new(OrderedFallbackFixture { name, calls: calls.clone() }) as Arc<dyn MetadataProvider>).collect();
     gate.set_test_idle_elapsed(super::worker::COOLDOWN_MS + 1000);
-    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "u", "r", &cascade, None, &gate, true, None)));
+    assert!(rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "u", "r", &cascade, None, &gate, true, None)));
     assert_eq!(*calls.lock().unwrap(), vec!["apple_music", "musicbrainz", "wikimedia", "qwen"]);
     let detail = get_enrichment_album_detail(&conn, "r").unwrap().unwrap();
     assert_eq!(detail.tracks.iter().find(|t| t.track_id == "u").unwrap().qwen_credit.as_ref().unwrap().artist, "S. P. Balasubrahmanyam & Sujatha");
-    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE entity_id='u'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    let (qwen_artist, qwen_provider): (String, String) = conn.query_row("SELECT value_text, provider FROM metadata_overlays WHERE entity_id='u' AND field_name='track_artist'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(qwen_artist, "S. P. Balasubrahmanyam & Sujatha");
+    assert_eq!(qwen_provider, "qwen");
+    drop(conn); drop(db); let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wikimedia_and_qwen_stay_review_only_when_artist_known_or_title_loose() {
+    struct LooseQwenFixture(&'static str);
+    impl MetadataProvider for LooseQwenFixture {
+        fn name(&self) -> &'static str { self.0 }
+        fn supports_album_lookup(&self) -> bool { false }
+        fn supports_soundtrack_credits(&self) -> bool { self.0 == "wikimedia" }
+        fn supports_model_credit_review(&self) -> bool { self.0 == "qwen" }
+        fn lookup_album<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> { Box::pin(async { Ok(Vec::new()) }) }
+        fn lookup_soundtrack_credits<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+            Box::pin(async move {
+                Ok(vec![
+                    super::wikimedia::SoundtrackCredit {
+                        track_id: "known".into(), title: "Chinna Chinna Aasai".into(), artist: "Minmini".into(),
+                        source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+                    },
+                    super::wikimedia::SoundtrackCredit {
+                        track_id: String::new(), title: "Kadhal Rojave Reprise".into(), artist: "S. P. Balasubrahmanyam".into(),
+                        source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
+                    },
+                ])
+            })
+        }
+        fn review_track_credits<'a>(&'a self, _: &'a LocalAlbum, track: &'a LocalTrack, evidence: &'a [super::wikimedia::SoundtrackCredit], _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+            Box::pin(async move {
+                let mut credit = evidence.iter().find(|c| c.track_id.is_empty()).unwrap().clone();
+                credit.track_id = track.track_id.clone();
+                Ok(vec![credit])
+            })
+        }
+    }
+
+    let dist = super::matcher::flexible_text_dist("Kadhal Rojave", "Kadhal Rojave Reprise");
+    assert!(dist > 0.25 && dist <= 0.38, "expected loose title dist in (0.25, 0.38], got {dist}");
+
+    let dir = temp_dir("wikimedia-qwen-review-guards");
+    let db = AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',CURRENT_TIMESTAMP)", params![dir.to_string_lossy()]).unwrap();
+    for (id, title, artist) in [
+        ("known", "Chinna Chinna Aasai", "Existing Singer"),
+        ("loose", "Kadhal Rojave", "Unknown Artist"),
+    ] {
+        let file = format!("{id}.dsf");
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES(?1,'r','m',?2,'Roja',?3,?4,100,1,?5,?6,'Roja',295.0,'DSF',1,CURRENT_TIMESTAMP)", params![id,dir.to_string_lossy(),dir.join(&file).to_string_lossy(),file,title,artist]).unwrap();
+        conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES(?1,'r','pending')", [id]).unwrap();
+    }
+    let gates = Arc::new(GateRegistry::new());
+    let gate = EnrichmentIdleGate::new(gates.clone());
+    gates.set_pass(false, true);
+    gate.set_cooldown_ms(0);
+    gate.set_test_idle_elapsed(super::worker::COOLDOWN_MS + 1000);
+    let providers: Vec<Arc<dyn MetadataProvider>> = vec![
+        Arc::new(LooseQwenFixture("wikimedia")),
+        Arc::new(LooseQwenFixture("qwen")),
+    ];
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    // Existing non-placeholder artist exits early without writing any overlay.
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "known", "r", &providers, None, &gate, true, None)));
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE entity_id='known'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    // Loose Qwen title match remains review-only with no overlay written.
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn, "loose", "r", &providers, None, &gate, true, None)));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='loose'", [], |r| r.get::<_, String>(0)).unwrap(), "needs_review");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE entity_id='loose'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     drop(conn); drop(db); let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6272,7 +6341,7 @@ fn wikimedia_live_holdout_replay() {
         }
     }
     assert_eq!(rows.len(), 44);
-    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM metadata_overlays WHERE provider <> 'wikimedia' OR entity_id NOT IN (SELECT id FROM tracks WHERE artist_credit = 'Unknown Artist')", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     drop(conn); drop(db); drop(rt); drop(gate); drop(gates); let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -3172,16 +3172,39 @@ pub async fn process_track_artist_resolution_with_acoustid(
             }
         }
         if let Some((provider, credit)) = selected {
+            let missing_artist = is_missing_track_artist(&local_track.artist);
+            let auto_apply = missing_artist
+                && match provider {
+                    "wikimedia" => true,
+                    "qwen" => {
+                        super::matcher::flexible_text_dist(&local_track.title, &credit.title) <= 0.25
+                    }
+                    _ => false,
+                };
+            let confidence = match (provider, auto_apply) {
+                ("wikimedia", true) => 0.94,
+                ("qwen", true) => 0.90,
+                ("wikimedia", false) => 0.80,
+                _ => 0.72,
+            };
             decision = TrackResolutionDecision {
-                outcome: TrackResolutionOutcome::NeedsReview,
-                resolution_route: format!("{provider}_credit_review"),
-                reason_code: Some(format!("{provider}_credit_review")),
+                outcome: if auto_apply {
+                    TrackResolutionOutcome::ResolvedAuto
+                } else {
+                    TrackResolutionOutcome::NeedsReview
+                },
+                resolution_route: if auto_apply {
+                    format!("{provider}_credit_auto")
+                } else {
+                    format!("{provider}_credit_review")
+                },
+                reason_code: (!auto_apply).then(|| format!("{provider}_credit_review")),
                 provider: Some(provider.into()),
                 matched_recording_id: None,
                 proposed_artist: Some(credit.artist.clone()),
                 artist_provenance: CreditProvenance::ExplicitTrack,
                 structured_credits: Vec::new(),
-                confidence: 0.0,
+                confidence,
                 wikimedia_credit: (provider == "wikimedia").then(|| credit.clone()),
                 qwen_credit: (provider == "qwen").then_some(credit),
             };
@@ -3203,8 +3226,13 @@ pub async fn process_track_artist_resolution_with_acoustid(
         }
     }
 
-    if fingerprint_needed || decision.outcome == TrackResolutionOutcome::NoMatch ||
-        (decision.outcome == TrackResolutionOutcome::NeedsReview && transient_error.is_some() && gate.gates.is_deep_pass()) {
+    if decision.outcome != TrackResolutionOutcome::ResolvedAuto
+        && (fingerprint_needed
+            || decision.outcome == TrackResolutionOutcome::NoMatch
+            || (decision.outcome == TrackResolutionOutcome::NeedsReview
+                && transient_error.is_some()
+                && gate.gates.is_deep_pass()))
+    {
         if gate.gates.is_deep_pass() && gate.continuous_idle_ms() < super::schedule::EXPENSIVE_IDLE_MS {
             let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
             if decision.outcome == TrackResolutionOutcome::NeedsReview && transient_error.is_none() {
@@ -3369,6 +3397,9 @@ pub async fn process_track_artist_resolution_with_acoustid(
                     applied_overlay = true;
                 }
             }
+            let prop_json = (decision.wikimedia_credit.is_some() || decision.qwen_credit.is_some())
+                .then(|| serde_json::to_string(&decision).ok())
+                .flatten();
             upsert_track_state(
                 &tx,
                 track_id,
@@ -3383,7 +3414,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 decision.provider.as_deref(),
                 decision.matched_recording_id.as_deref(),
                 Some(decision.confidence),
-                None,
+                prop_json.as_deref(),
                 None,
             );
             if applied_overlay {

@@ -408,7 +408,7 @@ export const CurationDecisionTraceDrawer: React.FC<CurationDecisionTraceDrawerPr
         )}
         {enrichmentDetail?.tracks?.some((track) => track.wikimediaCredit || track.qwenCredit) && (
           <section className="space-y-2 rounded border border-zinc-800 bg-zinc-900/40 p-3 text-xs">
-            <h3 className="font-semibold text-zinc-100">Singer credits for review</h3>
+            <h3 className="font-semibold text-zinc-100">Singer credit sources</h3>
             {enrichmentDetail.tracks.map((track) => {
               const credit = track.wikimediaCredit ?? track.qwenCredit
               if (!credit) return null
