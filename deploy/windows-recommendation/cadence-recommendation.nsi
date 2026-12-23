@@ -5,6 +5,8 @@
 !include "FileFunc.nsh"
 !include "Sections.nsh"
 !include "LogicLib.nsh"
+!include "StrFunc.nsh"
+${StrStr}
 
 !insertmacro GetParameters
 !insertmacro GetOptions
@@ -208,6 +210,32 @@ Function .onInit
   ${If} $0 == 0
     StrCpy $WasServiceInstalled "1"
     !insertmacro SelectSection ${SecService}
+  ${EndIf}
+
+  ${If} ${FileExists} "$INSTDIR\runtime\python.exe"
+    ${If} ${FileExists} "$INSTDIR\app\addon_installer.py"
+      nsExec::ExecToStack '"$INSTDIR\runtime\python.exe" "$INSTDIR\app\addon_installer.py" --data-dir "$LOCALAPPDATA\CadenceRecommendation" --check-installed'
+      Pop $R2
+      Pop $R3
+      ${If} $R2 == 0
+        ${StrStr} $R4 $R3 "whisper_cuda=1"
+        ${If} $R4 != ""
+          SectionSetText ${SecWhisper} "Voice Search (Whisper large-v3 + CUDA) [Installed]"
+        ${EndIf}
+        ${StrStr} $R4 $R3 "ollama_qwen=1"
+        ${If} $R4 != ""
+          SectionSetText ${SecOllama} "Natural Language (Ollama + Qwen 7B) [Installed]"
+        ${EndIf}
+        ${StrStr} $R4 $R3 "acoustic_gpu=1"
+        ${If} $R4 != ""
+          SectionSetText ${SecAcoustic} "Acoustic Similarity (MERT + CLAP) [Installed]"
+        ${EndIf}
+        ${StrStr} $R4 $R3 "essentia_wsl=1"
+        ${If} $R4 != ""
+          SectionSetText ${SecEssentia} "Vocal & Passage Analysis (Essentia via WSL2) [Installed]"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 
   ${GetParameters} $R0

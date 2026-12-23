@@ -91,6 +91,92 @@ class AddonInstallerTests(unittest.TestCase):
                 with mock.patch.object(addon_installer, "ESSENTIA_VOICE_PB_SHA256", "0" * 64):
                     self.assertIsNone(addon_installer._find_local_voice_pb())
 
+    def test_install_ollama_qwen_skips_pull_when_model_exists(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            cfg_path = data_dir / "config.json"
+            mgr = addon_installer.AddonManager(data_dir, cfg_path)
+            job = addon_installer.PackJobState(state="running")
+            with mock.patch.object(
+                addon_installer,
+                "_detect_ollama",
+                return_value={"installed": True, "running": True, "models": ["qwen2.5:7b"], "url": "http://127.0.0.1:11434"},
+            ), mock.patch.object(addon_installer, "urlopen") as mock_urlopen:
+                mgr._install_ollama_qwen(job)
+                mock_urlopen.assert_not_called()
+            cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+            self.assertEqual(cfg["llm_model"], "qwen2.5:7b")
+            self.assertTrue(any("Reusing existing Ollama model" in line for line in job.logs))
+
+    def test_install_whisper_cuda_skips_pip_and_download_when_present(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            model_dir = data_dir / "custom-whisper"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            (model_dir / "model.bin").write_bytes(b"stub")
+            cfg_path = data_dir / "config.json"
+            addon_installer.atomic_write_json(cfg_path, {"model": str(model_dir)})
+            mgr = addon_installer.AddonManager(data_dir, cfg_path)
+            job = addon_installer.PackJobState(state="running")
+            with mock.patch.object(addon_installer, "_module_installed", return_value=True), mock.patch.object(
+                mgr, "_run_subprocess"
+            ) as mock_run:
+                mgr._install_whisper_cuda(job)
+                mock_run.assert_not_called()
+            self.assertTrue(any("Reusing existing faster-whisper" in line for line in job.logs))
+            self.assertTrue(any("Reusing configured Whisper large-v3" in line for line in job.logs))
+
+    def test_install_acoustic_gpu_skips_pip_and_download_when_cached(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            cfg_path = data_dir / "config.json"
+            hf_cache = data_dir / "models" / "hf_cache"
+            for repo in (addon_installer.MERT_REPO_ID, addon_installer.CLAP_REPO_ID):
+                snap = hf_cache / "hub" / ("models--" + repo.replace("/", "--")) / "snapshots" / "abc123"
+                snap.mkdir(parents=True, exist_ok=True)
+                (snap / "config.json").write_text("{}", encoding="utf8")
+            mgr = addon_installer.AddonManager(data_dir, cfg_path)
+            job = addon_installer.PackJobState(state="running")
+            with mock.patch.object(addon_installer, "_torch_has_cuda_spec", return_value=True), mock.patch.object(
+                addon_installer, "_module_installed", return_value=True
+            ), mock.patch.object(mgr, "_run_subprocess") as mock_run:
+                mgr._install_acoustic_gpu(job)
+                mock_run.assert_not_called()
+            cfg = json.loads(cfg_path.read_text(encoding="utf8"))
+            self.assertTrue(cfg["audio_worker_enabled"])
+            self.assertTrue(any("Reusing cached" in line for line in job.logs))
+
+    def test_check_installed_packs_reports_expected_booleans(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            with mock.patch.object(addon_installer, "_module_installed", side_effect=lambda n: n in ("faster_whisper", "ctranslate2")), mock.patch.object(
+                addon_installer, "_has_whisper_model", return_value=True
+            ), mock.patch.object(
+                addon_installer,
+                "_detect_ollama",
+                return_value={"installed": True, "running": True, "models": ["qwen2.5:7b"], "url": "http://127.0.0.1:11434"},
+            ), mock.patch.object(addon_installer, "_torch_has_cuda_spec", return_value=False), mock.patch.object(
+                addon_installer, "_detect_wsl", return_value={"available": True, "ubuntu_installed": True, "essentia_ready": False}
+            ), mock.patch.object(addon_installer, "_has_voice_pb", return_value=False):
+                res = addon_installer.check_installed_packs(data_dir)
+                self.assertEqual(
+                    res,
+                    {
+                        "whisper_cuda": True,
+                        "ollama_qwen": True,
+                        "acoustic_gpu": False,
+                        "essentia_wsl": False,
+                    },
+                )
+
 
 class SetupUiTests(AioHTTPTestCase):
     async def get_application(self):

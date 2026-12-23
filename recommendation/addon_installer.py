@@ -228,6 +228,104 @@ def _module_installed(name: str) -> bool:
         return False
 
 
+def _ollama_has_model(models: list[str], model_name: str) -> bool:
+    target = (model_name or "").strip().lower()
+    if not target:
+        return False
+    base = target.split(":", 1)[0]
+    has_tag = ":" in target
+    for raw in models:
+        cand = str(raw or "").strip().lower()
+        if not cand:
+            continue
+        if cand == target:
+            return True
+        if not has_tag and cand.startswith(f"{base}:"):
+            return True
+        if cand.startswith(f"{base}:7b"):
+            return True
+    return False
+
+
+def _torch_has_cuda_spec() -> bool:
+    """Check whether installed torch includes CUDA support without importing torch."""
+    import re
+
+    try:
+        spec = importlib.util.find_spec("torch")
+    except Exception:
+        return False
+    if spec is None:
+        return False
+    locations = list(spec.submodule_search_locations or [])
+    if not locations and spec.origin:
+        locations = [str(Path(spec.origin).parent)]
+    for loc in locations:
+        version_py = Path(loc) / "version.py"
+        if not version_py.is_file():
+            continue
+        try:
+            text = version_py.read_text(encoding="utf8", errors="ignore")
+        except OSError:
+            continue
+        match = re.search(r"""^\s*cuda\s*(?::[^=]+)?=\s*(['"])([^'"]+)\1""", text, re.MULTILINE)
+        if match and match.group(2).strip() and match.group(2).strip().lower() != "none":
+            return True
+    return False
+
+
+def _hf_repo_cached(cache_root: Path, repo_id: str) -> bool:
+    repo_dir_name = "models--" + repo_id.replace("/", "--")
+    roots = [
+        Path(cache_root) / "hub" / repo_dir_name / "snapshots",
+        Path.home() / ".cache" / "huggingface" / "hub" / repo_dir_name / "snapshots",
+    ]
+    marker_names = ("config.json", "model.bin", "pytorch_model.bin")
+    for snaps_dir in roots:
+        if not snaps_dir.is_dir():
+            continue
+        try:
+            for snap in snaps_dir.iterdir():
+                if not snap.is_dir():
+                    continue
+                if any((snap / name).is_file() for name in marker_names):
+                    return True
+                if any(snap.glob("*.safetensors")):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def check_installed_packs(data_dir: Path) -> dict[str, bool]:
+    """Fast installation status check for optional AI packs (used by NSIS setup)."""
+    data_path = Path(data_dir)
+    cfg = read_json_dict(data_path / "config.json")
+    llm_model = cfg.get("llm_model") or OLLAMA_DEFAULT_MODEL
+    ollama_url = cfg.get("llm_url") or OLLAMA_DEFAULT_URL
+    ollama = _detect_ollama(ollama_url)
+    hf_cache = data_path / "models" / "hf_cache"
+    whisper_ok = (
+        _module_installed("faster_whisper")
+        and _module_installed("ctranslate2")
+        and _has_whisper_model(data_path, cfg)
+    )
+    ollama_ok = bool(ollama["running"]) and _ollama_has_model(ollama["models"], llm_model)
+    acoustic_ok = (
+        _torch_has_cuda_spec()
+        and all(_module_installed(m) for m in ("transformers", "nnAudio", "einops", "scipy"))
+        and _hf_repo_cached(hf_cache, MERT_REPO_ID)
+        and _hf_repo_cached(hf_cache, CLAP_REPO_ID)
+    )
+    essentia_ok = bool(_detect_wsl()["essentia_ready"]) and _has_voice_pb(data_path)
+    return {
+        "whisper_cuda": whisper_ok,
+        "ollama_qwen": ollama_ok,
+        "acoustic_gpu": acoustic_ok,
+        "essentia_wsl": essentia_ok,
+    }
+
+
 def _existing_hf_whisper_dir() -> Path | None:
     candidate = (
         Path.home()
@@ -328,7 +426,7 @@ class AddonManager:
         hw = self.hardware(refresh=refresh_hw)
         ollama_models = hw["ollama"]["models"]
         llm_model = cfg.get("llm_model") or OLLAMA_DEFAULT_MODEL
-        has_qwen = any(m == llm_model or m.startswith(f"{llm_model.split(':')[0]}:7b") for m in ollama_models)
+        has_qwen = _ollama_has_model(ollama_models, llm_model)
         whisper_ready = _module_installed("faster_whisper") and _has_whisper_model(self.data_dir, cfg)
         acoustic_ready = (
             _module_installed("torch")
@@ -465,11 +563,18 @@ class AddonManager:
             job.append(f"ERROR: {exc}")
 
     def _install_whisper_cuda(self, job: PackJobState) -> None:
-        job.append("Installing faster-whisper and NVIDIA CUDA 12 runtime wheels...")
-        self._run_subprocess(job, [sys.executable, "-m", "pip", "install", "--upgrade", *WHISPER_CUDA_PACKAGES])
+        if _module_installed("faster_whisper") and _module_installed("ctranslate2"):
+            job.append("Reusing existing faster-whisper and CUDA runtime packages.")
+        else:
+            job.append("Installing faster-whisper and NVIDIA CUDA 12 runtime wheels...")
+            self._run_subprocess(job, [sys.executable, "-m", "pip", "install", "--upgrade", *WHISPER_CUDA_PACKAGES])
+        configured = read_json_dict(self.config_path).get("model")
         existing_hf = _existing_hf_whisper_dir()
         managed_dir = self.data_dir / "models" / "whisper-large-v3"
-        if existing_hf is not None:
+        if configured and Path(configured).is_dir() and (Path(configured) / "model.bin").is_file():
+            model_dir = Path(configured)
+            job.append(f"Reusing configured Whisper large-v3 model at {model_dir}.")
+        elif existing_hf is not None:
             model_dir = existing_hf
             job.append(f"Reusing cached Whisper large-v3 snapshot at {model_dir}.")
         elif managed_dir.is_dir() and (managed_dir / "model.bin").is_file():
@@ -514,37 +619,40 @@ class AddonManager:
                 "Ollama is not running on http://127.0.0.1:11434. Start Ollama and try again."
             )
 
-        job.append(f"Pulling {model_name} via local Ollama...")
-        payload = json.dumps({"name": model_name, "stream": True}).encode("utf8")
-        req = Request(
-            f"{ollama_url}/api/pull",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        last_status = ""
-        with urlopen(req, timeout=1800) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf8", "ignore").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if event.get("error"):
-                    raise RuntimeError(str(event["error"]))
-                st = str(event.get("status", ""))
-                total = event.get("total")
-                completed = event.get("completed")
-                if total and completed is not None:
-                    pct = int(min(100, round(completed * 100.0 / total)))
-                    msg = f"{st}: {pct}%"
-                else:
-                    msg = st
-                if msg and msg != last_status:
-                    job.append(msg)
-                    last_status = msg
+        if _ollama_has_model(status["models"], model_name):
+            job.append(f"Reusing existing Ollama model {model_name}.")
+        else:
+            job.append(f"Pulling {model_name} via local Ollama...")
+            payload = json.dumps({"name": model_name, "stream": True}).encode("utf8")
+            req = Request(
+                f"{ollama_url}/api/pull",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            last_status = ""
+            with urlopen(req, timeout=1800) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf8", "ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get("error"):
+                        raise RuntimeError(str(event["error"]))
+                    st = str(event.get("status", ""))
+                    total = event.get("total")
+                    completed = event.get("completed")
+                    if total and completed is not None:
+                        pct = int(min(100, round(completed * 100.0 / total)))
+                        msg = f"{st}: {pct}%"
+                    else:
+                        msg = st
+                    if msg and msg != last_status:
+                        job.append(msg)
+                        last_status = msg
         self._update_config({
             "llm_model": model_name,
             "llm_url": ollama_url,
@@ -552,34 +660,42 @@ class AddonManager:
         job.append(f"Ollama model {model_name} configured.")
 
     def _install_acoustic_gpu(self, job: PackJobState) -> None:
-        job.append("Installing PyTorch CUDA 12.4 wheels...")
-        self._run_subprocess(
-            job,
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--upgrade",
-                "torch",
-                "--index-url",
-                "https://download.pytorch.org/whl/cu124",
-            ],
-        )
-        job.append("Installing MERT/CLAP acoustic extraction dependencies...")
-        self._run_subprocess(job, [sys.executable, "-m", "pip", "install", "--upgrade", *ACOUSTIC_GPU_PACKAGES])
+        if _torch_has_cuda_spec():
+            job.append("Reusing existing PyTorch CUDA installation.")
+        else:
+            job.append("Installing PyTorch CUDA 12.4 wheels...")
+            self._run_subprocess(
+                job,
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--upgrade",
+                    "torch",
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cu124",
+                ],
+            )
+        if all(_module_installed(m) for m in ("transformers", "nnAudio", "einops", "scipy")):
+            job.append("Reusing existing MERT/CLAP acoustic extraction dependencies.")
+        else:
+            job.append("Installing MERT/CLAP acoustic extraction dependencies...")
+            self._run_subprocess(job, [sys.executable, "-m", "pip", "install", "--upgrade", *ACOUSTIC_GPU_PACKAGES])
         hf_cache = self.data_dir / "models" / "hf_cache"
         hf_cache.mkdir(parents=True, exist_ok=True)
         env = _online_env()
         env["HF_HOME"] = str(hf_cache)
-        job.append(f"Pre-caching {MERT_REPO_ID} and {CLAP_REPO_ID}...")
-        cache_code = (
-            "from huggingface_hub import snapshot_download; "
-            f"snapshot_download({MERT_REPO_ID!r}); "
-            f"snapshot_download({CLAP_REPO_ID!r}); "
-            "print('Acoustic models cached')"
-        )
-        self._run_subprocess(job, [sys.executable, "-c", cache_code], env=env)
+        missing_repos = [
+            repo for repo in (MERT_REPO_ID, CLAP_REPO_ID) if not _hf_repo_cached(hf_cache, repo)
+        ]
+        if not missing_repos:
+            job.append(f"Reusing cached {MERT_REPO_ID} and {CLAP_REPO_ID} models.")
+        else:
+            job.append(f"Pre-caching {', '.join(missing_repos)}...")
+            downloads = "; ".join(f"snapshot_download({repo!r})" for repo in missing_repos)
+            cache_code = f"from huggingface_hub import snapshot_download; {downloads}; print('Acoustic models cached')"
+            self._run_subprocess(job, [sys.executable, "-c", cache_code], env=env)
         self._update_config({"audio_worker_enabled": True})
         job.append("MERT & CLAP acoustic worker enabled.")
 
@@ -686,14 +802,24 @@ def main() -> int:
         help="Recommendation Engine data directory containing config.json",
     )
     parser.add_argument(
+        "--check-installed",
+        action="store_true",
+        help="Print pack_id=1|0 for each optional AI pack and exit 0",
+    )
+    parser.add_argument(
         "--install",
         nargs="+",
         metavar="PACK",
         help="One or more packs to install (whisper_cuda, ollama_qwen, acoustic_gpu, essentia_wsl)",
     )
     args = parser.parse_args()
+    if args.check_installed:
+        statuses = check_installed_packs(args.data_dir)
+        for pack_id in ("whisper_cuda", "ollama_qwen", "acoustic_gpu", "essentia_wsl"):
+            print(f"{pack_id}={'1' if statuses.get(pack_id) else '0'}", flush=True)
+        return 0
     if not args.install:
-        parser.error("Specify --install <pack1> [<pack2> ...]")
+        parser.error("Specify --install <pack1> [<pack2> ...] or --check-installed")
     try:
         return run_cli_install(args.data_dir, args.install)
     except ValueError as exc:

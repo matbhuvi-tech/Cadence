@@ -69,6 +69,13 @@
 - The selected issue, enrichment status and navigation can lead to different album sets. A title correction can also select performer changes. Catalog saves and queued file updates have different scopes.
 - [Design and regression plan](../../docs/designs/AUTO_ENRICHMENT_AND_CURATE.md). Phases 0–1 on `feat/enrichment-review-projection` cover the [model-free baseline and review queue](../enrichment-review-baseline.md). Field edits and file persistence remain later phases.
 
+## GitHub #97 — Windows Recommendation installer re-downloads already-installed AI models and packages
+
+- [Issue #97](https://github.com/matbhuvi-tech/Cadence/issues/97)
+- **Branch:** `fix/97-idempotent-addon-installer`
+- **Root cause:** `addon_installer.py` unconditionally ran `pip install --upgrade`, `snapshot_download`, and Ollama `POST /api/pull` when selected packs were already installed, and `cadence-recommendation.nsi` did not indicate already-installed AI packs on the Components page.
+- **Fix:** Added skip-if-present checks (`_ollama_has_model`, `_torch_has_cuda_spec`, `_hf_repo_cached`, configured Whisper model reuse), added `check_installed_packs` / `--check-installed`, and updated `cadence-recommendation.nsi` `.onInit` to label already-installed packs with `[Installed]`.
+
 ## GitHub #96 — Windows installers do not reliably stop existing engines during upgrade
 
 - [Issue #96](https://github.com/matbhuvi-tech/Cadence/issues/96)
