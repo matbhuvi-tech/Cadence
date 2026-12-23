@@ -788,6 +788,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const [enrichmentBusy, setEnrichmentBusy] = useState(false)
   const [enrichmentRefreshNonce, setEnrichmentRefreshNonce] = useState(0)
   const [cachedEnrichmentDetail, setCachedEnrichmentDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
+  const cachedEnrichmentDetailRef = useRef<EngineEnrichmentAlbumDetail | null>(null)
+  cachedEnrichmentDetailRef.current = cachedEnrichmentDetail
 
   const refreshEnrichmentState = useCallback(async () => {
     reviewRequest.current?.abort()
@@ -802,7 +804,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     if (request.signal.aborted || reviewRequest.current !== request) return
     if (projection !== null) setReviewProjection(projection)
     setReviewUnavailable(projection === null)
-    setEnrichmentStatus(status)
+    if (status !== null) setEnrichmentStatus(status)
     setEnrichmentAlbums(list)
     setEnrichmentRefreshNonce((n) => n + 1)
   }, [engineClient, transportBusy])
@@ -977,12 +979,20 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       const next = new Map(prev)
 
       const releasesById = new Map(rawReleases.map(release => [release.id, release]))
+      const cachedDetail = cachedEnrichmentDetailRef.current
       for (const albumId of new Set([...releasesById.keys(), ...tracksByRelease.keys()])) {
-        const rel = releasesById.get(albumId)
-        const albTracks = (tracksByRelease.get(albumId) ?? []).sort((a, b) => (a.trackNumber || 0) - (b.trackNumber || 0))
+        const rawRel = releasesById.get(albumId)
+        const rawAlbTracks = (tracksByRelease.get(albumId) ?? []).sort((a, b) => (a.trackNumber || 0) - (b.trackNumber || 0))
         const existing = next.get(albumId)
-        if (existing && existing.rawRelease === rel && existing.rawTracks.length === albTracks.length &&
-            existing.rawTracks.every((track, index) => track === albTracks[index])) continue
+        if (existing && existing.rawRelease === rawRel && existing.rawTracks.length === rawAlbTracks.length &&
+            existing.rawTracks.every((track, index) => track === rawAlbTracks[index])) continue
+        const matchingDetail =
+          cachedDetail && stripCoreReleasePrefix(cachedDetail.releaseId) === stripCoreReleasePrefix(albumId)
+            ? cachedDetail
+            : null
+        const { release: rel, tracks: albTracks } = matchingDetail
+          ? anchorRawReleaseAndTracks(rawRel, rawAlbTracks, matchingDetail)
+          : { release: rawRel, tracks: rawAlbTracks }
 
         const rawTitle = rel?.title || albTracks[0]?.albumTitle || ''
         const rawComposer = rel?.composerName || albTracks.find(track => track.composerName)?.composerName || ''
@@ -1018,6 +1028,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           folderName: rel?.folderPath || albTracks[0]?.folderPath || albTracks[0]?.folderName || '',
           currentTitle: rawTitle,
           confidenceScore: 0.9,
+          decisionRevision: matchingDetail ? existing?.decisionRevision : undefined,
+          sourceSignature: matchingDetail ? existing?.sourceSignature : undefined,
           rawRelease: rel,
           rawTracks: albTracks,
           albumTitle: {

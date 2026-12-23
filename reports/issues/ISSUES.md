@@ -1,5 +1,14 @@
 # Issue Log
 
+## GitHub #98 — Curate screen flickers with 'Local metadata changed since this draft was saved' warning during background enrichment
+
+- [Issue #98](https://github.com/matbhuvi-tech/Cadence/issues/98)
+- **Branch:** `fix/98-curate-banner-flicker`
+- **Reported behavior:** The entire Curate screen flickers rapidly as an amber warning banner briefly appears and disappears at the top during background enrichment.
+- **Root cause:** `catalog.changed` refreshes rebuilt `baseline` from overlay-merged `rawReleases`/`rawTracks` while the selected album's `existing` item was anchored to raw file tags via `anchorRawReleaseAndTracks`, causing `draft.baseline !== fresh.baseline` to set `draftBasedOn` (mounting the alert banner and wiping `decisionRevision`/`sourceSignature`) until the next effect cleared it. In addition, `refreshEnrichmentState` cleared `enrichmentStatus` when `getEnrichmentStatus()` transiently returned `null`.
+- **Expected behavior:** Anchor the selected album's catalog rebuild against `cachedEnrichmentDetailRef.current` and preserve `decisionRevision`/`sourceSignature` so `draft.baseline === fresh.baseline` holds across overlay-merged refreshes without flashing the warning banner, and retain last known `enrichmentStatus` on transient `null`.
+- **Status:** In progress on `fix/98-curate-banner-flicker`.
+
 ## GitHub #95 — Curate: Stop Playback button in place of Bus Silent badge and guard Stage/Commit during Bus Silent
 
 - [Issue #95](https://github.com/matbhuvi-tech/Cadence/issues/95)

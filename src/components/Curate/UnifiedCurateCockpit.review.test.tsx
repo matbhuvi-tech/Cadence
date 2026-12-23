@@ -359,3 +359,77 @@ test('idle Commit Album fetches album evidence on demand when detail has not loa
   expect(showToast).not.toHaveBeenCalledWith(expect.stringContaining('Album evidence has not loaded'))
   await act(async () => resolveInitialDetail(null))
 })
+
+test('overlay-merged catalog refresh does not flash Local metadata changed alert for anchored album', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const rawAlbumTracks = raw.filter(t => t.releaseId === 'r0')
+  const detail = {
+    releaseId: 'r0',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    rawAlbumArtist: 'Ensemble',
+    rawYear: 2004,
+    rawComposer: 'Composer',
+    rawGenre: 'Soundtrack',
+    status: 'needs_review',
+    provider: 'wikimedia',
+    externalReleaseId: null,
+    distance: 0.06,
+    runnerUpDistance: null,
+    vetoes: [],
+    proposal: null,
+    overlays: [
+      {
+        entityType: 'track',
+        entityId: 'r0-0',
+        fieldName: 'track_artist',
+        valueText: 'Auto Singer',
+        origin: 'auto',
+      },
+    ],
+    tracks: rawAlbumTracks.map(t => ({
+      trackId: t.id,
+      title: t.title,
+      artist: t.artistCredit,
+    })),
+    artworkStatus: null,
+    artworkSource: null,
+    artworkWidth: null,
+    artworkHeight: null,
+    artworkTrace: [],
+    userActions: [],
+    decisionRevision: 'rev-1',
+    sourceSignature: 'sig-1',
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  const props = { tracks, rawTracks: raw, releases, showToast: vi.fn(), onBackToLibrary: vi.fn() }
+  const view = render(<UnifiedCurateCockpit {...props} />)
+
+  const cell = await screen.findByTestId('track-cell-1-selected')
+  await waitFor(() => expect(screen.getByTestId('track-cell-0-selected')).toHaveTextContent('Auto Singer'))
+  fireEvent.click(within(cell).getByTitle('Edit Title'))
+  fireEvent.change(within(cell).getByPlaceholderText('Edit title'), { target: { value: 'Manual Title' } })
+  fireEvent.click(within(cell).getByText('Save'))
+  expect(screen.getByTestId('track-cell-1-selected')).toHaveTextContent('Manual Title')
+
+  // Simulate a catalog.changed refresh delivering overlay-merged values from the engine.
+  const overlayMergedReleases = releases.map(rel =>
+    rel.id === 'r0' ? { ...rel, title: 'Overlay Merged Album Title' } : rel,
+  )
+  const overlayMergedRawTracks = raw.map(track =>
+    track.id === 'r0-0' ? { ...track, artistCredit: 'Auto Singer' } : track,
+  )
+  await act(async () => {
+    view.rerender(
+      <UnifiedCurateCockpit
+        {...props}
+        releases={overlayMergedReleases}
+        rawTracks={overlayMergedRawTracks}
+      />,
+    )
+  })
+
+  expect(screen.queryByText(/Local metadata changed since this draft was saved/i)).not.toBeInTheDocument()
+  expect(screen.getByTestId('track-cell-1-selected')).toHaveTextContent('Manual Title')
+  expect(screen.getByTestId('track-cell-0-selected')).toHaveTextContent('Auto Singer')
+})
