@@ -7,6 +7,7 @@ pub mod image_store;
 pub mod matcher;
 pub mod providers;
 pub mod schema;
+mod schedule;
 pub mod worker;
 
 #[cfg(test)]
@@ -84,7 +85,8 @@ pub fn handle_enrichment_request(
             }
         }
         "enrichment.audit" => {
-            if !gate.is_transport_storage_idle() {
+            let include_scheduler = req.get("includeScheduler").and_then(Value::as_bool).unwrap_or(false);
+            if !gate.is_transport_storage_idle() || (include_scheduler && !gate.provider_transport_eligible()) {
                 return fail("transport_busy", "Enrichment audit requires idle transport and cooldown".into());
             }
             let conn = db.conn.lock();
@@ -92,7 +94,17 @@ pub fn handle_enrichment_request(
                 return fail("invalid_payload", e.to_string());
             }
             match build_enrichment_support_audit(&conn) {
-                Ok(audit) => (json!({ "ok": true, "data": audit }), false),
+                Ok(audit) => {
+                    let mut data = json!(audit);
+                    if include_scheduler {
+                        if !gate.provider_transport_eligible() { return fail("transport_busy", "Scheduler audit requires idle transport and cooldown".into()); }
+                        match schedule::scheduler_audit(&conn, schema::epoch_secs()) {
+                            Ok(mut scheduler) => { scheduler["providerGates"] = json!(gate.provider_gates_snapshot()); data["scheduler"] = scheduler; }
+                            Err(e) => return fail("invalid_payload", e.to_string()),
+                        }
+                    }
+                    (json!({ "ok": true, "data": data }), false)
+                },
                 Err(e) => fail("invalid_payload", e.to_string()),
             }
         }

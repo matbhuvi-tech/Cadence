@@ -50,6 +50,8 @@ pub struct EnrichmentIdleGate {
     transport_active: AtomicBool,
     transport_state_confirmed: AtomicBool,
     last_stopped_ms: AtomicU64,
+    enrichment_idle_since_ms: AtomicU64,
+    production_enrichment_gate: AtomicBool,
     cooldown_ms: AtomicU64,
     user_paused: AtomicBool,
     enabled: AtomicBool,
@@ -59,6 +61,10 @@ pub struct EnrichmentIdleGate {
     last_curate_prep_done_ms: AtomicU64,
     pub(super) seed_error: Mutex<Option<String>>,
     current_album: Mutex<Option<(String, String)>>,
+    wake_sequence: AtomicU64,
+    catalogue_revision: AtomicU64,
+    deep_revision: AtomicU64,
+    deep_preemptible: AtomicBool,
     wake_lock: Mutex<()>,
     wake_cond: Condvar,
     curate_wake_lock: Mutex<()>,
@@ -68,7 +74,10 @@ pub struct EnrichmentIdleGate {
     permit_generation: AtomicU64,
     permit_watch_tx: watch::Sender<u64>,
     events: Mutex<VecDeque<Value>>,
-    gates: Arc<GateRegistry>,
+    abandoned_provider: Mutex<Option<super::schedule::ProviderAlbumLease>>,
+    abandoned_deep: Mutex<Option<super::schedule::DeepAlbumJob>>,
+    abandoned_artwork: Mutex<Option<super::schedule::ArtworkLease>>,
+    pub(super) gates: Arc<GateRegistry>,
 }
 
 /// Revocable export permit tied to a monotonic transport-idle generation.
@@ -111,6 +120,8 @@ impl EnrichmentIdleGate {
             transport_active: AtomicBool::new(false),
             transport_state_confirmed: AtomicBool::new(false),
             last_stopped_ms: AtomicU64::new(0),
+            enrichment_idle_since_ms: AtomicU64::new(0),
+            production_enrichment_gate: AtomicBool::new(false),
             cooldown_ms: AtomicU64::new(COOLDOWN_MS),
             user_paused: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
@@ -120,6 +131,10 @@ impl EnrichmentIdleGate {
             last_curate_prep_done_ms: AtomicU64::new(0),
             seed_error: Mutex::new(None),
             current_album: Mutex::new(None),
+            wake_sequence: AtomicU64::new(0),
+            catalogue_revision: AtomicU64::new(0),
+            deep_revision: AtomicU64::new(0),
+            deep_preemptible: AtomicBool::new(false),
             wake_lock: Mutex::new(()),
             wake_cond: Condvar::new(),
             curate_wake_lock: Mutex::new(()),
@@ -129,8 +144,38 @@ impl EnrichmentIdleGate {
             permit_generation: AtomicU64::new(0),
             permit_watch_tx,
             events: Mutex::new(VecDeque::new()),
+            abandoned_provider: Mutex::new(None),
+            abandoned_deep: Mutex::new(None),
+            abandoned_artwork: Mutex::new(None),
             gates,
         }
+    }
+
+    // Only the serialized worker records abandoned leases; no DB access on
+    // playback/cancellation paths. Drain before claiming another job.
+    pub(super) fn abandon_provider(&self, lease: super::schedule::ProviderAlbumLease) {
+        *self.abandoned_provider.lock().unwrap() = Some(lease);
+    }
+
+    pub(super) fn drain_abandoned_jobs(&self, conn: &Connection) -> rusqlite::Result<()> {
+        if !self.is_idle_now() { return Ok(()); }
+        let mut abandoned = self.abandoned_provider.lock().unwrap();
+        if let Some(lease) = *abandoned {
+            super::schedule::release_provider_lease(conn,lease,epoch_secs())?;
+            *abandoned=None;
+        }
+        drop(abandoned);
+        if !self.is_idle_now() { return Ok(()); }
+        let mut parent = self.abandoned_deep.lock().unwrap();
+        if let Some(job)=parent.as_ref() {
+            super::schedule::finish_deep_album(conn,job,epoch_secs(),false)?;
+            *parent=None;
+        }
+        drop(parent);
+        if !self.is_idle_now() {return Ok(());}
+        let mut artwork=self.abandoned_artwork.lock().unwrap();
+        if let Some(lease)=artwork.as_ref(){super::schedule::release_artwork(conn,lease)?;*artwork=None;}
+        Ok(())
     }
 
     /// Confirm that transport state is known and currently idle (fail-closed startup gate).
@@ -188,7 +233,9 @@ impl EnrichmentIdleGate {
                 self.revoke_export_permits_locked();
                 self.cancel_notify.notify_waiters();
             } else if was_active {
-                self.last_stopped_ms.store(now_epoch_ms(), Ordering::Release);
+                let now = now_epoch_ms();
+                self.last_stopped_ms.store(now, Ordering::Release);
+                self.enrichment_idle_since_ms.store(now, Ordering::Release);
             }
         }
         self.wake();
@@ -203,6 +250,7 @@ impl EnrichmentIdleGate {
         let elapsed = cooldown.saturating_sub(remaining_ms.min(cooldown));
         let stop_ts = now_epoch_ms().saturating_sub(elapsed);
         self.last_stopped_ms.store(stop_ts, Ordering::Release);
+        self.enrichment_idle_since_ms.store(now_epoch_ms(), Ordering::Release);
         self.wake();
         self.wake_curate();
     }
@@ -214,12 +262,12 @@ impl EnrichmentIdleGate {
     }
 
     pub fn sync_config(&self, enabled: bool, user_paused: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-        self.user_paused.store(user_paused, Ordering::Release);
-        if !enabled || user_paused {
-            self.cancel_notify.notify_waiters();
+        let old_enabled = self.enabled.swap(enabled, Ordering::AcqRel);
+        let old_paused = self.user_paused.swap(user_paused, Ordering::AcqRel);
+        if old_enabled != enabled || old_paused != user_paused {
+            if !enabled || user_paused { self.cancel_notify.notify_waiters(); }
+            self.wake();
         }
-        self.wake();
     }
 
     pub fn shutdown(&self) {
@@ -239,8 +287,29 @@ impl EnrichmentIdleGate {
 
     pub fn wake(&self) {
         if let Ok(_g) = self.wake_lock.lock() {
+            self.wake_sequence.fetch_add(1, Ordering::AcqRel);
             self.wake_cond.notify_all();
         }
+    }
+
+    /// Only actual scan completion calls this; ordinary transport/config wakes do not preempt.
+    pub(crate) fn catalogue_changed(&self) {
+        self.catalogue_revision.fetch_add(1,Ordering::AcqRel);
+        if self.gates.is_deep_pass() && self.deep_preemptible.load(Ordering::Acquire) {
+            self.cancel_notify.notify_waiters();
+        }
+        self.wake();
+    }
+
+    pub(crate) fn start_deep_pass(&self, preemptible: bool) {
+        self.deep_revision.store(self.catalogue_revision.load(Ordering::Acquire),Ordering::Release);
+        self.deep_preemptible.store(preemptible,Ordering::Release);
+        self.gates.set_pass(false,true);
+    }
+
+    pub(crate) fn deep_work_current(&self)->bool {
+        !self.gates.is_deep_pass() || !self.deep_preemptible.load(Ordering::Acquire)
+            || self.deep_revision.load(Ordering::Acquire)==self.catalogue_revision.load(Ordering::Acquire)
     }
 
     pub fn wake_curate(&self) {
@@ -300,12 +369,39 @@ impl EnrichmentIdleGate {
         cooldown.saturating_sub(elapsed)
     }
 
+    /// Independent background cooldown: interactive immediate-stop must not clear it.
+    fn enrichment_cooldown_remaining_ms(&self) -> u64 {
+        let since = self.enrichment_idle_since_ms.load(Ordering::Acquire);
+        if since == 0 { return 0; }
+        self.cooldown_ms.load(Ordering::Acquire).saturating_sub(now_epoch_ms().saturating_sub(since))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_idle_elapsed(&self, ms:u64) {
+        self.enrichment_idle_since_ms.store(now_epoch_ms().saturating_sub(ms),Ordering::Release);
+    }
+
+    fn continuous_idle_ms(&self) -> u64 {
+        if self.is_transport_active() { return 0; }
+        let since = self.enrichment_idle_since_ms.load(Ordering::Acquire);
+        if since == 0 { return 0; }
+        now_epoch_ms().saturating_sub(since)
+    }
+
+    pub(crate) fn provider_transport_eligible(&self) -> bool {
+        self.is_transport_storage_idle() && self.enrichment_cooldown_remaining_ms() == 0
+            && (!self.production_enrichment_gate.load(Ordering::Acquire) || self.is_transport_state_confirmed())
+    }
+
     pub fn is_idle_now(&self) -> bool {
         !self.shutdown.load(Ordering::Acquire)
             && self.enabled.load(Ordering::Acquire)
             && !self.user_paused.load(Ordering::Acquire)
             && !self.transport_active.load(Ordering::Acquire)
             && self.cooldown_remaining_ms() == 0
+            && self.enrichment_cooldown_remaining_ms() == 0
+            && (!self.production_enrichment_gate.load(Ordering::Acquire) || self.is_transport_state_confirmed())
+            && self.deep_work_current()
     }
 
     pub fn runtime_state(&self) -> (&'static str, Option<u64>) {
@@ -318,7 +414,7 @@ impl EnrichmentIdleGate {
         if self.transport_active.load(Ordering::Acquire) {
             return ("paused_playback", None);
         }
-        let rem = self.cooldown_remaining_ms();
+        let rem = self.cooldown_remaining_ms().max(self.enrichment_cooldown_remaining_ms());
         if rem > 0 {
             return ("cooldown", Some(rem.div_ceil(1000).max(1)));
         }
@@ -411,6 +507,8 @@ impl EnrichmentWorker {
             }
         }
 
+        gate.enrichment_idle_since_ms.store(now_epoch_ms(), Ordering::Release);
+        gate.production_enrichment_gate.store(true, Ordering::Release);
         let providers: Vec<Arc<dyn MetadataProvider>> = if config.enable_external {
             vec![
                 Arc::new(MusicBrainzProvider::new(Arc::clone(&gates))),
@@ -593,6 +691,16 @@ fn run_worker_loop(
     let mut pending_catalog_flush = 0usize;
     let mut last_change_at: Option<Instant> = None;
     let mut folder_evidence_seeded = false;
+    let mut restored_provider_state = false;
+    let mut recovery_complete = false;
+    let mut track_retry_repaired = false;
+    let mut album_handoff_repaired = false;
+    let mut recovery_check_at = Instant::now();
+    let mut miss_check_at: Option<Instant> = None;
+    let mut quick_slots = 0u64;
+    let mut deep_slots = 0u64;
+    let mut last_seed: Option<(i64, u64, Instant)> = None;
+    let _ = gate.enrichment_idle_since_ms.compare_exchange(0, now_epoch_ms(), Ordering::AcqRel, Ordering::Acquire);
 
     let flush_coalesced_if_needed =
         |force: bool, count: &mut usize, last_at: &mut Option<Instant>| {
@@ -610,6 +718,20 @@ fn run_worker_loop(
         };
 
     while !gate.is_shutdown() {
+        let wake_sequence = gate.wake_sequence.load(Ordering::Acquire);
+        let catalogue_at_loop = gate.catalogue_revision.load(Ordering::Acquire);
+        // Restore and flush provider restrictions before any idle network dispatch,
+        // including staged cover overrides while automatic enrichment is disabled.
+        let transport_eligible = gate.is_transport_storage_idle() && gate.enrichment_cooldown_remaining_ms() == 0
+            && (!gate.production_enrichment_gate.load(Ordering::Acquire) || gate.is_transport_state_confirmed());
+        if transport_eligible {
+            let restored = restored_provider_state || Connection::open(&config.db_path).and_then(|journal| gate.gates.attach_journal(journal, &gate)).is_ok();
+            restored_provider_state = restored;
+            if !restored || gate.gates.flush_journal().is_err() {
+                if let Ok(guard) = gate.wake_lock.lock() { let _ = gate.wake_cond.wait_timeout(guard, Duration::from_secs(5)); }
+                continue;
+            }
+        }
         // Wait while playback, cooldown, pause, or disable is active
         if !gate.is_idle_now() {
             gate.set_current_album(None);
@@ -617,13 +739,13 @@ fn run_worker_loop(
 
             // User-staged cover art overrides (priority 0) still finish downloading when
             // Auto-Enrichment is paused or disabled, provided transport/storage are strictly idle.
-            if gate.is_transport_storage_idle() {
+            if gate.is_transport_storage_idle() && gate.enrichment_cooldown_remaining_ms() == 0 && (!gate.production_enrichment_gate.load(Ordering::Acquire) || gate.is_transport_state_confirmed()) {
                 if let Some((_kind, entity_id, _prio, enq_at, attempts)) =
                     next_user_override_artwork_item(&conn)
                 {
-                    let is_transport_idle_closure = || gate.is_transport_storage_idle();
+                    let is_transport_idle_closure = || gate.is_transport_storage_idle() && gate.enrichment_cooldown_remaining_ms() == 0;
                     let outcome = rt.block_on(process_album_artwork_item(
-                        &mut conn,
+                        &mut conn, &gate.gates,
                         &store,
                         external_artwork.as_ref(),
                         &entity_id,
@@ -657,10 +779,11 @@ fn run_worker_loop(
             let wait_dur = if !gate.enabled.load(Ordering::Acquire)
                 || gate.user_paused.load(Ordering::Acquire)
                 || gate.transport_active.load(Ordering::Acquire)
+                || (gate.production_enrichment_gate.load(Ordering::Acquire) && !gate.is_transport_state_confirmed())
             {
                 Duration::from_secs(5)
             } else {
-                let rem = gate.cooldown_remaining_ms();
+                let rem = gate.cooldown_remaining_ms().max(gate.enrichment_cooldown_remaining_ms());
                 Duration::from_millis(rem.clamp(50, 5000))
             };
             if let Ok(guard) = gate.wake_lock.lock() {
@@ -669,6 +792,9 @@ fn run_worker_loop(
             continue;
         }
 
+        if !gate.is_idle_now() { continue; }
+        if gate.drain_abandoned_jobs(&conn).is_err() { continue; }
+        if !gate.is_idle_now() { continue; }
         // Sync config & seed new/changed releases
         if let Ok((enabled, user_paused, min_local_px)) = get_enrichment_config(&conn) {
             gate.sync_config(enabled, user_paused);
@@ -676,8 +802,11 @@ fn run_worker_loop(
                 continue;
             }
             let seed_started = Instant::now();
-            let seeded = match seed_pending_albums_and_artwork(&conn) {
+            let data_version = conn.pragma_query_value(None, "data_version", |r|r.get::<_,i64>(0)).unwrap_or(-1);
+            let should_seed = last_seed.is_none_or(|(version, wake, at)| wake != wake_sequence || (version != data_version && at.elapsed() >= Duration::from_secs(15)) || at.elapsed() >= Duration::from_secs(60));
+            let seeded = if should_seed { match seed_pending_albums_and_artwork(&conn) {
                 Ok(counts) => {
+                    last_seed=Some((data_version,wake_sequence,Instant::now()));
                     if gate.seed_error.lock().unwrap().take().is_some() {
                         gate.push_event("enrichment.updated", json!({ "queueRecovered": true }));
                     }
@@ -704,7 +833,7 @@ fn run_worker_loop(
                     }
                     continue;
                 }
-            };
+            } } else { (0,0) };
             if gate.is_idle_now() && (!folder_evidence_seeded || seeded.0 > 0) {
                 if let Ok(queued) = enqueue_folder_evidence_candidates(&mut conn) {
                     folder_evidence_seeded = true;
@@ -729,7 +858,7 @@ fn run_worker_loop(
                 if art_kind == "album" {
                     let is_idle_closure = || gate.is_idle_now();
                     let outcome = rt.block_on(process_album_artwork_item(
-                        &mut conn,
+                        &mut conn, &gate.gates,
                         &store,
                         external_artwork.as_ref(),
                         &entity_id,
@@ -768,7 +897,7 @@ fn run_worker_loop(
                             json!({ "releaseId": entity_id, "artworkOutcome": format!("{outcome:?}") }),
                         );
                     }
-                    if outcome == ArtworkProcessOutcome::FoundStale {
+                    if outcome == ArtworkProcessOutcome::FoundStale && gate.is_idle_now() {
                         // Bump priority slightly above 10 so external pass upgrades it
                         let _ = conn.execute(
                             "UPDATE artwork_queue SET priority = 20, next_retry_at = ?2 WHERE entity_kind='album' AND entity_id=?1",
@@ -819,18 +948,64 @@ fn run_worker_loop(
                 continue;
             }
 
+            // Historical transient recovery runs in bounded idle batches only.
+            if recovery_complete && recovery_check_at.elapsed() >= Duration::from_secs(86400) {
+                recovery_complete = false;
+            }
+            if !recovery_complete && gate.is_idle_now() {
+                if let Ok(preview) = super::schema::recover_historical_transients(&mut conn, 100, epoch_secs(), true) {
+                    if !preview.is_empty() { gate.push_event("enrichment.updated",json!({"historicalRecoveryPreview":preview})); }
+                }
+                if !gate.is_idle_now() { continue; }
+                if let Ok(counts) = super::schema::recover_historical_transients(&mut conn, 100, epoch_secs(), false) {
+                    recovery_complete = counts.is_empty();
+                    if recovery_complete { recovery_check_at = Instant::now(); }
+                    if !recovery_complete { did_work = true; gate.push_event("enrichment.updated", json!({"historicalRecovery": counts})); }
+                }
+            }
+            if !gate.is_idle_now() { continue; }
+            // Periodic miss reconsideration is bounded and only runs in ordinary deep idle.
+            if gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS && miss_check_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) && gate.is_idle_now() {
+                let configured = acoustid_client.is_some() && resolve_acoustid_api_key(&conn, data_dir.as_deref()).is_some_and(|key| super::schema::acoustid_credential_rejected(&conn, &key).ok()==Some(false));
+                if let Ok(count) = super::schema::reconsider_track_misses(&mut conn, epoch_secs(), configured) {
+                    if !gate.is_idle_now() { continue; }
+                    if let Ok(albums) = super::schedule::reconsider_album_misses(&mut conn,epoch_secs()) {
+                        if !gate.is_idle_now(){continue;}
+                        if let Ok(retired)=super::schedule::reap_orphan_provider_jobs(&mut conn,epoch_secs()) {
+                            if count == 0 && albums == 0 && retired == 0 { miss_check_at = Some(Instant::now()); } else { did_work = true; }
+                        }
+                    }
+                }
+            }
+            if !gate.is_idle_now() { continue; }
+            // Provider recovery is independent of legacy per-entity deadlines.
+            // Only the existing idle worker may wake a bounded investigation;
+            // actual HTTP admission still uses the live shared provider gate.
+            let recovery_deep_eligible = gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS;
+            for state in gate.gates.snapshot() {
+                if !gate.is_idle_now() { break; }
+                if state.circuit == "open" || !providers.iter().any(|p| p.name()==state.provider) { continue; }
+                if let Ok(woken)=super::schedule::wake_provider_recovery(
+                    &mut conn,&state.provider,epoch_secs(),recovery_deep_eligible,||gate.is_idle_now(),
+                ) { did_work |= woken; }
+            }
+            if !gate.is_idle_now() { continue; }
             // Step B: Text Metadata Enrichment (1 album per step)
             if !providers.is_empty() {
-                if let Some(release_id) = next_pending_album(&conn) {
+                if let Some(release_id) = next_pending_album(&conn, super::schedule::reserved_backlog_slot(quick_slots)) {
+                    quick_slots=quick_slots.wrapping_add(1);
                     did_work = true;
+                    gate.gates.set_pass(true, false);
                     let changed = rt.block_on(process_text_enrichment_album(
                         &mut conn,
                         &release_id,
                         &providers,
                         &gate,
-                        config.db_path.parent(),
+                        None,
                     ));
+                    gate.gates.set_pass(false, false);
                     gate.set_current_album(None);
+                    if gate.is_idle_now() && gate.gates.flush_journal().is_err() { continue; }
                     if changed {
                         pending_catalog_flush += 1;
                         last_change_at = Some(Instant::now());
@@ -842,10 +1017,48 @@ fn run_worker_loop(
                 continue;
             }
 
+            if gate.drain_abandoned_jobs(&conn).is_err() { continue; }
+            if !gate.is_idle_now() { continue; }
+            // Reserve a deep slot after quick work so backlog cannot starve.
+            let deep_eligible = gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS;
+            if deep_eligible && !album_handoff_repaired && gate.is_idle_now() {
+                if let Ok(complete)=super::schedule::repair_album_handoff_batch(&mut conn,epoch_secs()) {
+                    album_handoff_repaired=complete;
+                    did_work |= !complete;
+                }
+            }
+            if deep_eligible && !providers.is_empty() && gate.is_idle_now() {
+                if let Ok(Some(job)) = super::schedule::claim_deep_album(&mut conn, epoch_secs()) {
+                    did_work = true;
+                    gate.start_deep_pass(!super::schedule::reserved_backlog_slot(deep_slots));
+                    deep_slots=deep_slots.wrapping_add(1);
+                    let changed = rt.block_on(process_text_enrichment_album_inner(&mut conn, &job.release_id, &providers, &gate, if gate.continuous_idle_ms() >= super::schedule::EXPENSIVE_IDLE_MS { data_dir.as_deref() } else { None }, Some(&job)));
+                    gate.gates.set_pass(false, false);
+                    gate.set_current_album(None);
+                    if gate.is_idle_now() {
+                        if super::schedule::finish_deep_album(&conn, &job, epoch_secs(), false).is_err() { *gate.abandoned_deep.lock().unwrap()=Some(job); }
+                        let _ = gate.gates.flush_journal();
+                    } else { *gate.abandoned_deep.lock().unwrap()=Some(job); }
+                    if changed { pending_catalog_flush += 1; last_change_at=Some(Instant::now()); }
+                }
+            }
+            if !gate.is_idle_now() { continue; }
+            if catalogue_at_loop != gate.catalogue_revision.load(Ordering::Acquire) { continue; }
+            if gate.drain_abandoned_jobs(&conn).is_err() { continue; }
+            if !gate.is_idle_now() { continue; }
+            if deep_eligible && !track_retry_repaired && gate.is_idle_now() {
+                if let Ok(complete)=super::schedule::repair_track_retry_batch(&mut conn,epoch_secs()) {
+                    track_retry_repaired=complete;
+                    did_work |= !complete;
+                }
+            }
+            if !gate.is_idle_now() { continue; }
             // Step B2: Individual Track-Artist Resolution (1 track per idle tick)
             if !providers.is_empty() || acoustid_client.is_some() {
-                if let Some((track_id, release_id)) = next_pending_track(&conn) {
+                if let Some((track_id, release_id)) = next_scheduled_track(&conn, deep_eligible) {
                     did_work = true;
+                    gate.start_deep_pass(!super::schedule::reserved_backlog_slot(deep_slots));
+                    deep_slots=deep_slots.wrapping_add(1);
                     let strict_holdout = get_strict_track_auto_apply(&conn);
                     let changed = rt.block_on(process_track_artist_resolution_with_acoustid(
                         &mut conn,
@@ -857,6 +1070,7 @@ fn run_worker_loop(
                         strict_holdout,
                         data_dir.as_deref(),
                     ));
+                    gate.gates.set_pass(false, false);
                     if changed {
                         pending_catalog_flush += 1;
                         last_change_at = Some(Instant::now());
@@ -868,16 +1082,23 @@ fn run_worker_loop(
                 continue;
             }
 
+            if did_work && gate.gates.flush_journal().is_err() { continue; }
+            if !gate.is_idle_now() { continue; }
+            if catalogue_at_loop != gate.catalogue_revision.load(Ordering::Acquire) { continue; }
             // Step C: External Artwork pass (albums needing art/upgrade, then artist portraits)
-            if external_artwork.is_some() {
+            if deep_eligible && external_artwork.is_some() {
+                gate.start_deep_pass(!super::schedule::reserved_backlog_slot(deep_slots));
+                    deep_slots=deep_slots.wrapping_add(1);
                 if let Some((art_kind, entity_id, _prio, enq_at, attempts)) =
                     next_artwork_item(&conn, false)
                 {
+                    if !gate.is_idle_now() {continue;}
+                    let Ok(Some(lease))=super::schedule::claim_artwork(&conn,&art_kind,&entity_id,epoch_secs()) else {continue;};
                     did_work = true;
                     let is_idle_closure = || gate.is_idle_now();
                     let outcome = if art_kind == "album" {
                         rt.block_on(process_album_artwork_item(
-                            &mut conn,
+                            &mut conn, &gate.gates,
                             &store,
                             external_artwork.as_ref(),
                             &entity_id,
@@ -900,6 +1121,7 @@ fn run_worker_loop(
                             gate.cancel_notify(),
                         ))
                     };
+                    if !gate.is_idle_now() || super::schedule::release_artwork(&conn,&lease).is_err() {*gate.abandoned_artwork.lock().unwrap()=Some(lease);}
                     if matches!(
                         outcome,
                         ArtworkProcessOutcome::Found | ArtworkProcessOutcome::FoundStale
@@ -934,6 +1156,8 @@ fn run_worker_loop(
                 }
             }
 
+            gate.gates.set_pass(false, false);
+            if did_work && gate.is_idle_now() { let _ = gate.gates.flush_journal(); }
             flush_coalesced_if_needed(
                 !did_work,
                 &mut pending_catalog_flush,
@@ -941,14 +1165,28 @@ fn run_worker_loop(
             );
 
             if !did_work {
+                let delay = next_worker_wait(&conn, gate.continuous_idle_ms(), epoch_secs());
                 if let Ok(guard) = gate.wake_lock.lock() {
-                    let _ = gate.wake_cond.wait_timeout(guard, Duration::from_secs(5));
+                    if gate.wake_sequence.load(Ordering::Acquire) == wake_sequence {
+                        let _ = gate.wake_cond.wait_timeout(guard, delay);
+                    }
                 }
             }
         } else {
             thread::sleep(Duration::from_secs(2));
         }
     }
+}
+
+fn next_worker_wait(conn: &Connection, idle_ms: u64, now: i64) -> Duration {
+    // Legacy mutation paths may not wake the worker, so retain a bounded safety wake.
+    let mut delay = 60_000u64;
+    for threshold in [super::schedule::DEEP_IDLE_MS, super::schedule::EXPENSIVE_IDLE_MS] {
+        if threshold > idle_ms { delay=delay.min(threshold-idle_ms); }
+    }
+    let due: Option<i64> = conn.query_row("SELECT MIN(due) FROM (SELECT next_retry_at AS due FROM enrichment_album_state WHERE (status IN ('pending','needs_review','auto_applied')) AND next_retry_at>?1 UNION ALL SELECT next_retry_at FROM enrichment_track_state WHERE status IN ('pending','needs_review') AND next_retry_at>?1 UNION ALL SELECT next_attempt_at FROM enrichment_jobs WHERE status='pending' AND next_attempt_at>?1 UNION ALL SELECT lease_expiry FROM enrichment_jobs WHERE status='leased' AND lease_expiry>?1 UNION ALL SELECT next_retry_at FROM artwork_queue WHERE next_retry_at>?1 UNION ALL SELECT lease_expiry FROM artwork_queue WHERE lease_expiry>?1 UNION ALL SELECT p.deadline FROM enrichment_provider_state p WHERE p.deadline>?1 AND EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.provider=p.provider AND j.status='pending' AND j.last_error IN ('rate_limited','circuit_open')))",[now],|r|r.get(0)).unwrap_or(None);
+    if let Some(due)=due { delay=delay.min((due.saturating_sub(now) as u64).saturating_mul(1000)); }
+    Duration::from_millis(delay.max(50))
 }
 
 pub(crate) fn next_user_override_artwork_item(
@@ -978,7 +1216,7 @@ fn next_artwork_item(conn: &Connection, local_only_priority: bool) -> Option<(St
     conn.query_row(
         "SELECT entity_kind, entity_id, priority, enqueued_at, attempts
          FROM artwork_queue
-         WHERE next_retry_at <= ?1 AND priority <= ?2
+         WHERE next_retry_at <= ?1 AND priority <= ?2 AND lease_expiry <= ?1
          ORDER BY priority ASC, enqueued_at ASC
          LIMIT 1",
         params![now, max_prio],
@@ -989,21 +1227,29 @@ fn next_artwork_item(conn: &Connection, local_only_priority: bool) -> Option<(St
     .flatten()
 }
 
-fn next_pending_album(conn: &Connection) -> Option<String> {
+pub(crate) fn next_pending_album(conn: &Connection, backlog_slot: bool) -> Option<String> {
     let now = epoch_secs();
     conn.query_row(
         "SELECT e.release_id
          FROM enrichment_album_state e
          JOIN releases r ON r.id = e.release_id
-         WHERE e.status = 'pending'
+         WHERE (e.status = 'pending' OR (
+                 e.status IN ('auto_applied','needs_review') AND e.next_retry_at > 0
+                 AND EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=e.release_id AND j.pass='quick'
+                     AND j.strategy='provider_album_lookup' AND j.status='pending'
+                     AND substr(j.evidence_signature,1,length(e.raw_signature)+1)=e.raw_signature||':')
+               ))
+           AND NOT EXISTS(SELECT 1 FROM enrichment_jobs j JOIN enrichment_jobs d ON d.release_id=j.release_id AND d.pass='deep' AND d.strategy='provider_album_lookup' AND substr(d.evidence_signature,1,length(j.evidence_signature)+1)=j.evidence_signature||':'
+                     WHERE j.release_id=e.release_id AND j.pass='deep' AND j.strategy='album_lookup' AND j.status IN ('pending','leased') AND j.evidence_signature=e.raw_signature)
            AND e.next_retry_at <= ?1
            AND EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = e.release_id AND t.is_online != 0)
          ORDER BY
-           CASE WHEN COALESCE(TRIM(r.artist_credit), '') = '' OR LOWER(TRIM(r.artist_credit)) IN ('unknown', 'unknown artist') THEN 0 ELSE 1 END ASC,
-           e.attempt_count ASC,
-           e.updated_at ASC
+           CASE WHEN ?2 THEN e.updated_at END ASC,
+           CASE WHEN NOT ?2 THEN e.attempt_count END ASC,
+           CASE WHEN NOT ?2 THEN e.updated_at END DESC,
+           e.release_id ASC
          LIMIT 1",
-        params![now],
+        params![now,backlog_slot],
         |r| r.get(0),
     )
     .optional()
@@ -1017,13 +1263,13 @@ pub(crate) fn next_pending_track(conn: &Connection) -> Option<(String, String)> 
         "SELECT ets.track_id, ets.release_id
          FROM enrichment_track_state ets
          JOIN tracks t ON t.id = ets.track_id
-         WHERE ets.status = 'pending'
+         WHERE (ets.status = 'pending' OR (ets.status='needs_review' AND ets.next_retry_at>0))
            AND ets.next_retry_at <= ?1
            AND t.is_online != 0
          ORDER BY
-           CASE WHEN NULLIF(TRIM(t.musicbrainz_recording_id), '') IS NOT NULL THEN 0 ELSE 1 END ASC,
-           ets.attempt_count ASC,
+           CASE WHEN CAST(strftime('%s',ets.updated_at) AS INTEGER)<=?1-3600 THEN 0 ELSE 1 END,
            ets.updated_at ASC,
+           CASE WHEN NULLIF(TRIM(t.musicbrainz_recording_id), '') IS NOT NULL THEN 0 ELSE 1 END ASC,
            ets.track_id ASC
          LIMIT 1",
         params![now],
@@ -1032,6 +1278,11 @@ pub(crate) fn next_pending_track(conn: &Connection) -> Option<(String, String)> 
     .optional()
     .ok()
     .flatten()
+}
+
+pub(crate) fn next_scheduled_track(conn: &Connection, deep_eligible: bool) -> Option<(String,String)> {
+    if deep_eligible { return next_pending_track(conn); }
+    conn.query_row("SELECT e.track_id,e.release_id FROM enrichment_track_state e JOIN tracks t ON t.id=e.track_id WHERE e.status='pending' AND e.next_retry_at<=?1 AND t.is_online!=0 AND e.reason_code='historical_transient_recovery' ORDER BY e.next_retry_at,e.track_id LIMIT 1",[epoch_secs()],|r|Ok((r.get(0)?,r.get(1)?))).optional().ok().flatten()
 }
 
 pub fn load_local_album_for_matching(
@@ -1250,12 +1501,29 @@ pub fn load_local_album_from_folder_evidence(
     Ok(Some((local, folder_ev)))
 }
 
+pub(super) fn enrichment_evidence_revision(conn: &Connection, release_id: &str) -> rusqlite::Result<(String,i64)> {
+    let sig = compute_release_raw_signature(conn,release_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let revision = conn.query_row("SELECT COALESCE(MAX(id),0) FROM metadata_user_actions WHERE (entity_type='release' AND entity_id=?1) OR (entity_type='track' AND entity_id IN (SELECT id FROM tracks WHERE release_id=?1))",[release_id],|r|r.get(0))?;
+    Ok((sig,revision))
+}
+
 pub async fn process_text_enrichment_album(
     conn: &mut Connection,
     release_id: &str,
     providers: &[Arc<dyn MetadataProvider>],
     gate: &EnrichmentIdleGate,
     gemini_data_dir: Option<&std::path::Path>,
+) -> bool {
+    process_text_enrichment_album_inner(conn,release_id,providers,gate,gemini_data_dir,None).await
+}
+
+pub(super) async fn process_text_enrichment_album_inner(
+    conn: &mut Connection,
+    release_id: &str,
+    providers: &[Arc<dyn MetadataProvider>],
+    gate: &EnrichmentIdleGate,
+    gemini_data_dir: Option<&std::path::Path>,
+    deep_job: Option<&super::schedule::DeepAlbumJob>,
 ) -> bool {
     if !gate.is_idle_now() {
         return false;
@@ -1308,6 +1576,14 @@ pub async fn process_text_enrichment_album(
     gate.set_current_album(Some((release_id.to_string(), local.title.clone())));
     let enrich_t0 = crate::diagnostics::is_active().then(Instant::now);
 
+    let Ok(source_revision) = enrichment_evidence_revision(conn, release_id) else { return false; };
+    let scheduled_pass = if gate.gates.is_quick_pass() { Some("quick") } else if gate.gates.is_deep_pass() { Some("deep") } else { None };
+    let provider_signature = format!("{}:{}:{}", source_revision.0, source_revision.1, route);
+    if let Some(job)=deep_job {
+        let Ok(tx)=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {return false;};
+        if !gate.is_idle_now() || enrichment_evidence_revision(&tx,release_id).ok().as_ref()!=Some(&source_revision) {return false;}
+        if !super::schedule::handoff_quick_album(&tx,job,&source_revision.0,&provider_signature,epoch_secs()).unwrap_or(false) || tx.commit().is_err(){return false;}
+    }
     let mut all_candidates: Vec<CandidateAlbum> = Vec::new();
     let mut transient_error: Option<(String, Option<Duration>)> = None;
     let mut any_provider_succeeded = false;
@@ -1316,7 +1592,29 @@ pub async fn process_text_enrichment_album(
         if !gate.is_idle_now() {
             return false;
         }
-        match provider.lookup_album(&local, gate.cancel_notify()).await {
+        let result = if let Some(pass)=scheduled_pass {
+            match super::schedule::claim_provider_album(conn,release_id,provider.name(),pass,&provider_signature,epoch_secs()) {
+                Ok(super::schedule::ProviderAlbumAdmission::Cached(candidates)) => Ok(candidates),
+                Ok(super::schedule::ProviderAlbumAdmission::Deferred(seconds)) => Err(ProviderError::CircuitOpen(Duration::from_secs(seconds as u64))),
+                Ok(super::schedule::ProviderAlbumAdmission::Ready(lease)) => {
+                    gate.gates.set_active_provider_job(Some(lease));
+                    let result=provider.lookup_album(&local,gate.cancel_notify()).await;
+                    gate.gates.set_active_provider_job(None);
+                    if !gate.is_idle_now() || enrichment_evidence_revision(conn,release_id).ok().as_ref()!=Some(&source_revision) {gate.abandon_provider(lease); return false;}
+                    if !super::schedule::finish_provider_album(conn,lease,epoch_secs(),&result).unwrap_or(false) {gate.abandon_provider(lease); return false;}
+                    result
+                }
+                Err(_) => return false,
+            }
+        } else { provider.lookup_album(&local,gate.cancel_notify()).await };
+        // A previously completed quick pass remains useful evidence while
+        // the corresponding extended deep search waits on its provider.
+        if deep_job.is_some() && matches!(&result,Err(e) if *e!=ProviderError::Cancelled && *e!=ProviderError::NotFound) {
+            let Ok(seed)=super::schedule::deferred_album_seed(conn,release_id,provider.name(),&provider_signature) else {return false;};
+            any_provider_succeeded |= !seed.is_empty();
+            all_candidates.extend(seed);
+        }
+        match result {
             Ok(cands) => {
                 any_provider_succeeded = true;
                 all_candidates.extend(cands);
@@ -1328,6 +1626,7 @@ pub async fn process_text_enrichment_album(
             Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
                 transient_error = Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
             }
+            Err(ProviderError::InvalidCredentials) => { transient_error = Some(("invalid provider credentials".into(), None)); }
             Err(ProviderError::Transient(msg)) => {
                 transient_error = Some((msg, None));
             }
@@ -1340,8 +1639,9 @@ pub async fn process_text_enrichment_album(
 
     let mut eval = evaluate_album_candidates(&local, &all_candidates);
 
-    if eval.outcome == MatchOutcome::NoMatch {
-        if let Some((err_msg, retry_delay)) = transient_error {
+    if eval.outcome != MatchOutcome::AutoApply && deep_job.is_none()
+        && !(scheduled_pass.is_some() && eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some()) {
+        if let Some((err_msg, retry_delay)) = transient_error.as_ref() {
             let attempts: i64 = conn
                 .query_row(
                     "SELECT attempt_count FROM enrichment_album_state WHERE release_id = ?1",
@@ -1350,15 +1650,22 @@ pub async fn process_text_enrichment_album(
                 )
                 .unwrap_or(0);
             if let Some(delay) =
-                compute_transient_defer_secs(attempts, retry_delay, any_provider_succeeded)
+                compute_transient_defer_secs(attempts, *retry_delay, any_provider_succeeded)
             {
-                let next_retry = epoch_secs() + delay;
-                let _ = conn.execute(
+                let now = epoch_secs();
+                let next_retry = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature).ok().flatten())
+                    .map(|due| due.max(now+1))
+                    .unwrap_or_else(|| now + delay + retry_jitter(release_id, delay));
+                let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return false; };
+                if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
+                if tx.execute(
                     "UPDATE enrichment_album_state
-                     SET attempt_count = ?2, next_retry_at = ?3, last_error = ?4, updated_at = CURRENT_TIMESTAMP
+                     SET attempt_count = ?2, next_retry_at = ?3, last_error = ?4, raw_signature=?5, updated_at = CURRENT_TIMESTAMP
                      WHERE release_id = ?1",
-                    params![release_id, attempts + 1, next_retry, err_msg],
-                );
+                    params![release_id, attempts + 1, next_retry, err_msg, source_revision.0],
+                ).is_err() { return false; }
+                if gate.gates.is_quick_pass() && super::schedule::enqueue_deep_album(&tx, release_id, &source_revision.0, now).is_err() { return false; }
+                if tx.commit().is_err() { return false; }
                 let dur_us = enrich_t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                 crate::diag_flight!(
                     crate::diagnostics::DiagCategory::Enrichment,
@@ -1387,46 +1694,46 @@ pub async fn process_text_enrichment_album(
         }
     }
 
-    let mut grounding_sources = Vec::new();
-    if let Some(data_dir) = gemini_data_dir.filter(|_| super::grounded::should_lookup(&local, eval.outcome)) {
-        let cancelled = gate.cancel_notify().notified();
-        tokio::pin!(cancelled);
-        cancelled.as_mut().enable();
-        if !gate.is_idle_now() {
-            return false;
-        }
-        let grounded = tokio::select! {
-            biased;
-            _ = &mut cancelled => return false,
-            result = super::grounded::lookup(&local, data_dir) => result,
-        };
-        if !gate.is_idle_now() {
-            return false;
-        }
-        match grounded {
-            super::grounded::Lookup::Matched(grounded_eval, sources) => {
-                if eval.outcome == MatchOutcome::NoMatch || grounded_eval.outcome == MatchOutcome::AutoApply {
-                    eval = grounded_eval;
-                    grounding_sources = sources;
-                }
+    // Retain provider evidence and leave the parent lease pending until the expensive
+    // idle window, rather than terminating an eligible grounded investigation early.
+    let mut expensive_due=None;
+    if deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
+        let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
+        if gate.is_idle_now() && remaining > 0 {
+            let due=epoch_secs()+remaining;
+            if eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some() {
+                expensive_due=Some(due);
+            } else {
+                let _ = conn.execute("UPDATE enrichment_album_state SET next_retry_at=?2 WHERE release_id=?1",params![release_id,due]);
+                return false;
             }
-            super::grounded::Lookup::Deferred => {
-                let attempts = conn.query_row(
-                    "SELECT attempt_count FROM enrichment_album_state WHERE release_id = ?1",
-                    params![release_id],
-                    |row| row.get::<_, i64>(0),
-                ).unwrap_or(0);
-                if attempts < 4 {
-                    let _ = conn.execute(
-                        "UPDATE enrichment_album_state SET attempt_count = ?2, next_retry_at = ?3,
-                         last_error = 'Gemini is temporarily unavailable', updated_at = CURRENT_TIMESTAMP
-                         WHERE release_id = ?1",
-                        params![release_id, attempts + 1, epoch_secs() + 120],
-                    );
+        }
+    }
+    let mut grounding_sources = Vec::new();
+    if let Some(config) = gemini_data_dir.filter(|_| super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+        let config_signature=config.signature();
+        let grounding_signature=format!("{provider_signature}:{config_signature}");
+        let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
+        let grounded=if rejected {Err(ProviderError::InvalidCredentials)} else {scheduled_strategy(conn,gate,release_id,"","album_metadata","gemini","grounded_lookup",&grounding_signature,&source_revision,super::grounded::lookup(&local,&config,gate)).await};
+        if !gate.is_idle_now(){return false;}
+        match grounded {
+            Ok(results)=>{if let Some((grounded_eval,sources))=results.into_iter().next() {
+                if eval.outcome==MatchOutcome::NoMatch || grounded_eval.outcome==MatchOutcome::AutoApply {eval=grounded_eval;grounding_sources=sources;}
+            }}
+            Err(ProviderError::Cancelled)=>return false,
+            Err(error)=>{
+                if error==ProviderError::InvalidCredentials && conn.execute("INSERT INTO enrichment_credential_rejection(provider,credential_digest) VALUES('gemini',?1) ON CONFLICT(provider) DO UPDATE SET credential_digest=excluded.credential_digest",[&config_signature]).is_err(){return false;}
+                let restriction=match error {ProviderError::RetryLater(d)|ProviderError::CircuitOpen(d)=>Some(d),ProviderError::InvalidCredentials=>Some(Duration::from_secs(3600)),_=>None};
+                if scheduled_pass.is_none() {
+                    let attempts=conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get::<_,i64>(0)).unwrap_or(0);
+                    let delay=compute_transient_defer_secs(attempts,restriction,false).unwrap_or(86400);
+                    let _=conn.execute("UPDATE enrichment_album_state SET attempt_count=?2,next_retry_at=?3,last_error='Gemini is temporarily unavailable',updated_at=CURRENT_TIMESTAMP WHERE release_id=?1",params![release_id,attempts.saturating_add(1),epoch_secs()+delay+retry_jitter(release_id,delay)]);
                     return false;
                 }
+                if transient_error.is_none() {
+                    transient_error = Some(("Gemini is temporarily unavailable".into(), restriction));
+                }
             }
-            super::grounded::Lookup::NoMatch => {}
         }
     }
 
@@ -1449,6 +1756,22 @@ pub async fn process_text_enrichment_album(
             serde_json::to_string(&value).ok()
         });
 
+    // A healthy provider can safely supply independent fields now, but a
+    // temporarily unavailable sibling must not be superseded by that success.
+    let mut partial_retry = if scheduled_pass.is_some() {
+        transient_error.as_ref().map(|(reason, restriction)| {
+            let attempts: i64 = conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get(0)).unwrap_or(0);
+            let delay = compute_transient_defer_secs(attempts,*restriction,true).unwrap_or(60);
+            let now = epoch_secs();
+            let due = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature).ok().flatten())
+                .map(|due|due.max(now+1)).unwrap_or_else(||now + delay + retry_jitter(release_id,delay));
+            (attempts + 1, due, reason.clone())
+        })
+    } else { None };
+    if let Some(due)=expensive_due {
+        if let Some((_,retry,_))=partial_retry.as_mut(){*retry=(*retry).min(due);}
+        else {partial_retry=Some((0,due,"Waiting for expensive idle".into()));}
+    }
     let mut applied_any = false;
     let mut wrote_release_album = false;
     let mut wrote_release_artist = false;
@@ -1456,6 +1779,10 @@ pub async fn process_text_enrichment_album(
         return false;
     };
 
+    if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
+    if let Some(job) = deep_job {
+        if !super::schedule::acknowledge_deep_album(&tx, job, &source_revision.0, epoch_secs()).unwrap_or(false) { return false; }
+    }
     if let Some(ref prop) = eval.proposal {
         let conf = (1.0 - eval.effective_distance).clamp(0.0, 1.0);
         for field in &prop.auto_apply_release_fields {
@@ -1595,8 +1922,14 @@ pub async fn process_text_enrichment_album(
     }
 
     let status_str = match eval.outcome {
+        // An independently matcher-approved Apple result is applied now;
+        // the persisted sibling retry remains eligible for missing evidence.
+        MatchOutcome::AutoApply if eval.proposal.as_ref().is_some_and(|p| p.provider=="apple_music") => "auto_applied",
+        MatchOutcome::AutoApply if partial_retry.is_some() && gate.gates.is_quick_pass() => "pending",
+        MatchOutcome::AutoApply if partial_retry.is_some() => "needs_review",
         MatchOutcome::AutoApply => "auto_applied",
         MatchOutcome::NeedsReview => "needs_review",
+        MatchOutcome::NoMatch if gate.gates.is_quick_pass() || partial_retry.is_some() => "needs_review",
         MatchOutcome::NoMatch => "no_match",
     };
 
@@ -1640,10 +1973,29 @@ pub async fn process_text_enrichment_album(
         ],
     );
 
-    if applied_any {
-        let _ = mark_curate_queue_projection_stale(&tx, release_id);
+    if applied_any || (status_str=="needs_review" && eval.proposal.is_some()) {
+        if mark_curate_queue_projection_stale(&tx, release_id).is_err(){return false;}
     }
 
+    if let Some((attempts, due, reason)) = partial_retry {
+        if tx.execute("UPDATE enrichment_album_state SET attempt_count=?2,next_retry_at=?3,last_error=?4 WHERE release_id=?1",params![release_id,attempts,due,reason]).is_err() { return false; }
+        if let Some(job)=deep_job {
+            // The acknowledgement above validated this lease in the same transaction.
+            if !matches!(tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?2,deferrals=deferrals+1 WHERE job_id=?1 AND status='completed'",params![job.id,due]),Ok(1)) { return false; }
+        }
+    } else if let Some(pass)=scheduled_pass {
+        if super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
+        // Quick may finish while a deep handoff waits for expensive idle.
+        if pass=="quick" && status_str=="auto_applied" && super::schedule::consume_provider_album_evidence(&tx,release_id,"deep",&provider_signature,epoch_secs()).is_err() {return false;}
+        if (pass=="deep" || status_str=="auto_applied")
+            && tx.execute("DELETE FROM enrichment_album_request_evidence WHERE release_id=?1 AND evidence_signature=?2",params![release_id,provider_signature]).is_err(){return false;}
+    }
+    // A committed deep evaluation now owns the retries. Retire the quick
+    // lane so its pending children cannot be stranded under a review parent.
+    if deep_job.is_some() && super::schedule::consume_provider_album_evidence(&tx,release_id,"quick",&provider_signature,epoch_secs()).is_err() { return false; }
+    if gate.gates.is_quick_pass() && status_str == "needs_review" {
+        if super::schedule::enqueue_deep_album(&tx, release_id, &sig, epoch_secs()).is_err() { return false; }
+    }
     sync_release_track_states_after_album(&tx, release_id, &local, &eval, prov_opt);
 
     if is_dup_cluster {
@@ -1736,27 +2088,22 @@ pub async fn process_text_enrichment_album(
     applied_any
 }
 
-pub(crate) const MAX_TRANSIENT_DEFER_ATTEMPTS: i64 = 3;
-
-/// Returns the backoff delay in seconds when a transient provider error (rate limit,
-/// circuit breaker, HTTP 5xx/network error) should defer an album, or `None` once the
-/// bounded retry budget has been exhausted so the worker finalizes the album cleanly
-/// instead of looping indefinitely.
+/// Persistent entity retry delay. Temporary failures never become factual misses.
+/// The existing attempt_count is an entity deferral count, not HTTP requests.
 pub(crate) fn compute_transient_defer_secs(
-    attempts: i64,
+    deferrals: i64,
     retry_delay: Option<Duration>,
-    any_provider_succeeded: bool,
+    _any_provider_succeeded: bool,
 ) -> Option<i64> {
-    let max_attempts = if any_provider_succeeded {
-        2
-    } else {
-        MAX_TRANSIENT_DEFER_ATTEMPTS
-    };
-    if attempts >= max_attempts {
-        return None;
-    }
-    let base = retry_delay.map(|d| d.as_secs() as i64).unwrap_or(30).max(10);
-    Some((base * (1i64 << attempts.clamp(0, 4))).min(600))
+    const BACKOFF: [i64; 7] = [60, 300, 900, 3600, 14400, 43200, 86400];
+    let delay = BACKOFF[deferrals.clamp(0, 6) as usize];
+    let restriction = retry_delay.map(|d| d.as_secs().min(i64::MAX as u64 / 2) as i64).unwrap_or(0);
+    Some(delay.max(restriction))
+}
+
+fn retry_jitter(entity_id: &str, delay: i64) -> i64 {
+    let max_jitter = (delay / 10).clamp(1, 60) as u64;
+    (entity_id.bytes().fold(0u64, |a,b|a.wrapping_mul(31).wrapping_add(b as u64)) % max_jitter) as i64
 }
 
 fn upsert_track_state(
@@ -1785,9 +2132,9 @@ fn upsert_track_state(
             matched_recording_id = excluded.matched_recording_id,
             confidence = excluded.confidence,
             proposal_json = excluded.proposal_json,
-            attempt_count = 0,
-            next_retry_at = 0,
-            last_error = excluded.last_error,
+            attempt_count = CASE WHEN excluded.status = 'pending' AND enrichment_track_state.status = 'pending' THEN enrichment_track_state.attempt_count ELSE 0 END,
+            next_retry_at = CASE WHEN excluded.status = 'pending' AND enrichment_track_state.status = 'pending' THEN enrichment_track_state.next_retry_at ELSE 0 END,
+            last_error = CASE WHEN excluded.status = 'pending' AND enrichment_track_state.status = 'pending' THEN enrichment_track_state.last_error ELSE excluded.last_error END,
             updated_at = CURRENT_TIMESTAMP",
         params![
             track_id,
@@ -1889,6 +2236,10 @@ fn sync_release_track_states_after_album(
                     params![tid],
                 );
             }
+        } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_track_state WHERE track_id=?1 AND status='needs_review' AND next_retry_at>0 AND resolution_route<>'album_pair')",[&tid],|r|r.get::<_,bool>(0)).unwrap_or(false) {
+            // An independent track review remains visible until its own
+            // corroboration completes (or album matching actually applies).
+            continue;
         } else if let Some(tp) = track_prop_map
             .get(tid.as_str())
             .copied()
@@ -1986,9 +2337,37 @@ enum AcoustIdFallbackOutcome {
     },
 }
 
+/// Publish an existing reviewable decision without consuming sibling jobs or
+/// clearing their retry. The scheduler treats a review row with a positive
+/// deadline as still investigable; ordinary terminal review rows remain idle.
+fn publish_track_review_retry(
+    conn:&mut Connection, gate:&EnrichmentIdleGate, track_id:&str,release_id:&str,
+    signature:&str, revision:&(String,i64),decision:&TrackResolutionDecision,
+    reason:&str, restriction:Option<Duration>,
+)->bool {
+    if decision.outcome!=TrackResolutionOutcome::NeedsReview || !gate.is_idle_now(){return false;}
+    let Ok(proposal)=serde_json::to_string(decision) else {return false;};
+    let now=epoch_secs();
+    let attempts=conn.query_row("SELECT attempt_count FROM enrichment_track_state WHERE track_id=?1",[track_id],|r|r.get::<_,i64>(0)).unwrap_or(0);
+    let fallback=compute_transient_defer_secs(attempts,restriction,true).unwrap_or(60);
+    let Ok(child_due)=super::schedule::next_track_provider_retry(conn,track_id,signature) else {return false;};
+    let mut due=child_due.map(|d|d.max(now+1)).unwrap_or(now+fallback+retry_jitter(track_id,fallback));
+    let remaining=super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
+    if gate.gates.is_deep_pass() && remaining>0 {due=due.min(now+remaining);}
+    let Ok(tx)=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {return false;};
+    if !gate.is_idle_now() || enrichment_evidence_revision(&tx,release_id).ok().as_ref()!=Some(revision)
+        || is_entity_or_field_user_locked(&tx,"release",release_id,"*").unwrap_or(true)
+        || is_entity_or_field_user_locked(&tx,"track",track_id,"track_artist").unwrap_or(true) {return false;}
+    if !matches!(tx.execute("UPDATE enrichment_track_state SET status='needs_review',resolution_route=?2,reason_code=?3,provider=?4,matched_recording_id=?5,confidence=?6,proposal_json=?7,next_retry_at=?8,last_error=?9,updated_at=CURRENT_TIMESTAMP WHERE track_id=?1 AND status IN ('pending','needs_review')",params![track_id,decision.resolution_route,decision.reason_code,decision.provider,decision.matched_recording_id,decision.confidence,proposal,due,reason]),Ok(1)) {return false;}
+    if mark_curate_queue_projection_stale(&tx,release_id).is_err() || tx.commit().is_err(){return false;}
+    if gate.is_idle_now(){gate.push_event("enrichment.updated",json!({"releaseId":release_id,"trackId":track_id,"trackStatus":"needs_review","appliedOverlay":false}));}
+    true
+}
+
 fn defer_track_transient(
     conn: &Connection,
     track_id: &str,
+    signature: &str,
     err_msg: &str,
     retry_delay: Option<Duration>,
     any_provider_succeeded: bool,
@@ -2003,7 +2382,9 @@ fn defer_track_transient(
     if let Some(delay) =
         compute_transient_defer_secs(attempts, retry_delay, any_provider_succeeded)
     {
-        let next_retry = epoch_secs() + delay;
+        let now = epoch_secs();
+        let next_retry = super::schedule::next_track_provider_retry(conn,track_id,signature).ok().flatten()
+            .map(|due|due.max(now+1)).unwrap_or_else(||now + delay + retry_jitter(track_id, delay));
         let _ = conn.execute(
             "UPDATE enrichment_track_state
              SET attempt_count = ?2, next_retry_at = ?3, last_error = ?4, updated_at = CURRENT_TIMESTAMP
@@ -2155,8 +2536,11 @@ fn evaluate_acoustid_candidates(
 }
 
 async fn resolve_track_via_acoustid(
-    conn: &Connection,
+    conn: &mut Connection,
     track_id: &str,
+    release_id: &str,
+    signature: &str,
+    revision: &(String,i64),
     local_track: &LocalTrack,
     providers: &[Arc<dyn MetadataProvider>],
     acoustid_client: Option<&Arc<dyn AcoustIdClient>>,
@@ -2200,6 +2584,12 @@ async fn resolve_track_via_acoustid(
         };
     };
 
+    match super::schema::acoustid_credential_rejected(conn, &api_key) {
+        Ok(true) => return AcoustIdFallbackOutcome::TerminalState { status: "needs_review", reason_code: "acoustid_invalid_credentials", last_error: None },
+        Ok(false) => {},
+        Err(_) => return AcoustIdFallbackOutcome::Aborted,
+    }
+    fn fingerprint_digest(fp:&str)->String { use sha2::{Digest,Sha256}; format!("{:x}",Sha256::digest(fp.as_bytes())) }
     let (fp, fp_dur) = if let Some(existing_fp) = cached_fp_opt
         .as_deref()
         .map(str::trim)
@@ -2207,7 +2597,7 @@ async fn resolve_track_via_acoustid(
     {
         (
             existing_fp.to_string(),
-            track_duration_secs.round().max(1.0) as i32,
+            conn.query_row("SELECT duration_secs FROM enrichment_fingerprint_input WHERE track_id=?1 AND fingerprint_digest=?2",params![track_id,fingerprint_digest(existing_fp)],|r|r.get::<_,i32>(0)).optional().ok().flatten().unwrap_or_else(||track_duration_secs.round().max(1.0) as i32),
         )
     } else {
         if !gate.is_idle_now() {
@@ -2215,18 +2605,17 @@ async fn resolve_track_via_acoustid(
         }
         match generate_local_fingerprint(Path::new(&file_path), 120, gate) {
             LocalFingerprintResult::Ok(new_fp, new_dur) => {
-                if !gate.is_idle_now() {
+                if !gate.is_idle_now() || enrichment_evidence_revision(conn, release_id).ok().as_ref()!=Some(revision) {
                     return AcoustIdFallbackOutcome::Aborted;
                 }
-                let _ = conn.execute(
-                    "UPDATE tracks SET acoustid_fingerprint = ?2 WHERE id = ?1",
-                    params![track_id, new_fp],
-                );
-                let dur = if new_dur > 0 {
-                    new_dur
-                } else {
+                let dur = if track_duration_secs.is_finite() && track_duration_secs > 0.0 {
                     track_duration_secs.round().max(1.0) as i32
-                };
+                } else { new_dur.max(1) };
+                let Ok(tx)=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {return AcoustIdFallbackOutcome::Aborted;};
+                if !gate.is_idle_now() || enrichment_evidence_revision(&tx,release_id).ok().as_ref()!=Some(revision) {return AcoustIdFallbackOutcome::Aborted;}
+                if tx.execute("UPDATE tracks SET acoustid_fingerprint=?2 WHERE id=?1",params![track_id,new_fp]).is_err()
+                    || tx.execute("INSERT INTO enrichment_fingerprint_input(track_id,fingerprint_digest,duration_secs) VALUES(?1,?2,?3) ON CONFLICT(track_id) DO UPDATE SET fingerprint_digest=excluded.fingerprint_digest,duration_secs=excluded.duration_secs",params![track_id,fingerprint_digest(&new_fp),dur]).is_err()
+                    || tx.commit().is_err() {return AcoustIdFallbackOutcome::Aborted;}
                 (new_fp, dur)
             }
             LocalFingerprintResult::Cancelled => return AcoustIdFallbackOutcome::Aborted,
@@ -2238,6 +2627,7 @@ async fn resolve_track_via_acoustid(
                 };
             }
             LocalFingerprintResult::Failed(msg) => {
+                if !gate.is_idle_now() || enrichment_evidence_revision(conn, release_id).ok().as_ref()!=Some(revision) {return AcoustIdFallbackOutcome::Aborted;}
                 let _ = conn.execute(
                     "UPDATE tracks SET acoustid_fingerprint = 'ERROR_UNREADABLE' WHERE id = ?1",
                     params![track_id],
@@ -2263,17 +2653,16 @@ async fn resolve_track_via_acoustid(
         .optional()
         .unwrap_or(None);
 
-    let raw_results: Vec<(f64, Vec<RecordingCandidate>)> = if let Some((status, json_opt)) = cached_row {
-        if status == "no_match" {
-            Vec::new()
-        } else if let Some(parsed) = json_opt
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Vec<(f64, Vec<RecordingCandidate>)>>(raw).ok())
-        {
-            parsed
-        } else {
-            Vec::new()
-        }
+    // A corrupt cache payload is unavailable evidence, not a confirmed miss.
+    let cached_results = cached_row.and_then(|(status, payload)| {
+        if status == "no_match" { Some(Vec::new()) }
+        else { payload.and_then(|raw| serde_json::from_str::<Vec<(f64, Vec<RecordingCandidate>)>>(&raw).ok()) }
+    });
+    let fingerprint_signature = {
+        format!("{signature}:{}:{fp_dur}",fingerprint_digest(&fp))
+    };
+    let raw_results: Vec<(f64, Vec<RecordingCandidate>)> = if let Some(results) = cached_results {
+        results
     } else {
         let Some(client) = acoustid_client else {
             return AcoustIdFallbackOutcome::TerminalState {
@@ -2285,22 +2674,22 @@ async fn resolve_track_via_acoustid(
         if !gate.is_idle_now() {
             return AcoustIdFallbackOutcome::Aborted;
         }
-        match client
-            .lookup_fingerprint(&api_key, fp_dur, &fp, gate.cancel_notify())
-            .await
+        match scheduled_recording_search(conn,gate,release_id,track_id,"acoustid","fingerprint_lookup",&fingerprint_signature,revision,async {client.lookup_fingerprint(&api_key, fp_dur, &fp, gate.cancel_notify()).await}).await
         {
             Ok(results) => {
+                if !gate.is_idle_now() { return AcoustIdFallbackOutcome::Aborted; }
                 store_acoustid_cache(conn, &fp, fp_dur, &results);
                 results
             }
             Err(ProviderError::Cancelled) => return AcoustIdFallbackOutcome::Aborted,
             Err(ProviderError::NotFound) => {
+                if !gate.is_idle_now() { return AcoustIdFallbackOutcome::Aborted; }
                 store_acoustid_cache(conn, &fp, fp_dur, &[]);
                 Vec::new()
             }
             Err(ProviderError::RetryLater(d)) | Err(ProviderError::CircuitOpen(d)) => {
                 let err_msg = format!("rate/breaker deferred {}s", d.as_secs());
-                if defer_track_transient(conn, track_id, &err_msg, Some(d), false) {
+                if defer_track_transient(conn, track_id, signature, &err_msg, Some(d), false) {
                     return AcoustIdFallbackOutcome::Deferred;
                 }
                 return AcoustIdFallbackOutcome::TerminalState {
@@ -2309,8 +2698,12 @@ async fn resolve_track_via_acoustid(
                     last_error: Some(err_msg),
                 };
             }
+            Err(ProviderError::InvalidCredentials) => {
+                if !gate.is_idle_now() || super::schema::reject_acoustid_credential(conn, &api_key).is_err() { return AcoustIdFallbackOutcome::Aborted; }
+                return AcoustIdFallbackOutcome::TerminalState { status: "needs_review", reason_code: "acoustid_invalid_credentials", last_error: None };
+            }
             Err(ProviderError::Transient(msg)) => {
-                if defer_track_transient(conn, track_id, &msg, None, false) {
+                if defer_track_transient(conn, track_id, signature, &msg, None, false) {
                     return AcoustIdFallbackOutcome::Deferred;
                 }
                 return AcoustIdFallbackOutcome::TerminalState {
@@ -2373,12 +2766,14 @@ async fn resolve_track_via_acoustid(
         }
         hydrated_attempts += 1;
         for provider in providers {
+            if !provider.supports_recording_id_lookup() { continue; }
             if !gate.is_idle_now() {
                 return AcoustIdFallbackOutcome::Aborted;
             }
-            match provider
-                .lookup_recording_by_id(&rec.recording_id, gate.cancel_notify())
-                .await
+            let hydration_signature = format!("{fingerprint_signature}:{}",rec.recording_id);
+            // Three stable slots per track; each recording has its own evidence signature.
+            let strategy = format!("fingerprint_hydrate_{hydrated_attempts}");
+            match scheduled_recording_search(conn,gate,release_id,track_id,provider.name(),&strategy,&hydration_signature,revision,async { provider.lookup_recording_by_id(&rec.recording_id,gate.cancel_notify()).await.map(|recording|recording.into_iter().collect()) }).await.map(|candidates|candidates.into_iter().next())
             {
                 Ok(Some(hydrated)) => {
                     any_hydration_succeeded = true;
@@ -2396,6 +2791,7 @@ async fn resolve_track_via_acoustid(
                     hydration_transient =
                         Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
                 }
+                Err(ProviderError::InvalidCredentials) => { hydration_transient = Some(("invalid provider credentials".into(), None)); }
                 Err(ProviderError::Transient(msg)) => {
                     hydration_transient = Some((msg, None));
                 }
@@ -2441,7 +2837,7 @@ async fn resolve_track_via_acoustid(
 
     if surviving.is_empty() {
         if let Some((err_msg, retry_delay)) = hydration_transient {
-            if defer_track_transient(conn, track_id, &err_msg, retry_delay, any_hydration_succeeded)
+            if defer_track_transient(conn, track_id, signature, &err_msg, retry_delay, any_hydration_succeeded)
             {
                 return AcoustIdFallbackOutcome::Deferred;
             }
@@ -2475,6 +2871,30 @@ pub async fn process_track_artist_resolution(
         None,
     )
     .await
+}
+
+async fn scheduled_recording_search<T,F>(conn:&mut Connection,gate:&EnrichmentIdleGate,release_id:&str,track_id:&str,provider:&str,strategy:&str,signature:&str,revision:&(String,i64),future:F)->Result<Vec<T>,ProviderError>
+where T:serde::Serialize+serde::de::DeserializeOwned, F:std::future::Future<Output=Result<Vec<T>,ProviderError>> {
+    scheduled_strategy(conn,gate,release_id,track_id,"track_artist",provider,strategy,signature,revision,future).await
+}
+
+async fn scheduled_strategy<T,F>(conn:&mut Connection,gate:&EnrichmentIdleGate,release_id:&str,track_id:&str,field:&str,provider:&str,strategy:&str,signature:&str,revision:&(String,i64),future:F)->Result<Vec<T>,ProviderError>
+where T:serde::Serialize+serde::de::DeserializeOwned, F:std::future::Future<Output=Result<Vec<T>,ProviderError>> {
+    if !gate.gates.is_deep_pass(){return future.await;}
+    if !gate.is_idle_now(){return Err(ProviderError::Cancelled);}
+    match super::schedule::claim_provider_search(conn,release_id,track_id,field,strategy,provider,"deep",signature,epoch_secs()) {
+        Ok(super::schedule::ProviderAlbumAdmission::Cached(cached))=>Ok(cached),
+        Ok(super::schedule::ProviderAlbumAdmission::Deferred(seconds))=>Err(ProviderError::CircuitOpen(Duration::from_secs(seconds as u64))),
+        Ok(super::schedule::ProviderAlbumAdmission::Ready(lease))=>{
+            gate.gates.set_active_provider_job(Some(lease));
+            let result=future.await;
+            gate.gates.set_active_provider_job(None);
+            if !gate.is_idle_now() || enrichment_evidence_revision(conn,release_id).ok().as_ref()!=Some(revision){gate.abandon_provider(lease);return Err(ProviderError::Cancelled);}
+            if !super::schedule::finish_provider_album(conn,lease,epoch_secs(),&result).unwrap_or(false){gate.abandon_provider(lease);return Err(ProviderError::Cancelled);}
+            result
+        }
+        Err(_)=>Err(ProviderError::Cancelled),
+    }
 }
 
 pub async fn process_track_artist_resolution_with_acoustid(
@@ -2582,6 +3002,8 @@ pub async fn process_track_artist_resolution_with_acoustid(
         return false;
     }
 
+    let Ok(source_revision) = enrichment_evidence_revision(conn, release_id) else { return false; };
+    let track_provider_signature=format!("{}:{}:{}:{}",source_revision.0,source_revision.1,route,local_track.mb_recording_id.as_deref().unwrap_or(""));
     let mut by_id: Option<RecordingCandidate> = None;
     let mut search_cands: Vec<RecordingCandidate> = Vec::new();
     let mut transient_error: Option<(String, Option<Duration>)> = None;
@@ -2591,16 +3013,14 @@ pub async fn process_track_artist_resolution_with_acoustid(
         if !gate.is_idle_now() {
             return false;
         }
-        if by_id.is_none() {
+        if by_id.is_none() && provider.supports_recording_id_lookup() {
             if let Some(mbid) = local_track
                 .mb_recording_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match provider
-                    .lookup_recording_by_id(mbid, gate.cancel_notify())
-                    .await
+                match scheduled_recording_search(conn,gate,release_id,track_id,provider.name(),"recording_by_id",&track_provider_signature,&source_revision,async { provider.lookup_recording_by_id(mbid,gate.cancel_notify()).await.map(|recording| recording.into_iter().collect()) }).await.map(|candidates|candidates.into_iter().next())
                 {
                     Ok(Some(rec)) => {
                         any_provider_succeeded = true;
@@ -2617,6 +3037,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                         transient_error =
                             Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
                     }
+                    Err(ProviderError::InvalidCredentials) => { transient_error = Some(("invalid provider credentials".into(), None)); }
                     Err(ProviderError::Transient(msg)) => {
                         transient_error = Some((msg, None));
                     }
@@ -2627,7 +3048,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
         let by_id_has_explicit_artist = by_id
             .as_ref()
             .is_some_and(|rec| !is_missing_track_artist(&rec.artist));
-        if !by_id_has_explicit_artist && !is_placeholder_value(&local_track.title) {
+        if provider.supports_recording_search() && !by_id_has_explicit_artist && !is_placeholder_value(&local_track.title) {
             if !gate.is_idle_now() {
                 return false;
             }
@@ -2636,15 +3057,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
             let artist_hint = (!is_placeholder_value(&local_album.artist)
                 && !is_va_artist(&local_album.artist))
             .then_some(local_album.artist.as_str());
-            match provider
-                .search_recordings_by_evidence(
-                    &local_track.title,
-                    album_hint,
-                    artist_hint,
-                    local_track.duration_secs,
-                    gate.cancel_notify(),
-                )
-                .await
+            match scheduled_recording_search(conn,gate,release_id,track_id,provider.name(),"recording_search",&track_provider_signature,&source_revision,async {provider.search_recordings_by_evidence(&local_track.title,album_hint,artist_hint,local_track.duration_secs,gate.cancel_notify()).await}).await
             {
                 Ok(cands) => {
                     any_provider_succeeded = true;
@@ -2658,6 +3071,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                     transient_error =
                         Some((format!("rate/breaker deferred {}s", d.as_secs()), Some(d)));
                 }
+                Err(ProviderError::InvalidCredentials) => { transient_error = Some(("invalid provider credentials".into(), None)); }
                 Err(ProviderError::Transient(msg)) => {
                     transient_error = Some((msg, None));
                 }
@@ -2677,58 +3091,95 @@ pub async fn process_track_artist_resolution_with_acoustid(
         strict_holdout,
     );
 
-    if decision.outcome == TrackResolutionOutcome::NoMatch {
+    // A reviewable proposal is useful immediately, even when another
+    // provider or the expensive-idle fingerprint window is unavailable.
+    if decision.outcome==TrackResolutionOutcome::NeedsReview {
+        if let Some((ref reason,restriction))=transient_error {
+            if !publish_track_review_retry(conn,gate,track_id,release_id,&track_provider_signature,&source_revision,&decision,reason,restriction){return false;}
+        }
+    }
+
+    // A deferred sibling does not prohibit an independent fingerprint attempt.
+    // Unscheduled callers retain their prior behavior; the deep worker owns retries.
+    if decision.outcome != TrackResolutionOutcome::ResolvedAuto && !gate.gates.is_deep_pass() {
         if let Some((ref err_msg, retry_delay)) = transient_error {
-            if defer_track_transient(conn, track_id, err_msg, retry_delay, any_provider_succeeded)
-            {
+            if defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded) { return false; }
+        }
+    }
+
+    if decision.outcome == TrackResolutionOutcome::NoMatch ||
+        (decision.outcome == TrackResolutionOutcome::NeedsReview && transient_error.is_some() && gate.gates.is_deep_pass()) {
+        if gate.gates.is_deep_pass() && gate.continuous_idle_ms() < super::schedule::EXPENSIVE_IDLE_MS {
+            let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
+            let now=epoch_secs();
+            let due=super::schedule::next_track_provider_retry(conn,track_id,&track_provider_signature).ok().flatten().map(|d| d.max(now+1).min(now+remaining)).unwrap_or(now+remaining);
+            let _ = conn.execute("UPDATE enrichment_track_state SET next_retry_at=?2 WHERE track_id=?1",params![track_id,due]);
+            return false;
+        }
+        match resolve_track_via_acoustid(
+            conn,
+            track_id,
+            release_id,
+            &track_provider_signature,
+            &source_revision,
+            &local_track,
+            providers,
+            acoustid_client,
+            gate,
+            strict_holdout,
+            data_dir,
+        )
+        .await
+        {
+            AcoustIdFallbackOutcome::Aborted | AcoustIdFallbackOutcome::Deferred => {
                 return false;
             }
-        } else {
-            match resolve_track_via_acoustid(
-                conn,
-                track_id,
-                &local_track,
-                providers,
-                acoustid_client,
-                gate,
-                strict_holdout,
-                data_dir,
-            )
-            .await
-            {
-                AcoustIdFallbackOutcome::Aborted | AcoustIdFallbackOutcome::Deferred => {
-                    return false;
-                }
-                AcoustIdFallbackOutcome::Decision(acoustid_decision) => {
+            AcoustIdFallbackOutcome::Decision(acoustid_decision) => {
+                if acoustid_decision.outcome == TrackResolutionOutcome::ResolvedAuto || decision.outcome == TrackResolutionOutcome::NoMatch {
                     decision = acoustid_decision;
                 }
-                AcoustIdFallbackOutcome::TerminalState {
-                    status,
-                    reason_code,
-                    last_error,
-                } => {
-                    if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-                        upsert_track_state(
-                            &tx,
-                            track_id,
-                            release_id,
-                            status,
-                            "acoustid",
-                            Some(reason_code),
-                            None,
-                            None,
-                            None,
-                            None,
-                            last_error.as_deref(),
-                        );
-                        let _ = tx.commit();
-                    }
+            }
+            AcoustIdFallbackOutcome::TerminalState {
+                status,
+                reason_code,
+                last_error,
+            } => {
+                if !gate.is_idle_now() { return false; }
+                if let Some((ref err_msg, retry_delay)) = transient_error {
+                    defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded);
                     return false;
                 }
+                if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
+                    if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
+                    upsert_track_state(
+                        &tx,
+                        track_id,
+                        release_id,
+                        status,
+                        "acoustid",
+                        Some(reason_code),
+                        None,
+                        None,
+                        None,
+                        None,
+                        last_error.as_deref(),
+                    );
+                    if gate.gates.is_deep_pass() && super::schedule::consume_track_provider_evidence(&tx, track_id, &track_provider_signature, epoch_secs()).is_err() { return false; }
+                    let _ = tx.commit();
+                }
+                return false;
             }
         }
     }
 
+    if decision.outcome != TrackResolutionOutcome::ResolvedAuto {
+        if let Some((ref err_msg, retry_delay)) = transient_error {
+            if decision.outcome==TrackResolutionOutcome::NeedsReview {
+                if !publish_track_review_retry(conn,gate,track_id,release_id,&track_provider_signature,&source_revision,&decision,err_msg,retry_delay){return false;}
+            }
+            if defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded) { return false; }
+        }
+    }
     let sig = compute_release_raw_signature(conn, release_id)
         .ok()
         .flatten()
@@ -2738,6 +3189,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
         return false;
     };
 
+    if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
     let mut applied_overlay = false;
     match decision.outcome {
         TrackResolutionOutcome::ResolvedAuto => {
@@ -2820,6 +3272,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
             }
         }
         TrackResolutionOutcome::NeedsReview => {
+            if mark_curate_queue_projection_stale(&tx,release_id).is_err(){return false;}
             let prop_json = serde_json::to_string(&decision).ok();
             upsert_track_state(
                 &tx,
@@ -2861,19 +3314,20 @@ pub async fn process_track_artist_resolution_with_acoustid(
     if reconcile_track_effective_credits(&tx, track_id).is_err() {
         return false;
     }
+    if gate.gates.is_deep_pass() && super::schedule::consume_track_provider_evidence(&tx,track_id,&track_provider_signature,epoch_secs()).is_err(){return false;}
 
     if tx.commit().is_err() {
         return false;
     }
 
-    if applied_overlay {
+    if applied_overlay || decision.outcome==TrackResolutionOutcome::NeedsReview {
         gate.push_event(
             "enrichment.updated",
             json!({
                 "releaseId": release_id,
                 "trackId": track_id,
-                "trackStatus": "resolved_auto",
-                "appliedOverlay": true,
+                "trackStatus": if applied_overlay {"resolved_auto"} else {"needs_review"},
+                "appliedOverlay": applied_overlay,
             }),
         );
     }

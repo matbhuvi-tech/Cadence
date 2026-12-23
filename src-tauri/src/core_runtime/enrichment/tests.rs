@@ -336,11 +336,15 @@ fn navidrome_circuit_breaker_and_image_store_guards() {
     // After probe window, requires 3 consecutive recoveries in current generation
     let t_probe = t0 + BREAKER_PROBE_AFTER + Duration::from_secs(1);
     for i in 0..BREAKER_RECOVERIES {
-        let t = t_probe + Duration::from_secs(i as u64 * 2);
+        let t = t_probe + super::gate::BREAKER_RECOVERY_INTERVAL * i;
         let (_, gen) = reg.try_acquire_at("musicbrainz", t).unwrap();
         assert!(gen > 0);
         reg.record_at("musicbrainz", gen, GateOutcome::Success, t);
         if i + 1 < BREAKER_RECOVERIES {
+            let (wait,reserved)=reg.try_acquire_at("musicbrainz", t + Duration::from_secs(1)).unwrap();
+            assert_eq!(wait,Duration::from_secs(9));
+            assert!(reg.try_acquire_at("musicbrainz", t + Duration::from_secs(1)).is_err());
+            reg.record_at("musicbrainz",reserved,GateOutcome::Cancelled,t+Duration::from_secs(1));
             // Still probing until 3 consecutive recoveries
             let snap = reg.snapshot();
             assert_ne!(snap.into_iter().find(|s| s.provider == "musicbrainz").unwrap().circuit, "closed");
@@ -391,6 +395,14 @@ impl MetadataProvider for MockMetadataProvider {
             }
             Ok(self.cands.clone())
         })
+    }
+}
+
+struct RetryAlbumSibling(AtomicUsize);
+impl MetadataProvider for RetryAlbumSibling {
+    fn name(&self) -> &'static str { "apple_music" }
+    fn lookup_album<'a>(&'a self, _local:&'a LocalAlbum, _cancel:&'a Notify) -> BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {
+        Box::pin(async move { if self.0.fetch_add(1,Ordering::SeqCst)==0 { Err(ProviderError::RetryLater(Duration::from_secs(21600))) } else { Ok(Vec::new()) } })
     }
 }
 
@@ -504,7 +516,7 @@ fn live_overlay_curate_backlog_sync_user_history_and_watched_root_progress() {
 
     // Run text enrichment & artwork on rel_1
     let gates = Arc::new(GateRegistry::new());
-    let idle_gate = Arc::new(EnrichmentIdleGate::new(gates));
+    let idle_gate = Arc::new(EnrichmentIdleGate::new(gates.clone()));
     let provider_calls = Arc::new(AtomicUsize::new(0));
     let provider: Arc<dyn MetadataProvider> = Arc::new(MockMetadataProvider {
         calls: Arc::clone(&provider_calls),
@@ -536,7 +548,24 @@ fn live_overlay_curate_backlog_sync_user_history_and_watched_root_progress() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let changed = {
         let mut conn = db.conn.lock();
-        rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &[provider], &idle_gate, None))
+        gates.set_pass(true,false);
+        let sibling = Arc::new(RetryAlbumSibling(AtomicUsize::new(0)));
+        let providers:Vec<Arc<dyn MetadataProvider>> = vec![provider,sibling.clone()];
+        assert!(rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &providers, &idle_gate, None)));
+        let (status,due):(String,i64)=conn.query_row("SELECT status,next_retry_at FROM enrichment_album_state WHERE release_id='rel_1'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(status,"pending");
+        assert!(due>=epoch_secs()+21598);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_job_evidence",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE provider='apple_music' AND status='pending'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        // Simulated expiry of the provider restriction: reuse healthy evidence.
+        conn.execute("UPDATE enrichment_jobs SET next_attempt_at=0 WHERE provider='apple_music'",[]).unwrap();
+        conn.execute("UPDATE enrichment_album_state SET next_retry_at=0 WHERE release_id='rel_1'",[]).unwrap();
+        let result=rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &providers, &idle_gate, None));
+        assert_eq!(provider_calls.load(Ordering::SeqCst),1);
+        assert_eq!(sibling.0.load(Ordering::SeqCst),2);
+        assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='rel_1'",[],|r|r.get::<_,String>(0)).unwrap(),"auto_applied");
+        gates.set_pass(false,false);
+        result
     };
     assert!(changed, "rel_1 missing album artist + clean Roja title must apply");
 
@@ -545,7 +574,7 @@ fn live_overlay_curate_backlog_sync_user_history_and_watched_root_progress() {
         let mut conn = db.conn.lock();
         let is_idle = || idle_gate.is_idle_now();
         rt.block_on(process_album_artwork_item(
-            &mut conn,
+            &mut conn, &GateRegistry::new(),
             &store,
             Some(&ext_art),
             "rel_1",
@@ -812,7 +841,7 @@ fn apply_user_overlay_stages_cover_art_override_and_replaces_existing() {
 
         let is_idle = || gate.is_idle_now();
         let outcome = rt.block_on(process_album_artwork_item(
-            &mut conn, &store, None, "rel_art", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
+            &mut conn, &GateRegistry::new(), &store, None, "rel_art", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
         ));
         assert_eq!(outcome, ArtworkProcessOutcome::Found);
     }
@@ -836,7 +865,7 @@ fn apply_user_overlay_stages_cover_art_override_and_replaces_existing() {
         apply_user_overlay(&mut conn, "rel_art", &Map::new(), &[], "manual_edit", Some(&data_url2)).unwrap();
         let is_idle = || gate.is_idle_now();
         let outcome = rt.block_on(process_album_artwork_item(
-            &mut conn, &store, None, "rel_art", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
+            &mut conn, &GateRegistry::new(), &store, None, "rel_art", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
         ));
         assert_eq!(outcome, ArtworkProcessOutcome::Found);
         let second_hash: String = conn
@@ -1193,6 +1222,7 @@ fn accept_proposal_enqueues_artwork_and_revert_to_file_restores_local_art() {
 
 struct MockArtistPortraitProvider {
     bytes: Vec<u8>,
+    cancel_on_return: Option<Arc<EnrichmentIdleGate>>,
 }
 
 impl ExternalArtworkProvider for MockArtistPortraitProvider {
@@ -1217,7 +1247,9 @@ impl ExternalArtworkProvider for MockArtistPortraitProvider {
     ) -> BoxFuture<'a, Result<(Vec<u8>, String), ProviderError>> {
         let target = artist_name.to_string();
         let bytes = self.bytes.clone();
+        let gate=self.cancel_on_return.clone();
         Box::pin(async move {
+            if let Some(gate)=gate {gate.set_transport_active(true);}
             if target == "A. R. Rahman" {
                 Ok((bytes, "deezer".to_string()))
             } else {
@@ -1328,6 +1360,7 @@ fn seed_syncs_canonical_artists_queues_portraits_and_tracks_per_root_coverage() 
 
     let ext_art: Arc<dyn ExternalArtworkProvider> = Arc::new(MockArtistPortraitProvider {
         bytes: make_png_bytes(600, 600, [20, 180, 90]),
+        cancel_on_return:None,
     });
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
@@ -1339,6 +1372,18 @@ fn seed_syncs_canonical_artists_queues_portraits_and_tracks_per_root_coverage() 
             &mut conn, &store, Some(&ext_art), &il_id, 0, 0, &not_idle, gate.cancel_notify(),
         ));
         assert_eq!(out, ArtworkProcessOutcome::Cancelled);
+    }
+
+    // Even a provider returning successful bytes after playback starts cannot persist them.
+    {
+        let mut conn=db.conn.lock();
+        let late:Arc<dyn ExternalArtworkProvider>=Arc::new(MockArtistPortraitProvider{bytes:make_png_bytes(600,600,[20,180,90]),cancel_on_return:Some(gate.clone())});
+        let out=rt.block_on(process_artist_artwork_item(&mut conn,&store,Some(&late),&ar_id,0,0,&||gate.is_idle_now(),gate.cancel_notify()));
+        assert_eq!(out,ArtworkProcessOutcome::Cancelled);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM artwork_items WHERE entity_kind='artist' AND entity_id=?1",[&ar_id],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM artwork_queue WHERE entity_kind='artist' AND entity_id=?1",[&ar_id],|r|r.get::<_,i64>(0)).unwrap(),1);
+        gate.set_cooldown_ms(0);
+        gate.set_transport_active(false);
     }
 
     // Resolve Ilaiyaraaja via local artist.jpg, A. R. Rahman via external Deezer mock, Deva -> Absent
@@ -1763,7 +1808,7 @@ fn folder_evidence_worker_ignores_polluted_tags_and_replaces_duplicate_cover() {
         let mut conn = db.conn.lock();
         let is_idle = || true;
         let out = rt.block_on(process_album_artwork_item(
-            &mut conn, &store, Some(&ext_art), "rel_k", 0, 0, 500, true, &is_idle, gate.cancel_notify(),
+            &mut conn, &GateRegistry::new(), &store, Some(&ext_art), "rel_k", 0, 0, 500, true, &is_idle, gate.cancel_notify(),
         ));
         assert_eq!(out, ArtworkProcessOutcome::Found);
         let (art_status, art_source): (String, String) = conn
@@ -2030,13 +2075,13 @@ fn polish_strips_dash_copy_suffix_prefers_canonical_artist_and_suppresses_pollut
         let is_idle = || true;
         // First pass with allow_external=false defers instead of persisting corrupted local art
         let pass1 = rt.block_on(process_album_artwork_item(
-            &mut conn, &store, Some(&ext_miss), "rel_sp", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
+            &mut conn, &GateRegistry::new(), &store, Some(&ext_miss), "rel_sp", 0, 0, 500, false, &is_idle, gate.cancel_notify(),
         ));
         assert_eq!(pass1, ArtworkProcessOutcome::RetryLater(5));
 
         // External miss on polluted cover clears engine_artwork & sets status='absent'
         let pass2 = rt.block_on(process_album_artwork_item(
-            &mut conn, &store, Some(&ext_miss), "rel_sp", 0, 0, 500, true, &is_idle, gate.cancel_notify(),
+            &mut conn, &GateRegistry::new(), &store, Some(&ext_miss), "rel_sp", 0, 0, 500, true, &is_idle, gate.cancel_notify(),
         ));
         assert_eq!(pass2, ArtworkProcessOutcome::Absent);
 
@@ -2055,29 +2100,14 @@ fn polish_strips_dash_copy_suffix_prefers_canonical_artist_and_suppresses_pollut
 }
 
 #[test]
-fn transient_defer_is_bounded_and_backs_off() {
+fn transient_defer_never_exhausts_and_honors_provider_deadline() {
     use super::worker::compute_transient_defer_secs;
-
-    // When another provider already succeeded (e.g. Apple Music returned NotFound while MusicBrainz returned 503),
-    // cap retries at 2 attempts with exponential backoff so the queue always drains.
-    assert_eq!(
-        compute_transient_defer_secs(0, Some(Duration::from_secs(5)), true),
-        Some(10)
-    );
-    assert_eq!(
-        compute_transient_defer_secs(1, Some(Duration::from_secs(5)), true),
-        Some(20)
-    );
-    assert_eq!(
-        compute_transient_defer_secs(2, Some(Duration::from_secs(5)), true),
-        None
-    );
-
-    // When all providers failed transiently, allow up to 3 retries then finalize.
-    assert_eq!(compute_transient_defer_secs(0, None, false), Some(30));
-    assert_eq!(compute_transient_defer_secs(1, None, false), Some(60));
-    assert_eq!(compute_transient_defer_secs(2, None, false), Some(120));
-    assert_eq!(compute_transient_defer_secs(3, None, false), None);
+    for (attempt, delay) in [60, 300, 900, 3600, 14400, 43200, 86400].into_iter().enumerate() {
+        assert_eq!(compute_transient_defer_secs(attempt as i64, None, false), Some(delay));
+        assert_eq!(compute_transient_defer_secs(attempt as i64, None, true), Some(delay));
+    }
+    assert_eq!(compute_transient_defer_secs(100, None, false), Some(86400));
+    assert_eq!(compute_transient_defer_secs(0, Some(Duration::from_secs(21600)), true), Some(21600));
 }
 
 #[test]
@@ -2124,7 +2154,7 @@ fn audit_and_batch_rerun_guard_transport_before_database_access() {
     let db = AppDb::new(temp_dir("audit-guard").join("test.db")).unwrap();
     let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
     gate.set_transport_active(true);
-    for (op, request) in [("enrichment.audit", json!({})), ("enrichment.control", json!({"action":"rerun_all"}))] {
+    for (op, request) in [("enrichment.audit", json!({})), ("enrichment.audit", json!({"includeScheduler":true})), ("enrichment.control", json!({"action":"rerun_all"}))] {
         let (response, _) = super::handle_enrichment_request(&db, &gate, op, &request, &std::collections::HashMap::new());
         assert_eq!(response["error"]["code"], "transport_busy");
     }
@@ -3020,6 +3050,13 @@ fn recording_lookup_mbid_validation_and_scoped_evidence_consensus() {
     assert!((d_consensus.confidence - 0.94).abs() < 1e-6);
     assert_eq!(d_consensus.proposed_artist.as_deref(), Some("Minmini"));
 
+    // Alternate Apple editions alone must not satisfy strict corroboration.
+    let mut apple_a=rec_a.clone();
+    apple_a.provider="apple_music".into();
+    let mut apple_b=apple_a.clone();
+    apple_b.recording_id="different-edition".into();
+    assert_eq!(evaluate_recording_candidates_for_track(&local_album,&trk,None,&[apple_a,apple_b],true).outcome,TrackResolutionOutcome::NeedsReview);
+
     // Conflicting performer artists -> NeedsReview("ambiguous_recording_credits")
     let mut rec_conflict = rec_a.clone();
     rec_conflict.recording_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee".into();
@@ -3040,6 +3077,8 @@ struct StepB2MockProvider {
 }
 
 impl MetadataProvider for StepB2MockProvider {
+    fn supports_recording_id_lookup(&self) -> bool { true }
+    fn supports_recording_search(&self) -> bool { true }
     fn name(&self) -> &'static str {
         "musicbrainz"
     }
@@ -3309,7 +3348,7 @@ fn step_b2_worker_resolves_pending_track_on_track_count_mismatch_album() {
         assert!(next_pending_track(&conn).is_none());
     }
 
-    // Verify transient deferral caps at 3 attempts before finalizing as 'no_match'
+    // Temporary failures stay pending even after the historical retry cap.
     {
         let mut conn = db.conn.lock();
         conn.execute(
@@ -3350,7 +3389,7 @@ fn step_b2_worker_resolves_pending_track_on_track_count_mismatch_album() {
             assert_eq!(cnt, expected_attempt);
         }
 
-        // 4th try exhausts the 3-attempt budget and finalizes as 'no_match'
+        // The historical fourth attempt must remain pending.
         let applied_final = rt.block_on(process_track_artist_resolution(
             &mut conn,
             "t_b2_tr",
@@ -3367,8 +3406,8 @@ fn step_b2_worker_resolves_pending_track_on_track_count_mismatch_album() {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(st, "no_match");
-        assert_eq!(reason.as_deref(), Some("transient_exhausted"));
+        assert_eq!(st, "pending");
+        assert_ne!(reason.as_deref(), Some("transient_exhausted"));
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3419,6 +3458,7 @@ fn write_test_wav_file(
 #[derive(Clone)]
 enum MockAcoustIdBehavior {
     RetryOnceThenScore(f64, String),
+    InvalidCredentials,
     NoMatch,
     ScoreWithRecording(f64, String, Option<String>),
     Ambiguous,
@@ -3461,6 +3501,7 @@ impl AcoustIdClient for MockAcoustIdClient {
                         )])
                     }
                 }
+                MockAcoustIdBehavior::InvalidCredentials => Err(ProviderError::InvalidCredentials),
                 MockAcoustIdBehavior::NoMatch => Ok(Vec::new()),
                 MockAcoustIdBehavior::ScoreWithRecording(score, rec_id, artist_opt) => {
                     let (artist, prov, sc) = match artist_opt {
@@ -3531,6 +3572,7 @@ struct MockHydrationMbProvider {
 }
 
 impl MetadataProvider for MockHydrationMbProvider {
+    fn supports_recording_id_lookup(&self) -> bool { true }
     fn name(&self) -> &'static str {
         "musicbrainz"
     }
@@ -3789,7 +3831,8 @@ fn acoustid_phase4_unconfigured_retry_cache_and_strict_holdout() {
         }
     }
 
-    let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+    let gates=Arc::new(GateRegistry::new());
+    let gate = Arc::new(EnrichmentIdleGate::new(gates.clone()));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mb_mbid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb".to_string();
     let providers: Vec<Arc<dyn MetadataProvider>> = vec![Arc::new(MockHydrationMbProvider {
@@ -3838,6 +3881,8 @@ fn acoustid_phase4_unconfigured_retry_cache_and_strict_holdout() {
         set_acoustid_api_key(&conn, Some("test-acoustid-key")).unwrap();
     }
 
+    gates.set_pass(false,true);
+    gate.set_test_idle_elapsed(super::schedule::EXPENSIVE_IDLE_MS+1000);
     // 3. 429 RetryLater deferral -> deferred once, then hydrated via MBID & auto-applied on >= 0.95
     {
         let mut conn = db.conn.lock();
@@ -3862,6 +3907,14 @@ fn acoustid_phase4_unconfigured_retry_cache_and_strict_holdout() {
         assert_eq!(attempts_1, 1);
         assert!(retry_at_1 > epoch_secs());
 
+        let (status,due):(String,i64)=conn.query_row("SELECT status,next_attempt_at FROM enrichment_jobs WHERE track_id='t_retry' AND strategy='fingerprint_lookup'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(status,"pending");
+        assert!(due>=epoch_secs()+14);
+        assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t_retry","rel_p4",&providers,Some(&client_dyn),&gate,true,Some(&dir))));
+        let jobs:Vec<(String,String,i64)>=conn.prepare("SELECT evidence_signature,status,next_attempt_at FROM enrichment_jobs WHERE track_id='t_retry' AND strategy='fingerprint_lookup'").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(mock_client.calls.load(Ordering::SeqCst),1,"{jobs:?}");
+        // Advance the disposable job deadline without waiting for the real provider.
+        conn.execute("UPDATE enrichment_jobs SET next_attempt_at=0 WHERE track_id='t_retry' AND strategy='fingerprint_lookup'",[]).unwrap();
         let applied_2 = rt.block_on(process_track_artist_resolution_with_acoustid(
             &mut conn, "t_retry", "rel_p4", &providers, Some(&client_dyn), &gate, true, Some(&dir),
         ));
@@ -3892,7 +3945,10 @@ fn acoustid_phase4_unconfigured_retry_cache_and_strict_holdout() {
             )
             .unwrap();
         assert_eq!(saved_mbid.as_deref(), Some(mb_mbid.as_str()));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE track_id='t_retry' AND strategy IN ('fingerprint_lookup','fingerprint_hydrate_1') AND status='consumed'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
     }
+
+    gates.set_pass(false,false);
 
     // 4. no_match 7-day cache hit: mock called ONCE across 2 runs
     {
@@ -4002,6 +4058,32 @@ fn acoustid_phase4_unconfigured_retry_cache_and_strict_holdout() {
             )
             .unwrap();
         assert_eq!(fp_sentinel.as_deref(), Some("ERROR_UNREADABLE"));
+    }
+
+    // A rejected key must not poison the negative cache or keep calling the provider.
+    {
+        let mut conn = db.conn.lock();
+        conn.execute("UPDATE tracks SET acoustid_fingerprint='test-invalid-key-fingerprint' WHERE id='t_unconf'",[]).unwrap();
+        conn.execute("UPDATE enrichment_track_state SET status='pending',next_retry_at=0 WHERE track_id='t_unconf'",[]).unwrap();
+        let mock=Arc::new(MockAcoustIdClient { calls:AtomicUsize::new(0),behavior:MockAcoustIdBehavior::InvalidCredentials });
+        let client:Arc<dyn AcoustIdClient>=mock.clone();
+        for _ in 0..2 {
+            conn.execute("UPDATE enrichment_track_state SET status='pending',next_retry_at=0 WHERE track_id='t_unconf'",[]).unwrap();
+            assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t_unconf","rel_p4",&providers,Some(&client),&gate,true,Some(&dir))));
+            let state:(String,String)=conn.query_row("SELECT status,reason_code FROM enrichment_track_state WHERE track_id='t_unconf'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(state,("needs_review".into(),"acoustid_invalid_credentials".into()));
+        }
+        assert_eq!(mock.calls.load(Ordering::SeqCst),1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM acoustid_cache WHERE fingerprint='test-invalid-key-fingerprint'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(super::schema::reconsider_track_misses(&mut conn,epoch_secs(),false).unwrap(),0);
+        set_acoustid_api_key(&conn,Some("corrected-test-key")).unwrap();
+        assert_eq!(super::schema::reconsider_track_misses(&mut conn,epoch_secs(),true).unwrap(),1);
+        let mock=Arc::new(MockAcoustIdClient {calls:AtomicUsize::new(0),behavior:MockAcoustIdBehavior::NoMatch});
+        let client:Arc<dyn AcoustIdClient>=mock.clone();
+        conn.execute("UPDATE enrichment_track_state SET next_retry_at=0 WHERE track_id='t_unconf'",[]).unwrap();
+        assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t_unconf","rel_p4",&providers,Some(&client),&gate,true,Some(&dir))));
+        assert_eq!(mock.calls.load(Ordering::SeqCst),1);
+        assert_eq!(conn.query_row("SELECT reason_code FROM enrichment_track_state WHERE track_id='t_unconf'",[],|r|r.get::<_,String>(0)).unwrap(),"acoustid_no_match");
     }
 
     // 8. parse_acoustid_response sanity
@@ -5279,4 +5361,902 @@ fn decision_safety_scopes_restore_preview_undo_and_idle_guard() {
 
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn continuous_baseline_export_counts_and_corruption_cohort() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../tests/fixtures/enrichment-baseline-dec21.json")).unwrap();
+    assert_eq!(fixture["releases"], 899);
+    assert_eq!(fixture["tracks"], 5943);
+    assert_eq!(fixture["historicalTransientMisses"], 726);
+    assert_eq!(fixture["rateBreakerMisses"], 726);
+    assert_eq!(fixture["transientMissesInCorruptionCluster"], 116);
+    assert_eq!(fixture["trackStates"]["no_match"], 853);
+    assert_eq!(fixture["genuineAcoustidMisses"], 127);
+    let cohort: serde_json::Value = serde_json::from_str(include_str!("../../../tests/fixtures/enrichment-cohort-dec21.json")).unwrap();
+    let rows = cohort["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1993);
+    let transient: Vec<_> = rows.iter().filter(|r| r[2]=="no_match" && r[3]=="transient_exhausted").collect();
+    assert_eq!(transient.len(),726);
+    assert_eq!(transient.iter().filter(|r|r[4]==true).count(),726);
+    assert_eq!(transient.iter().filter(|r|r[8]==true).count(),116);
+    assert_eq!(transient.iter().map(|r|r[1].as_u64().unwrap()).collect::<std::collections::HashSet<_>>().len(),172);
+
+}
+
+#[test]
+fn continuous_provider_cooldown_survives_restart_and_admits_one_probe() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    let mut conn = conn;
+    let start = Instant::now();
+    let reg = GateRegistry::new();
+    let (_, gen) = reg.try_acquire_at("musicbrainz", start).unwrap();
+    reg.mark_dispatched("musicbrainz");
+    reg.record_at("musicbrainz", gen, GateOutcome::RetryLater(Duration::from_secs(21600)), start);
+    for _ in 0..1000 { assert!(reg.try_acquire_at("musicbrainz", start).is_err()); }
+    reg.checkpoint(&mut conn, 1000, start).unwrap();
+    let restarted = GateRegistry::new();
+    restarted.restore(&conn, 1000+10800, start).unwrap();
+    assert!(restarted.try_acquire_at("musicbrainz", start+Duration::from_secs(10799)).is_err());
+    let probe = start+Duration::from_secs(10800);
+    let (_, gen) = restarted.try_acquire_at("musicbrainz", probe).unwrap();
+    assert!(restarted.try_acquire_at("musicbrainz", probe).is_err());
+    restarted.record_at("musicbrainz", gen, GateOutcome::Cancelled, probe);
+    assert!(restarted.try_acquire_at("musicbrainz", probe+Duration::from_secs(2)).is_ok());
+    let counts: (u64,u64,u64) = conn.query_row("SELECT dispatched,deferrals,completed FROM enrichment_provider_state WHERE provider='musicbrainz'", [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (1,1000,0));
+}
+
+#[test]
+fn continuous_historical_recovery_is_selective_and_idempotent() {
+    let dir = temp_dir("continuous-recovery");
+    let db = AppDb::new(dir.join("test.db")).unwrap();
+    let mut conn = db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Album',?1,'Album','Artist',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    for (id,artist,reason,online) in [("a","Unknown Artist","transient_exhausted",1),("b","Known Singer","transient_exhausted",1),("c","Unknown Artist","acoustid_no_match",1),("d","Unknown Artist","transient_exhausted",1),("e","Unknown Artist","transient_exhausted",0)] {
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES(?1,'r','m',?2,'Album',?3,?1,100,1,'Song',?4,'Album',1,1,180,'FLAC',?5,CURRENT_TIMESTAMP)",params![id,dir.to_string_lossy(),dir.join(id).to_string_lossy(),artist,online]).unwrap();
+        conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status,reason_code,last_error) VALUES(?1,'r','no_match',?2,'rate/breaker deferred 1s')",params![id,reason]).unwrap();
+    }
+    conn.execute("INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,locked) VALUES('track','d','track_artist','Unknown Artist','user',1)",[]).unwrap();
+    let counts = super::schema::recover_historical_transients(&mut conn,100,1000,true).unwrap();
+    assert_eq!(counts.get("eligible"),Some(&1));
+    assert_eq!(counts.get("already_known"),Some(&1));
+    assert_eq!(counts.get("protected"),Some(&1));
+    assert_eq!(counts.get("offline"),Some(&1));
+    assert_eq!(super::schema::recover_historical_transients(&mut conn,100,1000,false).unwrap(),counts);
+    assert!(super::schema::recover_historical_transients(&mut conn,100,1000,false).unwrap().is_empty());
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM enrichment_track_state WHERE status='pending' AND track_id='a' AND next_retry_at>=1000",[],|r|r.get(0)).unwrap();
+    assert_eq!(count,1);
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM enrichment_track_state WHERE status='no_match'",[],|r|r.get(0)).unwrap();
+    assert_eq!(count,4);
+    // Previously excluded offline work is rechecked, without replaying recovered rows.
+    conn.execute("UPDATE tracks SET is_online=1 WHERE id='e'",[]).unwrap();
+    assert!(super::schema::recover_historical_transients(&mut conn,100,1001,false).unwrap().is_empty());
+    let reconsider = super::schema::recover_historical_transients(&mut conn,100,87400,false).unwrap();
+    assert_eq!(reconsider.get("eligible"),Some(&1));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='e'",[],|r|r.get::<_,String>(0)).unwrap(),"pending");
+
+    // A factual miss remains terminal until 30 days; an unconfigured lookup waits for configuration.
+    let now=10_000_000i64;
+    conn.execute("UPDATE enrichment_track_state SET updated_at=datetime(?1,'unixepoch') WHERE track_id='c'",[now-2592000+1]).unwrap();
+    conn.execute("UPDATE tracks SET artist_credit='Unknown Artist' WHERE id='b'",[]).unwrap();
+    conn.execute("UPDATE enrichment_track_state SET reason_code='acoustid_unconfigured' WHERE track_id='b'",[]).unwrap();
+    assert_eq!(super::schema::reconsider_track_misses(&mut conn,now,false).unwrap(),0);
+    assert_eq!(super::schema::reconsider_track_misses(&mut conn,now+1,false).unwrap(),1);
+    assert_eq!(super::schema::reconsider_track_misses(&mut conn,now+1,true).unwrap(),1);
+    let count:i64=conn.query_row("SELECT COUNT(*) FROM enrichment_track_state WHERE track_id IN ('b','c') AND status='pending' AND reason_code='periodic_reconsideration'",[],|r|r.get(0)).unwrap();
+    assert_eq!(count,2);
+    assert_eq!(super::schema::reconsider_track_misses(&mut conn,now+2,true).unwrap(),0);
+}
+
+#[test]
+fn continuous_override_uses_shared_provider_buckets() {
+    use super::artwork_worker::override_provider;
+    assert_eq!(override_provider("https://is1-ssl.mzstatic.com/image.jpg"),"itunes_cdn");
+    assert_eq!(override_provider("https://coverartarchive.org/release/abc"),"coverartarchive");
+    assert_eq!(override_provider("https://upload.wikimedia.org/example"),"wikimedia");
+    assert_eq!(override_provider("https://e-cdns-images.dzcdn.net/image"),"deezer");
+    assert_eq!(override_provider("https://example.com/mzstatic.com"),"artwork_override");
+    assert_eq!(override_provider("https://mzstatic.com.example.com/image"),"artwork_override");
+}
+
+#[test]
+fn continuous_deep_album_job_lease_atomic_ack_and_restart() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO enrichment_album_state(release_id,status,raw_signature) VALUES('r','needs_review','evidence')",[]).unwrap();
+    let tx=conn.transaction().unwrap();
+    super::schedule::enqueue_deep_album(&tx,"r","evidence",1000).unwrap();
+    super::schedule::enqueue_deep_album(&tx,"r","evidence",1001).unwrap();
+    tx.commit().unwrap();
+    assert!(super::schedule::claim_deep_album(&mut conn,1899).unwrap().is_none());
+    let job=super::schedule::claim_deep_album(&mut conn,1900).unwrap().unwrap();
+    assert!(super::schedule::claim_deep_album(&mut conn,1901).unwrap().is_none());
+    let recovered=super::schedule::claim_deep_album(&mut conn,3700).unwrap().unwrap();
+    assert_eq!(job.id,recovered.id);
+    let tx=conn.transaction().unwrap();
+    assert!(!super::schedule::acknowledge_deep_album(&tx,&job,"evidence",3701).unwrap());
+    assert!(!super::schedule::acknowledge_deep_album(&tx,&recovered,"changed",3701).unwrap());
+    assert!(super::schedule::acknowledge_deep_album(&tx,&recovered,"evidence",3701).unwrap());
+    tx.rollback().unwrap();
+    let tx=conn.transaction().unwrap();
+    assert!(super::schedule::acknowledge_deep_album(&tx,&recovered,"evidence",3702).unwrap());
+    tx.commit().unwrap();
+    assert!(super::schedule::claim_deep_album(&mut conn,10000).unwrap().is_none());
+}
+
+#[test]
+fn continuous_deep_budget_shared_across_providers() {
+    let reg=GateRegistry::new();
+    reg.set_pass(false,true);
+    let t=Instant::now();
+    assert_eq!(reg.try_acquire_at("musicbrainz",t).unwrap().0,Duration::ZERO);
+    assert_eq!(reg.try_acquire_at("apple_music",t).unwrap().0,Duration::from_secs(10));
+    assert_eq!(reg.try_acquire_at("acoustid",t).unwrap().0,Duration::from_secs(20));
+}
+
+#[test]
+fn continuous_pacing_uses_actual_dispatch_after_journal_delay() {
+    let reg=GateRegistry::new();
+    let t=Instant::now();
+    assert_eq!(reg.try_acquire_at("musicbrainz",t).unwrap().0,Duration::ZERO);
+    let dispatched=t+Duration::from_secs(3);
+    reg.mark_dispatched_at("musicbrainz",dispatched);
+    reg.record_at("musicbrainz",0,GateOutcome::Success,dispatched);
+    assert_eq!(reg.try_acquire_at("musicbrainz",dispatched).unwrap().0,Duration::from_millis(1100));
+    assert_eq!(reg.try_acquire_at("apple_music",dispatched).unwrap().0,Duration::ZERO);
+
+    let deep=GateRegistry::new();
+    deep.set_pass(false,true);
+    assert_eq!(deep.try_acquire_at("musicbrainz",t).unwrap().0,Duration::ZERO);
+    deep.mark_dispatched_at("musicbrainz",dispatched);
+    deep.record_at("musicbrainz",0,GateOutcome::Success,dispatched);
+    assert_eq!(deep.try_acquire_at("apple_music",dispatched).unwrap().0,Duration::from_secs(10));
+}
+
+#[test]
+fn continuous_credit_reconciliation_acquires_writer_before_reading() {
+    let dir=temp_dir("continuous-credit-wal");
+    let path=dir.join("test.db");
+    let db=AppDb::new(path.clone()).unwrap();
+    let conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.pragma_update(None,"journal_mode","WAL").unwrap();
+    conn.busy_timeout(Duration::ZERO).unwrap();
+    let other=rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE contention_probe(x INTEGER); INSERT INTO contention_probe VALUES(1); SAVEPOINT old_deferred_path;").unwrap();
+    let _:i64=conn.query_row("SELECT x FROM contention_probe",[],|r|r.get(0)).unwrap();
+    other.execute("UPDATE contention_probe SET x=2",[]).unwrap();
+    let error=conn.execute("UPDATE contention_probe SET x=3",[]).unwrap_err();
+    assert!(matches!(error,rusqlite::Error::SqliteFailure(code,_) if code.extended_code==517));
+    conn.execute_batch("ROLLBACK TO old_deferred_path; RELEASE old_deferred_path;").unwrap();
+
+    other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let error=reconcile_track_effective_credits(&conn,"missing-track").unwrap_err();
+    assert!(matches!(error,rusqlite::Error::SqliteFailure(code,_) if code.extended_code==5));
+    assert!(conn.is_autocommit());
+    other.execute_batch("COMMIT;").unwrap();
+    assert!(reconcile_track_effective_credits(&conn,"missing-track").unwrap().is_empty());
+    assert!(conn.is_autocommit());
+}
+
+#[test]
+fn continuous_immediate_stop_does_not_bypass_enrichment_cooldown() {
+    let gate=EnrichmentIdleGate::new(Arc::new(GateRegistry::new()));
+    gate.set_cooldown_ms(50);
+    gate.set_transport_active(true);
+    gate.set_transport_active(false);
+    gate.clear_cooldown();
+    assert!(!gate.is_idle_now());
+    std::thread::sleep(Duration::from_millis(65));
+    assert!(gate.is_idle_now());
+}
+
+#[test]
+fn continuous_dispatch_fence_survives_unclean_restart_and_preserves_other_providers() {
+    let dir = temp_dir("continuous-fenced-restart");
+    let path = dir.join("test.db");
+    {
+        let db = AppDb::new(path.clone()).unwrap();
+        ensure_schema(&db.conn.lock()).unwrap();
+        let reg = Arc::new(GateRegistry::new());
+        let idle = Arc::new(EnrichmentIdleGate::new(reg.clone()));
+        reg.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
+        let (_, _) = reg.try_acquire_at("musicbrainz", Instant::now()).unwrap();
+        assert!(reg.begin_dispatch("musicbrainz"));
+        // Simulate process loss after dispatch but before observing a response.
+    }
+    let reg = Arc::new(GateRegistry::new());
+    let idle = Arc::new(EnrichmentIdleGate::new(reg.clone()));
+    reg.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
+    assert!(reg.try_acquire_at("musicbrainz", Instant::now()).unwrap_err() >= Duration::from_secs(23*3600));
+    let (_, gen) = reg.try_acquire_at("apple_music", Instant::now()).unwrap();
+    assert!(reg.begin_dispatch("apple_music"));
+    reg.record_at("apple_music", gen, GateOutcome::RetryLater(Duration::from_secs(21600)), Instant::now());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let (deadline, dispatched): (i64,u64) = conn.query_row("SELECT deadline,dispatched FROM enrichment_provider_state WHERE provider='apple_music'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert!(deadline >= epoch_secs()+21598);
+    assert_eq!(dispatched,1);
+    let fences: i64=conn.query_row("SELECT COUNT(*) FROM enrichment_provider_dispatch_fence",[],|r|r.get(0)).unwrap();
+    assert_eq!(fences,0);
+    // Playback revocation must prevent another dispatch and defer state persistence.
+    let (_, gen) = reg.try_acquire_at("deezer",Instant::now()).unwrap();
+    assert!(reg.begin_dispatch("deezer"));
+    idle.set_transport_active(true);
+    reg.record_at("deezer",gen,GateOutcome::RetryLater(Duration::from_secs(1000)),Instant::now());
+    assert!(!reg.begin_dispatch("wikimedia"));
+    let fences: i64=conn.query_row("SELECT COUNT(*) FROM enrichment_provider_dispatch_fence WHERE provider='deezer'",[],|r|r.get(0)).unwrap();
+    assert_eq!(fences,1);
+    idle.set_cooldown_ms(0);
+    idle.set_transport_active(false);
+    reg.flush_journal().unwrap();
+    let fences: i64=conn.query_row("SELECT COUNT(*) FROM enrichment_provider_dispatch_fence",[],|r|r.get(0)).unwrap();
+    assert_eq!(fences,0);
+}
+
+#[test]
+fn continuous_provider_jobs_cache_success_and_isolate_retry() {
+    use super::schedule::{claim_provider_album, claim_provider_search, finish_provider_album, ProviderAlbumAdmission::*};
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    let Ready(healthy) = claim_provider_album(&mut conn,"r","apple_music","quick","s",1000).unwrap() else { panic!("healthy lease") };
+    let Ready(blocked) = claim_provider_album(&mut conn,"r","musicbrainz","quick","s",1000).unwrap() else { panic!("blocked lease") };
+    assert!(finish_provider_album(&mut conn,healthy,1001,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
+    assert!(finish_provider_album(&mut conn,blocked,1001,&Err::<Vec<CandidateAlbum>,_>(ProviderError::RetryLater(Duration::from_secs(21600)))).unwrap());
+    assert!(matches!(claim_provider_album(&mut conn,"r","apple_music","quick","s",1002).unwrap(),Cached(items) if items.is_empty()));
+    assert!(matches!(claim_provider_album(&mut conn,"r","musicbrainz","quick","s",1002).unwrap(),Deferred(d) if d>=21599));
+    let Ready(retry) = claim_provider_album(&mut conn,"r","musicbrainz","quick","s",22602).unwrap() else { panic!("retry lease") };
+    assert_eq!(retry.id,blocked.id);
+    assert!(!finish_provider_album(&mut conn,blocked,22603,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
+    let Ready(a) = claim_provider_search::<RecordingCandidate>(&mut conn,"r","t1","track_artist","recording_search","musicbrainz","deep","s",1000).unwrap() else { panic!("track lease") };
+    let Ready(b) = claim_provider_search::<RecordingCandidate>(&mut conn,"r","t2","track_artist","recording_search","musicbrainz","deep","s",1000).unwrap() else { panic!("sibling lease") };
+    assert_ne!(a.id,b.id);
+    assert!(finish_provider_album(&mut conn,a,1001,&Ok(Vec::<RecordingCandidate>::new())).unwrap());
+    assert!(matches!(claim_provider_search::<RecordingCandidate>(&mut conn,"r","t1","track_artist","recording_search","musicbrainz","deep","s",1002).unwrap(),Cached(_)));
+    assert!(matches!(claim_provider_search::<RecordingCandidate>(&mut conn,"r","t2","track_artist","recording_search","musicbrainz","deep","s",1002).unwrap(),Deferred(_)));
+}
+
+#[test]
+fn continuous_parent_retry_wakes_for_earliest_provider_without_bypassing_longer_cooldown() {
+    use super::schedule::{claim_provider_album, finish_provider_album, next_album_provider_retry, ProviderAlbumAdmission::*};
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    for (provider,delay) in [("musicbrainz",21600),("apple_music",300)] {
+        let Ready(lease)=claim_provider_album(&mut conn,"r",provider,"quick","s",1000).unwrap() else {panic!()};
+        assert!(finish_provider_album(&mut conn,lease,1001,&Err::<Vec<CandidateAlbum>,_>(ProviderError::RetryLater(Duration::from_secs(delay)))).unwrap());
+    }
+    assert_eq!(next_album_provider_retry(&conn,"r","quick","s").unwrap(),Some(1301));
+    assert!(matches!(claim_provider_album(&mut conn,"r","musicbrainz","quick","s",1301).unwrap(),Deferred(21300)));
+    let Ready(lease)=claim_provider_album(&mut conn,"r","apple_music","quick","s",1301).unwrap() else {panic!()};
+    assert!(finish_provider_album(&mut conn,lease,1302,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
+    assert_eq!(next_album_provider_retry(&conn,"r","quick","s").unwrap(),Some(22601));
+}
+
+#[test]
+fn continuous_import_preemption_reserves_backlog_and_never_overrides_playback() {
+    assert_eq!((0..1000).filter(|n| super::schedule::reserved_backlog_slot(*n)).count(),250);
+    let gate=EnrichmentIdleGate::new(Arc::new(GateRegistry::new()));
+    gate.start_deep_pass(true);
+    gate.catalogue_changed();
+    assert!(!gate.is_idle_now());
+    gate.start_deep_pass(false);
+    gate.catalogue_changed();
+    assert!(gate.is_idle_now());
+    gate.set_transport_active(true);
+    assert!(!gate.is_idle_now());
+}
+
+#[test]
+fn continuous_quick_queue_reserves_actual_oldest_due_album() {
+    let dir=temp_dir("continuous-queue-fairness");
+    let db=AppDb::new(dir.join("test.db")).unwrap();
+    let conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    for (id,attempts,updated,due,online) in [("old",3,"2020-01-01 00:00:00",0,1),("new",0,"2021-01-01 00:00:00",0,1),("future",0,"2019-01-01 00:00:00",i64::MAX,1),("offline",0,"2018-01-01 00:00:00",0,0)] {
+        conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES(?1,?1,?2,?1,'Artist',CURRENT_TIMESTAMP)",params![id,dir.join(id).to_string_lossy()]).unwrap();
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES(?1,?1,'m',?2,?1,?3,?1,100,1,'Song','Unknown',?1,1,1,180,'FLAC',?4,CURRENT_TIMESTAMP)",params![id,dir.join(id).to_string_lossy(),dir.join(id).join("song.flac").to_string_lossy(),online]).unwrap();
+        conn.execute("INSERT INTO enrichment_album_state(release_id,status,attempt_count,updated_at,next_retry_at) VALUES(?1,'pending',?2,?3,?4)",params![id,attempts,updated,due]).unwrap();
+    }
+    for slot in 0..12 {
+        let reserved=super::schedule::reserved_backlog_slot(slot);
+        assert_eq!(super::worker::next_pending_album(&conn,reserved).as_deref(),Some(if reserved {"old"}else{"new"}));
+    }
+    for (id,reason,due) in [("old","ordinary",0),("new","historical_transient_recovery",0),("future","ordinary",i64::MAX),("offline","ordinary",0)] {
+        conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status,reason_code,next_retry_at,updated_at) VALUES(?1,?1,'pending',?2,?3,CASE WHEN ?1='old' THEN '2020-01-01 00:00:00' ELSE '2021-01-01 00:00:00' END)",params![id,reason,due]).unwrap();
+    }
+    assert_eq!(super::worker::next_scheduled_track(&conn,false).unwrap().0,"new");
+    assert_eq!(super::worker::next_scheduled_track(&conn,true).unwrap().0,"old");
+    let audit=super::schedule::scheduler_audit(&conn,epoch_secs()).unwrap();
+    assert_eq!(audit["trackQueue"],serde_json::json!({"pending":4,"dueOnline":2,"dueBeforeDeepIdle":1,"dueRequiringDeepIdle":1,"futureOnline":1,"offlineOrMissing":1}));
+    // Age-based reconsideration must not reopen an offline or protected release.
+    let now=3_000_000;
+    for id in ["old","new","offline","future"] {
+        conn.execute("UPDATE enrichment_album_state SET status='no_match',raw_signature='s',last_error=NULL WHERE release_id=?1",[id]).unwrap();
+        conn.execute("INSERT INTO enrichment_jobs(release_id,field,pass,strategy,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,'album_metadata','deep','album_lookup',20,'completed',0,'s',1,?2)",params![id, if id=="future" {now-2591999} else {now-2592000}]).unwrap();
+    }
+    conn.execute("INSERT INTO enrichment_field_rejections(release_id,entity_type,entity_id,field_name) VALUES('new','release','new','album')",[]).unwrap();
+    drop(conn);
+    let mut conn=db.conn.lock();
+    assert_eq!(super::schedule::reconsider_album_misses(&mut conn,now).unwrap(),2);
+    let pending: String=conn.query_row("SELECT group_concat(release_id) FROM enrichment_jobs WHERE status='pending'",[],|r|r.get(0)).unwrap();
+    assert_eq!(pending,"old");
+    assert_eq!(super::schedule::reconsider_album_misses(&mut conn,now+1).unwrap(),1);
+    assert_eq!(super::schedule::reconsider_album_misses(&mut conn,now+2).unwrap(),0);
+    drop(conn);drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn continuous_cancelled_lease_released_only_when_idle() {
+    use super::schedule::{claim_provider_album,finish_provider_album,ProviderAlbumAdmission::*};
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    let now=epoch_secs();
+    let Ready(lease)=claim_provider_album(&mut conn,"r","musicbrainz","deep","s",now).unwrap() else {panic!()};
+    let gate=EnrichmentIdleGate::new(Arc::new(GateRegistry::new()));
+    gate.set_transport_active(true);
+    gate.abandon_provider(lease);
+    gate.drain_abandoned_jobs(&conn).unwrap();
+    assert!(matches!(claim_provider_album(&mut conn,"r","musicbrainz","deep","s",now).unwrap(),Deferred(_)));
+    gate.set_cooldown_ms(0);
+    gate.set_transport_active(false);
+    gate.drain_abandoned_jobs(&conn).unwrap();
+    let (due,deferrals):(i64,i64)=conn.query_row("SELECT next_attempt_at,deferrals FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(deferrals,0);
+    let Ready(new_lease)=claim_provider_album(&mut conn,"r","musicbrainz","deep","s",due).unwrap() else {panic!()};
+    assert_ne!(lease.expiry,new_lease.expiry);
+    assert!(!finish_provider_album(&mut conn,lease,due,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
+    assert!(finish_provider_album(&mut conn,new_lease,due,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
+}
+
+#[test]
+fn continuous_acoustid_credential_rejection_is_persistent_and_not_a_miss() {
+    use super::schema::{acoustid_credential_rejected,reject_acoustid_credential};
+    let dir=temp_dir("continuous-credential");
+    let path=dir.join("test.db");
+    let db=AppDb::new(path.clone()).unwrap();
+    ensure_schema(&db.conn.lock()).unwrap();
+    assert!(!acoustid_credential_rejected(&db.conn.lock(),"fake-old").unwrap());
+    reject_acoustid_credential(&db.conn.lock(),"fake-old").unwrap();
+    drop(db);
+    let conn=rusqlite::Connection::open(&path).unwrap();
+    assert!(acoustid_credential_rejected(&conn,"fake-old").unwrap());
+    assert!(!acoustid_credential_rejected(&conn,"fake-new").unwrap());
+    let digest:String=conn.query_row("SELECT credential_digest FROM enrichment_credential_rejection",[],|r|r.get(0)).unwrap();
+    assert_eq!(digest.len(),64);
+    assert!(!digest.contains("fake-old"));
+    assert_eq!(super::providers::parse_acoustid_error_json(reqwest::StatusCode::UNAUTHORIZED,""),ProviderError::InvalidCredentials);
+    assert_eq!(super::providers::parse_acoustid_error_json(reqwest::StatusCode::OK,r#"{"status":"error","error":{"code":2,"message":"invalid client key"}}"#),ProviderError::InvalidCredentials);
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn continuous_seven_virtual_days_of_provider_retry() {
+    use super::schedule::{claim_provider_album, finish_provider_album, ProviderAlbumAdmission::*};
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE tracks(id TEXT PRIMARY KEY,is_online INTEGER);").unwrap();
+    let start=1_000_000i64;
+    let end=start+7*86400;
+    let Ready(healthy)=claim_provider_album(&mut conn,"r","apple_music","deep","s",start).unwrap() else {panic!()};
+    assert!(finish_provider_album(&mut conn,healthy,start,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
+    let mut attempts=0;
+    let mut last_due=start;
+    // Advancing virtual epoch exercises the persistent job scheduler without sleeping
+    // or calling external providers. A real seven-day worker run remains separate.
+    for now in (start..=end).step_by(60) {
+        match claim_provider_album(&mut conn,"r","musicbrainz","deep","s",now).unwrap() {
+            Ready(lease) => {
+                assert!(now>=last_due);
+                attempts+=1;
+                assert!(finish_provider_album(&mut conn,lease,now,&Err::<Vec<CandidateAlbum>,_>(ProviderError::RetryLater(Duration::from_secs(21600)))).unwrap());
+                last_due=conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get(0)).unwrap();
+                assert!(last_due>=now+21600);
+            }
+            Deferred(seconds) => assert!(now+seconds>=last_due),
+            Cached(_) => panic!("temporary error became factual miss"),
+        }
+        assert!(matches!(claim_provider_album(&mut conn,"r","apple_music","deep","s",now).unwrap(),Cached(_)));
+    }
+    assert!((7..=29).contains(&attempts));
+    let (status, deferrals):(String,i64)=conn.query_row("SELECT status,deferrals FROM enrichment_jobs WHERE provider='musicbrainz'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(status,"pending");
+    assert_eq!(deferrals,attempts);
+    let audit=super::schedule::scheduler_audit(&conn,end).unwrap();
+    let jobs=audit["jobGroups"].as_array().unwrap();
+    assert_eq!(jobs.len(),2);
+    assert!(jobs.iter().any(|j|j["provider"]=="musicbrainz" && j["deferrals"]==attempts && j["nextEligibleAt"].as_i64().unwrap()>end));
+}
+
+#[test]
+fn continuous_artwork_lease_recovery_and_reenqueue_fences() {
+    use super::schedule::{claim_artwork,release_artwork};
+    let conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE tracks(id TEXT PRIMARY KEY,is_online INTEGER);").unwrap();
+    conn.execute("INSERT INTO artwork_queue(entity_kind,entity_id,priority,enqueued_at) VALUES('album','r',20,100)",[]).unwrap();
+    let first=claim_artwork(&conn,"album","r",100).unwrap().unwrap();
+    assert!(claim_artwork(&conn,"album","r",1899).unwrap().is_none());
+    let recovered=claim_artwork(&conn,"album","r",1900).unwrap().unwrap();
+    assert!(!release_artwork(&conn,&first).unwrap());
+    // A new user request invalidates the old lease even within the same second.
+    conn.execute("UPDATE artwork_queue SET override_url='https://example.invalid/new',priority=0,enqueued_at=1900 WHERE entity_kind='album' AND entity_id='r'",[]).unwrap();
+    let new=claim_artwork(&conn,"album","r",1900).unwrap().unwrap();
+    assert!(!release_artwork(&conn,&recovered).unwrap());
+    let audit=super::schedule::scheduler_audit(&conn,1900).unwrap();
+    assert_eq!(audit["artworkQueue"][0]["leased"],1);
+    assert!(!audit.to_string().contains("example.invalid"));
+    assert!(release_artwork(&conn,&new).unwrap());
+    assert!(claim_artwork(&conn,"album","r",1900).unwrap().is_some());
+}
+
+#[test]
+fn continuous_circuit_denials_do_not_push_track_parent_beyond_provider_deadline() {
+    use super::schedule::{claim_provider_search,finish_provider_album,next_track_provider_retry,ProviderAlbumAdmission::*};
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    for now in (1000..1010).step_by(1) {
+        let Ready(lease)=claim_provider_search::<RecordingCandidate>(&mut conn,"r","t","track_artist","recording_search","musicbrainz","deep","sig",now).unwrap() else {panic!()};
+        assert!(finish_provider_album(&mut conn,lease,now,&Err::<Vec<RecordingCandidate>,_>(ProviderError::CircuitOpen(Duration::from_secs(1)))).unwrap());
+        assert_eq!(next_track_provider_retry(&conn,"t","sig").unwrap(),Some(now+1));
+    }
+    assert_eq!(next_track_provider_retry(&conn,"t","stale").unwrap(),None);
+}
+
+#[test]
+fn continuous_upgrade_retires_apple_noop_and_repairs_stalled_track() {
+    use super::schedule::{claim_provider_search,repair_track_retry_batch,ProviderAlbumAdmission::*};
+    let dir=temp_dir("continuous-upgrade-repair");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','Unknown Artist',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES('t','r','m',?1,'Roja',?2,'track.wav',100,1,'Song','Unknown Artist','Roja',5.0,'WAV',1,CURRENT_TIMESTAMP)",params![dir.to_string_lossy(),dir.join("track.wav").to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status,next_retry_at) VALUES('t','r','pending',999999)",[]).unwrap();
+    conn.execute("INSERT INTO enrichment_jobs(release_id,track_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES('r','t','track_artist','deep','recording_search','apple_music',10,'completed',0,'sig',1,1000)",[]).unwrap();
+    conn.execute("INSERT INTO enrichment_job_evidence(job_id,candidates_json) VALUES(last_insert_rowid(),'[]')",[]).unwrap();
+    assert!(repair_track_retry_batch(&mut conn,2000).unwrap());
+    assert_eq!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='t'",[],|r|r.get::<_,i64>(0)).unwrap(),2000);
+    assert!(matches!(claim_provider_search::<RecordingCandidate>(&mut conn,"r","t","track_artist","recording_search","apple_music","deep","sig",2000).unwrap(),Ready(_)));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy_version=1",[],|r|r.get::<_,String>(0)).unwrap(),"superseded");
+    conn.execute("UPDATE enrichment_track_state SET next_retry_at=999999",[]).unwrap();
+    assert!(repair_track_retry_batch(&mut conn,3000).unwrap());
+    assert_eq!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state",[],|r|r.get::<_,i64>(0)).unwrap(),999999);
+    drop(conn);
+    drop(db);
+    let _=std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continuous_deep_album_can_claim_while_quick_parent_is_deferred() {
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO enrichment_album_state(release_id,status,raw_signature,next_retry_at) VALUES('r','pending','sig',999999)",[]).unwrap();
+    let tx=conn.transaction().unwrap();
+    super::schedule::enqueue_deep_album(&tx,"r","sig",1000).unwrap();
+    tx.commit().unwrap();
+    assert!(super::schedule::claim_deep_album(&mut conn,1899).unwrap().is_none());
+    assert!(super::schedule::claim_deep_album(&mut conn,1900).unwrap().is_some());
+}
+
+#[test]
+fn continuous_repeated_rate_limit_probes_back_off() {
+    let reg=GateRegistry::new();
+    let start=Instant::now();
+    let (_,gen)=reg.try_acquire_at("musicbrainz",start).unwrap();
+    reg.record_at("musicbrainz",gen,GateOutcome::RetryLater(Duration::from_secs(60)),start);
+    let probe=start+Duration::from_secs(60);
+    let (_,gen)=reg.try_acquire_at("musicbrainz",probe).unwrap();
+    reg.record_at("musicbrainz",gen,GateOutcome::RetryLater(Duration::from_secs(60)),probe);
+    assert!(reg.try_acquire_at("musicbrainz",probe+Duration::from_secs(299)).is_err());
+    let probe=probe+Duration::from_secs(300);
+    let (_,gen)=reg.try_acquire_at("musicbrainz",probe).unwrap();
+    reg.record_at("musicbrainz",gen,GateOutcome::RetryLater(Duration::from_secs(60)),probe);
+    assert!(reg.try_acquire_at("musicbrainz",probe+Duration::from_secs(899)).is_err());
+    assert!(reg.try_acquire_at("musicbrainz",probe+Duration::from_secs(900)).is_ok());
+}
+
+#[test]
+fn continuous_fingerprint_resolves_track_despite_deferred_text_provider() {
+    let dir=temp_dir("continuous-independent-fingerprint");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let wav=dir.join("track.wav");
+    write_test_wav_file(&wav,44100,2,5,300.0);
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','Unknown Artist',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES('t','r','m',?1,'Roja',?2,'track.wav',100,1,'Transient Track','Unknown Artist','Roja',5.0,'WAV',1,CURRENT_TIMESTAMP)",params![dir.to_string_lossy(),wav.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES('t','r','pending')",[]).unwrap();
+    set_acoustid_api_key(&conn,Some("test-key")).unwrap();
+    let gates=Arc::new(GateRegistry::new());
+    let gate=EnrichmentIdleGate::new(gates.clone());
+    gates.set_pass(false,true);
+    gate.set_test_idle_elapsed(super::schedule::EXPENSIVE_IDLE_MS+1000);
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![Arc::new(StepB2MockProvider{transient_left:AtomicUsize::new(1)})];
+    let client=Arc::new(MockAcoustIdClient{calls:AtomicUsize::new(0),behavior:MockAcoustIdBehavior::ScoreWithRecording(0.98,"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),Some("Minmini".into()))});
+    let dyn_client:Arc<dyn AcoustIdClient>=client.clone();
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t","r",&providers,Some(&dyn_client),&gate,true,Some(&dir))));
+    assert_eq!(client.calls.load(Ordering::SeqCst),1);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='t'",[],|r|r.get::<_,String>(0)).unwrap(),"resolved_auto");
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE track_id='t' AND strategy='recording_search' AND provider='musicbrainz'",[],|r|r.get::<_,String>(0)).unwrap(),"superseded");
+    drop(conn);
+    drop(db);
+    let _=std::fs::remove_dir_all(&dir);
+}
+
+struct AlwaysDeferredAlbum;
+impl MetadataProvider for AlwaysDeferredAlbum {
+    fn name(&self)->&'static str {"musicbrainz"}
+    fn lookup_album<'a>(&'a self,_local:&'a LocalAlbum,_cancel:&'a Notify)->BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {
+        Box::pin(async {Err(ProviderError::CircuitOpen(Duration::from_secs(21600)))})
+    }
+}
+#[test]
+fn continuous_unresolved_quick_album_hands_off_to_deep_during_outage() {
+    let dir=temp_dir("continuous-independent-deep");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','Unknown Artist',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES('t','r','m',?1,'Roja',?2,'track.wav',100,1,'Song','Unknown Artist','Roja',5.0,'WAV',1,CURRENT_TIMESTAMP)",params![dir.to_string_lossy(),dir.join("track.wav").to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO enrichment_album_state(release_id,status) VALUES('r','pending')",[]).unwrap();
+    let gates=Arc::new(GateRegistry::new());
+    let gate=EnrichmentIdleGate::new(gates.clone());
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![Arc::new(AlwaysDeferredAlbum)];
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    gates.set_pass(true,false);
+    assert!(!rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None)));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='r'",[],|r|r.get::<_,String>(0)).unwrap(),"pending");
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=0 WHERE strategy='album_lookup'",[]).unwrap();
+    let job=super::schedule::claim_deep_album(&mut conn,epoch_secs()).unwrap().unwrap();
+    gates.set_pass(false,true);
+    gate.set_test_idle_elapsed(super::schedule::EXPENSIVE_IDLE_MS+1000);
+    rt.block_on(super::worker::process_text_enrichment_album_inner(&mut conn,"r",&providers,&gate,None,Some(&job)));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='r'",[],|r|r.get::<_,String>(0)).unwrap(),"needs_review");
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,String>(0)).unwrap(),"pending");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE pass='quick' AND status='pending'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE pass='deep' AND provider='musicbrainz' AND status='pending'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    drop(conn);
+    drop(db);
+    let _=std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continuous_upgrade_promotes_existing_blocked_album_without_resetting_provider() {
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO enrichment_album_state(release_id,status,raw_signature,next_retry_at) VALUES('r','pending','sig',999999)",[]).unwrap();
+    conn.execute("INSERT INTO enrichment_jobs(release_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES('r','album_metadata','quick','provider_album_lookup','musicbrainz',10,'pending',999999,'sig:0:standard',1,1000)",[]).unwrap();
+    assert!(super::schedule::repair_album_handoff_batch(&mut conn,2000).unwrap());
+    assert!(super::schedule::claim_deep_album(&mut conn,2000).unwrap().is_some());
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz'",[],|r|r.get::<_,i64>(0)).unwrap(),999999);
+    assert!(super::schedule::repair_album_handoff_batch(&mut conn,2001).unwrap());
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+}
+
+#[test]
+fn apple_exact_recording_identity_is_independently_auto_applied() {
+    let album=LocalAlbum {
+        title:"Roja".into(), artist:"A. R. Rahman".into(),
+        tracks:vec![sample_local_track("t",1,"Chinna Chinna Aasai","Unknown Artist",295.0)],
+        ..Default::default()
+    };
+    let track=&album.tracks[0];
+    let hit=RecordingCandidate {
+        provider:"apple_music".into(), recording_id:"123456789".into(),
+        title:"Chinna Chinna Aasai".into(), artist:"Minmini".into(),
+        artist_provenance:CreditProvenance::ExplicitTrack, structured_credits:Vec::new(),
+        duration_secs:Some(294.0), release_titles:vec!["Roja (Original Motion Picture Soundtrack)".into()],
+        score:90,
+    };
+    let decision=evaluate_recording_candidates_for_track(&album,track,None,&[hit.clone()],true);
+    // The general album gate requires a matching album too; use the exact
+    // storefront title on the local album when checking this policy.
+    let mut exact_album=album.clone();
+    exact_album.title="Roja (Original Motion Picture Soundtrack)".into();
+    let decide=|candidate:RecordingCandidate|evaluate_recording_candidates_for_track(&exact_album,&exact_album.tracks[0],None,&[candidate],true);
+    assert_eq!(decide(hit.clone()).outcome,TrackResolutionOutcome::ResolvedAuto);
+    assert_eq!(decide(hit.clone()).confidence,0.94);
+    assert_eq!(decide(hit.clone()).provider.as_deref(),Some("apple_music"));
+    // Depending on the existing soundtrack-title matcher, the shorthand
+    // album may also pass. The new rule never bypasses that general gate.
+    assert_ne!(decision.outcome,TrackResolutionOutcome::NeedsReview);
+    let mut weak=hit.clone(); weak.duration_secs=Some(298.0);
+    assert_eq!(decide(weak).outcome,TrackResolutionOutcome::NeedsReview);
+    let mut weak=hit.clone(); weak.artist_provenance=CreditProvenance::ReleaseInferred;
+    assert_ne!(decide(weak).outcome,TrackResolutionOutcome::ResolvedAuto);
+    let mut weak=hit.clone(); weak.artist="A. R. Rahman".into();
+    assert_ne!(decide(weak).outcome,TrackResolutionOutcome::ResolvedAuto);
+    let mut weak=hit.clone(); weak.release_titles=vec!["Different Album".into()];
+    assert_ne!(decide(weak).outcome,TrackResolutionOutcome::ResolvedAuto);
+    let mut weak=hit.clone(); weak.title="Chinna Chinna Aasae".into();
+    assert_ne!(decide(weak).outcome,TrackResolutionOutcome::ResolvedAuto);
+    let mut conflict=hit.clone(); conflict.artist="Sujatha".into(); conflict.recording_id="123456790".into();
+    assert_eq!(evaluate_recording_candidates_for_track(&exact_album,&exact_album.tracks[0],None,&[hit.clone(),conflict],true).outcome,TrackResolutionOutcome::NeedsReview);
+    let mut duplicate=exact_album.clone(); duplicate.tracks.push(sample_local_track("other",2,"Chinna Chinna Aasai","Unknown Artist",295.0));
+    assert_eq!(evaluate_recording_candidates_for_track(&duplicate,&duplicate.tracks[0],None,&[hit],true).outcome,TrackResolutionOutcome::NeedsReview);
+}
+
+struct StrongAppleTrackProvider;
+impl MetadataProvider for StrongAppleTrackProvider {
+    fn name(&self)->&'static str {"apple_music"}
+    fn supports_recording_search(&self)->bool {true}
+    fn lookup_album<'a>(&'a self,_:&'a LocalAlbum,_:&'a Notify)->BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {
+        Box::pin(async {Ok(Vec::new())})
+    }
+    fn search_recordings_by_evidence<'a>(&'a self,title:&'a str,album:Option<&'a str>,_:Option<&'a str>,duration:f64,_:&'a Notify)->BoxFuture<'a,Result<Vec<RecordingCandidate>,ProviderError>> {
+        Box::pin(async move {Ok(vec![RecordingCandidate {
+            provider:"apple_music".into(),recording_id:"123456789".into(),title:title.into(),artist:"Minmini".into(),
+            artist_provenance:CreditProvenance::ExplicitTrack,structured_credits:Vec::new(),
+            duration_secs:Some(duration),release_titles:vec![album.unwrap_or("").into()],score:90,
+        }])})
+    }
+}
+
+#[test]
+fn continuous_strong_apple_track_resolves_without_musicbrainz() {
+    let dir=temp_dir("continuous-independent-apple");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES('t','r','m',?1,'Roja',?2,'track.wav',100,1,'Transient Track','Unknown Artist','Roja',295.0,'WAV',1,CURRENT_TIMESTAMP)",params![dir.to_string_lossy(),dir.join("track.wav").to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES('t','r','pending')",[]).unwrap();
+    let gates=Arc::new(GateRegistry::new());
+    let gate=EnrichmentIdleGate::new(gates.clone());
+    gates.set_pass(false,true);
+    gate.set_test_idle_elapsed(super::schedule::DEEP_IDLE_MS+1000);
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![Arc::new(StepB2MockProvider{transient_left:AtomicUsize::new(1)}),Arc::new(StrongAppleTrackProvider)];
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t","r",&providers,None,&gate,true,Some(&dir))));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='t'",[],|r|r.get::<_,String>(0)).unwrap(),"resolved_auto");
+    assert_eq!(conn.query_row("SELECT value_text FROM metadata_overlays WHERE entity_id='t' AND field_name='track_artist'",[],|r|r.get::<_,String>(0)).unwrap(),"Minmini");
+    assert_eq!(conn.query_row("SELECT provider FROM metadata_overlays WHERE entity_id='t' AND field_name='track_artist'",[],|r|r.get::<_,String>(0)).unwrap(),"apple_music");
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE track_id='t' AND strategy='recording_search' AND provider='musicbrainz'",[],|r|r.get::<_,String>(0)).unwrap(),"superseded");
+    drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
+}
+
+struct StrongAppleAlbumProvider(AtomicUsize);
+impl MetadataProvider for StrongAppleAlbumProvider {
+    fn name(&self)->&'static str {"apple_music"}
+    fn lookup_album<'a>(&'a self,_:&'a LocalAlbum,_:&'a Notify)->BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {
+        self.0.fetch_add(1,Ordering::SeqCst);
+        Box::pin(async {Ok(vec![CandidateAlbum {
+            provider:"apple_music".into(),external_release_id:"123".into(),album:"Roja".into(),
+            artist:"A. R. Rahman".into(),is_va:false,year:Some(1992),original_year:Some(1992),
+            mediums:1,composer:None,genre:Some("Soundtrack".into()),artwork_url:None,
+            tracks:vec![sample_cand_track(1,"Chinna Chinna Aasai","Minmini",300.0),sample_cand_track(2,"Pudhu Vellai Mazhai","Sujatha",300.0),sample_cand_track(3,"Kaadhal Rojave","S. P. Balasubrahmanyam",300.0)],
+        }])})
+    }
+}
+struct DeferredThenAvailableMb(AtomicUsize);
+impl MetadataProvider for DeferredThenAvailableMb {
+    fn name(&self)->&'static str {"musicbrainz"}
+    fn lookup_album<'a>(&'a self,_:&'a LocalAlbum,_:&'a Notify)->BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {
+        Box::pin(async move {if self.0.fetch_add(1,Ordering::SeqCst)==0 {Err(ProviderError::RetryLater(Duration::from_secs(21600)))} else {Ok(Vec::new())}})
+    }
+}
+
+#[test]
+fn continuous_apple_album_auto_applied_keeps_sibling_retry_eligible() {
+    let dir=temp_dir("continuous-apple-album-auto");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','Unknown Artist',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    for (id,title,num) in [("t1","Chinna Chinna Aasai",1),("t2","Pudhu Vellai Mazhai",2),("t3","Kaadhal Rojave",3)] {
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES(?1,'r','m',?2,'Roja',?3,?1,100,1,?4,'Unknown Artist','Roja',?5,1,300.0,'WAV',1,CURRENT_TIMESTAMP)",params![id,dir.to_string_lossy(),dir.join(id).to_string_lossy(),title,num]).unwrap();
+    }
+    seed_pending_albums_and_artwork(&conn).unwrap();
+    let gates=Arc::new(GateRegistry::new());
+    let gate=EnrichmentIdleGate::new(gates.clone());
+    gates.set_pass(true,false);
+    let apple=Arc::new(StrongAppleAlbumProvider(AtomicUsize::new(0)));
+    let mb=Arc::new(DeferredThenAvailableMb(AtomicUsize::new(0)));
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![apple.clone(),mb.clone()];
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None)));
+    let (status,due):(String,i64)=conn.query_row("SELECT status,next_retry_at FROM enrichment_album_state WHERE release_id='r'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(status,"auto_applied");
+    assert!(due>epoch_secs());
+    assert_eq!(super::worker::next_pending_album(&conn,false),None);
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE provider='musicbrainz' AND status='pending'",[]).unwrap();
+    conn.execute("UPDATE enrichment_album_state SET next_retry_at=1 WHERE release_id='r'",[]).unwrap();
+    assert_eq!(super::worker::next_pending_album(&conn,false).as_deref(),Some("r"));
+    rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None));
+    assert_eq!(apple.0.load(Ordering::SeqCst),1);
+    assert_eq!(mb.0.load(Ordering::SeqCst),2);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='r'",[],|r|r.get::<_,String>(0)).unwrap(),"auto_applied");
+    assert_eq!(super::worker::next_pending_album(&conn,false),None);
+    drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
+}
+
+struct ReviewAppleTrackProvider;
+impl MetadataProvider for ReviewAppleTrackProvider {
+    fn name(&self)->&'static str {"apple_music"}
+    fn supports_recording_search(&self)->bool {true}
+    fn lookup_album<'a>(&'a self,_:&'a LocalAlbum,_:&'a Notify)->BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {Box::pin(async {Ok(Vec::new())})}
+    fn search_recordings_by_evidence<'a>(&'a self,title:&'a str,album:Option<&'a str>,_:Option<&'a str>,duration:f64,_:&'a Notify)->BoxFuture<'a,Result<Vec<RecordingCandidate>,ProviderError>> {
+        Box::pin(async move {Ok(vec![RecordingCandidate{provider:"apple_music".into(),recording_id:"123456789".into(),title:title.into(),artist:"Minmini".into(),artist_provenance:CreditProvenance::ExplicitTrack,structured_credits:Vec::new(),duration_secs:Some(duration+3.0),release_titles:vec![album.unwrap_or("").into()],score:90}])})
+    }
+}
+struct RetryThenCorroborateTrack(AtomicUsize);
+impl MetadataProvider for RetryThenCorroborateTrack {
+    fn name(&self)->&'static str {"musicbrainz"}
+    fn supports_recording_search(&self)->bool {true}
+    fn lookup_album<'a>(&'a self,_:&'a LocalAlbum,_:&'a Notify)->BoxFuture<'a,Result<Vec<CandidateAlbum>,ProviderError>> {Box::pin(async {Ok(Vec::new())})}
+    fn search_recordings_by_evidence<'a>(&'a self,title:&'a str,album:Option<&'a str>,_:Option<&'a str>,duration:f64,_:&'a Notify)->BoxFuture<'a,Result<Vec<RecordingCandidate>,ProviderError>> {
+        Box::pin(async move {if self.0.fetch_add(1,Ordering::SeqCst)==0 {Err(ProviderError::RetryLater(Duration::from_secs(21600)))} else {Ok(vec![RecordingCandidate{provider:"musicbrainz".into(),recording_id:"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),title:title.into(),artist:"Minmini".into(),artist_provenance:CreditProvenance::ExplicitRecording,structured_credits:Vec::new(),duration_secs:Some(duration),release_titles:vec![album.unwrap_or("").into()],score:100}])}})
+    }
+}
+
+#[test]
+fn continuous_review_track_visible_before_and_after_expensive_idle_and_promoted_on_retry() {
+    let dir=temp_dir("continuous-visible-review-track");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,duration_secs,format,is_online,created_at) VALUES('t','r','m',?1,'Roja',?2,'track.wav',100,1,'Chinna Chinna Aasai','Unknown Artist','Roja',295.0,'WAV',1,CURRENT_TIMESTAMP)",params![dir.to_string_lossy(),dir.join("track.wav").to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status) VALUES('t','r','pending')",[]).unwrap();
+    let gates=Arc::new(GateRegistry::new()); let gate=EnrichmentIdleGate::new(gates.clone());
+    gates.set_pass(false,true); gate.set_test_idle_elapsed(super::schedule::DEEP_IDLE_MS+1000);
+    let mb=Arc::new(RetryThenCorroborateTrack(AtomicUsize::new(0)));
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![Arc::new(ReviewAppleTrackProvider),mb.clone()];
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t","r",&providers,None,&gate,true,Some(&dir))));
+    let read=|c:&rusqlite::Connection|c.query_row("SELECT status,proposal_json,next_retry_at FROM enrichment_track_state WHERE track_id='t'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?))).unwrap();
+    let (status,proposal,due)=read(&conn);
+    assert_eq!(status,"needs_review"); assert!(proposal.contains("Minmini")); assert!(due>epoch_secs());
+    assert_eq!(super::worker::next_pending_track(&conn),None);
+    gate.set_test_idle_elapsed(super::schedule::EXPENSIVE_IDLE_MS+1000);
+    assert!(!rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t","r",&providers,None,&gate,true,Some(&dir))));
+    assert_eq!(read(&conn).0,"needs_review"); assert_eq!(read(&conn).1,proposal);
+    assert_eq!(mb.0.load(Ordering::SeqCst),1);
+    // Force due only inside the disposable fixture; provider job and parent both remain live.
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE provider='musicbrainz' AND status='pending'",[]).unwrap();
+    conn.execute("UPDATE enrichment_track_state SET next_retry_at=1 WHERE track_id='t'",[]).unwrap();
+    assert_eq!(super::worker::next_pending_track(&conn),Some(("t".into(),"r".into())));
+    assert!(rt.block_on(process_track_artist_resolution_with_acoustid(&mut conn,"t","r",&providers,None,&gate,true,Some(&dir))));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_track_state WHERE track_id='t'",[],|r|r.get::<_,String>(0)).unwrap(),"resolved_auto");
+    assert_eq!(mb.0.load(Ordering::SeqCst),2);
+    drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continuous_review_album_visible_during_quick_and_deep_handoff_preserves_retry() {
+    let dir=temp_dir("continuous-visible-review-album");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock(); ensure_schema(&conn).unwrap();
+    conn.execute("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Local',?1,'local','native',CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    conn.execute("INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,release_year,created_at) VALUES('r','Roja',?1,'Roja','A. R. Rahman',1992,CURRENT_TIMESTAMP)",params![dir.to_string_lossy()]).unwrap();
+    for (id,title,artist,num) in [("t1","Chinna Chinna Aasai","Minmini",1),("t2","Pudhu Vellai Mazhai","Sujatha",2)] {
+        conn.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,is_online,created_at) VALUES(?1,'r','m',?2,'Roja',?3,?1,100,1,?4,?5,'Roja',?6,1,300.0,'WAV',1,CURRENT_TIMESTAMP)",params![id,dir.to_string_lossy(),dir.join(id).to_string_lossy(),title,artist,num]).unwrap();
+    }
+    seed_pending_albums_and_artwork(&conn).unwrap();
+    let gates=Arc::new(GateRegistry::new()); let gate=EnrichmentIdleGate::new(gates.clone());
+    gates.set_pass(true,false);
+    let apple=Arc::new(StrongAppleAlbumProvider(AtomicUsize::new(0)));
+    let mb=Arc::new(DeferredThenAvailableMb(AtomicUsize::new(0)));
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![apple.clone(),mb.clone()];
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None));
+    let (status,proposal,vetoes):(String,String,String)=conn.query_row("SELECT status,proposal_json,vetoes_json FROM enrichment_album_state WHERE release_id='r'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(status,"needs_review"); assert!(proposal.contains("apple_music")); assert!(!vetoes.is_empty());
+    let mb_due:i64=conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz' AND pass='quick'",[],|r|r.get(0)).unwrap();
+    assert!(mb_due>epoch_secs());
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE strategy='album_lookup'",[]).unwrap();
+    let job=super::schedule::claim_deep_album(&mut conn,epoch_secs()).unwrap().unwrap();
+    gates.set_pass(false,true); gate.set_test_idle_elapsed(super::schedule::DEEP_IDLE_MS+1000);
+    rt.block_on(super::worker::process_text_enrichment_album_inner(&mut conn,"r",&providers,&gate,None,Some(&job)));
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='r'",[],|r|r.get::<_,String>(0)).unwrap(),"needs_review");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE pass='quick' AND status IN ('pending','completed','leased')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_job_evidence e JOIN enrichment_jobs j ON j.job_id=e.job_id WHERE j.pass='quick'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz' AND pass='deep'",[],|r|r.get::<_,i64>(0)).unwrap(),mb_due);
+    assert_eq!(mb.0.load(Ordering::SeqCst),1);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,String>(0)).unwrap(),"pending");
+    drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
+}
+#[test]
+fn continuous_orphan_reaper_preserves_reconsidered_and_pending_jobs() {
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    let now=epoch_secs();
+    for (id,status,retry,signature) in [
+        ("terminal","needs_review",0,"sig"),
+        ("active","pending",now+800,"sig"),
+        ("reopened","no_match",0,"sig"),
+        ("locked","user_locked",0,"sig"),
+        ("changed","pending",now+800,"new"),
+    ] {
+        conn.execute("INSERT INTO enrichment_album_state(release_id,status,next_retry_at,raw_signature) VALUES(?1,?2,?3,?4)",params![id,status,retry,signature]).unwrap();
+        conn.execute("INSERT INTO enrichment_jobs(release_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,'album_metadata','quick','provider_album_lookup','musicbrainz',1,'completed',?2,'sig:v1',1,?3)",params![id,now+800,now]).unwrap();
+        let jid=conn.last_insert_rowid();
+        conn.execute("INSERT INTO enrichment_job_evidence(job_id,candidates_json) VALUES(?1,'[]')",[jid]).unwrap();
+    }
+    conn.execute("INSERT INTO enrichment_jobs(release_id,field,pass,strategy,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES('reopened','album_metadata','deep','album_lookup',1,'pending',?1,'sig',1,?2)",params![now+800,now]).unwrap();
+    assert_eq!(super::schedule::reap_orphan_provider_jobs(&mut conn,now).unwrap(),3);
+    let jobs:Vec<String>=conn.prepare("SELECT release_id FROM enrichment_jobs WHERE provider='musicbrainz' AND status='completed' ORDER BY release_id").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    assert_eq!(jobs,vec!["active","reopened"]);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_job_evidence",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+}
+#[test]
+fn continuous_provider_recovery_wakes_one_legacy_job_and_parent_after_gate_deadline() {
+    use super::schedule::{wake_provider_recovery,claim_deep_album,claim_provider_album,claim_provider_search,finish_provider_album,ProviderAlbumAdmission::*};
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    conn.execute_batch("CREATE TABLE tracks(id TEXT PRIMARY KEY,release_id TEXT,is_online INTEGER);").unwrap();
+    let now=10000i64;
+    let later=now+21600;
+    conn.execute("INSERT INTO enrichment_provider_state VALUES('musicbrainz',?1,5,0,150,348,29)",[now]).unwrap();
+    for (id,status,online,signature) in [("album","needs_review",1,"sig"),("track","needs_review",1,"sig"),("terminal","needs_review",1,"sig"),("locked","user_locked",1,"sig"),("offline","pending",0,"sig"),("stale","pending",1,"new"),("transient","pending",1,"sig")] {
+        conn.execute("INSERT INTO tracks VALUES(?1,?1,?2)",params![id,online]).unwrap();
+        let due=if id=="terminal"{0}else{later};
+        conn.execute("INSERT INTO enrichment_album_state(release_id,status,raw_signature,next_retry_at) VALUES(?1,?2,?3,?4)",params![id,status,signature,due]).unwrap();
+    }
+    conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status,next_retry_at) VALUES('track','track','needs_review',?1)",[later]).unwrap();
+    conn.execute("INSERT INTO enrichment_jobs(release_id,field,pass,strategy,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES('album','album_metadata','deep','album_lookup',20,'pending',?1,'sig',1,?2)",params![later,now-10]).unwrap();
+    let Ready(album)=claim_provider_album(&mut conn,"album","musicbrainz","deep","sig:0:standard",now-10).unwrap() else {panic!()};
+    let Ready(track)=claim_provider_search::<RecordingCandidate>(&mut conn,"track","track","track_artist","recording_search","musicbrainz","deep","sig:0:standard:",now-10).unwrap() else {panic!()};
+    // Simulate jobs persisted by the older release with excessively long deadlines.
+    for (id,due) in [(album.id,later),(track.id,later+1)] {
+        conn.execute("UPDATE enrichment_jobs SET status='pending',lease_expiry=0,next_attempt_at=?2,last_error='rate_limited',deferrals=20 WHERE job_id=?1",params![id,due]).unwrap();
+    }
+    for id in ["terminal","locked","offline","stale","transient"] {
+        let Ready(j)=claim_provider_album(&mut conn,id,"musicbrainz","quick","sig:0:standard",now-10).unwrap() else {panic!()};
+        conn.execute("UPDATE enrichment_jobs SET status='pending',lease_expiry=0,next_attempt_at=?2,last_error=?3 WHERE job_id=?1",params![j.id,later-1,if id=="transient"{"transient"}else{"circuit_open"}]).unwrap();
+    }
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now-1,true,||true).unwrap());
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,true,||false).unwrap());
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,false,||true).unwrap());
+    conn.execute("INSERT INTO enrichment_provider_dispatch_fence VALUES('musicbrainz',?1,150)",[now+60]).unwrap();
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,true,||true).unwrap());
+    conn.execute("DELETE FROM enrichment_provider_dispatch_fence",[]).unwrap();
+    assert!(wake_provider_recovery(&mut conn,"musicbrainz",now,true,||true).unwrap());
+    // Only one job and its parent are accelerated; repeated wake before claim is a no-op.
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now,true,||true).unwrap());
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[track.id],|r|r.get::<_,i64>(0)).unwrap(),later+1);
+    let parent=claim_deep_album(&mut conn,now).unwrap().unwrap();
+    assert_eq!(parent.release_id,"album");
+    let Ready(probe)=claim_provider_album(&mut conn,"album","musicbrainz","deep","sig:0:standard",now).unwrap() else {panic!()};
+    // A failed probe extends the provider deadline; the remaining track cannot wake early.
+    conn.execute("UPDATE enrichment_provider_state SET deadline=?1 WHERE provider='musicbrainz'",[now+300]).unwrap();
+    assert!(finish_provider_album(&mut conn,probe,now,&Err::<Vec<CandidateAlbum>,_>(ProviderError::RetryLater(Duration::from_secs(60)))).unwrap());
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[probe.id],|r|r.get::<_,i64>(0)).unwrap(),now+300);
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now+299,true,||true).unwrap());
+    // Simulate recovery by the existing gate; only deferred eligible work resumes.
+    conn.execute("UPDATE enrichment_jobs SET status='completed' WHERE job_id=?1",[probe.id]).unwrap();
+    conn.execute("UPDATE enrichment_provider_state SET deadline=?1,failures=0 WHERE provider='musicbrainz'",[now+300]).unwrap();
+    assert!(wake_provider_recovery(&mut conn,"musicbrainz",now+300,true,||true).unwrap());
+    assert_eq!(conn.query_row("SELECT next_retry_at FROM enrichment_track_state WHERE track_id='track'",[],|r|r.get::<_,i64>(0)).unwrap(),now+300);
+    assert!(!wake_provider_recovery(&mut conn,"musicbrainz",now+300,true,||true).unwrap());
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE provider='musicbrainz' AND next_attempt_at=?1",[later-1],|r|r.get::<_,i64>(0)).unwrap(),5);
+}
+
+#[test]
+fn continuous_rate_limit_uses_provider_deadline_not_legacy_deferral_count() {
+    use super::schedule::{claim_provider_album,finish_provider_album,ProviderAlbumAdmission::*};
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    let now=1000;
+    let Ready(lease)=claim_provider_album(&mut conn,"r","musicbrainz","quick","sig",now).unwrap() else {panic!()};
+    conn.execute("UPDATE enrichment_jobs SET deferrals=20 WHERE job_id=?1",[lease.id]).unwrap();
+    conn.execute("INSERT INTO enrichment_provider_state VALUES('musicbrainz',?1,5,0,1,0,0)",[now+120]).unwrap();
+    assert!(finish_provider_album(&mut conn,lease,now,&Err::<Vec<CandidateAlbum>,_>(ProviderError::RetryLater(Duration::from_secs(90)))).unwrap());
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get::<_,i64>(0)).unwrap(),now+120);
+    let Ready(retry)=claim_provider_album(&mut conn,"r","musicbrainz","quick","sig",now+120).unwrap() else {panic!()};
+    assert!(finish_provider_album(&mut conn,retry,now+120,&Err::<Vec<CandidateAlbum>,_>(ProviderError::Transient("genuine failure".into()))).unwrap());
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get::<_,i64>(0)).unwrap(),now+120+86400);
 }

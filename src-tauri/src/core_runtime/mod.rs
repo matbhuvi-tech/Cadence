@@ -894,7 +894,7 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             }
         }
         if scanned_completed {
-            self.idle_gate.wake();
+            self.idle_gate.catalogue_changed();
         }
         if !self.curate_worker_active && !self.music_read_only && self.curate_pending {
             self.execute_pending_curate_jobs_at(now).map_err(|e|RuntimeError::Database(format!("{e:?}")))?;

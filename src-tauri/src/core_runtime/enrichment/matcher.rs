@@ -1690,7 +1690,47 @@ pub fn evaluate_recording_candidates_for_track(
 
     let group = groups.into_values().next().unwrap();
     let rep = group.iter().max_by_key(|c| c.score).copied().unwrap();
-    let confidence = if group.len() >= 2 { 0.94 } else { 0.89 };
+    // Multiple Apple storefront/edition results are not independent
+    // corroboration. Preserve the existing MusicBrainz evidence rule.
+    let apple_count = group.iter().filter(|c| c.provider == "apple_music").count();
+    let corroborating_count = group.len() - apple_count + usize::from(apple_count > 0);
+    // A single authoritative Apple song can be independently sufficient when
+    // the recording identity is tight. The iTunes result's synthetic score is
+    // not a confidence measure; use actual title, album, duration and credit.
+    // Keep edition copies from counting as independent corroboration.
+    let exact_text = |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let album_identity = |value: &str| {
+        let normalized = exact_text(value);
+        for suffix in [" (original motion picture soundtrack)", " (soundtrack)", " (ost)",
+                       " - original motion picture soundtrack", " - soundtrack", " - ost"] {
+            if let Some(base) = normalized.strip_suffix(suffix) {
+                return base.trim().to_owned();
+            }
+        }
+        normalized
+    };
+    let local_title = exact_text(&local_track.title);
+    let local_release = album_identity(&local_album.title);
+    let unique_local_title = local_album.tracks.iter().filter(|t| exact_text(&t.title)==local_title).count() == 1;
+    let strong_apple = if album_non_placeholder && !local_release.is_empty() && unique_local_title
+        && !local_album.is_compilation && !local_track.is_compilation && !local_album.folder_evidence_mode
+        && is_missing_track_artist(&local_track.artist) {
+        group.iter().copied().find(|cand| {
+            cand.provider == "apple_music"
+                && cand.recording_id.parse::<u64>().is_ok_and(|id| id > 0)
+                && cand.artist_provenance == CreditProvenance::ExplicitTrack
+                && !is_va_artist(&cand.artist)
+                && exact_text(&cand.title) == local_title
+                && cand.duration_secs.is_some_and(|d| (d-local_track.duration_secs).abs() <= 2.0)
+                && cand.release_titles.iter().any(|title| album_identity(title)==local_release)
+                && !norm_album_artist.as_ref().is_some_and(|artist| *artist == crate::db::DbOperations::normalize_artist_alias(&cand.artist))
+                && !local_track.album_artist.as_deref().filter(|artist| !is_placeholder_value(artist) && !is_va_artist(artist))
+                    .is_some_and(|artist| crate::db::DbOperations::normalize_artist_alias(artist) == crate::db::DbOperations::normalize_artist_alias(&cand.artist))
+        })
+    } else { None };
+    let confidence = if corroborating_count >= 2 || strong_apple.is_some() { 0.94 } else { 0.89 };
+    // Record the actual evidence source for the single-provider decision.
+    let rep = if corroborating_count < 2 { strong_apple.unwrap_or(rep) } else { rep };
     let (outcome, reason_code) = if !strict_holdout || confidence >= 0.92 {
         (TrackResolutionOutcome::ResolvedAuto, None)
     } else {

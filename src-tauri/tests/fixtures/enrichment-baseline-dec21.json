@@ -1,0 +1,23 @@
+{
+  "releases": 899,
+  "tracks": 5943,
+  "albumStates": {
+    "auto_applied": 172,
+    "needs_review": 565,
+    "no_match": 129,
+    "user_locked": 33
+  },
+  "trackStates": {
+    "needs_review": 129,
+    "no_match": 853,
+    "resolved_auto": 941,
+    "unsupported_format": 8,
+    "user_locked": 62
+  },
+  "historicalTransientMisses": 726,
+  "affectedReleases": 172,
+  "rateBreakerMisses": 726,
+  "genuineAcoustidMisses": 127,
+  "corruptionClusterReleases": 131,
+  "transientMissesInCorruptionCluster": 116
+}

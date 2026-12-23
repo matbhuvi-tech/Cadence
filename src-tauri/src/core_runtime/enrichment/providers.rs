@@ -136,6 +136,7 @@ pub enum ProviderError {
     RetryLater(Duration),
     CircuitOpen(Duration),
     Transient(String),
+    InvalidCredentials,
     Cancelled,
 }
 
@@ -162,6 +163,9 @@ pub trait MetadataProvider: Send + Sync {
         local: &'a LocalAlbum,
         cancel: &'a Notify,
     ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>>;
+
+    fn supports_recording_id_lookup(&self) -> bool { false }
+    fn supports_recording_search(&self) -> bool { false }
 
     fn lookup_recording_by_id<'a>(
         &'a self,
@@ -225,8 +229,13 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|secs| Duration::from_secs(secs.clamp(5, 3600)))
+        .and_then(|s| {
+            let s = s.trim();
+            s.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+                httpdate::parse_http_date(s).ok().map(|date| date.duration_since(std::time::SystemTime::now()).unwrap_or_default())
+            })
+        })
+        .map(|delay| delay.max(Duration::from_secs(5)))
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -257,11 +266,18 @@ pub(crate) fn parse_acoustid_error_json(
     status: reqwest::StatusCode,
     body: &str,
 ) -> ProviderError {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return ProviderError::InvalidCredentials;
+    }
     if let Ok(json) = serde_json::from_str::<Value>(body) {
         if json.get("status").and_then(Value::as_str) == Some("error") {
             if let Some(err) = json.get("error") {
                 let code = err.get("code").and_then(Value::as_i64);
                 let msg = err.get("message").and_then(Value::as_str);
+                if msg.is_some_and(|m| {
+                    let m = m.to_ascii_lowercase();
+                    ["invalid api key", "invalid client key", "invalid application key", "invalid client"].iter().any(|prefix| m.contains(prefix))
+                }) { return ProviderError::InvalidCredentials; }
                 if code == Some(5) {
                     return ProviderError::RetryLater(Duration::from_secs(60));
                 }
@@ -283,13 +299,16 @@ async fn gated_send_request(
     req: reqwest::RequestBuilder,
     cancel: &Notify,
 ) -> Result<(u64, reqwest::Response), ProviderError> {
+    let cancelled = cancel.notified();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
     let (pace_wait, gen) = gates
         .try_acquire_at(provider, Instant::now())
         .map_err(ProviderError::CircuitOpen)?;
     if !pace_wait.is_zero() {
         tokio::select! {
             biased;
-            _ = cancel.notified() => {
+            _ = &mut cancelled => {
                 gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
                 return Err(ProviderError::Cancelled);
             }
@@ -299,16 +318,20 @@ async fn gated_send_request(
 
     let resp = tokio::select! {
         biased;
-        _ = cancel.notified() => {
+        _ = &mut cancelled => {
             gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
             return Err(ProviderError::Cancelled);
         }
-        res = req.send() => {
+        res = async {
+            if !gates.begin_dispatch(provider) { return Err(ProviderError::CircuitOpen(Duration::from_secs(60))); }
+            req.send().await.map_err(|e| ProviderError::Transient(e.to_string()))
+        } => {
             match res {
                 Ok(r) => r,
                 Err(e) => {
-                    gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
-                    return Err(ProviderError::Transient(e.to_string()));
+                    let outcome = if matches!(e, ProviderError::CircuitOpen(_)) { GateOutcome::Cancelled } else { GateOutcome::TransientError };
+                    gates.record_at(provider, gen, outcome, Instant::now());
+                    return Err(e);
                 }
             }
         }
@@ -360,6 +383,16 @@ async fn read_gated_json_body(
             }
         }
     };
+    if provider == "acoustid" && json.get("status").and_then(Value::as_str) == Some("error") {
+        let err = parse_acoustid_error_json(reqwest::StatusCode::OK, &json.to_string());
+        let outcome = match &err {
+            ProviderError::RetryLater(delay) => GateOutcome::RetryLater(*delay),
+            ProviderError::InvalidCredentials => GateOutcome::Cancelled,
+            _ => GateOutcome::TransientError,
+        };
+        gates.record_at(provider, gen, outcome, Instant::now());
+        return Err(err);
+    }
     gates.record_at(provider, gen, GateOutcome::Success, Instant::now());
     Ok(json)
 }
@@ -372,9 +405,15 @@ async fn gated_get_json(
     query: &[(&str, String)],
     cancel: &Notify,
 ) -> Result<Value, ProviderError> {
+    use sha2::{Digest,Sha256};
+    let key=format!("{:x}",Sha256::digest(serde_json::to_vec(&(url,query)).unwrap_or_default()));
+    if let Some(cached)=gates.cached_album_request(provider,&key)? {
+        return cached.ok_or(ProviderError::NotFound);
+    }
     let (gen, resp) =
         gated_send_request(gates, provider, client.get(url).query(query), cancel).await?;
     if let Some(err) = handle_common_http_status(gates, provider, gen, &resp) {
+        if err==ProviderError::NotFound {gates.checkpoint_album_request(provider,&key,None)?;}
         return Err(err);
     }
     let status = resp.status();
@@ -382,7 +421,9 @@ async fn gated_get_json(
         gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
         return Err(ProviderError::Transient(format!("HTTP {status}")));
     }
-    read_gated_json_body(gates, provider, gen, resp, cancel).await
+    let value=read_gated_json_body(gates, provider, gen, resp, cancel).await?;
+    gates.checkpoint_album_request(provider,&key,Some(&value))?;
+    Ok(value)
 }
 
 async fn gated_post_form_json(
@@ -432,6 +473,8 @@ async fn gated_post_form_json(
         let err = parse_acoustid_error_json(status, &body_text);
         if let ProviderError::RetryLater(delay) = &err {
             gates.record_at(provider, gen, GateOutcome::RetryLater(*delay), Instant::now());
+        } else if err == ProviderError::InvalidCredentials {
+            gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
         } else {
             gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
         }
@@ -440,43 +483,14 @@ async fn gated_post_form_json(
     read_gated_json_body(gates, provider, gen, resp, cancel).await
 }
 
-async fn gated_get_bytes(
+pub(super) async fn gated_get_bytes(
     client: &Client,
     gates: &GateRegistry,
     provider: &str,
     url: &str,
     cancel: &Notify,
 ) -> Result<Vec<u8>, ProviderError> {
-    let (pace_wait, gen) = gates
-        .try_acquire_at(provider, Instant::now())
-        .map_err(ProviderError::CircuitOpen)?;
-    if !pace_wait.is_zero() {
-        tokio::select! {
-            biased;
-            _ = cancel.notified() => {
-                gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
-                return Err(ProviderError::Cancelled);
-            }
-            _ = tokio::time::sleep(pace_wait) => {}
-        }
-    }
-
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.notified() => {
-            gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
-            return Err(ProviderError::Cancelled);
-        }
-        res = client.get(url).send() => {
-            match res {
-                Ok(r) => r,
-                Err(e) => {
-                    gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
-                    return Err(ProviderError::Transient(e.to_string()));
-                }
-            }
-        }
-    };
+    let (gen, mut resp) = gated_send_request(gates, provider, client.get(url), cancel).await?;
 
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
@@ -501,28 +515,38 @@ async fn gated_get_bytes(
         }
     }
 
-    let bytes = tokio::select! {
-        biased;
-        _ = cancel.notified() => {
-            gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
-            return Err(ProviderError::Cancelled);
-        }
-        raw = resp.bytes() => {
-            match raw {
-                Ok(b) => b,
+    let mut bytes = Vec::new();
+    let cancelled = cancel.notified();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = &mut cancelled => {
+                gates.record_at(provider, gen, GateOutcome::Cancelled, Instant::now());
+                return Err(ProviderError::Cancelled);
+            }
+            result = resp.chunk() => match result {
+                Ok(chunk) => chunk,
                 Err(e) => {
                     gates.record_at(provider, gen, GateOutcome::TransientError, Instant::now());
                     return Err(ProviderError::Transient(e.to_string()));
                 }
             }
+        };
+        let Some(chunk) = chunk else { break; };
+        if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            gates.record_at(provider, gen, GateOutcome::NotFound, Instant::now());
+            return Err(ProviderError::NotFound);
         }
-    };
-    if bytes.len() > MAX_IMAGE_BYTES {
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
         gates.record_at(provider, gen, GateOutcome::NotFound, Instant::now());
         return Err(ProviderError::NotFound);
     }
     gates.record_at(provider, gen, GateOutcome::Success, Instant::now());
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn escape_lucene(input: &str) -> String {
@@ -990,6 +1014,8 @@ impl MusicBrainzProvider {
 }
 
 impl MetadataProvider for MusicBrainzProvider {
+    fn supports_recording_id_lookup(&self) -> bool { true }
+    fn supports_recording_search(&self) -> bool { true }
     fn name(&self) -> &'static str {
         "musicbrainz"
     }
@@ -1053,7 +1079,7 @@ impl MetadataProvider for MusicBrainzProvider {
                     })
                     .collect();
                 ranked.sort_by_key(|(k, _)| *k);
-                for (_, id) in ranked.into_iter().take(3) {
+                for (_, id) in ranked.into_iter().take(if self.gates.is_quick_pass() { 2 } else { 3 }) {
                     if seen.insert(id.clone()) {
                         release_ids.push(id);
                     }
@@ -1069,7 +1095,7 @@ impl MetadataProvider for MusicBrainzProvider {
 
             // Fallback query: if primary exact quoted query missed (e.g., transliteration variants like
             // "Vayadhinilae" vs "Vayathinile" or folder-only title without clean artist), retry relaxed title-only Lucene query.
-            let needs_fallback = !is_placeholder_value(&local.title)
+            let needs_fallback = !self.gates.is_quick_pass() && !is_placeholder_value(&local.title)
                 && (out.is_empty()
                     || (local.folder_evidence_mode
                         && out
@@ -1140,7 +1166,7 @@ impl MetadataProvider for MusicBrainzProvider {
             }
 
             // Track-filename song search fallback for folder_evidence mode when album queries miss
-            let needs_song_fallback = local.folder_evidence_mode
+            let needs_song_fallback = !self.gates.is_quick_pass() && local.folder_evidence_mode
                 && (out.is_empty()
                     || (!is_placeholder_value(&local.title)
                         && out
@@ -1413,12 +1439,54 @@ impl AppleMusicProvider {
             ],
             cancel,
         )
-        .await?;
-        Ok(parse_apple_collection_response(collection_id, &json))
+        .await;
+        match json {
+            Ok(json)=>Ok(parse_apple_collection_response(collection_id, &json)),
+            Err(ProviderError::NotFound)=>Ok(None),
+            Err(error)=>Err(error),
+        }
     }
 }
 
+/// Parse explicit track credits only, never infer a singer from the album.
+fn parse_apple_recordings(json: &Value) -> Vec<RecordingCandidate> {
+    let mut seen = HashSet::new();
+    json.get("results").and_then(Value::as_array).into_iter().flatten().filter_map(|row| {
+        if row.get("wrapperType")?.as_str()? != "track" || row.get("kind")?.as_str()? != "song" { return None; }
+        let recording_id = row.get("trackId")?.as_i64()?.to_string();
+        let title = row.get("trackName")?.as_str()?.trim().to_string();
+        let artist = row.get("artistName")?.as_str()?.trim().to_string();
+        let release = row.get("collectionName")?.as_str()?.trim().to_string();
+        let duration = row.get("trackTimeMillis")?.as_u64()? as f64 / 1000.0;
+        if is_placeholder_value(&title) || is_missing_track_artist(&artist) || is_placeholder_value(&release) || duration <= 0.0 { return None; }
+        if !seen.insert(recording_id.clone()) { return None; }
+        Some(RecordingCandidate {
+            provider: "apple_music".into(), recording_id, title, artist,
+            artist_provenance: CreditProvenance::ExplicitTrack,
+            structured_credits: Vec::new(), duration_secs: Some(duration),
+            release_titles: vec![release], score: 90,
+        })
+    }).collect()
+}
+
 impl MetadataProvider for AppleMusicProvider {
+    fn supports_recording_search(&self) -> bool { true }
+
+    fn search_recordings_by_evidence<'a>(
+        &'a self, track_title: &'a str, album_hint: Option<&'a str>,
+        _artist_or_composer_hint: Option<&'a str>, _duration_secs: f64, cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<RecordingCandidate>, ProviderError>> {
+        Box::pin(async move {
+            let term = match album_hint {
+                Some(album) => format!("{} {}", track_title.trim(), album.trim()),
+                None => track_title.trim().to_string(),
+            };
+            let json = gated_get_json(&self.client, &self.gates, "apple_music", "https://itunes.apple.com/search",
+                &[("term",term),("entity","song".into()),("limit","20".into())], cancel).await?;
+            Ok(parse_apple_recordings(&json))
+        })
+    }
+
     fn name(&self) -> &'static str {
         "apple_music"
     }
@@ -1483,7 +1551,7 @@ impl MetadataProvider for AppleMusicProvider {
                     })
                     .collect();
                 scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                for (_, cid) in scored.into_iter().take(3) {
+                for (_, cid) in scored.into_iter().take(if self.gates.is_quick_pass() { 2 } else { 3 }) {
                     if seen.insert(cid) {
                         collection_ids.push(cid);
                     }
@@ -1500,7 +1568,7 @@ impl MetadataProvider for AppleMusicProvider {
             // Title-only fallback search when title+artist missed or produced weak phonetic matches
             let has_artist_in_primary =
                 !is_placeholder_value(&local.artist) && !is_va_artist(&local.artist);
-            let needs_fallback = !is_placeholder_value(&local.title)
+            let needs_fallback = !self.gates.is_quick_pass() && !is_placeholder_value(&local.title)
                 && has_artist_in_primary
                 && (out.is_empty()
                     || out
@@ -1555,7 +1623,7 @@ impl MetadataProvider for AppleMusicProvider {
             }
 
             // Track-filename song search fallback for folder_evidence mode (discovers soundtrack via hit track names)
-            let needs_song_fallback = local.folder_evidence_mode
+            let needs_song_fallback = !self.gates.is_quick_pass() && local.folder_evidence_mode
                 && (out.is_empty()
                     || (!is_placeholder_value(&local.title)
                         && out
@@ -2034,24 +2102,6 @@ impl AcoustIdClient for AcoustIdProvider {
                 cancel,
             )
             .await?;
-            if json.get("status").and_then(Value::as_str) == Some("error") {
-                let code = json
-                    .get("error")
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let msg = json
-                    .get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("AcoustID lookup error");
-                if code == 5 {
-                    return Err(ProviderError::RetryLater(Duration::from_secs(60)));
-                }
-                return Err(ProviderError::Transient(format!(
-                    "AcoustID error {code}: {msg}"
-                )));
-            }
             Ok(parse_acoustid_response(&json))
         })
     }
@@ -2110,4 +2160,109 @@ mod acoustid_client_tests {
             ProviderError::Transient("HTTP 502 Bad Gateway".to_string())
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn apple_recording_search_parses_explicit_credits_only() {
+    let json = serde_json::json!({"results":[
+        {"wrapperType":"track","kind":"song","trackId":42,"trackName":"Song","artistName":"Singer","collectionName":"Film","trackTimeMillis":180000},
+        {"wrapperType":"track","kind":"song","trackId":42,"trackName":"Song","artistName":"Singer","collectionName":"Film","trackTimeMillis":180000},
+        {"wrapperType":"track","kind":"song","trackId":43,"trackName":"Song","collectionName":"Film","trackTimeMillis":180000},
+        {"wrapperType":"track","kind":"music-video","trackId":44,"trackName":"Song","artistName":"Singer","collectionName":"Film","trackTimeMillis":180000}
+    ]});
+    let candidates = parse_apple_recordings(&json);
+    assert_eq!(candidates.len(),1);
+    assert_eq!(candidates[0].recording_id,"42");
+    assert_eq!(candidates[0].artist,"Singer");
+    assert_eq!(candidates[0].artist_provenance,CreditProvenance::ExplicitTrack);
+    assert_eq!(candidates[0].duration_secs,Some(180.0));
+}
+
+#[cfg(test)]
+#[test]
+fn album_http_requests_resume_after_failed_hydration_and_restart() {
+    use crate::core_runtime::enrichment::{schema::{ensure_schema,epoch_secs},schedule::{claim_provider_album,finish_provider_album,ProviderAlbumAdmission},worker::EnrichmentIdleGate};
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    let dir=std::env::temp_dir().join(format!("cadence-album-http-resume-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path=dir.join("test.db");
+    let mut conn=rusqlite::Connection::open(&path).unwrap();
+    ensure_schema(&conn).unwrap();
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base=format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {
+            let mut seen=Vec::new();
+            for i in 0..4 {
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let mut bytes=Vec::new(); let mut chunk=[0u8;1024];
+                while !bytes.windows(4).any(|w|w==b"\r\n\r\n") {
+                    let n=socket.read(&mut chunk).await.unwrap(); if n==0{break;} bytes.extend_from_slice(&chunk[..n]);
+                }
+                let text=String::from_utf8_lossy(&bytes);
+                seen.push(text.lines().next().unwrap_or("").to_owned());
+                let (status,extra,body)=if i==2 {("503 Service Unavailable","Retry-After: 5\r\n","{}")} else if i==0 {("200 OK","","{\"releases\":[\"one\",\"two\"]}")} else {("200 OK","","{\"hydrated\":true}")};
+                let response=format!("HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let client=Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+        let cancel=Notify::new();
+        let search=format!("{base}/search"); let one=format!("{base}/hydrate/one"); let two=format!("{base}/hydrate/two");
+        {
+            let gates=Arc::new(GateRegistry::new()); let idle=Arc::new(EnrichmentIdleGate::new(gates.clone()));
+            gates.attach_journal(rusqlite::Connection::open(&path).unwrap(),&idle).unwrap();
+            let ProviderAlbumAdmission::Ready(lease)=claim_provider_album(&mut conn,"r","musicbrainz","quick","sig:0:standard",epoch_secs()).unwrap() else{panic!()};
+            gates.set_active_provider_job(Some(lease));
+            assert_eq!(gated_get_json(&client,&gates,"musicbrainz",&search,&[],&cancel).await.unwrap()["releases"].as_array().unwrap().len(),2);
+            assert_eq!(gated_get_json(&client,&gates,"musicbrainz",&one,&[],&cancel).await.unwrap()["hydrated"],true);
+            let error=gated_get_json(&client,&gates,"musicbrainz",&two,&[],&cancel).await.unwrap_err();
+            assert!(matches!(error,ProviderError::RetryLater(_)));
+            assert!(finish_provider_album::<CandidateAlbum>(&mut conn,lease,epoch_secs(),&Err(error)).unwrap());
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_album_request_evidence",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+            gates.set_active_provider_job(None);
+        }
+        // Advance virtual persisted deadlines only in the disposable fixture.
+        conn.execute("UPDATE enrichment_jobs SET next_attempt_at=0 WHERE status='pending'",[]).unwrap();
+        conn.execute("UPDATE enrichment_provider_state SET deadline=0 WHERE provider='musicbrainz'",[]).unwrap();
+        let gates=Arc::new(GateRegistry::new()); let idle=Arc::new(EnrichmentIdleGate::new(gates.clone()));
+        gates.attach_journal(rusqlite::Connection::open(&path).unwrap(),&idle).unwrap();
+        let ProviderAlbumAdmission::Ready(lease)=claim_provider_album(&mut conn,"r","musicbrainz","quick","sig:0:standard",epoch_secs()).unwrap() else{panic!()};
+        gates.set_active_provider_job(Some(lease));
+        assert_eq!(gated_get_json(&client,&gates,"musicbrainz",&search,&[],&cancel).await.unwrap()["releases"].as_array().unwrap().len(),2);
+        assert_eq!(gated_get_json(&client,&gates,"musicbrainz",&one,&[],&cancel).await.unwrap()["hydrated"],true);
+        assert_eq!(gated_get_json(&client,&gates,"musicbrainz",&two,&[],&cancel).await.unwrap()["hydrated"],true);
+        idle.set_transport_active(true);
+        assert_eq!(gated_get_json(&client,&gates,"musicbrainz",&search,&[],&cancel).await.unwrap_err(),ProviderError::Cancelled);
+        let seen=tokio::time::timeout(Duration::from_secs(2),server).await.unwrap().unwrap();
+        assert_eq!(seen,vec!["GET /search HTTP/1.1","GET /hydrate/one HTTP/1.1","GET /hydrate/two HTTP/1.1","GET /hydrate/two HTTP/1.1"]);
+    });
+    drop(conn); drop(rt); let _=std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+#[test]
+fn half_open_recovery_pacing_wait_is_cancelled_without_http_dispatch() {
+    let gates=GateRegistry::new();
+    let now=Instant::now(); let initial=now-Duration::from_secs(120);
+    let (_,gen)=gates.try_acquire_at("musicbrainz",initial).unwrap();
+    gates.record_at("musicbrainz",gen,GateOutcome::RetryLater(Duration::from_secs(60)),initial);
+    let (_,probe)=gates.try_acquire_at("musicbrainz",now).unwrap();
+    gates.record_at("musicbrainz",probe,GateOutcome::Success,now);
+    let cancel=Notify::new();
+    let client=Client::builder().no_proxy().build().unwrap();
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let result=rt.block_on(async {
+        let (result,_)=tokio::join!(
+            gated_get_json(&client,&gates,"musicbrainz","http://127.0.0.1:1/no-dispatch",&[],&cancel),
+            async {tokio::time::sleep(Duration::from_millis(20)).await;cancel.notify_waiters();}
+        );
+        result
+    });
+    assert_eq!(result.unwrap_err(),ProviderError::Cancelled);
+    let (remaining,_)=gates.try_acquire_at("musicbrainz",Instant::now()).unwrap();
+    assert!(remaining>=Duration::from_secs(8));
 }

@@ -297,6 +297,14 @@ pub async fn generate<F: Fn()>(
     attempt_budget: usize,
     on_change: F,
 ) -> Result<(Value, String, u64, usize), String> {
+    generate_with_admission(api_key,model,contents,timeout_ms,mode,attempt_budget,on_change,||async {Ok(())}).await
+}
+
+/// The existing Gemini engine, with an optional admission check immediately
+/// before each actual HTTP request. Interactive callers keep their policy.
+pub(crate) async fn generate_with_admission<F:Fn(), G:Fn()->Fut, Fut:std::future::Future<Output=Result<(),String>>>(
+    api_key:&str, model:&str, contents:Value, timeout_ms:u64, mode:GroundingMode, attempt_budget:usize, on_change:F, admit:G,
+) -> Result<(Value,String,u64,usize),String> {
     tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
         let _turn = GEMINI_TURN.lock().await;
 
@@ -346,6 +354,7 @@ pub async fn generate<F: Fn()>(
                     tokio::time::sleep(delay).await;
                     pacing_delay += delay.as_millis() as u64;
                 }
+                admit().await?;
                 attempts += 1;
                 {
                     let mut state = quota();
@@ -414,6 +423,15 @@ pub fn set_preferred(model: &str) {
 #[cfg(test)]
 mod gemini_tests {
     use super::*;
+
+    #[test]
+    fn enrichment_admission_rejects_before_http_dispatch() {
+        let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let admissions=std::sync::atomic::AtomicUsize::new(0);
+        let result=rt.block_on(generate_with_admission("synthetic-not-a-real-key",DEFAULT_MODEL,json!([]),20_000,GroundingMode::Required,1,|| {},||async {admissions.fetch_add(1,std::sync::atomic::Ordering::SeqCst);Err("test admission denied".into())}));
+        assert_eq!(result.unwrap_err(),"test admission denied");
+        assert_eq!(admissions.load(std::sync::atomic::Ordering::SeqCst),1);
+    }
 
     #[test]
     fn grounded_overload_leaves_the_next_model_eligible() {

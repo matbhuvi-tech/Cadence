@@ -305,6 +305,23 @@ fn persist_album_artwork(
     ref_mtime: i64,
     trace: &[ArtworkTraceStep],
 ) -> Result<(), String> {
+    persist_album_artwork_checked(conn,store,release_id,status,meta,raw_bytes,source,source_path,ref_mtime,trace,None)
+}
+
+fn persist_album_artwork_checked(
+    conn: &mut Connection,
+    store: &ImageStore,
+    release_id: &str,
+    status: &str,
+    meta: &DecodedImageMeta,
+    raw_bytes: &[u8],
+    source: &str,
+    source_path: &str,
+    ref_mtime: i64,
+    trace: &[ArtworkTraceStep],
+    guard: Option<&dyn Fn(&Connection)->bool>,
+) -> Result<(), String> {
+    if guard.is_some_and(|check|!check(conn)){return Err("stale artwork request".into());}
     let stored_meta = store.store_bytes(raw_bytes)?;
     let etag = format!(
         "art_{}",
@@ -319,6 +336,7 @@ fn persist_album_artwork(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    if guard.is_some_and(|check|!check(&tx)){return Err("stale artwork request".into());}
     tx.execute(
         "INSERT INTO artwork_items
             (entity_kind, entity_id, status, image_hash, mime, width, height, size_bytes, source, source_path, ref_mtime, trace_json, updated_at)
@@ -369,6 +387,7 @@ fn persist_album_artwork(
     )
     .map_err(|e| e.to_string())?;
     let _ = mark_curate_queue_projection_stale(&tx, release_id);
+    if guard.is_some() {tx.execute("DELETE FROM artwork_queue WHERE entity_kind='album' AND entity_id=?1",[release_id]).map_err(|e|e.to_string())?;}
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -497,45 +516,29 @@ pub fn build_override_candidate_urls(url: &str) -> Vec<String> {
     out
 }
 
+/// Resolve actual parsed hosts, not substring matches in untrusted URL paths.
+pub(super) fn override_provider(url: &str) -> &'static str {
+    let host = reqwest::Url::parse(url).ok().and_then(|u|u.host_str().map(str::to_ascii_lowercase)).unwrap_or_default();
+    let under = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    if under("mzstatic.com") { "itunes_cdn" }
+    else if under("coverartarchive.org") { "coverartarchive" }
+    else if under("wikimedia.org") { "wikimedia" }
+    else if under("dzcdn.net") || under("deezer.com") { "deezer" }
+    else if under("apple.com") { "apple_music" }
+    else { "artwork_override" }
+}
+
 async fn fetch_single_override_url(
     client: &reqwest::Client,
+    gates: &super::gate::GateRegistry,
     url: &str,
     cancel: &Notify,
 ) -> Result<Vec<u8>, ProviderError> {
-    let resp = tokio::select! {
-        biased;
-        _ = cancel.notified() => return Err(ProviderError::Cancelled),
-        res = client.get(url).send() => res.map_err(|e| ProviderError::Transient(e.to_string()))?,
-    };
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
-        return Err(ProviderError::NotFound);
-    }
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-    {
-        return Err(ProviderError::RetryLater(std::time::Duration::from_secs(60)));
-    }
-    if !status.is_success() {
-        return Err(ProviderError::Transient(format!("HTTP {status}")));
-    }
-    if let Some(len) = resp.content_length() {
-        if len as usize > MAX_IMAGE_BYTES {
-            return Err(ProviderError::NotFound);
-        }
-    }
-    let bytes = tokio::select! {
-        biased;
-        _ = cancel.notified() => return Err(ProviderError::Cancelled),
-        raw = resp.bytes() => raw.map_err(|e| ProviderError::Transient(e.to_string()))?,
-    };
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-        return Err(ProviderError::NotFound);
-    }
-    Ok(bytes.to_vec())
+    super::providers::gated_get_bytes(client,gates,override_provider(url),url,cancel).await
 }
 
 async fn fetch_override_image_bytes(
+    gates: &super::gate::GateRegistry,
     url: &str,
     cancel: &Notify,
 ) -> Result<(Vec<u8>, String), ProviderError> {
@@ -553,25 +556,27 @@ async fn fetch_override_image_bytes(
     let mut last_transient: Option<ProviderError> = None;
 
     for (idx, candidate) in candidates.iter().enumerate() {
-        match fetch_single_override_url(client, candidate, cancel).await {
+        match fetch_single_override_url(client, gates, candidate, cancel).await {
             Ok(bytes) => return Ok((bytes, candidate.clone())),
             Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
             Err(err @ ProviderError::RetryLater(_))
             | Err(err @ ProviderError::CircuitOpen(_)) => return Err(err),
             Err(ProviderError::NotFound) => continue,
-            Err(ProviderError::Transient(msg)) => {
+            Err(err @ (ProviderError::Transient(_) | ProviderError::InvalidCredentials)) => {
+                let msg = match err { ProviderError::Transient(m) => m, _ => "invalid provider credentials".into() };
                 let lower = msg.to_ascii_lowercase();
                 if candidates.len() == 1
                     && idx == 0
                     && (lower.contains("connect") || lower.contains("timed out"))
                 {
-                    match fetch_single_override_url(client, candidate, cancel).await {
+                    match fetch_single_override_url(client, gates, candidate, cancel).await {
                         Ok(bytes) => return Ok((bytes, candidate.clone())),
                         Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
                         Err(err @ ProviderError::RetryLater(_))
                         | Err(err @ ProviderError::CircuitOpen(_)) => return Err(err),
                         Err(ProviderError::NotFound) => continue,
-                        Err(ProviderError::Transient(retry_msg)) => {
+                        Err(err @ (ProviderError::Transient(_) | ProviderError::InvalidCredentials)) => {
+                let retry_msg = match err { ProviderError::Transient(m) => m, _ => "invalid provider credentials".into() };
                             last_transient = Some(ProviderError::Transient(retry_msg));
                         }
                     }
@@ -612,8 +617,14 @@ fn record_permanent_override_failure(conn: &Connection, release_id: &str, detail
     );
 }
 
+type ArtworkInput = Option<(i64,i64,i64,Option<String>,Option<String>)>;
+fn artwork_input(conn:&Connection,kind:&str,id:&str)->rusqlite::Result<ArtworkInput>{
+    conn.query_row("SELECT priority,enqueued_at,attempts,override_url,lease_token FROM artwork_queue WHERE entity_kind=?1 AND entity_id=?2",params![kind,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()
+}
+
 pub async fn process_album_artwork_item(
     conn: &mut Connection,
+    gates: &super::gate::GateRegistry,
     store: &ImageStore,
     external: Option<&Arc<dyn ExternalArtworkProvider>>,
     release_id: &str,
@@ -641,8 +652,12 @@ pub async fn process_album_artwork_item(
         .filter(|s| !s.is_empty());
 
     if let Some(ref url) = override_url {
-        match fetch_override_image_bytes(url, cancel).await {
+        let Ok(input)=artwork_input(conn,"album",release_id) else {return ArtworkProcessOutcome::Cancelled;};
+        let fetched=fetch_override_image_bytes(gates,url,cancel).await;
+        if !is_idle_fn() || artwork_input(conn,"album",release_id).ok().as_ref()!=Some(&input) {return ArtworkProcessOutcome::Cancelled;}
+        match fetched {
             Ok((bytes, resolved_url)) => {
+                if !is_idle_fn() { return ArtworkProcessOutcome::Cancelled; }
                 match ImageStore::inspect_and_prepare(&bytes) {
                     Ok(meta) => {
                         let trace = vec![ArtworkTraceStep {
@@ -658,7 +673,7 @@ pub async fn process_album_artwork_item(
                         } else {
                             resolved_url.as_str()
                         };
-                        if persist_album_artwork(
+                        if persist_album_artwork_checked(
                             conn,
                             store,
                             release_id,
@@ -669,21 +684,14 @@ pub async fn process_album_artwork_item(
                             src_path,
                             0,
                             &trace,
+                            Some(&|db|is_idle_fn() && artwork_input(db,"album",release_id).ok().as_ref()==Some(&input)),
                         )
                         .is_ok()
                         {
-                            let _ = conn.execute(
-                                "DELETE FROM artwork_queue WHERE entity_kind='album' AND entity_id=?1",
-                                params![release_id],
-                            );
                             return ArtworkProcessOutcome::Found;
                         }
-                        record_permanent_override_failure(
-                            conn,
-                            release_id,
-                            "failed to persist decoded override cover image",
-                        );
-                        return ArtworkProcessOutcome::Absent;
+                        if !is_idle_fn() || artwork_input(conn,"album",release_id).ok().as_ref()!=Some(&input) {return ArtworkProcessOutcome::Cancelled;}
+                        return handle_retry_budget(conn,"album",release_id,enqueued_at,attempts,60,Some("failed to persist decoded override cover image"),&trace);
                     }
                     Err(err) => {
                         record_permanent_override_failure(
@@ -715,7 +723,8 @@ pub async fn process_album_artwork_item(
                     &trace,
                 );
             }
-            Err(ProviderError::Transient(msg)) => {
+            Err(err @ (ProviderError::Transient(_) | ProviderError::InvalidCredentials)) => {
+                let msg = match err { ProviderError::Transient(m) => m, _ => "invalid provider credentials".into() };
                 let backoff =
                     (BACKOFF_BASE_SECS * (1i64 << attempts.clamp(0, 10))).min(BACKOFF_MAX_SECS);
                 let trace = [ArtworkTraceStep {
@@ -1018,15 +1027,18 @@ pub async fn process_album_artwork_item(
     if !is_idle_fn() {
         return ArtworkProcessOutcome::Cancelled;
     }
-    match ext_provider
+    let Ok(input)=artwork_input(conn,"album",release_id) else {return ArtworkProcessOutcome::Cancelled;};
+    let revision=super::worker::enrichment_evidence_revision(conn,release_id).ok();
+    let fetched=ext_provider
         .fetch_album_cover(
             &local_album,
             mb_release_id.as_deref(),
             art_hint.as_deref(),
             cancel,
         )
-        .await
-    {
+        .await;
+    if !is_idle_fn() || artwork_input(conn,"album",release_id).ok().as_ref()!=Some(&input) || super::worker::enrichment_evidence_revision(conn,release_id).ok()!=revision {return ArtworkProcessOutcome::Cancelled;}
+    match fetched {
         Ok((ext_bytes, prov_name)) => {
             if let Ok(ext_meta) = ImageStore::inspect_and_prepare(&ext_bytes) {
                 let ext_short = ext_meta.width.min(ext_meta.height);
@@ -1035,12 +1047,13 @@ pub async fn process_album_artwork_item(
                     || polluted_local_cover
                     || (ext_short >= 600 && ext_area > local_area);
                 if accept_upgrade {
+                    if !is_idle_fn(){return ArtworkProcessOutcome::Cancelled;}
                     trace.push(ArtworkTraceStep {
                         candidate: format!("external:{prov_name}"),
                         outcome: "hit".into(),
                         detail: format!("{}x{} ({} bytes)", ext_meta.width, ext_meta.height, ext_meta.size_bytes),
                     });
-                    if persist_album_artwork(
+                    if persist_album_artwork_checked(
                         conn,
                         store,
                         release_id,
@@ -1051,15 +1064,14 @@ pub async fn process_album_artwork_item(
                         "",
                         0,
                         &trace,
+                        Some(&|db|is_idle_fn() && artwork_input(db,"album",release_id).ok().as_ref()==Some(&input) && super::worker::enrichment_evidence_revision(db,release_id).ok()==revision),
                     )
                     .is_ok()
                     {
-                        let _ = conn.execute(
-                            "DELETE FROM artwork_queue WHERE entity_kind='album' AND entity_id=?1",
-                            params![release_id],
-                        );
                         return ArtworkProcessOutcome::Found;
                     }
+                    if !is_idle_fn() || artwork_input(conn,"album",release_id).ok().as_ref()!=Some(&input) || super::worker::enrichment_evidence_revision(conn,release_id).ok()!=revision {return ArtworkProcessOutcome::Cancelled;}
+                    return handle_retry_budget(conn,"album",release_id,enqueued_at,attempts,60,Some("failed to persist external cover"),&trace);
                 } else {
                     trace.push(ArtworkTraceStep {
                         candidate: format!("external:{prov_name}"),
@@ -1196,7 +1208,8 @@ pub async fn process_album_artwork_item(
                 &trace,
             );
         }
-        Err(ProviderError::Transient(msg)) => {
+        Err(err @ (ProviderError::Transient(_) | ProviderError::InvalidCredentials)) => {
+                let msg = match err { ProviderError::Transient(m) => m, _ => "invalid provider credentials".into() };
             trace.push(ArtworkTraceStep {
                 candidate: "external".into(),
                 outcome: "error".into(),
@@ -1264,7 +1277,8 @@ pub(crate) fn handle_retry_budget(
     trace: &[ArtworkTraceStep],
 ) -> ArtworkProcessOutcome {
     let now = epoch_secs();
-    if enqueued_at > 0 && now.saturating_sub(enqueued_at) >= GIVE_UP_AFTER_SECS {
+    // A provider outage or local throttle is not evidence that artwork is absent.
+    if last_error.is_none() && enqueued_at > 0 && now.saturating_sub(enqueued_at) >= GIVE_UP_AFTER_SECS {
         let trace_json = serde_json::to_string(trace).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
             "INSERT INTO artwork_items(entity_kind, entity_id, status, trace_json, updated_at)
@@ -1398,7 +1412,7 @@ fn find_local_artist_portrait(conn: &Connection, artist_id: &str) -> Option<(Vec
 }
 
 fn persist_artist_artwork(
-    conn: &Connection,
+    conn: &mut Connection,
     store: &ImageStore,
     artist_id: &str,
     bytes: &[u8],
@@ -1407,10 +1421,27 @@ fn persist_artist_artwork(
     ref_mtime: i64,
     trace: &[ArtworkTraceStep],
 ) -> Result<(), String> {
+    persist_artist_artwork_checked(conn,store,artist_id,bytes,source,source_path,ref_mtime,trace,None)
+}
+
+fn persist_artist_artwork_checked(
+    conn: &mut Connection,
+    store: &ImageStore,
+    artist_id: &str,
+    bytes: &[u8],
+    source: &str,
+    source_path: &str,
+    ref_mtime: i64,
+    trace: &[ArtworkTraceStep],
+    guard: Option<&dyn Fn(&Connection)->bool>,
+) -> Result<(), String> {
+    if guard.is_some_and(|check|!check(conn)){return Err("stale artwork request".into());}
     let meta = store.store_bytes(bytes)?;
     let now = epoch_secs();
     let trace_json = serde_json::to_string(trace).unwrap_or_else(|_| "[]".to_string());
-    conn.execute(
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+    if guard.is_some_and(|check|!check(&tx)){return Err("stale artwork request".into());}
+    tx.execute(
         "INSERT INTO artwork_items
             (entity_kind, entity_id, status, image_hash, mime, width, height, size_bytes, source, source_path, ref_mtime, trace_json, updated_at)
          VALUES('artist', ?1, 'found', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -1434,15 +1465,16 @@ fn persist_artist_artwork(
         ],
     )
     .map_err(|e| e.to_string())?;
-    conn.execute(
+    tx.execute(
         "UPDATE canonical_artists SET portrait_status='enriched', portrait_url=?2, portrait_checked_at=?3 WHERE id=?1",
         params![artist_id, format!("cadence-artist-art://{artist_id}"), now],
     )
     .map_err(|e| e.to_string())?;
-    let _ = conn.execute(
+    tx.execute(
         "DELETE FROM artwork_queue WHERE entity_kind='artist' AND entity_id=?1",
         params![artist_id],
-    );
+    ).map_err(|e|e.to_string())?;
+    tx.commit().map_err(|e|e.to_string())?;
     Ok(())
 }
 
@@ -1523,14 +1555,20 @@ pub async fn process_artist_artwork_item(
         return ArtworkProcessOutcome::Absent;
     };
 
-    match ext_provider.fetch_artist_portrait(&artist_name, cancel).await {
+    if !is_idle_fn(){return ArtworkProcessOutcome::Cancelled;}
+    let Ok(input)=artwork_input(conn,"artist",artist_id) else {return ArtworkProcessOutcome::Cancelled;};
+    let fetched=ext_provider.fetch_artist_portrait(&artist_name,cancel).await;
+    if !is_idle_fn() || artwork_input(conn,"artist",artist_id).ok().as_ref()!=Some(&input) {return ArtworkProcessOutcome::Cancelled;}
+    let current:Option<String>=conn.query_row("SELECT name FROM canonical_artists WHERE id=?1",[artist_id],|r|r.get(0)).optional().ok().flatten();
+    if current.as_ref()!=Some(&artist_name) {return ArtworkProcessOutcome::Cancelled;}
+    match fetched {
         Ok((bytes, prov)) => {
             let trace = vec![ArtworkTraceStep {
                 candidate: format!("external:{prov}"),
                 outcome: "hit".into(),
                 detail: format!("{} bytes", bytes.len()),
             }];
-            if persist_artist_artwork(
+            if persist_artist_artwork_checked(
                 conn,
                 store,
                 artist_id,
@@ -1539,12 +1577,14 @@ pub async fn process_artist_artwork_item(
                 "",
                 0,
                 &trace,
+                Some(&|db|is_idle_fn() && artwork_input(db,"artist",artist_id).ok().as_ref()==Some(&input) && db.query_row("SELECT name FROM canonical_artists WHERE id=?1",[artist_id],|r|r.get::<_,String>(0)).ok().as_ref()==Some(&artist_name)),
             )
             .is_ok()
             {
                 return ArtworkProcessOutcome::Found;
             }
-            ArtworkProcessOutcome::Absent
+            if !is_idle_fn() || artwork_input(conn,"artist",artist_id).ok().as_ref()!=Some(&input) {return ArtworkProcessOutcome::Cancelled;}
+            handle_retry_budget(conn,"artist",artist_id,enqueued_at,attempts,60,Some("failed to persist external portrait"),&trace)
         }
         Err(ProviderError::Cancelled) => ArtworkProcessOutcome::Cancelled,
         Err(ProviderError::NotFound) => {
@@ -1579,7 +1619,8 @@ pub async fn process_artist_artwork_item(
                 &[],
             )
         }
-        Err(ProviderError::Transient(msg)) => {
+        Err(err @ (ProviderError::Transient(_) | ProviderError::InvalidCredentials)) => {
+                let msg = match err { ProviderError::Transient(m) => m, _ => "invalid provider credentials".into() };
             let backoff = (BACKOFF_BASE_SECS * (1i64 << attempts.clamp(0, 10))).min(BACKOFF_MAX_SECS);
             handle_retry_budget(
                 conn,

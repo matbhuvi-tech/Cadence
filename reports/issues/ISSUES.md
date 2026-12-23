@@ -701,3 +701,36 @@ Desktop mounts all expanded tracks, mobile search truncates results, and artwork
 - **Root cause:** Commit `b34e4f8` bumped `pwa/android/gradle/wrapper/gradle-wrapper.properties` to `gradle-9.7.1-bin.zip`, while `pwa/android/build.gradle` uses `com.android.tools.build:gradle:8.13.0`.
 - **Fix:** Restored `distributionUrl` in `pwa/android/gradle/wrapper/gradle-wrapper.properties` to `gradle-8.14.3-all.zip` (matching `v0.1.0-rc.7`).
 - **Status:** Fix applied on `fix/90-restore-gradle-wrapper`; awaiting verification.
+
+## Continuous auto-enrichment isolated validation follow-up (2026-12-22)
+- Branch: `feat/continuous-auto-enrichment` (existing in-development milestone, not a separate production bug fix).
+- Observed: SQLite seeding lock recovery and MusicBrainz deferrals; 14 of 83 tracks automatically resolved, 69 pending. Pending status alone does not prove starvation.
+- Changes: immediate standalone credit transactions, local dispatch-anchored pacing, spaced recovery probes, earliest independent provider retry wake, and explicit idle-only track queue diagnostics. Details and limitations are in `docs/designs/CONTINUOUS_AUTO_ENRICHMENT.md`.
+- Headless library regression: 177 passed, 0 failed, 1 ignored. Live Linux/provider and hardware verification pending; no production deployment or merge.
+
+## Overnight enrichment provider stall (2026-12-23 IST)
+- Branch: `feat/continuous-auto-enrichment` (existing feature QA).
+- Evidence: six-hour isolated run stalled at 9 pending albums and 60 pending track resolutions; MusicBrainz 80 pending jobs, nine overdue; zero SQLite lock errors. Apple track search was a cached unsupported no-op.
+- Fix: adaptive persistent probe cooldown, provider-deadline-aligned track retries, separate deep album and expensive fingerprint/grounding progress during a provider outage, explicit Apple song search/capability/versioning, strict edition corroboration, and bounded one-time repairs for existing pending parents.
+- Validation: headless-compatible library 185 passed, zero failed, one existing ignored; real WSL/provider and hardware acceptance pending. No deployment or merge. See the overnight follow-up in `docs/designs/CONTINUOUS_AUTO_ENRICHMENT.md`.
+- Desktop-feature enrichment regression: 84 passed, 0 failed.
+- Existing headless storage-bus silence/playback/cooldown integration: 1 passed; hardware acceptance still pending.
+
+## Apple Music independent high-confidence auto-apply (2026-12-23 IST)
+- User decision: strong Apple Music evidence is sufficient for automatic application; do not force MusicBrainz corroboration solely because it is a single provider.
+- Existing branch: `feat/continuous-auto-enrichment`. Added exact evidence route for missing track artist (0.94 heuristic, unchanged global strict threshold), and matcher-approved Apple album auto-applied status with persisted sibling retry eligibility.
+- Seven focused Apple tests passed, including independently resolved track during MusicBrainz deferral and continued album retry. No live deployment or merge; review findings on partial provider hydration and weak-proposal visibility remain open.
+- Full headless-compatible library regression: 188 passed, 0 failed, 1 existing ignored.
+
+## Multi-request provider recovery and visible proposals (2026-12-23 IST)
+- Branch: feat/continuous-auto-enrichment; all four review actions implemented, pending live acceptance.
+- Durable bounded search/hydration HTTP checkpoints, cancellation-safe spaced half-open recovery probes, review visibility with retained independent retries, transactional quick-to-deep handoff and bounded legacy orphan cleanup.
+- Independent strong Apple Music auto-apply remains enabled with strict matching safeguards. No production deployment or merge.
+- Full headless-compatible library regression: 193 passed, zero failed, one existing ignored; see the review follow-up in docs/designs/CONTINUOUS_AUTO_ENRICHMENT.md.
+- Desktop-feature enrichment: 92 passed, zero failed. Fake-renderer storage-bus silence/playback/cooldown integration: 1 passed.
+
+## Provider recovery deadline misalignment (2026-12-23 IST)
+- Existing in-development branch feat/continuous-auto-enrichment; live isolated snapshot showed 56 pending MusicBrainz jobs with gate deadline expired at 09:41:53 IST but earliest job due 15:55:42 IST.
+- Fix provider-wide error retry deadline alignment and idle-only incremental wake of one eligible provider job/parent per provider/iteration; preserve HTTP gate admission, playback guards, explicit restrictions, unknown-dispatch fence and genuine transient backoff. No production deployment or merge.
+- Regression evidence and live verification steps in docs/designs/CONTINUOUS_AUTO_ENRICHMENT.md.
+- Automated validation: 195 headless library tests passed, 0 failed, 1 existing ignored; desktop enrichment 94 passed; fake-renderer storage-bus silence/cooldown 1 passed. Live verification pending.

@@ -78,6 +78,12 @@ pub struct ProviderGateSnapshot {
     pub circuit: String,
     pub consecutive_failures: u32,
     pub retry_after_secs: Option<u64>,
+    #[serde(default)]
+    pub dispatched_requests: u64,
+    #[serde(default)]
+    pub local_deferrals: u64,
+    #[serde(default)]
+    pub completed_requests: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -280,6 +286,76 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_enrichment_album_status
             ON enrichment_album_state(status, next_retry_at);
 
+        CREATE TABLE IF NOT EXISTS enrichment_jobs (
+            job_id INTEGER PRIMARY KEY,
+            release_id TEXT NOT NULL,
+            track_id TEXT NOT NULL DEFAULT '',
+            field TEXT NOT NULL,
+            pass TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT '',
+            priority INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            dispatched_attempts INTEGER NOT NULL DEFAULT 0,
+            deferrals INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at INTEGER NOT NULL,
+            last_error TEXT,
+            evidence_signature TEXT NOT NULL,
+            strategy_version INTEGER NOT NULL,
+            lease_expiry INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(release_id,track_id,field,pass,strategy,provider,evidence_signature,strategy_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_enrichment_jobs_due ON enrichment_jobs(status,next_attempt_at,priority);
+        CREATE INDEX IF NOT EXISTS idx_enrichment_jobs_provider_recovery
+            ON enrichment_jobs(provider,status,last_error,next_attempt_at,job_id);
+        CREATE TABLE IF NOT EXISTS enrichment_job_evidence (
+            job_id INTEGER PRIMARY KEY REFERENCES enrichment_jobs(job_id) ON DELETE CASCADE,
+            candidates_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_album_request_evidence (
+            release_id TEXT NOT NULL, provider TEXT NOT NULL, evidence_signature TEXT NOT NULL,
+            request_key TEXT NOT NULL, not_found INTEGER NOT NULL, response_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY(release_id,provider,evidence_signature,request_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_enrichment_album_request_age ON enrichment_album_request_evidence(updated_at);
+        CREATE TABLE IF NOT EXISTS enrichment_transient_recovery (
+            track_id TEXT PRIMARY KEY,
+            disposition TEXT NOT NULL,
+            checked_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_fingerprint_input (
+            track_id TEXT PRIMARY KEY,
+            fingerprint_digest TEXT NOT NULL,
+            duration_secs INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_credential_rejection (
+            provider TEXT PRIMARY KEY,
+            credential_digest TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_album_miss_recheck (
+            job_id INTEGER PRIMARY KEY,
+            checked_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_miss_recheck (
+            track_id TEXT PRIMARY KEY,
+            checked_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_provider_dispatch_fence (
+            provider TEXT PRIMARY KEY,
+            unknown_until INTEGER NOT NULL,
+            dispatched INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_provider_state (
+            provider TEXT PRIMARY KEY,
+            deadline INTEGER NOT NULL,
+            failures INTEGER NOT NULL,
+            recoveries INTEGER NOT NULL,
+            dispatched INTEGER NOT NULL,
+            deferrals INTEGER NOT NULL,
+            completed INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS enrichment_config (
             id INTEGER PRIMARY KEY CHECK(id = 1),
             enabled INTEGER NOT NULL DEFAULT 1,
@@ -429,6 +505,12 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
     if !has_override_url {
         conn.execute("ALTER TABLE artwork_queue ADD COLUMN override_url TEXT", [])?;
     }
+
+    for (name, ty) in [("lease_expiry","INTEGER NOT NULL DEFAULT 0"),("lease_token","TEXT")] {
+        let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('artwork_queue') WHERE name=?1)",[name],|r|r.get(0))?;
+        if !exists {conn.execute(&format!("ALTER TABLE artwork_queue ADD COLUMN {name} {ty}"),[])?;}
+    }
+    conn.execute_batch("CREATE TRIGGER IF NOT EXISTS enrichment_artwork_reenqueue_lease AFTER UPDATE OF enqueued_at,override_url ON artwork_queue BEGIN UPDATE artwork_queue SET lease_expiry=0,lease_token=NULL WHERE entity_kind=NEW.entity_kind AND entity_id=NEW.entity_id; END;")?;
 
     let has_scan_cover_hash: bool = conn
         .query_row(
@@ -1157,6 +1239,15 @@ fn overlay_provenance(ov: &ActiveCreditOverlay) -> (&'static str, Option<String>
 /// Reconciles `track_artist_credits` and `canonical_artists` for a single track from raw tags +
 /// active `metadata_overlays`, inside the caller's active transaction or connection.
 pub fn reconcile_track_effective_credits(conn: &Connection, track_id: &str) -> Result<Vec<String>> {
+    // A top-level SAVEPOINT starts as DEFERRED. Under WAL a concurrent writer
+    // can invalidate the read snapshot before our first write (BUSY_SNAPSHOT).
+    // Reserve the writer before reading; nested callers retain their transaction.
+    if conn.is_autocommit() {
+        let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let result = reconcile_track_effective_credits(&tx, track_id)?;
+        tx.commit()?;
+        return Ok(result);
+    }
     if !table_exists(conn, "tracks")
         || !table_exists(conn, "canonical_artists")
         || !table_exists(conn, "track_artist_credits")
@@ -1580,6 +1671,12 @@ pub fn reconcile_release_effective_credits(
     conn: &Connection,
     release_id: &str,
 ) -> Result<Vec<String>> {
+    if conn.is_autocommit() {
+        let tx = Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+        let result = reconcile_release_effective_credits(&tx, release_id)?;
+        tx.commit()?;
+        return Ok(result);
+    }
     if !table_exists(conn, "tracks") {
         return Ok(Vec::new());
     }
@@ -3585,6 +3682,97 @@ pub fn record_file_commit_for_tracks(
 }
 
 pub const TRACK_ARTIST_MIGRATION_KEY: &str = "track_artist_enrichment_v1";
+
+/// Inspect or requeue only historical exhausted transient track failures. Keep the
+/// original outcome for excluded tracks and leave music files/overlays untouched.
+/// The caller must be idle. Each committed audit row checkpoints one candidate.
+pub(crate) fn recover_historical_transients(
+    conn: &mut Connection, limit: usize, now: i64, dry_run: bool,
+) -> Result<BTreeMap<String, usize>> {
+    let corrupt = detect_corrupted_duplicate_releases(conn)?.flagged_release_ids;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows = {
+        let mut stmt = tx.prepare("SELECT e.track_id,e.release_id,t.is_online,
+            COALESCE(NULLIF(TRIM(o.value_text),''),TRIM(t.artist_credit),''),
+            (SELECT COUNT(DISTINCT x.folder_path)>=10 FROM releases x WHERE LOWER(TRIM(x.title))=LOWER(TRIM(r.title))), COALESCE(a.status,'')
+            FROM enrichment_track_state e JOIN tracks t ON t.id=e.track_id
+            JOIN releases r ON r.id=e.release_id
+            LEFT JOIN enrichment_album_state a ON a.release_id=e.release_id
+            LEFT JOIN metadata_overlays o ON o.entity_type='track' AND o.entity_id=e.track_id AND o.field_name='track_artist'
+            WHERE e.status='no_match' AND e.reason_code='transient_exhausted'
+              AND NOT EXISTS(SELECT 1 FROM enrichment_transient_recovery m WHERE m.track_id=e.track_id AND (m.disposition='eligible' OR m.checked_at>?2-86400))
+            ORDER BY e.track_id LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit.clamp(1,100) as i64,now], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?,r.get::<_,String>(5)?)))?.collect::<Result<Vec<_>>>()?;
+        rows
+    };
+    let mut counts = BTreeMap::<String, usize>::new();
+    for (tid,rid,online,artist,duplicate_title_cluster,album_status) in rows {
+        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_field_rejections WHERE entity_type='track' AND entity_id=?1 AND field_name IN ('track_artist','*'))", [&tid], |r|r.get(0))?;
+        let disposition = if !online { "offline" }
+            else if album_status == "user_locked" || rejected || is_entity_or_field_user_locked(&tx,"release",&rid,"*")? || is_entity_or_field_user_locked(&tx,"track",&tid,"track_artist")? { "protected" }
+            else if !super::matcher::is_missing_track_artist(&artist) { "already_known" }
+            else if corrupt.contains(&rid) || duplicate_title_cluster { "corruption_review" }
+            else { "eligible" };
+        *counts.entry(disposition.into()).or_default() += 1;
+        if !dry_run {
+            if disposition == "eligible" {
+                // Stable spreading avoids a catch-up burst; all work is eventually due.
+                let spread = tid.bytes().fold(0u64, |a,b| a.wrapping_mul(31).wrapping_add(b as u64)) % 3600;
+                tx.execute("UPDATE enrichment_track_state SET status='pending',attempt_count=0,next_retry_at=?2,reason_code='historical_transient_recovery',updated_at=CURRENT_TIMESTAMP WHERE track_id=?1 AND status='no_match' AND reason_code='transient_exhausted'", params![tid,now+spread as i64])?;
+            }
+            tx.execute("INSERT INTO enrichment_transient_recovery(track_id,disposition,checked_at) VALUES(?1,?2,?3) ON CONFLICT(track_id) DO UPDATE SET disposition=excluded.disposition,checked_at=excluded.checked_at",params![tid,disposition,now])?;
+        }
+    }
+    tx.commit()?;
+    Ok(counts)
+}
+
+/// Bounded periodic reconsideration, not a blanket reset of factual outcomes.
+/// Separate audit preserves the original historical recovery disposition.
+fn acoustid_credential_digest(key: &str) -> String {
+    format!("{:x}", Sha256::digest(format!("cadence-acoustid-credential-v1:{}", key.trim()).as_bytes()))
+}
+pub(crate) fn acoustid_credential_rejected(conn: &Connection, key: &str) -> Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='acoustid' AND credential_digest=?1)", [acoustid_credential_digest(key)], |r|r.get(0))
+}
+pub(crate) fn reject_acoustid_credential(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("INSERT INTO enrichment_credential_rejection(provider,credential_digest) VALUES('acoustid',?1) ON CONFLICT(provider) DO UPDATE SET credential_digest=excluded.credential_digest",[acoustid_credential_digest(key)])?;
+    Ok(())
+}
+pub(crate) fn reconsider_track_misses(conn: &mut Connection, now: i64, acoustid_configured: bool) -> Result<usize> {
+    let corrupt = detect_corrupted_duplicate_releases(conn)?.flagged_release_ids;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rows = {
+        let mut stmt = tx.prepare("SELECT e.track_id,e.release_id,
+          COALESCE(NULLIF(TRIM(o.value_text),''),TRIM(t.artist_credit),''),
+          COALESCE(a.status,''), (SELECT COUNT(DISTINCT x.folder_path)>=10 FROM releases x WHERE LOWER(TRIM(x.title))=LOWER(TRIM(r.title)))
+          FROM enrichment_track_state e JOIN tracks t ON t.id=e.track_id
+          JOIN releases r ON r.id=e.release_id
+          LEFT JOIN enrichment_album_state a ON a.release_id=e.release_id
+          LEFT JOIN metadata_overlays o ON o.entity_type='track' AND o.entity_id=e.track_id AND o.field_name='track_artist'
+          WHERE t.is_online!=0
+            AND ((e.status='no_match' AND e.reason_code='acoustid_no_match' AND unixepoch(e.updated_at)<=?1-2592000)
+              OR (e.status='no_match' AND e.reason_code='acoustid_unconfigured' AND ?2)
+              OR (e.status='needs_review' AND e.reason_code='acoustid_invalid_credentials' AND ?2))
+            AND NOT EXISTS(SELECT 1 FROM enrichment_miss_recheck m WHERE m.track_id=e.track_id AND m.checked_at>?1-86400)
+          ORDER BY e.track_id LIMIT 100")?;
+        let rows=stmt.query_map(params![now,acoustid_configured],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)))?.collect::<Result<Vec<_>>>()?;
+        rows
+    };
+    for (tid,rid,artist,status,dup) in &rows {
+        let rejected: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_field_rejections WHERE entity_type='track' AND entity_id=?1 AND field_name IN ('track_artist','*'))",[tid],|r|r.get(0))?;
+        if status!="user_locked" && !rejected && !dup && !corrupt.contains(rid)
+          && super::matcher::is_missing_track_artist(artist)
+          && !is_entity_or_field_user_locked(&tx,"release",rid,"*")?
+          && !is_entity_or_field_user_locked(&tx,"track",tid,"track_artist")? {
+            let spread=tid.bytes().fold(0u64,|a,b|a.wrapping_mul(31).wrapping_add(b as u64))%3600;
+            tx.execute("UPDATE enrichment_track_state SET status='pending',attempt_count=0,next_retry_at=?2,reason_code='periodic_reconsideration',last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE track_id=?1",params![tid,now+spread as i64])?;
+        }
+        tx.execute("INSERT INTO enrichment_miss_recheck(track_id,checked_at) VALUES(?1,?2) ON CONFLICT(track_id) DO UPDATE SET checked_at=excluded.checked_at",params![tid,now])?;
+    }
+    tx.commit()?;
+    Ok(rows.len())
+}
 
 fn requeue_missing_tracks_for_rerun(
     conn: &Connection,
