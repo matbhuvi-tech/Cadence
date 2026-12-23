@@ -24,6 +24,35 @@ const WINDOWS_SERVICE_NAME: &str = "CadenceRecommendationEngine";
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SERVER_READY: AtomicBool = AtomicBool::new(false);
+
+fn format_tray_status(engine_url: &str, ready: bool) -> String {
+    if ready {
+        format!("Running — {engine_url}")
+    } else {
+        "Starting up (loading AI models)...".to_string()
+    }
+}
+
+fn format_tray_tooltip(engine_url: &str, ready: bool) -> String {
+    if ready {
+        format!("Cadence Recommendation ({engine_url})")
+    } else {
+        "Cadence Recommendation — Starting up...".to_string()
+    }
+}
+
+fn probe_server_ready(host: &str, port: u16) -> bool {
+    let connect_host = if host.is_empty() || host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let Ok(addr) = format!("{connect_host}:{port}").parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RecConfig {
@@ -542,14 +571,18 @@ fn copy_to_clipboard(text: &str) {
 
 #[cfg(windows)]
 mod tray {
-    use super::{copy_to_clipboard, open_shell_target, RESTART_REQUESTED, SHUTDOWN};
+    use super::{
+        copy_to_clipboard, format_tray_status, format_tray_tooltip, open_shell_target,
+        RESTART_REQUESTED, SERVER_READY, SHUTDOWN,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -573,6 +606,7 @@ mod tray {
     }
 
     const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_REFRESH_TIP: u32 = WM_APP + 2;
     const CMD_STATUS: usize = 1001;
     const CMD_OPEN_SETUP: usize = 1002;
     const CMD_COPY_URL: usize = 1003;
@@ -627,12 +661,12 @@ mod tray {
                     let hmenu = CreatePopupMenu();
                     if !hmenu.is_null() {
                         let status = current_state()
-                            .map(|s| format!("Running — {}", s.engine_url))
+                            .map(|s| format_tray_status(&s.engine_url, SERVER_READY.load(Ordering::Acquire)))
                             .unwrap_or_else(|| "Cadence Recommendation Engine".into());
                         let entries = [
                             (MF_STRING | MF_GRAYED, CMD_STATUS, status),
                             (MF_SEPARATOR, 0, String::new()),
-                            (MF_STRING, CMD_OPEN_SETUP, "Open Setup & AI Models...".into()),
+                            (MF_STRING, CMD_OPEN_SETUP, "Open Setup && AI Models...".into()),
                             (MF_STRING, CMD_COPY_URL, "Copy Engine Address".into()),
                             (MF_STRING, CMD_COPY_TOKEN, "Copy Ingest Token".into()),
                             (MF_SEPARATOR, 0, String::new()),
@@ -705,6 +739,22 @@ mod tray {
                 }
                 0
             }
+            WM_REFRESH_TIP => {
+                if let Some(st) = current_state() {
+                    let tip = format_tray_tooltip(&st.engine_url, SERVER_READY.load(Ordering::Acquire));
+                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = hwnd;
+                    nid.uID = 1;
+                    nid.uFlags = NIF_TIP;
+                    let max_len = nid.szTip.len() - 1;
+                    for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(max_len)) {
+                        *dst = src;
+                    }
+                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+                0
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 0
@@ -714,7 +764,7 @@ mod tray {
     }
 
     pub fn spawn_tray_thread(state: TrayState) -> Option<(std::thread::JoinHandle<()>, usize)> {
-        let tip = format!("Cadence Recommendation ({})", state.engine_url);
+        let tip = format_tray_tooltip(&state.engine_url, SERVER_READY.load(Ordering::Acquire));
         if let Ok(mut slot) = TRAY_STATE.lock() {
             *slot = Some(state);
         }
@@ -763,7 +813,8 @@ mod tray {
                 nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAYICON;
                 nid.hIcon = load_icon();
-                for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+                let max_len = nid.szTip.len() - 1;
+                for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16().take(max_len)) {
                     *dst = src;
                 }
                 Shell_NotifyIconW(NIM_ADD, &nid);
@@ -779,6 +830,14 @@ mod tray {
             .ok()?;
         let hwnd = rx.recv().ok().unwrap_or(0);
         Some((handle, hwnd))
+    }
+
+    pub fn notify_status_changed(hwnd_val: usize) {
+        if hwnd_val != 0 {
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_REFRESH_TIP, 0, 0);
+            }
+        }
     }
 
     pub fn close_tray_window(hwnd_val: usize) {
@@ -1322,6 +1381,7 @@ fn main() {
     let (python, app_dir) =
         resolve_runtime_paths(python_override.as_deref(), app_dir_override.as_deref());
     let job = create_kill_on_close_job();
+    SERVER_READY.store(false, Ordering::Release);
     let mut child = match spawn_python_server(&python, &app_dir, &data_dir, cfg.setup_port, &job) {
         Ok(c) => c,
         Err(e) => {
@@ -1344,6 +1404,8 @@ fn main() {
         None
     };
 
+    let mut readiness_ticks: u8 = 0;
+
     loop {
         if SHUTDOWN.load(Ordering::Acquire) {
             break;
@@ -1355,6 +1417,12 @@ fn main() {
         }
         if RESTART_REQUESTED.swap(false, Ordering::AcqRel) {
             append_log(&data_dir, "Restarting server.py (tray request)");
+            SERVER_READY.store(false, Ordering::Release);
+            readiness_ticks = 0;
+            #[cfg(windows)]
+            if let Some((_, hwnd)) = tray_handle {
+                tray::notify_status_changed(hwnd);
+            }
             let _ = child.kill();
             let _ = child.wait();
             match spawn_python_server(&python, &app_dir, &data_dir, cfg.setup_port, &job) {
@@ -1369,6 +1437,12 @@ fn main() {
             Ok(Some(status)) => {
                 if status.code() == Some(RESTART_EXIT_CODE) && !SHUTDOWN.load(Ordering::Acquire) {
                     append_log(&data_dir, "Restarting server.py (Setup UI request)");
+                    SERVER_READY.store(false, Ordering::Release);
+                    readiness_ticks = 0;
+                    #[cfg(windows)]
+                    if let Some((_, hwnd)) = tray_handle {
+                        tray::notify_status_changed(hwnd);
+                    }
                     match spawn_python_server(&python, &app_dir, &data_dir, cfg.setup_port, &job) {
                         Ok(next) => {
                             child = next;
@@ -1387,6 +1461,19 @@ fn main() {
             Err(e) => {
                 append_log(&data_dir, &format!("try_wait error: {e}"));
                 break;
+            }
+        }
+        if !SERVER_READY.load(Ordering::Acquire) {
+            readiness_ticks = readiness_ticks.wrapping_add(1);
+            if readiness_ticks >= 4 {
+                readiness_ticks = 0;
+                if probe_server_ready(&cfg.host, cfg.port) {
+                    SERVER_READY.store(true, Ordering::Release);
+                    #[cfg(windows)]
+                    if let Some((_, hwnd)) = tray_handle {
+                        tray::notify_status_changed(hwnd);
+                    }
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -1431,5 +1518,32 @@ mod tests {
         let cfg2 = bootstrap_data_dir(&dir, None, None).expect("second bootstrap ok");
         assert_eq!(cfg2.ingest_token, cfg.ingest_token);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_status_and_tooltip_reflect_startup_readiness() {
+        let url = "https://192.168.1.120:8443";
+        assert_eq!(
+            format_tray_status(url, false),
+            "Starting up (loading AI models)..."
+        );
+        assert_eq!(format_tray_status(url, true), format!("Running — {url}"));
+        assert_eq!(
+            format_tray_tooltip(url, false),
+            "Cadence Recommendation — Starting up..."
+        );
+        assert_eq!(
+            format_tray_tooltip(url, true),
+            format!("Cadence Recommendation ({url})")
+        );
+    }
+
+    #[test]
+    fn probe_server_ready_tracks_listener_state() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local_addr").port();
+        assert!(probe_server_ready("127.0.0.1", port));
+        drop(listener);
+        assert!(!probe_server_ready("127.0.0.1", port));
     }
 }
