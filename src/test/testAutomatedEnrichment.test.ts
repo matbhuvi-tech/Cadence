@@ -821,7 +821,7 @@ test('Watched Root scan state and headline avoid misleading 100% (0/0 albums) du
     { ...emptyRoot, totalAlbums: 10, coveredAlbums: 5, coveragePercent: 50 },
     'idle',
   )
-  assert.equal(partial.headline, 'Auto-Enrich 50% (5/10 albums)')
+  assert.equal(partial.headline, 'Albums checked 50% (5/10 albums)')
   assert.equal(partial.showArtPercent, true)
   assert.equal(partial.barPercent, 50)
   assert.equal(partial.barTone, 'gold')
@@ -830,7 +830,7 @@ test('Watched Root scan state and headline avoid misleading 100% (0/0 albums) du
     { ...emptyRoot, totalAlbums: 10, coveredAlbums: 10, coveragePercent: 100 },
     'idle',
   )
-  assert.equal(complete.headline, 'Auto-Enrich 100% (10/10 albums)')
+  assert.equal(complete.headline, 'Albums checked 100% (10/10 albums)')
   assert.equal(complete.showArtPercent, true)
   assert.equal(complete.barPercent, 100)
   assert.equal(complete.barTone, 'emerald')

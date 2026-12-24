@@ -6,6 +6,11 @@ export interface CurateQueueState {
   dispositions: ReviewDisposition[]
   search: string
   selectedAlbumId: string | null
+  folder?: string
+  provider?: string
+  allAlbums?: boolean
+  matchAll?: boolean
+  albumType?: string
 }
 
 export function queueScopeKey(engineId?: string, libraryId?: string) {
@@ -18,6 +23,11 @@ export function loadQueueState(key: string): CurateQueueState {
     const adapter = { getItem: () => JSON.stringify(value.filter ?? {}), setItem: () => {}, removeItem: () => {} }
     return {
       filter: loadCurateFilterState(adapter),
+      ...(typeof value.folder === 'string' ? {folder:value.folder} : {}),
+      ...(typeof value.provider === 'string' ? {provider:value.provider} : {}),
+      ...(typeof value.albumType === 'string' ? {albumType:value.albumType} : {}),
+      ...(value.allAlbums === true ? {allAlbums:true} : {}),
+      ...(value.matchAll === true ? {matchAll:true} : {}),
       dispositions: Array.isArray(value.dispositions) ? value.dispositions.filter((v: unknown): v is ReviewDisposition => typeof v === 'string' && (reviewDispositions as readonly string[]).includes(v)) : [],
       search: typeof value.search === 'string' ? value.search : '',
       selectedAlbumId: typeof value.selectedAlbumId === 'string' ? value.selectedAlbumId : null,
@@ -28,6 +38,6 @@ export function loadQueueState(key: string): CurateQueueState {
 }
 
 export function saveQueueState(key: string, state: CurateQueueState) {
-  try { globalThis.localStorage?.setItem(key, JSON.stringify(state)) } catch { /* Storage may be unavailable. */ }
+  try { globalThis.localStorage?.setItem(key, JSON.stringify(state)); return Boolean(globalThis.localStorage) } catch { return false }
 }
 

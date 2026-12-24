@@ -5598,6 +5598,60 @@ fn continuous_dispatch_fence_survives_unclean_restart_and_preserves_other_provid
 }
 
 #[test]
+fn qwen_dispatch_fence_uses_short_local_recovery_window() {
+    let dir = temp_dir("qwen-local-fenced-restart");
+    let path = dir.join("test.db");
+    {
+        let db = AppDb::new(path.clone()).unwrap();
+        ensure_schema(&db.conn.lock()).unwrap();
+        let reg = Arc::new(GateRegistry::new());
+        let idle = Arc::new(EnrichmentIdleGate::new(reg.clone()));
+        reg.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
+        let (_, _) = reg.try_acquire_at("qwen", Instant::now()).unwrap();
+        assert!(reg.begin_dispatch("qwen"));
+        let (_, _) = reg.try_acquire_at("musicbrainz", Instant::now()).unwrap();
+        assert!(reg.begin_dispatch("musicbrainz"));
+        // Simulate process loss after dispatch before observing either response.
+    }
+    let reg = Arc::new(GateRegistry::new());
+    let idle = Arc::new(EnrichmentIdleGate::new(reg.clone()));
+    reg.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
+    let qwen_wait = reg.try_acquire_at("qwen", Instant::now()).unwrap_err();
+    assert!(qwen_wait >= Duration::from_secs(290) && qwen_wait <= Duration::from_secs(300));
+    assert!(reg.try_acquire_at("musicbrainz", Instant::now()).unwrap_err() >= Duration::from_secs(23 * 3600));
+
+    // Also clamp a legacy 24h qwen fence already persisted in SQLite.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE enrichment_provider_dispatch_fence SET unknown_until=?1 WHERE provider='qwen'",
+        [epoch_secs().saturating_add(24 * 3600)],
+    ).unwrap();
+    drop(conn);
+    let restored = Arc::new(GateRegistry::new());
+    let restored_idle = Arc::new(EnrichmentIdleGate::new(restored.clone()));
+    restored.attach_journal(rusqlite::Connection::open(&path).unwrap(), &restored_idle).unwrap();
+    let clamped_wait = restored.try_acquire_at("qwen", Instant::now()).unwrap_err();
+    assert!(clamped_wait >= Duration::from_secs(290) && clamped_wait <= Duration::from_secs(300));
+
+    // Also clamp a legacy 24h qwen cooldown already moved into enrichment_provider_state.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM enrichment_provider_dispatch_fence WHERE provider='qwen'", []).unwrap();
+    conn.execute(
+        "INSERT INTO enrichment_provider_state(provider,deadline,failures,recoveries,dispatched,deferrals,completed) VALUES('qwen',?1,5,0,1,0,0) ON CONFLICT(provider) DO UPDATE SET deadline=excluded.deadline,failures=excluded.failures",
+        [epoch_secs().saturating_add(24 * 3600)],
+    ).unwrap();
+    drop(conn);
+    let state_restored = Arc::new(GateRegistry::new());
+    let state_idle = Arc::new(EnrichmentIdleGate::new(state_restored.clone()));
+    state_restored.attach_journal(rusqlite::Connection::open(&path).unwrap(), &state_idle).unwrap();
+    let state_wait = state_restored.try_acquire_at("qwen", Instant::now()).unwrap_err();
+    assert!(state_wait >= Duration::from_secs(290) && state_wait <= Duration::from_secs(300));
+    let persisted_deadline: i64 = rusqlite::Connection::open(&path).unwrap()
+        .query_row("SELECT deadline FROM enrichment_provider_state WHERE provider='qwen'", [], |r| r.get(0)).unwrap();
+    assert!(persisted_deadline <= epoch_secs().saturating_add(305));
+}
+
+#[test]
 fn continuous_provider_jobs_cache_success_and_isolate_retry() {
     use super::schedule::{claim_provider_album, claim_provider_search, finish_provider_album, ProviderAlbumAdmission::*};
     let mut conn = rusqlite::Connection::open_in_memory().unwrap();

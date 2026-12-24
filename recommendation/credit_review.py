@@ -19,7 +19,7 @@ def make_credit_reviewer(model, base_url):
 
     async def review(body):
         payload = {
-            "model": model, "stream": False, "keep_alive": 0,
+            "model": model, "stream": False, "keep_alive": "5m",
             "options": {"temperature": 0, "num_predict": 64},
             "format": {"type": "object", "properties": {"index": {"type": ["integer", "null"]}},
                        "required": ["index"], "additionalProperties": False},

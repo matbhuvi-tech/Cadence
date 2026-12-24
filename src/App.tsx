@@ -2000,6 +2000,8 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
               />
             ) : topMode === 'curate' ? (
               <UnifiedCurateCockpit
+                albumFirst
+                recommendationPaired={recAvailability.paired}
                 {...curateCatalog}
                 prioritySettings={prioritySettings}
                 onPrioritySettingsChange={setPrioritySettings}

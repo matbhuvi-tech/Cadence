@@ -433,3 +433,140 @@ test('overlay-merged catalog refresh does not flash Local metadata changed alert
   expect(screen.getByTestId('track-cell-1-selected')).toHaveTextContent('Manual Title')
   expect(screen.getByTestId('track-cell-0-selected')).toHaveTextContent('Auto Singer')
 })
+
+test('album journey finds a song and stages only the connected Wikimedia credit', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const detail = {
+    releaseId: 'r0',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    status: 'needs_review',
+    proposal: null,
+    overlays: [],
+    vetoes: [],
+    artworkTrace: [],
+    userActions: [],
+    decisionRevision: 'rev',
+    sourceSignature: 'sig',
+    tracks: raw
+      .filter((t) => t.releaseId === 'r0')
+      .map((t) => ({
+        trackId: t.id,
+        title: t.title,
+        artist: t.artistCredit,
+        wikimediaCredit:
+          t.id === 'r0-7'
+            ? {
+                trackId: t.id,
+                title: t.title,
+                artist: 'Guest singer',
+                sourceUrl: 'https://en.wikipedia.org/wiki/Example',
+              }
+            : undefined,
+      })),
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue({ ...detail, lastDecisionId: 'new' })
+  const props = {
+    albumFirst: true,
+    tracks,
+    rawTracks: raw,
+    releases,
+    showToast: vi.fn(),
+    onBackToLibrary: vi.fn(),
+  }
+  const view = render(<UnifiedCurateCockpit {...props} />)
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Overture' } })
+  fireEvent.click(await screen.findByText('Fixture 00'))
+  await waitFor(() => expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalled())
+  expect(screen.queryByText(/Wikimedia · 1/)).toBeNull()
+  view.rerender(<UnifiedCurateCockpit {...props} recommendationPaired />)
+  fireEvent.click(await screen.findByText(/Wikimedia · 1/))
+  expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByText('Use Wikimedia'))
+  fireEvent.click(screen.getByText('Review changes'))
+  fireEvent.click(screen.getByText('Save in Cadence'))
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
+  expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
+    { trackId: 'r0-7', field: 'track_artist', operation: 'set', value: 'Guest singer' },
+  ])
+  await screen.findByText(/Fixture 00 saved in Cadence/)
+  expect(controller.engineClient.approveCurateDraft).not.toHaveBeenCalled()
+})
+
+test('source preview keeps manual choices and leaves absent and inferred credits alone', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const detail = {
+    releaseId: 'r0',
+    status: 'needs_review',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    decisionRevision: '1',
+    sourceSignature: 'sig',
+    artworkTrace: [],
+    userActions: [],
+    overlays: [],
+    vetoes: [],
+    tracks: raw
+      .filter((t) => t.releaseId === 'r0')
+      .map((t) => ({ trackId: t.id, title: t.title, artist: t.artistCredit })),
+    proposal: {
+      provider: 'apple_music',
+      album: 'Deluxe',
+      year: 2005,
+      tracks: [
+        { localTrackId: 'r0-0', candidateArtist: 'Do not infer', creditProvenance: 'release_inferred' },
+        { localTrackId: 'r0-1', candidateTitle: 'New movement', candidateArtist: '   ' },
+      ],
+    },
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  const view = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={raw}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  await screen.findByRole('button', { name: /Apple Music ·/ })
+  fireEvent.click(screen.getByRole('button', { name: 'Album title album' }))
+  fireEvent.change(screen.getByLabelText('Edit Album title'), { target: { value: 'My edition' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+  fireEvent.click(screen.getByRole('button', { name: /Apple Music ·/ }))
+  fireEvent.click(screen.getByText('Use Apple Music'))
+  fireEvent.click(screen.getByText('Undo last edit'))
+  expect(screen.queryByText('New movement')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: /Apple Music ·/ }))
+  fireEvent.click(screen.getByText('Use Apple Music'))
+  fireEvent.click(screen.getByText('Review changes'))
+  expect(screen.getAllByText('My edition').length).toBeGreaterThan(0)
+  expect(screen.getByText('New movement')).toBeTruthy()
+  expect(screen.getByText('2005')).toBeTruthy()
+  expect(screen.queryByText('Do not infer')).toBeNull()
+  expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
+  view.unmount()
+})
+test('album browsing does not read details while playback is busy', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  render(
+    <UnifiedCurateCockpit
+      isPlaying
+      albumFirst
+      tracks={tracks}
+      rawTracks={raw}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  fireEvent.click(screen.getByText('All albums'))
+  fireEvent.click(await screen.findByText('Fixture 00'))
+  fireEvent.click(await screen.findByText('Find another match'))
+  expect((screen.getByText('Search providers') as HTMLButtonElement).disabled).toBe(true)
+  expect(controller.engineClient.getEnrichmentAlbumDetail).not.toHaveBeenCalled()
+  expect(controller.engineClient.listEnrichmentReview).not.toHaveBeenCalled()
+})

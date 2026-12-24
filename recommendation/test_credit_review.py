@@ -10,7 +10,7 @@ from server import application
 
 
 class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
-    async def test_ollama_request_selects_source_index_and_unloads_model(self):
+    async def test_ollama_request_selects_source_index_with_keep_alive(self):
         received = []
 
         async def chat(request):
@@ -24,7 +24,7 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
             selected = await reviewer({"album": "Roja", "track": "Song", "rows": [{"index": 0, "title": "Song", "artist": "Minmini"}]})
             self.assertEqual(selected, 0)
             self.assertEqual(received[0]["model"], "qwen2.5:7b")
-            self.assertEqual(received[0]["keep_alive"], 0)
+            self.assertEqual(received[0]["keep_alive"], "5m")
             self.assertEqual(received[0]["format"]["required"], ["index"])
 
     async def test_ingest_authenticated_index_only_review(self):

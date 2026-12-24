@@ -335,7 +335,7 @@ export const AutoEnrichmentHeaderStrip: React.FC<AutoEnrichmentHeaderStripProps>
     >
       <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
       <span className="text-white/75 font-mono">
-        {`Auto-Enrich ${status.coveragePercent}% (${status.coveredAlbums}/${status.totalAlbums})`}
+        {`Auto-Enrich ${status.coveragePercent}% (${status.coveredAlbums}/${status.totalAlbums}) albums checked`}
       </span>
       {hasTrackArtistMetrics(status) && (
         <span
@@ -383,6 +383,8 @@ export function formatEnrichmentAlbumStatusBadge(status: string): {
   className: string
 } {
   switch (status) {
+    case 'not_evaluated':
+      return {label:'Not checked',className:'text-zinc-400'}
     case 'auto_applied':
       return {
         label: 'Auto-Enriched',

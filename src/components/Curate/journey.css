@@ -1,0 +1,51 @@
+.journey {
+  background: #101113;
+  color: #f4f4f5;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.journey main {
+  padding-bottom: 48px;
+}
+.journey button,
+.journey input,
+.journey select {
+  padding: 9px 14px;
+  border-radius: 9px;
+}
+.journey button {
+  font-weight: 500;
+  cursor: pointer;
+  color: #dedee3;
+}
+.journey button:hover:not(:disabled),
+.journey button[aria-pressed='true'] {
+  background: #ffffff0f;
+  color: #f7d56b;
+}
+.journey button.primary,
+.journey button.primary:hover:not(:disabled) {
+  background: #e6c257;
+  color: #17130a;
+}
+.journey input,
+.journey select {
+  background: #1b1c20;
+  border: 1px solid #ffffff21;
+  min-width: 0;
+}
+.journey button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.journey :focus-visible {
+  outline: 2px solid #e6c257;
+  outline-offset: 2px;
+}
+.journey summary {
+  cursor: pointer;
+  color: #aaaab1;
+}
+.journey small {
+  font-size: 12px;
+}

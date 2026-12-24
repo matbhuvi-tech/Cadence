@@ -17,7 +17,7 @@ export type ReviewDisposition = typeof reviewDispositions[number]
 
 export function selectCurateQueue<T extends CurateAlbumSummary>(
   albums: readonly T[], summary: CatalogProblemSummary, filter: CurateFilterState,
-  review: readonly EnrichmentReviewItem[], dispositions: readonly ReviewDisposition[], search: string,
+  review: readonly EnrichmentReviewItem[], dispositions: readonly ReviewDisposition[], search: string, searchIndex?: ReadonlyMap<string,string>, includeAll = false, matchAll = false,
 ) {
   const byRelease = new Map<string, EnrichmentReviewItem[]>()
   const query = search.trim().normalize('NFKC').toLowerCase()
@@ -31,7 +31,7 @@ export function selectCurateQueue<T extends CurateAlbumSummary>(
   const issueScope = filter.categories.length > 0 || filter.priorities.length > 0
   const rows = albums.flatMap(album => {
     if (filter.selectedAlbumIdFilter && filter.selectedAlbumIdFilter !== album.id) return []
-    if (query && !album.title.normalize('NFKC').toLowerCase().includes(query)) return []
+    if (query && !(searchIndex?.get(album.id) ?? album.title).normalize('NFKC').toLowerCase().includes(query)) return []
     const evidence = byRelease.get(album.id.replace(/^core_rel_/, '')) ?? []
     const affectedTracks = new Set<string>()
     const relevantEvidence = new Set<EnrichmentReviewItem>()
@@ -51,6 +51,7 @@ export function selectCurateQueue<T extends CurateAlbumSummary>(
       for (const id of ids) affectedTracks.add(id)
       return ids.length ? [{ ...problem, affectedTrackIds: ids }] : []
     })
+    if (matchAll && !filter.categories.every(id => problems.some(problem => problem.categoryId === id))) return []
     if (!issueScope) {
       for (const item of evidence) {
         const wanted = dispositions.length ? matchesDisposition(item) :
@@ -61,7 +62,7 @@ export function selectCurateQueue<T extends CurateAlbumSummary>(
         }
       }
     }
-    if (!problems.length && !relevantEvidence.size) return []
+    if ((!includeAll || issueScope || dispositions.length) && !problems.length && !relevantEvidence.size) return []
     return [{
       album, problems, affectedTracks, evidence: [...relevantEvidence],
       priority: problems.map(problem => problem.priority).sort()[0] ?? 'P4',

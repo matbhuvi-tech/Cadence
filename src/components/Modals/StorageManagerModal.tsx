@@ -162,7 +162,7 @@ export function formatRootEnrichmentHeadline(
 
   const pct = Math.max(0, Math.min(100, rootProgress.coveragePercent))
   return {
-    headline: `Auto-Enrich ${pct}% (${rootProgress.coveredAlbums}/${rootProgress.totalAlbums} albums)`,
+    headline: `Albums checked ${pct}% (${rootProgress.coveredAlbums}/${rootProgress.totalAlbums} albums)`,
     showArtPercent: true,
     barPercent: pct,
     barTone: pct >= 100 ? 'emerald' : 'gold',
@@ -509,7 +509,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
             {enrichmentStatus && (
               <div className="flex items-center gap-2" data-testid="storage-enrichment-telemetry">
                 <Sparkles className="w-3.5 h-3.5 text-[#D4AF37]" />
-                <span className="text-white/40">Auto-Enrich:</span>
+                <span className="text-white/40">Albums checked:</span>
                 <span className="font-mono font-semibold text-emerald-300">
                   {enrichmentStatus.totalAlbums === 0
                     ? 'No albums indexed'
@@ -525,7 +525,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                 )}
                 {(enrichmentStatus.totalArtists ?? 0) > 0 && (
                   <span className="text-[11px] text-white/55 font-mono">
-                    · Artists {enrichmentStatus.artistArtworkCoveragePercent ?? 0}% ({enrichmentStatus.artistArtworkCovered ?? 0}/{enrichmentStatus.totalArtists})
+                    · Artist portraits {enrichmentStatus.artistArtworkCoveragePercent ?? 0}% ({enrichmentStatus.artistArtworkCovered ?? 0}/{enrichmentStatus.totalArtists})
                   </span>
                 )}
                 {enrichmentStatus.artworkPendingItems > 0 && (
@@ -963,7 +963,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                               )}
                               {(rootProgress.totalArtists ?? 0) > 0 && (
                                 <span className="text-white/55 font-mono">
-                                  · Artists {rootProgress.artistArtworkCoveragePercent ?? 0}% ({rootProgress.artistArtworkCovered ?? 0}/{rootProgress.totalArtists})
+                                  · Artist portraits {rootProgress.artistArtworkCoveragePercent ?? 0}% ({rootProgress.artistArtworkCovered ?? 0}/{rootProgress.totalArtists})
                                 </span>
                               )}
                             </div>

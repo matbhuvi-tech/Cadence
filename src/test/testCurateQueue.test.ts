@@ -30,6 +30,16 @@ describe('curate queue', () => {
     expect(selectCurateQueue(albums, summary, titleFilter, review, [], ' beTA ').albums.map(a => a.id)).toEqual(['b'])
     expect(selectCurateQueue(albums, summary, titleFilter, review, [], 'missing').albums).toEqual([])
   })
+  it('matches all selected issues per album and counts each track once', () => {
+    const filter = {priorities:[],categories:['missing_track_artist','placeholder_track_titles'] as const}
+    const result = selectCurateQueue(albums,summary,filter,review,[],'',undefined,false,true)
+    expect(result.albums.map(a=>a.id)).toEqual(['a'])
+    expect(result.affectedTrackCount).toBe(2)
+  })
+  it('searches indexed tracks outside the issue queue when browsing all albums', () => {
+    const result=selectCurateQueue([{id:'c',title:'Gamma'}],summary,{priorities:[],categories:[]},[],[],'duet',new Map([['c','Gamma Duet']]),true)
+    expect(result.albums.map(a=>a.id)).toEqual(['c'])
+  })
   it('persists queue state separately for each engine and library', () => {
     const data = new Map<string, string>()
     const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')

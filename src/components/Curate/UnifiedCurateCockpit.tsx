@@ -13,6 +13,10 @@ import { canonicalGenreLabels, genreIds, genreOptions, genreParents } from '../.
  * - Real-time Behavioral Learning integration (remembers user spelling & delimiter corrections).
  */
 
+import { formatEnrichmentStateLabel } from '../Modals/StorageManagerModal'
+import { AlbumReview } from './AlbumReview'
+import { albumChoices, adopt } from './albumChoices'
+import './journey.css'
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import {
   Sparkles,
@@ -130,11 +134,13 @@ export interface UnifiedCurateCockpitProps {
   onCommitQueued?: (submittedJobs?: Array<{ jobId: string; draftId: string; trackId: string; payloadJson: string; status: string }>) => Promise<void>
   onDraftSaved?: (draft: CurateDraft) => void
   supersededCommitIds?: ReadonlySet<string>
+  albumFirst?: boolean
+  recommendationPaired?: boolean
   isPlaying?: boolean
   onStopPlayback?: () => void | Promise<void>
 }
 
-interface AlbumWorkItem {
+export interface AlbumWorkItem {
   id: string
   userOverridden?: boolean
   decisionRevision?: string
@@ -716,6 +722,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   onCommitQueued,
   onDraftSaved,
   supersededCommitIds,
+  albumFirst = false, recommendationPaired = false,
   isPlaying = false,
   onStopPlayback,
 }) => {
@@ -735,6 +742,20 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const scopeKey = queueScopeKey(activeEngineId, activeLibraryId)
   const [initialQueueState] = useState(() => loadQueueState(scopeKey))
   const [hydratedScope, setHydratedScope] = useState(scopeKey)
+  const [page, setPage] = useState<'home' | 'results' | 'album' | 'saved' | 'advanced'>(
+    !albumFirst ? 'advanced' : initialSelectedAlbumId ? 'album' : 'home',
+  )
+  const [allAlbums, setAllAlbums] = useState(initialQueueState.allAlbums ?? false)
+  const [albumType, setAlbumType] = useState(initialQueueState.albumType ?? '')
+  const [savedFilter, setSavedFilter] = useState(() => loadQueueState(scopeKey + '.saved'))
+  const [providerFilter, setProviderFilter] = useState(initialQueueState.provider ?? '')
+  const [folder, setFolder] = useState(initialQueueState.folder ?? '')
+  const [lastEdit, setLastEdit] = useState<{ before: AlbumWorkItem; after: AlbumWorkItem } | null>(null)
+  const [savedTitle, setSavedTitle] = useState('')
+  const [savedId, setSavedId] = useState('')
+  const [matchAll, setMatchAll] = useState(initialQueueState.matchAll ?? false)
+  const [laterOnly, setLaterOnly] = useState(false)
+  const [limit, setLimit] = useState(60)
   const [filter, setFilter] = useState(initialQueueState.filter)
   const [showFilters, setShowFilters] = useState(() =>
     !filter.priorities.length && !filter.categories.length && !filter.selectedAlbumIdFilter,
@@ -773,18 +794,18 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const handleStopPlayback = useCallback(async () => {
     if (!onStopPlayback || stoppingPlayback) return
     setStoppingPlayback(true)
-    skipNextCooldownRef.current = true
+    skipNextCooldownRef.current = !albumFirst
     try {
       await onStopPlayback()
-      setCooldown(false)
-      showToast('Playback stopped — Curate is ready.')
+      setCooldown(albumFirst)
+      showToast(albumFirst?'Playback stopped. Saving is available after 30 seconds.':'Playback stopped — Curate is ready.')
     } catch (err) {
       skipNextCooldownRef.current = false
       showToast(err instanceof Error ? err.message : 'Could not stop playback.')
     } finally {
       setStoppingPlayback(false)
     }
-  }, [onStopPlayback, stoppingPlayback, showToast])
+  }, [onStopPlayback, stoppingPlayback, showToast,albumFirst])
   const [enrichmentBusy, setEnrichmentBusy] = useState(false)
   const [enrichmentRefreshNonce, setEnrichmentRefreshNonce] = useState(0)
   const [cachedEnrichmentDetail, setCachedEnrichmentDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
@@ -825,7 +846,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   }, [refreshEnrichmentState, activeEngineId, activeLibraryId])
 
   useEffect(() => {
-    if (!engine) return
+    if (!engine || transportBusy) return
     let timer: ReturnType<typeof setTimeout> | null = null
     const unsub = engine.subscribeEngineEvents((ev) => {
       if (ev.event === 'enrichment.updated' || ev.event === 'catalog.changed') {
@@ -840,7 +861,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       if (timer !== null) clearTimeout(timer)
       unsub()
     }
-  }, [engine, refreshEnrichmentState])
+  }, [engine, refreshEnrichmentState,transportBusy])
 
   const enrichmentByRelease = useMemo(
     () => new Map(enrichmentAlbums.map((a) => [a.releaseId, a])),
@@ -856,8 +877,59 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const reviewRecords = useMemo(() => reviewProjection ?? enrichmentAlbums.map(album => ({
     releaseId: album.releaseId, field: 'album', status: album.status, reason: null,
   })), [reviewProjection, enrichmentAlbums])
-  const queue = useMemo(() => selectCurateQueue(albums, problemSummary, filter, reviewRecords, dispositions, search),
-    [albums, problemSummary, filter, reviewRecords, dispositions, search])
+  const index = useMemo(() => {
+    const text = new Map<string, string>(),
+      folders = new Map<string, string>()
+    if (albumFirst) {
+      for (const r of releases) text.set(r.id, [r.title, r.artistCredit, r.composerName].join(' '))
+      for (const t of tracks) {
+        text.set(
+          t.releaseId,
+          [text.get(t.releaseId), t.albumTitle, t.title, t.artistCredit, t.albumArtist, t.composerName].join(' '),
+        )
+        if (t.filePath) folders.set(t.releaseId, t.filePath.replace(/[\\/][^\\/]+$/, ''))
+      }
+    }
+    const compilations = new Set(releases.filter((r) => r.isCompilation).map((r) => r.id))
+    return { text, folders, compilations, paths: [...new Set(folders.values())].sort() }
+  }, [albumFirst, releases, tracks])
+  const queue = useMemo(
+    () =>
+      selectCurateQueue(
+        albumType || folder || providerFilter
+          ? albums.filter(
+              (a) =>
+                (!albumType || index.compilations.has(a.id) === (albumType === 'compilation')) &&
+                (!folder || index.folders.get(a.id) === folder) &&
+                (!providerFilter ||
+                  enrichmentByRelease.get(stripCoreReleasePrefix(a.id))?.provider === providerFilter),
+            )
+          : albums,
+        problemSummary,
+        filter,
+        reviewRecords,
+        dispositions,
+        search,
+        index.text,
+        allAlbums,
+        matchAll,
+      ),
+    [
+      albums,
+      problemSummary,
+      filter,
+      reviewRecords,
+      dispositions,
+      search,
+      index,
+      albumType,
+      folder,
+      allAlbums,
+      providerFilter,
+      enrichmentByRelease,
+      matchAll,
+    ],
+  )
   const filteredAlbums = queue.albums
   const hasActiveFilters = Boolean(filter.priorities.length || filter.categories.length || filter.selectedAlbumIdFilter || dispositions.length || search)
   const changeFilter = (next: CurateFilterState) => {
@@ -887,12 +959,21 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     setDispositions(saved.dispositions)
     setSearch(saved.search)
     setSelectedAlbumId(saved.selectedAlbumId)
+    setProviderFilter(saved.provider??'')
+    setFolder(saved.folder??'')
+    setMatchAll(saved.matchAll??false)
+    setAllAlbums(saved.allAlbums??false)
+    setAlbumType(saved.albumType??'')
+    setSavedFilter(loadQueueState(scopeKey+'.saved'))
+    setLaterOnly(false);setSkippedIds(new Set());setLastUndoableDecision(null)
+    if(albumFirst)setPage("home")
+    setLastEdit(null)
     setHydratedScope(scopeKey)
-  }, [scopeKey, hydratedScope])
+  }, [scopeKey, hydratedScope,albumFirst])
   useEffect(() => {
     if (scopeKey !== hydratedScope) return
-    saveQueueState(scopeKey, { filter, dispositions, search, selectedAlbumId })
-  }, [scopeKey, hydratedScope, filter, dispositions, search, selectedAlbumId])
+    saveQueueState(scopeKey, { filter, dispositions, search, selectedAlbumId, folder, provider:providerFilter, matchAll, allAlbums, albumType })
+  }, [scopeKey, hydratedScope, filter, dispositions, search, selectedAlbumId,folder,providerFilter,matchAll,allAlbums,albumType])
   const [learnedRules, setLearnedRules] = useState<LearnedRule[]>(() => behavioralLearningService.getLearnedRules())
   const [conventions, setConventions] = useState<SemanticConventions>(() => behavioralLearningService.getConventions())
   const [dismissedPrompts, setDismissedPrompts] = useState<Set<string>>(new Set())
@@ -1158,8 +1239,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   }, [prioritySettings, selectedAlbumId])
   useEffect(() => {
     directSelection.current = initialSelectedAlbumId
-    if (initialSelectedAlbumId) setSelectedAlbumId(initialSelectedAlbumId)
-  }, [initialSelectedAlbumId])
+    if (initialSelectedAlbumId) {setSelectedAlbumId(initialSelectedAlbumId);if(albumFirst)setPage("album")}
+  }, [initialSelectedAlbumId,albumFirst])
   useEffect(() => {
     if (scopeKey !== hydratedScope) return
     // Wait for the saved status facet before replacing its restored selection.
@@ -1177,7 +1258,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       return resolvePostCommitNavigation(previous, filteredAlbums, id)
     })
   }, [filteredAlbums, queueFinished, scopeKey, hydratedScope, engineClient, dispositions.length, reviewProjection, reviewUnavailable])
-  const activeItem = selectedAlbumId ? albumItems.get(selectedAlbumId) : undefined
+  const activeItem = selectedAlbumId && (page==='album'||page==='advanced') ? albumItems.get(selectedAlbumId) : undefined
   const activeItemId = activeItem?.id
 
   // Only the selected album needs a draft read. Resolve it before showing editable output.
@@ -1426,6 +1507,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
   // Also save edits from a provider operation that finishes after the user selects another album.
   useEffect(() => {
+    if(transportBusy)return
     const previous = previousDraftItems.current
     previousDraftItems.current = albumItems
     for (const id of loadedDrafts.current.keys()) {
@@ -1437,7 +1519,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             album.tracks.some(track => commitsByTrack.has(track.trackId))) onDraftSaved?.(draft)
       }).catch(err => console.warn('[UnifiedCurateCockpit] Draft save failed:', err))
     }
-  }, [albumItems, saveAlbumDraft, commitsByTrack, onDraftSaved])
+  }, [albumItems, saveAlbumDraft, commitsByTrack, onDraftSaved,transportBusy])
 
   // Curation Decision Trace Hook
   const {
@@ -1496,7 +1578,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   }, [selectedAlbum?.id])
 
   useEffect(() => {
-    if (!selectedAlbum || !cachedEnrichmentDetail) return
+    if (!selectedAlbum || !cachedEnrichmentDetail || (albumFirst&&!recommendationPaired)) return
     if (stripCoreReleasePrefix(cachedEnrichmentDetail.releaseId) !== stripCoreReleasePrefix(selectedAlbum.id)) return
     if (prefilledWikiAlbumRef.current === selectedAlbum.id) return
     const wikiUrl = cachedEnrichmentDetail.tracks
@@ -1506,7 +1588,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       prefilledWikiAlbumRef.current = selectedAlbum.id
       setSteerGroundingUrl((prev) => (prev.trim() ? prev : wikiUrl))
     }
-  }, [selectedAlbum?.id, cachedEnrichmentDetail])
+  }, [selectedAlbum?.id, cachedEnrichmentDetail,albumFirst,recommendationPaired])
 
   const isCompilationAlbum = useMemo(() => {
     if (!selectedAlbum) return false
@@ -1683,10 +1765,36 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     showToast(`Adopted ${source.toUpperCase()} for all tracks`)
   }
 
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => {
+    if (transportBusy && isSteeringLoading) cancelRefresh()
+    return () => clearTimeout(searchTimer.current)
+  }, [
+    transportBusy,
+    isSteeringLoading,
+    cancelRefresh,
+    selectedAlbum?.id,
+    scopeKey,
+    page,
+    steerAlbum,
+    steerArtist,
+    steerYear,
+    steerGroundingUrl,
+  ])
+
+  // Only an explicit request starts a lookup. Cancel stale submissions before they reach the network.
+  function submitProviderSearch(event?: React.FormEvent) {
+    event?.preventDefault()
+    if (transportBusy || isSteeringLoading || !selectedAlbum) return
+    const form = event?.currentTarget
+    clearTimeout(searchTimer.current)
+    searchTimer.current = setTimeout(() => {
+      if (!form || form.isConnected) void handleFetchAndAnchor()
+    }, 300)
+  }
   // Steer Providers & Ground AI handler
-  const handleFetchAndAnchor = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault()
-    if (!selectedAlbum || !selectedAlbum.rawRelease || isSteeringLoading) return
+  const handleFetchAndAnchor = async () => {
+    if (transportBusy || !selectedAlbum || !selectedAlbum.rawRelease || isSteeringLoading) return
 
     showToast(`Searching providers for "${steerAlbum || selectedAlbum.currentTitle}"...`)
 
@@ -2133,11 +2241,22 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       void refreshEnrichmentState()
     }
 
+    if (page === 'album') {
+      setLastEdit(null)
+      setSkippedIds(prev => {
+        const next = new Set(prev)
+        next.delete(selectedAlbum.id)
+        return next
+      })
+      setSavedId(selectedAlbum.id)
+      setSavedTitle(selectedAlbum.albumTitle.selected || selectedAlbum.currentTitle)
+      setPage('saved')
+    }
     const successor = filteredAlbums[filteredAlbums.findIndex(album => album.id === selectedAlbum.id) + 1]
     if (!successor) setQueueFinished(true)
     setSelectedAlbumId(current => current === selectedAlbum.id ? successor?.id ?? null : current)
   }, [
-    selectedAlbum,
+    page,selectedAlbum,
     stagingAlbumId,
     queuingAlbumId,
     selectedCommitReconciled,
@@ -2170,7 +2289,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   }, [lastUndoableDecision, selectedAlbum])
 
   const handleUndoLastDecision = useCallback(async () => {
-    if (!activeUndoDecision || !engineClient?.undoEnrichmentDecision || undoingDecision) return
+    if (transportBusy || !activeUndoDecision || !engineClient?.undoEnrichmentDecision || undoingDecision) return
     setUndoingDecision(true)
     try {
       const restored = await engineClient.undoEnrichmentDecision({
@@ -2186,6 +2305,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         return next
       })
       setLastUndoableDecision(null)
+      if(page==="saved")setPage("results")
       setEnrichmentRefreshNonce((n) => n + 1)
       void engine?.coreRefreshCatalog().catch(() => {})
       void refreshEnrichmentState()
@@ -2195,7 +2315,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     } finally {
       setUndoingDecision(false)
     }
-  }, [activeUndoDecision, engineClient, undoingDecision, engine, refreshEnrichmentState, showToast])
+  }, [transportBusy,page,activeUndoDecision, engineClient, undoingDecision, engine, refreshEnrichmentState, showToast])
 
   const markDraftsQueued = (drafts: NonNullable<EnqueueBatchPayload['curateDrafts']>) => {
     const queued = new Set(drafts.map(({ albumId }) => albumId))
@@ -2471,7 +2591,9 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         setSelectedAlbumId(current => stepFilteredAlbumSelection(filteredAlbums, current, e.key === '[' ? -1 : 1))
       } else if (e.key === 'Escape') {
         if (document.querySelector('[data-curate-priority-popover]:popover-open')) return
-        if (preview) return
+        if (preview || isTraceDrawerOpen) return
+        if(page==='album'||page==='saved'){setPage('results');return}
+        if(page==='results'){setPage('home');return}
         if (isRulesModalOpen) setIsRulesModalOpen(false)
         else onBackToLibrary()
       }
@@ -2479,7 +2601,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [filteredAlbums, preview, isRulesModalOpen, onBackToLibrary])
+  }, [filteredAlbums, preview, isRulesModalOpen, onBackToLibrary,page,isTraceDrawerOpen])
 
   // Row Renderer: Album Text Field
   const renderFieldRow = (
@@ -2835,8 +2957,598 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     )
   }
 
+  const knownProviders = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          enrichmentAlbums
+            .map((a) => a.provider)
+            .filter((p): p is string => !!p && (p !== 'wikimedia' || recommendationPaired)),
+        ),
+      ),
+    [enrichmentAlbums, recommendationPaired],
+  )
+  useEffect(() => {
+    if (!recommendationPaired && providerFilter === 'wikimedia') setProviderFilter('')
+  }, [recommendationPaired, providerFilter])
+  const categories = Object.keys(labels) as (keyof typeof labels)[]
+  const groups = {
+    'Artists & credits': [
+      'missing_track_artist',
+      'featured_artist_missing_from_tag',
+      'track_artist_copied_from_album',
+      'missing_artist_and_composer',
+    ],
+    'Album details': [
+      'missing_release_year',
+      'missing_album_genre',
+      'missing_cover_art',
+      'cd_rip_suffix',
+      'artist_as_album_title',
+    ],
+    'Track details': ['missing_track_genre', 'missing_track_year', 'placeholder_track_titles'],
+    'Compilations & editions': [
+      'compilation_missing_original_album',
+      'multi_soundtrack_missing_provenance',
+      'duplicate_editions_missing_note',
+    ],
+  } satisfies Record<string, (keyof typeof labels)[]>
+  const visibleRows = laterOnly ? queue.rows.filter((r) => skippedIds.has(r.album.id)) : queue.rows
+  function resetJourney() {
+    directSelection.current = null
+    setQueueFinished(false)
+    setFilter({ priorities: [], categories: [] })
+    setDispositions([])
+    setSearch('')
+    setFolder('')
+    setAlbumType('')
+    setLaterOnly(false)
+    setMatchAll(false)
+    setProviderFilter('')
+    setAllAlbums(false)
+    setLimit(60)
+  }
   return (
     <div className="flex-1 h-full min-h-0 bg-[#0E0F12] text-[#F3F4F6] flex flex-col font-sans select-none overflow-hidden">
+      {albumFirst && page === 'advanced' && (
+        <button className="text-amber-300 py-2" onClick={() => setPage(selectedAlbum ? 'album' : 'home')}>
+          ← Return to album review
+        </button>
+      )}
+      {page !== 'advanced' ? (
+        <div className="journey flex-1 min-h-0 flex flex-col">
+          <nav className="flex items-center gap-3 border-b border-white/10 p-3">
+            <button onClick={onReturnToAnchor || onBackToLibrary}>← Library</button>
+            <button onClick={() => setPage('home')}>Curate</button>
+            {(page === 'album' || page === 'saved') && (
+              <button onClick={() => setPage('results')}>Back to albums</button>
+            )}
+            <div className="ml-auto" ref={commitQueueHostRef} />
+            {stagedIds.size > 0 && (
+              <button disabled={transportBusy || isBatchCommitting} onClick={() => void openCommitPreview()}>
+                Review file writes ({stagedIds.size})
+              </button>
+            )}
+            <button
+              onClick={() => {
+                setFolder('')
+                setAlbumType('')
+                setProviderFilter('')
+                setMatchAll(false)
+                setAllAlbums(false)
+                setPage('advanced')
+              }}
+            >
+              Advanced
+            </button>
+          </nav>
+          <div
+            className="flex-1 overflow-auto"
+            key={page === 'album' ? selectedAlbumId : page === 'saved' ? 'saved' : 'browse'}
+          >
+            <main className="mx-auto max-w-5xl px-8 pt-5">
+              {page === 'saved' ? (
+                <section className="py-16 space-y-6">
+                  <h1 className="text-2xl font-semibold">{savedTitle} saved in Cadence</h1>
+                  <p>Listen uses the updated details. Your audio files are unchanged.</p>
+                  <div className="flex gap-3">
+                    {lastUndoableDecision?.releaseId === savedId && engineClient?.undoEnrichmentDecision && (
+                      <button
+                        disabled={undoingDecision || transportBusy}
+                        onClick={() => void handleUndoLastDecision()}
+                      >
+                        Undo metadata
+                      </button>
+                    )}
+                    <button onClick={() => setPage('results')}>Return to queue</button>
+                    {selectedAlbumId && !queueFinished && (
+                      <button className="primary" onClick={() => setPage('album')}>
+                        Review next album
+                      </button>
+                    )}
+                  </div>
+                </section>
+              ) : page === 'album' ? (
+                selectedAlbum ? (
+                  <>
+                    <AlbumReview
+                      key={selectedAlbum.id}
+                      rows={albumChoices(
+                        selectedAlbum,
+                        cachedProposal,
+                        savedAppleEvidence,
+                        cachedEnrichmentDetail,
+                        recommendationPaired,
+                      )}
+                      suggest={acceptSuggestions}
+                      numbers={selectedAlbum.tracks.map((t) => t.trackNumber)}
+                      busy={transportBusy}
+                      history={toggleTraceDrawer}
+                      reset={
+                        lastEdit?.after === selectedAlbum
+                          ? () => {
+                              setAlbumItems((prev) =>
+                                prev.get(selectedAlbum.id) === selectedAlbum
+                                  ? new Map(prev).set(selectedAlbum.id, lastEdit.before)
+                                  : prev,
+                              )
+                              setLastEdit(null)
+                            }
+                          : undefined
+                      }
+                      apply={(rows, provider, manual) => {
+                        const after = adopt(selectedAlbum, rows, provider, manual)
+                        setLastEdit({ before: selectedAlbum, after })
+                        setAlbumItems((prev) =>
+                          prev.get(selectedAlbum.id) === selectedAlbum
+                            ? new Map(prev).set(selectedAlbum.id, after)
+                            : prev,
+                        )
+                      }}
+                      blocked={
+                        transportBusy
+                          ? 'Save after playback and cooldown'
+                          : !engineClient
+                            ? 'Connect a playback engine'
+                            : selectedAlbum.draftBasedOn
+                              ? 'Resolve draft in Advanced'
+                              : stagingAlbumId || queuingAlbumId || isBatchCommitting
+                                ? 'Saving…'
+                                : selectedCommitReconciled
+                                  ? 'Already saved'
+                                  : ''
+                      }
+                      save={() => void handleStage()}
+                      fetching={isSteeringLoading}
+                      assist={
+                        <form className="mb-6 space-y-3" onSubmit={submitProviderSearch}>
+                          <p>Paste an Apple Music or Spotify album link, or search by album and composer.</p>
+                          <input
+                            className="w-full"
+                            aria-label="Album link"
+                            placeholder="Album link"
+                            value={steerGroundingUrl}
+                            onChange={(e) => setSteerGroundingUrl(e.target.value)}
+                          />
+                          <div className="flex gap-2 flex-wrap">
+                            <input
+                              aria-label="Album name"
+                              placeholder="Album name"
+                              value={steerAlbum}
+                              onChange={(e) => setSteerAlbum(e.target.value)}
+                            />
+                            <input
+                              aria-label="Composer"
+                              placeholder="Composer"
+                              value={steerArtist}
+                              onChange={(e) => setSteerArtist(e.target.value)}
+                            />
+                            <input
+                              aria-label="Year"
+                              placeholder="Year"
+                              className="w-24"
+                              value={steerYear}
+                              onChange={(e) => setSteerYear(e.target.value)}
+                            />
+                            <button
+                              disabled={
+                                transportBusy ||
+                                isSteeringLoading ||
+                                !selectedAlbum.rawRelease ||
+                                (!steerAlbum.trim() && !steerGroundingUrl.trim())
+                              }
+                            >
+                              Search providers
+                            </button>
+                          </div>
+                          <p role="status">
+                            {transportBusy
+                              ? 'Search is available after playback and cooldown.'
+                              : isSteeringLoading
+                                ? traceProgressMessage
+                                : 'Compare available sources below. If none match, edit a field directly.'}
+                          </p>
+                        </form>
+                      }
+                    />
+                    {engineClient && (
+                      <details className="my-4">
+                        <summary>Automatic matches and recovery options</summary>
+                        <AutoEnrichmentInspectorCard
+                          key={JSON.stringify([activeEngineId, activeLibraryId, selectedAlbum.id])}
+                          transportBusy={transportBusy}
+                          albumId={selectedAlbum.id}
+                          engineClient={engineClient}
+                          status={enrichmentStatus}
+                          refreshNonce={enrichmentRefreshNonce}
+                          onDetailChange={setCachedEnrichmentDetail}
+                          onApplyProposal={applyProposalIntoSelected}
+                          onOpenHistory={toggleTraceDrawer}
+                          showToast={showToast}
+                          onCatalogMutated={async () => {
+                            await engine?.coreRefreshCatalog()
+                            await refreshEnrichmentState()
+                          }}
+                        />
+                      </details>
+                    )}
+                    <button
+                      onClick={() => {
+                        setSkippedIds((prev) => new Set(prev).add(selectedAlbum.id))
+                        setPage('results')
+                      }}
+                    >
+                      Review later
+                    </button>
+                  </>
+                ) : (
+                  <p role="status">
+                    {draftLoad?.failed
+                      ? 'Draft unavailable. Open Advanced to retry.'
+                      : !activeItem
+                        ? 'No album selected. Return to albums.'
+                        : 'Loading album…'}
+                  </p>
+                )
+              ) : (
+                <>
+                  <h1 className="text-3xl font-semibold mb-5">
+                    {page === 'home'
+                      ? 'Curate your library'
+                      : filter.categories.length === 1
+                        ? labels[filter.categories[0]]
+                        : allAlbums
+                          ? 'All albums'
+                          : 'Albums to review'}
+                  </h1>
+                  <div className="flex gap-2 mb-5">
+                    <input
+                      type="search"
+                      className="flex-1"
+                      placeholder="Search albums, tracks, artists or composers"
+                      aria-label="Search albums, tracks, artists or composers"
+                      value={search}
+                      onChange={(e) => {
+                        if (page === 'home') {
+                          resetJourney()
+                          setAllAlbums(true)
+                        }
+                        setSearch(e.target.value)
+                        setPage('results')
+                        setQueueFinished(false)
+                        directSelection.current = null
+                      }}
+                    />
+                    <button
+                      onClick={() => {
+                        resetJourney()
+                        setAllAlbums(true)
+                        setPage('results')
+                      }}
+                    >
+                      All albums
+                    </button>
+                  </div>
+                  {page === 'home' ? (
+                    <>
+                      <section className="p-6 rounded-xl bg-[#1b1c20] my-6">
+                        {selectedAlbumId && albumItems.has(selectedAlbumId) && (
+                          <p className="text-amber-200 mb-3">
+                            Continue with {albumItems.get(selectedAlbumId)?.currentTitle}
+                          </p>
+                        )}
+                        <h2 className="text-xl font-medium">
+                          {problemSummary.totalActionableAlbums} albums with metadata issues
+                        </h2>
+                        <p className="my-3 text-zinc-400">
+                          {enrichmentStatus
+                            ? enrichmentStatus.coveredAlbums +
+                              ' of ' +
+                              enrichmentStatus.totalAlbums +
+                              ' albums checked'
+                            : 'Album checks unavailable'}{' '}
+                          ·{' '}
+                          {transportBusy
+                            ? 'Waiting for playback and cooldown'
+                            : enrichmentStatus
+                              ? formatEnrichmentStateLabel(enrichmentStatus)
+                              : 'Waiting for engine'}
+                        </p>
+                        <button className="primary" onClick={() => setPage(selectedAlbumId ? 'album' : 'results')}>
+                          Continue review
+                        </button>
+                        <button
+                          onClick={() => {
+                            resetJourney()
+                            setDispositions(['needs_review'])
+                            setPage('results')
+                          }}
+                        >
+                          Ready to review
+                        </button>
+                        <button
+                          onClick={() => {
+                            resetJourney()
+                            setDispositions(['no_match'])
+                            setPage('results')
+                          }}
+                        >
+                          Help identify
+                        </button>
+                        {skippedIds.size > 0 && (
+                          <button
+                            onClick={() => {
+                              resetJourney()
+                              setAllAlbums(true)
+                              setLaterOnly(true)
+                              setPage('results')
+                            }}
+                          >
+                            Review later ({skippedIds.size})
+                          </button>
+                        )}
+                      </section>
+                      <h2 className="font-semibold mb-2">Explore by issue</h2>
+                      <div className="grid lg:grid-cols-2 gap-6 mt-4">
+                        {Object.entries(groups).map(
+                          ([name, ids]) =>
+                            ids.some((id) => problemSummary.categoryCounts[id].count > 0) && (
+                              <section className="rounded-xl bg-white/[0.025] p-4" key={name}>
+                                <h3 className="text-amber-200 mb-2">{name}</h3>
+                                {ids.map((id) => {
+                                  const c = problemSummary.categoryCounts[id]
+                                  return (
+                                    c.count > 0 && (
+                                      <button
+                                        className="w-full flex justify-between gap-3 text-left border-b border-white/10"
+                                        key={id}
+                                        onClick={() => {
+                                          resetJourney()
+                                          setFilter({ categories: [id], priorities: [] })
+                                          setPage('results')
+                                        }}
+                                      >
+                                        {labels[id]}
+                                        <span className="shrink-0 text-zinc-400">
+                                          {c.count} {c.unit === 'releases' ? 'albums' : c.unit} ›
+                                        </span>
+                                      </button>
+                                    )
+                                  )
+                                })}
+                              </section>
+                            ),
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex items-center flex-wrap gap-2">
+                        <select
+                          aria-label="Issue"
+                          value={filter.categories[0] ?? ''}
+                          onChange={(e) => {
+                            const id = categories.find((c) => c === e.target.value)
+                            setFilter({ priorities: [], categories: id ? [id] : [] })
+                          }}
+                        >
+                          <option value="">All issues</option>
+                          {categories.map((id) => (
+                            <option key={id} value={id}>
+                              {labels[id]}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Match status"
+                          value={dispositions[0] ?? ''}
+                          onChange={(e) => {
+                            const d = reviewDispositions.find((d) => d === e.target.value)
+                            setDispositions(d ? [d] : [])
+                          }}
+                        >
+                          <option value="">Any status</option>
+                          {reviewDispositions.map((d) => (
+                            <option key={d} value={d}>
+                              {d.replaceAll('_', ' ')}
+                            </option>
+                          ))}
+                        </select>
+                        {knownProviders.length > 0 && (
+                          <select
+                            aria-label="Album match source"
+                            value={providerFilter}
+                            onChange={(e) => setProviderFilter(e.target.value)}
+                          >
+                            <option value="">All album sources</option>
+                            {knownProviders.map((p) => (
+                              <option value={p} key={p}>
+                                {p === 'apple' || p === 'apple_music'
+                                  ? 'Apple Music'
+                                  : p === 'musicbrainz'
+                                    ? 'MusicBrainz'
+                                    : p === 'wikimedia'
+                                      ? 'Wikimedia'
+                                      : p.replaceAll('_', ' ')}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <select
+                          className="max-w-56"
+                          aria-label="Folder"
+                          value={folder}
+                          onChange={(e) => setFolder(e.target.value)}
+                        >
+                          <option value="">All folders</option>
+                          {index.paths.map((p) => (
+                            <option key={p}>{p}</option>
+                          ))}
+                        </select>
+                        <button onClick={resetJourney}>Reset filters</button>
+                        {savedFilter.albumType !== undefined && (
+                          <button
+                            onClick={() => {
+                              resetJourney()
+                              setFilter(savedFilter.filter)
+                              setSearch(savedFilter.search)
+                              setDispositions(savedFilter.dispositions)
+                              setFolder(savedFilter.folder ?? '')
+                              setAlbumType(savedFilter.albumType ?? '')
+                              setProviderFilter(savedFilter.provider ?? '')
+                              setMatchAll(!!savedFilter.matchAll)
+                              setAllAlbums(!!savedFilter.allAlbums)
+                            }}
+                          >
+                            Use saved filter
+                          </button>
+                        )}
+                      </div>
+                      <details className="mt-4">
+                        <summary>Filters · {filter.categories.length} issues</summary>
+                        <div className="rounded-lg bg-white/5 p-4 mt-3">
+                          <select
+                            aria-label="Album type"
+                            value={albumType}
+                            onChange={(e) => setAlbumType(e.target.value)}
+                          >
+                            <option value="">All album types</option>
+                            <option value="album">Albums</option>
+                            <option value="compilation">Compilations</option>
+                          </select>
+                          <button
+                            onClick={() => {
+                              const selection = {
+                                filter,
+                                dispositions,
+                                search,
+                                selectedAlbumId: null,
+                                folder,
+                                provider: providerFilter,
+                                matchAll,
+                                allAlbums,
+                                albumType,
+                              }
+                              if (saveQueueState(scopeKey + '.saved', selection)) {
+                                setSavedFilter(selection)
+                                showToast('Filter saved for this library.')
+                              } else showToast('Could not save this filter.')
+                            }}
+                          >
+                            {savedFilter.albumType !== undefined ? 'Replace saved filter' : 'Save filter'}
+                          </button>
+                          <button aria-pressed={!matchAll} onClick={() => setMatchAll(false)}>
+                            Match any
+                          </button>
+                          <button aria-pressed={matchAll} onClick={() => setMatchAll(true)}>
+                            Match all
+                          </button>
+                          <div className="grid sm:grid-cols-2 gap-2 mt-4">
+                            {categories.map((id) => (
+                              <label key={id}>
+                                <input
+                                  type="checkbox"
+                                  checked={filter.categories.includes(id)}
+                                  onChange={(e) =>
+                                    setFilter({
+                                      ...filter,
+                                      categories: e.target.checked
+                                        ? [...filter.categories, id]
+                                        : filter.categories.filter((c) => c !== id),
+                                    })
+                                  }
+                                />{' '}
+                                {labels[id]}
+                              </label>
+                            ))}
+                          </div>
+                          <button
+                            className="primary mt-4"
+                            onClick={(e) => {
+                              const panel = e.currentTarget.closest('details')
+                              if (panel) panel.open = false
+                            }}
+                          >
+                            Show {visibleRows.length} albums
+                          </button>
+                        </div>
+                      </details>
+                      <p className="my-5 text-zinc-400">
+                        {visibleRows.length} albums
+                        {laterOnly ? ' · Review later' : ' · ' + queue.affectedTrackCount + ' affected tracks'}
+                      </p>
+                      {visibleRows.slice(0, limit).map(({ album, problems, evidence, affectedTracks }) => {
+                        const item = albumItems.get(album.id)
+                        return (
+                          <button
+                            className="flex w-full text-left gap-4 items-center border-b border-white/10"
+                            key={album.id}
+                            onClick={() => {
+                              directSelection.current = album.id
+                              setQueueFinished(false)
+                              setSelectedAlbumId(album.id)
+                              setPage('album')
+                            }}
+                          >
+                            {!transportBusy && item?.coverArt.selected && (
+                              <CurateArtworkThumbnail src={item.coverArt.selected} alt="" />
+                            )}
+                            <span className="flex-1">
+                              <strong>{album.title || 'Untitled album'}</strong>
+                              <small className="block text-zinc-400">
+                                {item?.composer.selected || item?.albumArtist.selected || 'Unknown artist'} ·{' '}
+                                {item?.tracks.length} tracks {skippedIds.has(album.id) && ' · Later'}
+                              </small>
+                            </span>
+                            <span>
+                              {problems[0] && labels[problems[0].categoryId]}{' '}
+                              {affectedTracks.size > 0 && '· ' + affectedTracks.size + ' tracks'}
+                            </span>
+                            <span className="text-amber-200">
+                              {
+                                formatEnrichmentAlbumStatusBadge(
+                                  evidence[0]?.status ??
+                                    enrichmentByRelease.get(stripCoreReleasePrefix(album.id))?.status ??
+                                    'not_evaluated',
+                                ).label
+                              }{' '}
+                              ›
+                            </span>
+                          </button>
+                        )
+                      })}
+                      {!visibleRows.length && <p>No matching albums. Try a different search or reset filters.</p>}
+                      {limit < visibleRows.length && (
+                        <button onClick={() => setLimit(limit + 60)}>Show more</button>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </main>
+          </div>
+        </div>
+      ) : <>
       {/* 1. Header Navigation Bar */}
       <header className="h-14 border-b border-white/[0.08] px-6 flex items-center justify-between shrink-0 bg-[#121318]/90 backdrop-blur-md">
         <div className="flex items-center gap-3">
@@ -3382,7 +4094,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             {/* Steer Providers & AI Grounding Bar */}
             {isReQueryOpen && (
               <form
-                onSubmit={handleFetchAndAnchor}
+                onSubmit={submitProviderSearch}
                 className="p-3 rounded-xl bg-black/60 border border-cyan-500/30 flex flex-wrap items-center gap-2.5 shadow-xl transition-all"
               >
                 <div className="flex items-center gap-1.5 text-cyan-400 font-medium text-xs shrink-0">
@@ -4074,6 +4786,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         )}
       </div>
 
+      </>}
       <CurateCommitPreviewModal isOpen={preview !== null} albumsToCommit={preview ?? []}
         isTransportBusy={isPlaying} onCancel={() => { if (!isBatchCommitting) setPreview(null) }}
         onConfirm={ids => void confirmBatch(ids)} />
@@ -4201,7 +4914,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         isOpen={isTraceDrawerOpen}
         onClose={closeTraceDrawer}
         trace={curationTrace}
-        onResumeFetch={handleFetchAndAnchor}
+        onResumeFetch={() => submitProviderSearch()}
         isResuming={isTraceResuming}
       />
     </div>

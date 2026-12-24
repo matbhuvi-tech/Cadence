@@ -11,6 +11,15 @@ pub const BREAKER_PROBE_AFTER: Duration = Duration::from_secs(60);
 pub const BREAKER_RECOVERIES: u32 = 3;
 pub const BREAKER_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const UNKNOWN_DISPATCH_QUARANTINE_SECS: i64 = 24 * 3600;
+const LOCAL_MODEL_DISPATCH_QUARANTINE_SECS: i64 = 5 * 60;
+
+fn unknown_dispatch_quarantine_secs(provider: &str) -> i64 {
+    if provider == "qwen" {
+        LOCAL_MODEL_DISPATCH_QUARANTINE_SECS
+    } else {
+        UNKNOWN_DISPATCH_QUARANTINE_SECS
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateOutcome {
@@ -490,7 +499,7 @@ impl GateRegistry {
         if let Some(job) = *self.active_job.lock() {
             if !matches!(tx.execute("UPDATE enrichment_jobs SET dispatched_attempts=dispatched_attempts+1 WHERE job_id=?1 AND status='leased' AND lease_expiry=?2 AND lease_expiry>?3",rusqlite::params![job.id,job.expiry,epoch]),Ok(1)) {return false;}
         }
-        if tx.execute("INSERT INTO enrichment_provider_dispatch_fence(provider,unknown_until,dispatched) VALUES(?1,?2,?3) ON CONFLICT(provider) DO UPDATE SET unknown_until=MAX(unknown_until,excluded.unknown_until),dispatched=excluded.dispatched", rusqlite::params![provider,epoch.saturating_add(UNKNOWN_DISPATCH_QUARANTINE_SECS),dispatched]).is_err() || tx.commit().is_err() { return false; }
+        if tx.execute("INSERT INTO enrichment_provider_dispatch_fence(provider,unknown_until,dispatched) VALUES(?1,?2,?3) ON CONFLICT(provider) DO UPDATE SET unknown_until=MAX(unknown_until,excluded.unknown_until),dispatched=excluded.dispatched", rusqlite::params![provider,epoch.saturating_add(unknown_dispatch_quarantine_secs(provider)),dispatched]).is_err() || tx.commit().is_err() { return false; }
         self.mark_dispatched(provider);
         idle.provider_transport_eligible() && idle.deep_work_current()
     }
@@ -572,10 +581,13 @@ impl GateRegistry {
                 entry.breaker.failures = failures;
                 entry.breaker.recoveries = recoveries;
                 if failures >= BREAKER_THRESHOLD {
+                    let mut remaining = deadline.saturating_sub(epoch).max(0) as u64;
+                    if provider == "qwen" && remaining > LOCAL_MODEL_DISPATCH_QUARANTINE_SECS as u64 {
+                        remaining = LOCAL_MODEL_DISPATCH_QUARANTINE_SECS as u64;
+                        self.dirty.store(true, Ordering::Release);
+                    }
                     entry.breaker.opened_at = Some(now);
-                    entry.breaker.probe_after = Some(Duration::from_secs(
-                        deadline.saturating_sub(epoch).max(0) as u64,
-                    ));
+                    entry.breaker.probe_after = Some(Duration::from_secs(remaining));
                     entry.breaker.generation = 1;
                     entry.breaker.probe_in_flight = false;
                 }
@@ -603,6 +615,11 @@ impl GateRegistry {
                     .retry_after_secs
                     .unwrap_or(0);
                 let remaining = deadline.saturating_sub(epoch).max(0) as u64;
+                let remaining = if provider == "qwen" {
+                    remaining.min(LOCAL_MODEL_DISPATCH_QUARANTINE_SECS as u64)
+                } else {
+                    remaining
+                };
                 entry.breaker.failures = entry.breaker.failures.max(BREAKER_THRESHOLD);
                 entry.breaker.recoveries = 0;
                 entry.breaker.opened_at = Some(now);

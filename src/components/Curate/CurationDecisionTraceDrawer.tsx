@@ -74,7 +74,14 @@ function AutomaticMatchSection({ detail }: { detail: EngineEnrichmentAlbumDetail
   return (
     <section className="space-y-2 rounded border border-zinc-800 bg-zinc-900/40 p-3 text-xs">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="font-semibold text-zinc-100">Automatic Match</h3>
+        <div>
+          <h3 className="font-semibold text-zinc-100">Automatic Match</h3>
+          <p className="text-zinc-400">{detail.status==='no_match'?'No reliable album match. Try an album link or search by composer.':
+            detail.status==='needs_review'?'Check the edition and track credits before saving.':
+            detail.status==='pending'?'Waiting for an idle playback engine.':
+            detail.status==='user_locked'?'Your saved choice is protected from automatic changes.':
+            detail.status==='failed'?'The lookup failed. Retry when the engine is idle.':'Review the evidence and saved decisions below.'}</p>
+        </div>
         {providerName && (
           <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-200">
             {providerName}
