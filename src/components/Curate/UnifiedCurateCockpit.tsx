@@ -3046,7 +3046,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             className="flex-1 overflow-auto"
             key={page === 'album' ? selectedAlbumId : page === 'saved' ? 'saved' : 'browse'}
           >
-            <main className="mx-auto max-w-5xl px-8 pt-5">
+            <main className={page === 'album' ? 'mx-auto max-w-[1440px] px-8 pt-5' : 'mx-auto max-w-5xl px-8 pt-5'}>
               {page === 'saved' ? (
                 <section className="py-16 space-y-6">
                   <h1 className="text-2xl font-semibold">{savedTitle} saved in Cadence</h1>
@@ -3170,36 +3170,34 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                           </p>
                         </form>
                       }
-                    />
-                    {engineClient && (
-                      <details className="my-4">
-                        <summary>Automatic matches and recovery options</summary>
-                        <AutoEnrichmentInspectorCard
-                          key={JSON.stringify([activeEngineId, activeLibraryId, selectedAlbum.id])}
-                          transportBusy={transportBusy}
-                          albumId={selectedAlbum.id}
-                          engineClient={engineClient}
-                          status={enrichmentStatus}
-                          refreshNonce={enrichmentRefreshNonce}
-                          onDetailChange={setCachedEnrichmentDetail}
-                          onApplyProposal={applyProposalIntoSelected}
-                          onOpenHistory={toggleTraceDrawer}
-                          showToast={showToast}
-                          onCatalogMutated={async () => {
-                            await engine?.coreRefreshCatalog()
-                            await refreshEnrichmentState()
-                          }}
-                        />
-                      </details>
-                    )}
-                    <button
-                      onClick={() => {
+                      onReviewLater={() => {
                         setSkippedIds((prev) => new Set(prev).add(selectedAlbum.id))
                         setPage('results')
                       }}
-                    >
-                      Review later
-                    </button>
+                      recovery={
+                        engineClient ? (
+                          <details className="mt-4">
+                            <summary>Automatic matches and recovery options</summary>
+                            <AutoEnrichmentInspectorCard
+                              key={JSON.stringify([activeEngineId, activeLibraryId, selectedAlbum.id])}
+                              transportBusy={transportBusy}
+                              albumId={selectedAlbum.id}
+                              engineClient={engineClient}
+                              status={enrichmentStatus}
+                              refreshNonce={enrichmentRefreshNonce}
+                              onDetailChange={setCachedEnrichmentDetail}
+                              onApplyProposal={applyProposalIntoSelected}
+                              onOpenHistory={toggleTraceDrawer}
+                              showToast={showToast}
+                              onCatalogMutated={async () => {
+                                await engine?.coreRefreshCatalog()
+                                await refreshEnrichmentState()
+                              }}
+                            />
+                          </details>
+                        ) : undefined
+                      }
+                    />
                   </>
                 ) : (
                   <p role="status">
