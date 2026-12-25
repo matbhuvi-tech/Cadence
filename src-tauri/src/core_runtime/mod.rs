@@ -421,6 +421,44 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         false
     }
 
+    /// Returns a safe, user-facing watched-root label for a track without leaking raw host paths.
+    pub(crate) fn track_root_display_name(&self, public_track_id: &str) -> Option<String> {
+        let raw_id = self.track_db_ids.get(public_track_id)?;
+        let db = self.db.as_ref()?;
+        let conn = db.conn.lock();
+        let (label, mount_path): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT COALESCE(NULLIF(TRIM(w.display_name), ''), NULLIF(TRIM(m.name), '')), m.mount_path
+                 FROM tracks t
+                 LEFT JOIN watched_folders w ON w.mount_id = t.mount_id
+                 LEFT JOIN storage_mounts m ON m.id = t.mount_id
+                 WHERE t.id = ?1
+                 LIMIT 1",
+                rusqlite::params![raw_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let display_name = label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Some(ref mp) = mount_path {
+            let share_info: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT server, share FROM engine_network_shares WHERE mount_path = ?1 LIMIT 1",
+                    rusqlite::params![mp],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((server, share)) = share_info {
+                let unc = format!("//{}/{}", server.trim(), share.trim());
+                return Some(match display_name {
+                    Some(name) if name.to_ascii_lowercase().contains(&share.trim().to_ascii_lowercase()) => name,
+                    Some(name) => format!("{name} ({unc})"),
+                    None => unc,
+                });
+            }
+        }
+        display_name
+    }
+
     pub(crate) fn check_auto_idle_roots_and_queue_scan(&mut self, now: Instant) -> bool {
         if self.ensure_storage_idle_at(now).is_err() {
             return false;
@@ -1100,6 +1138,10 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                         }
                     }
                     project_track_tokens(&mut value,public_ids);
+                    if matches!(operation.as_str(), "folders.remove" | "shares.remove") {
+                        let _ = self.reload_catalog_at(now);
+                        self.idle_gate.catalogue_changed();
+                    }
                     json!({"ok":true,"data":value})
                 },
                 Err(error)=>json!({"ok":false,"error":{"code":if error=="deferred_until_idle"{"deferred_until_idle"}else{"invalid_payload"},"message":error}}),

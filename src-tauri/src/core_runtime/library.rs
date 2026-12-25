@@ -508,14 +508,51 @@ impl Library {
                 if self.scan["folderId"].as_str() == Some(id) && !self.pending.is_empty() {
                     return Err("Scan in progress".into());
                 }
-                // Removing a watcher preserves catalog identities and playlists.
-                self.db
-                    .conn
-                    .lock()
-                    .execute("DELETE FROM watched_folders WHERE id=?1", params![id])
-                    .map_err(|e| e.to_string())?;
+                // Removing a watcher marks orphaned tracks offline while preserving
+                // catalog identities and playlists if the folder is re-added later.
+                let marked_offline = {
+                    let mut conn = self.db.conn.lock();
+                    let tx = conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                        .map_err(|e| e.to_string())?;
+                    let mount_id: Option<String> = tx
+                        .query_row(
+                            "SELECT mount_id FROM watched_folders WHERE id=?1",
+                            params![id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    tx.execute("DELETE FROM watched_folders WHERE id=?1", params![id])
+                        .map_err(|e| e.to_string())?;
+                    let mut offlined = 0usize;
+                    if let Some(mid) = mount_id {
+                        let remaining: i64 = tx
+                            .query_row(
+                                "SELECT COUNT(*) FROM watched_folders WHERE mount_id=?1",
+                                params![mid],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if remaining == 0 {
+                            offlined = tx
+                                .execute(
+                                    "UPDATE tracks SET is_online=0 WHERE mount_id=?1 AND is_online!=0",
+                                    params![mid],
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    tx.commit().map_err(|e| e.to_string())?;
+                    offlined
+                };
+                self.revision = self.revision.saturating_add(1);
                 self.browse_cache.clear();
-                Ok(json!({"removed":true}))
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push_back(json!({"event": "catalog.changed"}));
+                Ok(json!({"removed":true,"tracksOfflined":marked_offline}))
             }
             "folders.scan" => {
                 for smb_root in crate::core_runtime::smb::remount_persisted_shares(&self.db) {
@@ -677,10 +714,55 @@ impl Library {
                 if let Some(ref mount_str) = removed_mount {
                     let mount_pb = PathBuf::from(mount_str);
                     self.roots.retain(|r| r != &mount_pb);
-                    let _ = self.db.conn.lock().execute(
-                        "DELETE FROM engine_authorized_roots WHERE path=?1",
-                        params![mount_str],
-                    );
+                    let trimmed = mount_str.trim_end_matches(&['/', '\\'][..]);
+                    let prefix_posix = format!("{trimmed}/%");
+                    let prefix_win = format!("{trimmed}\\%");
+                    {
+                        let mut conn = self.db.conn.lock();
+                        let tx = conn
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                            .map_err(|e| e.to_string())?;
+                        tx.execute(
+                            "DELETE FROM engine_authorized_roots WHERE path=?1",
+                            params![mount_str],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let mut mount_ids: Vec<String> = Vec::new();
+                        {
+                            let mut stmt = tx
+                                .prepare(
+                                    "SELECT id FROM storage_mounts
+                                     WHERE mount_path=?1 OR mount_path LIKE ?2 OR mount_path LIKE ?3",
+                                )
+                                .map_err(|e| e.to_string())?;
+                            let rows = stmt
+                                .query_map(params![trimmed, prefix_posix, prefix_win], |r| r.get::<_, String>(0))
+                                .map_err(|e| e.to_string())?;
+                            for row in rows.flatten() {
+                                mount_ids.push(row);
+                            }
+                        }
+                        tx.execute(
+                            "DELETE FROM watched_folders
+                             WHERE folder_path=?1 OR folder_path LIKE ?2 OR folder_path LIKE ?3",
+                            params![trimmed, prefix_posix, prefix_win],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        for mid in mount_ids {
+                            tx.execute(
+                                "DELETE FROM watched_folders WHERE mount_id=?1",
+                                params![mid],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            tx.execute(
+                                "UPDATE tracks SET is_online=0 WHERE mount_id=?1 AND is_online!=0",
+                                params![mid],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        tx.commit().map_err(|e| e.to_string())?;
+                    }
+                    self.revision = self.revision.saturating_add(1);
                     self.browse_cache.clear();
                     self.events.lock().unwrap().push_back(json!({"event": "catalog.changed"}));
                 }
@@ -2196,5 +2278,48 @@ mod artwork_regression_tests {
             .unwrap();
         assert_eq!(lib.check_auto_idle_roots_and_queue_scan().unwrap(), true);
         let _ = root;
+    }
+
+    #[test]
+    fn folders_remove_marks_tracks_offline_and_preserves_rows() {
+        let (_root, mut lib, wav) = fixture();
+        lib.scan_path("w", &wav).unwrap();
+
+        let (total_before, online_before): (i64, i64) = lib
+            .db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN is_online != 0 THEN 1 ELSE 0 END) FROM tracks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(total_before, 1);
+        assert_eq!(online_before, 1);
+        let rev_before = lib.revision();
+
+        let resp = lib
+            .request("folders.remove", &json!({ "folderId": "w" }), true)
+            .unwrap();
+        assert_eq!(resp["removed"], true);
+        assert_eq!(resp["tracksOfflined"], 1);
+        assert!(lib.revision() > rev_before);
+
+        let (total_after, online_after): (i64, i64) = lib
+            .db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN is_online != 0 THEN 1 ELSE 0 END), 0) FROM tracks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(total_after, 1, "track row must remain for playlists/history");
+        assert_eq!(online_after, 0, "track must be marked offline after folder removal");
+
+        let events = lib.take_events();
+        assert!(events.iter().any(|ev| ev["event"] == "catalog.changed"));
     }
 }

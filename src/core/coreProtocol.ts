@@ -210,12 +210,21 @@ export type CoreErrorCode = keyof typeof errorMessages
 export class CoreServiceError extends Error {
   readonly code: CoreErrorCode
   readonly snapshot?: CoreSnapshot
+  readonly folderName?: string
 
-  constructor(code: CoreErrorCode, snapshot?: CoreSnapshot) {
-    super(errorMessages[code])
+  constructor(code: CoreErrorCode, snapshot?: CoreSnapshot, folderName?: string) {
+    const cleanFolder = folderName?.trim()
+    const message =
+      code === 'track_file_missing' && cleanFolder
+        ? `Audio file not found in "${cleanFolder}". It may have been moved or deleted — rescan "${cleanFolder}" in Storage & Folders.`
+        : code === 'storage_unreachable' && cleanFolder
+          ? `Storage folder "${cleanFolder}" is offline or unreachable. Check the drive or network share and try again.`
+          : errorMessages[code]
+    super(message)
     this.name = 'CoreServiceError'
     this.code = code
     this.snapshot = snapshot
+    this.folderName = cleanFolder || undefined
   }
 }
 
@@ -976,10 +985,12 @@ export function unwrapCoreReply(value: unknown, expected: Readonly<EngineContext
   if (object.ok === true) return fields(object, ['ok', 'data']).data
   requireValue(object.ok === false)
   fields(object, ['ok', 'error'])
-  const error = fields(object.error, ['code'], ['message', 'snapshot'])
+  const error = fields(object.error, ['code'], ['message', 'snapshot', 'folderName'])
   requireValue(typeof error.code === 'string' && Object.hasOwn(errorMessages, error.code))
   if (error.message !== undefined) text(error.message)
+  if (error.folderName !== undefined) text(error.folderName)
+  const folderName = typeof error.folderName === 'string' ? error.folderName : undefined
   if (error.code === 'stale_revision') throw new CoreServiceError(error.code, parseCoreSnapshot(error.snapshot, expected))
   requireValue(error.snapshot === undefined)
-  throw new CoreServiceError(error.code as CoreErrorCode)
+  throw new CoreServiceError(error.code as CoreErrorCode, undefined, folderName)
 }

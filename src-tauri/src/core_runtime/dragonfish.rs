@@ -2647,15 +2647,17 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
                 match rt.admit_tracks_for_explicit_user_play(&primary_only, &primary_keep, require_idle_admission) {
                     Ok(bufs) => (bufs, primary_keep),
                     Err(primary_err) => {
+                        let folder_name = admission_error_folder_name(rt, &primary_err);
                         self_heal_missing_track(rt, &primary_err);
                         let _ = err;
-                        return Err(admission_error_json(&primary_err));
+                        return Err(admission_error_json(&primary_err, folder_name.as_deref()));
                     }
                 }
             }
             Err(err) => {
+                let folder_name = admission_error_folder_name(rt, &err);
                 self_heal_missing_track(rt, &err);
-                return Err(admission_error_json(&err));
+                return Err(admission_error_json(&err, folder_name.as_deref()));
             }
         };
     if let Ok(mut guard) = shared_buffers.lock() {
@@ -2667,15 +2669,41 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
     Ok(())
 }
 
-fn admission_error_json(err: &RuntimeError) -> Value {
-    let (code, message) = match err {
+fn admission_error_folder_name<R: Renderer, P: PlatformProbe, L: MemoryLocker>(
+    rt: &HeadlessCoreRuntime<R, P, L>,
+    err: &RuntimeError,
+) -> Option<String> {
+    match err {
+        RuntimeError::Admission(super::platform::AdmissionError::FileNotFound {
+            track_id, ..
+        })
+        | RuntimeError::Admission(super::platform::AdmissionError::StorageUnreachable {
+            track_id, ..
+        }) => rt.track_root_display_name(track_id),
+        _ => None,
+    }
+}
+
+fn admission_error_json(err: &RuntimeError, folder_name: Option<&str>) -> Value {
+    let clean_folder = folder_name.map(str::trim).filter(|s| !s.is_empty());
+    let (code, message): (&str, String) = match err {
         RuntimeError::Admission(super::platform::AdmissionError::FileNotFound { .. }) => (
             "track_file_missing",
-            "Audio file not found in storage. It may have been moved or deleted — rescan the folder in Storage & Folders.",
+            match clean_folder {
+                Some(name) => format!(
+                    "Audio file not found in \"{name}\". It may have been moved or deleted — rescan \"{name}\" in Storage & Folders."
+                ),
+                None => "Audio file not found in storage. It may have been moved or deleted — rescan the folder in Storage & Folders.".into(),
+            },
         ),
         RuntimeError::Admission(super::platform::AdmissionError::StorageUnreachable { .. }) => (
             "storage_unreachable",
-            "Storage folder is offline or unreachable. Check the drive or network share and try again.",
+            match clean_folder {
+                Some(name) => format!(
+                    "Storage folder \"{name}\" is offline or unreachable. Check the drive or network share and try again."
+                ),
+                None => "Storage folder is offline or unreachable. Check the drive or network share and try again.".into(),
+            },
         ),
         RuntimeError::Admission(
             super::platform::AdmissionError::LockLimitTooLow { .. }
@@ -2683,18 +2711,24 @@ fn admission_error_json(err: &RuntimeError) -> Value {
             | super::platform::AdmissionError::LockUnavailable,
         ) => (
             "insufficient_memory",
-            "Track exceeds the Playback Engine's available locked-RAM headroom.",
+            "Track exceeds the Playback Engine's available locked-RAM headroom.".into(),
         ),
         RuntimeError::TransportNotIdle | RuntimeError::CooldownActive { .. } => (
             "deferred_until_idle",
-            "Storage is paused during playback and the 30-second cooldown. Stop playback and try again.",
+            "Storage is paused during playback and the 30-second cooldown. Stop playback and try again.".into(),
         ),
         _ => (
             "not_ready",
-            "Playback Engine is not ready yet. Check engine health in Settings.",
+            "Playback Engine is not ready yet. Check engine health in Settings.".into(),
         ),
     };
-    json!({ "ok": false, "error": { "code": code, "message": message } })
+    let mut error = json!({ "code": code, "message": message });
+    if matches!(code, "track_file_missing" | "storage_unreachable") {
+        if let Some(name) = clean_folder {
+            error["folderName"] = json!(name);
+        }
+    }
+    json!({ "ok": false, "error": error })
 }
 
 fn self_heal_missing_track<R: Renderer, P: PlatformProbe, L: MemoryLocker>(

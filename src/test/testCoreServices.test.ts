@@ -6,6 +6,7 @@ import {
   engineScopeKey,
   parseCoreRequest,
   parseCoreSnapshot,
+  unwrapCoreReply,
   type CoreDescriptor,
   type CoreRequest,
   type CoreSnapshot,
@@ -486,4 +487,35 @@ test('an old socket close cannot disconnect the successfully reconnected session
   assert.notEqual(controller.getView().connectionGeneration, old.connectionGeneration)
   controller.setConnection(old.session.activeEpoch, core, false, old.connectionGeneration)
   assert.equal(controller.getView().session.connected, true)
+})
+
+test('unwrapCoreReply preserves safe folderName on track_file_missing and storage_unreachable', () => {
+  try {
+    unwrapCoreReply(
+      { ok: false, error: { code: 'track_file_missing', folderName: 'rajafans' } },
+      core,
+    )
+    assert.fail('expected CoreServiceError')
+  } catch (err) {
+    assert.ok(err instanceof CoreServiceError)
+    assert.equal(err.code, 'track_file_missing')
+    assert.equal(err.folderName, 'rajafans')
+    assert.match(err.message, /Audio file not found in "rajafans"/)
+    assert.match(err.message, /rescan "rajafans" in Storage & Folders/)
+  }
+
+  try {
+    unwrapCoreReply(
+      {
+        ok: false,
+        error: { code: 'storage_unreachable', folderName: 'rajafans (//192.168.1.6/rajafans)' },
+      },
+      core,
+    )
+    assert.fail('expected CoreServiceError')
+  } catch (err) {
+    assert.ok(err instanceof CoreServiceError)
+    assert.equal(err.code, 'storage_unreachable')
+    assert.match(err.message, /Storage folder "rajafans \(\/\/192\.168\.1\.6\/rajafans\)" is offline or unreachable/)
+  }
 })
