@@ -96,7 +96,7 @@ export function AlbumReview({
             value={manual}
             onChange={(e) => setManual(e.target.value)}
           />
-          <button disabled={!manual.trim()}>Apply</button>
+          <button type="submit" className="primary" disabled={!manual.trim()}>Apply</button>
         </form>
       </div>
     )
@@ -259,9 +259,11 @@ export function AlbumReview({
             <h1 className="text-2xl font-semibold mr-auto">
               {review ? 'Review changes' : 'Album review'}
             </h1>
-            <button onClick={history}>History</button>
+            <button type="button" className="secondary" onClick={history}>History</button>
             {!review && (
               <button
+                type="button"
+                className="secondary"
                 onClick={() => {
                   setMode(mode === 'assist' ? 'edit' : 'assist')
                   setSource(undefined)
@@ -278,10 +280,12 @@ export function AlbumReview({
               <div className="flex gap-2 items-center flex-wrap">
                 <strong className="mr-auto">Album source</strong>
                 {available.some((p) => p !== 'wikimedia') && !preview && (
-                  <button onClick={suggest}>Use Cadence suggestions</button>
+                  <button type="button" className="secondary" onClick={suggest}>Use Cadence suggestions</button>
                 )}
                 {available.map((p) => (
                   <button
+                    type="button"
+                    className="source-chip"
                     key={p}
                     aria-pressed={preview === p}
                     onClick={() => {
@@ -295,6 +299,8 @@ export function AlbumReview({
               </div>
               {reset && !preview && (
                 <button
+                  type="button"
+                  className="secondary mt-3"
                   onClick={() => {
                     reset()
                     setEditing(-1)
@@ -308,7 +314,7 @@ export function AlbumReview({
                   <span className="mr-auto">
                     {offered.length} available fields. Keeps your edits and fills only where the source has data.
                   </span>
-                  <button onClick={() => setSource(undefined)}>Cancel</button>
+                  <button type="button" className="secondary" onClick={() => setSource(undefined)}>Cancel</button>
                   <button
                     className="primary"
                     disabled={!offered.length}
@@ -368,7 +374,7 @@ export function AlbumReview({
                   Review later
                 </button>
               )}
-              {review && <button onClick={() => setMode('edit')}>Back to editing</button>}
+              {review && <button type="button" className="secondary" onClick={() => setMode('edit')}>Back to editing</button>}
               <button
                 className="primary"
                 disabled={!!preview || fetching || !changed.size || (review && !!blocked)}

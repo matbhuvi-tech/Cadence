@@ -93,6 +93,34 @@
   background: #e6c257;
   color: #17130a;
 }
+.journey button.secondary {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f4f4f5;
+}
+.journey button.secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #f7d56b;
+}
+.journey button.source-chip {
+  padding: 6px 12px;
+  border-radius: 9999px;
+  font-size: 13px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f4f4f5;
+}
+.journey button.source-chip:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(230, 194, 87, 0.5);
+  color: #f7d56b;
+}
+.journey button.source-chip[aria-pressed='true'] {
+  background: rgba(230, 194, 87, 0.18);
+  border-color: #e6c257;
+  color: #f7d56b;
+}
 .journey input,
 .journey select {
   background: #1b1c20;
@@ -101,7 +129,7 @@
 }
 .journey button:disabled {
   opacity: 0.5;
-  cursor: default;
+  cursor: not-allowed;
 }
 .journey :focus-visible {
   outline: 2px solid #e6c257;

@@ -3151,6 +3151,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                               onChange={(e) => setSteerYear(e.target.value)}
                             />
                             <button
+                              type="submit"
+                              className="primary"
                               disabled={
                                 transportBusy ||
                                 isSteeringLoading ||
