@@ -1,8 +1,9 @@
 use super::gate::{GateOutcome, GateRegistry};
 use super::image_store::MAX_IMAGE_BYTES;
 use super::matcher::{
-    flexible_text_dist, is_missing_track_artist, is_placeholder_value, is_va_artist, string_dist,
-    CandidateAlbum, CandidateTrack, CreditProvenance, LocalAlbum, StructuredArtistCredit,
+    clean_folder_album_title, flexible_text_dist, is_defective_copied_artist,
+    is_missing_track_artist, is_placeholder_value, is_va_artist, string_dist, CandidateAlbum,
+    CandidateTrack, CreditProvenance, LocalAlbum, StructuredArtistCredit,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -1074,6 +1075,53 @@ impl MusicBrainzProvider {
     }
 }
 
+fn sanitize_smb_separator_chars(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if ('\u{f020}'..='\u{f029}').contains(&c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn clean_query_title_and_artist(local: &LocalAlbum) -> (String, Option<String>) {
+    let sanitized_title = sanitize_smb_separator_chars(&local.title);
+    let query_title = clean_folder_album_title(&sanitized_title).0;
+    let sanitized_artist = sanitize_smb_separator_chars(&local.artist);
+    let query_artist = if is_placeholder_value(&sanitized_artist)
+        || is_va_artist(&sanitized_artist)
+        || is_defective_copied_artist(&sanitized_artist, &query_title, None)
+    {
+        None
+    } else {
+        Some(sanitized_artist)
+    };
+    (query_title, query_artist)
+}
+
+fn wants_karaoke_or_instrumental(query_title: &str) -> bool {
+    let lower = query_title.to_ascii_lowercase();
+    lower.contains("karaoke") || lower.contains("instrumental")
+}
+
+fn is_karaoke_or_instrumental_candidate(title: &str, disambiguation: Option<&str>) -> bool {
+    let t = title.to_ascii_lowercase();
+    if t.contains("karaoke") || t.contains("instrumental") {
+        return true;
+    }
+    disambiguation.is_some_and(|d| {
+        let dl = d.to_ascii_lowercase();
+        dl.contains("karaoke") || dl.contains("instrumental")
+    })
+}
+
 impl MetadataProvider for MusicBrainzProvider {
     fn supports_recording_id_lookup(&self) -> bool { true }
     fn supports_recording_search(&self) -> bool { true }
@@ -1089,14 +1137,16 @@ impl MetadataProvider for MusicBrainzProvider {
         Box::pin(async move {
             let mut release_ids: Vec<String> = Vec::new();
             let mut seen = HashSet::new();
+            let (query_title, query_artist) = clean_query_title_and_artist(local);
+            let allow_karaoke = wants_karaoke_or_instrumental(&query_title);
 
             // 1. Structured Lucene album/artist search (or recording search if album title missing)
-            let lucene = if !is_placeholder_value(&local.title) {
-                let rel_q = format!("release:\"{}\"", escape_lucene(local.title.trim()));
+            let lucene = if !is_placeholder_value(&query_title) {
+                let rel_q = format!("release:\"{}\"", escape_lucene(query_title.trim()));
                 if local.is_compilation || is_va_artist(&local.artist) {
                     format!("{rel_q} AND arid:{VARIOUS_ARTISTS_MBID}")
-                } else if !is_placeholder_value(&local.artist) {
-                    format!("{rel_q} AND artist:\"{}\"", escape_lucene(local.artist.trim()))
+                } else if let Some(ref artist) = query_artist {
+                    format!("{rel_q} AND artist:\"{}\"", escape_lucene(artist.trim()))
                 } else {
                     format!("{rel_q} AND tracks:{}", local.tracks.len())
                 }
@@ -1135,8 +1185,17 @@ impl MetadataProvider for MusicBrainzProvider {
                             .and_then(Value::as_u64)
                             .unwrap_or(0) as i64;
                         let score = r.get("score").and_then(Value::as_i64).unwrap_or(0);
+                        let rtitle = r.get("title").and_then(Value::as_str).unwrap_or("");
+                        let disambig = r.get("disambiguation").and_then(Value::as_str);
+                        let karaoke_pen = if !allow_karaoke
+                            && is_karaoke_or_instrumental_candidate(rtitle, disambig)
+                        {
+                            250
+                        } else {
+                            0
+                        };
                         let count_diff = (trk_cnt - local.tracks.len() as i64).abs();
-                        Some((count_diff * 100 - score, id))
+                        Some((count_diff * 100 - score + karaoke_pen, id))
                     })
                     .collect();
                 ranked.sort_by_key(|(k, _)| *k);
@@ -1156,17 +1215,16 @@ impl MetadataProvider for MusicBrainzProvider {
 
             // Fallback query: if primary exact quoted query missed (e.g., transliteration variants like
             // "Vayadhinilae" vs "Vayathinile" or folder-only title without clean artist), retry relaxed title-only Lucene query.
-            let needs_fallback = !self.gates.is_quick_pass() && !is_placeholder_value(&local.title)
+            let needs_fallback = !self.gates.is_quick_pass() && !is_placeholder_value(&query_title)
                 && (out.is_empty()
                     || (local.folder_evidence_mode
                         && out
                             .iter()
-                            .all(|c| flexible_text_dist(&local.title, &c.album) > 0.35)));
+                            .all(|c| flexible_text_dist(&query_title, &c.album) > 0.35)));
             if needs_fallback {
                 let relaxed_query = format!(
                     "release:({})",
-                    local
-                        .title
+                    query_title
                         .split(|c: char| !c.is_alphanumeric())
                         .filter(|w| !w.is_empty())
                         .map(escape_lucene)
@@ -1200,14 +1258,22 @@ impl MetadataProvider for MusicBrainzProvider {
                                 .filter_map(|r| {
                                     let id = r.get("id").and_then(Value::as_str)?.to_string();
                                     let rtitle = r.get("title").and_then(Value::as_str).unwrap_or("");
+                                    let disambig = r.get("disambiguation").and_then(Value::as_str);
                                     let trk_cnt = r
                                         .get("track-count")
                                         .and_then(Value::as_u64)
                                         .unwrap_or(0) as i64;
                                     let count_diff = (trk_cnt - local.tracks.len() as i64).abs();
                                     let title_pen =
-                                        (flexible_text_dist(&local.title, rtitle) * 100.0) as i64;
-                                    Some((count_diff * 50 + title_pen, id))
+                                        (flexible_text_dist(&query_title, rtitle) * 100.0) as i64;
+                                    let karaoke_pen = if !allow_karaoke
+                                        && is_karaoke_or_instrumental_candidate(rtitle, disambig)
+                                    {
+                                        250
+                                    } else {
+                                        0
+                                    };
+                                    Some((count_diff * 50 + title_pen + karaoke_pen, id))
                                 })
                                 .collect();
                             ranked.sort_by_key(|(k, _)| *k);
@@ -1558,11 +1624,13 @@ impl MetadataProvider for AppleMusicProvider {
         cancel: &'a Notify,
     ) -> BoxFuture<'a, Result<Vec<CandidateAlbum>, ProviderError>> {
         Box::pin(async move {
-            let term = if !is_placeholder_value(&local.title) {
-                if !is_placeholder_value(&local.artist) && !is_va_artist(&local.artist) {
-                    format!("{} {}", local.title.trim(), local.artist.trim())
+            let (query_title, query_artist) = clean_query_title_and_artist(local);
+            let allow_karaoke = wants_karaoke_or_instrumental(&query_title);
+            let term = if !is_placeholder_value(&query_title) {
+                if let Some(ref artist) = query_artist {
+                    format!("{} {}", query_title.trim(), artist.trim())
                 } else {
-                    local.title.trim().to_string()
+                    query_title.trim().to_string()
                 }
             } else if let Some(first) = local.tracks.iter().find(|t| !is_placeholder_value(&t.title)) {
                 if !is_placeholder_value(&first.artist) {
@@ -1574,7 +1642,7 @@ impl MetadataProvider for AppleMusicProvider {
                 return Ok(Vec::new());
             };
 
-            let entity = if is_placeholder_value(&local.title) {
+            let entity = if is_placeholder_value(&query_title) {
                 "song"
             } else {
                 "album"
@@ -1603,12 +1671,19 @@ impl MetadataProvider for AppleMusicProvider {
                         let cname = r.get("collectionName").and_then(Value::as_str).unwrap_or("");
                         let trk_cnt = r.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as isize;
                         let count_pen = (trk_cnt - local.tracks.len() as isize).abs() as f64;
-                        let name_pen = if is_placeholder_value(&local.title) {
+                        let name_pen = if is_placeholder_value(&query_title) {
                             0.0
                         } else {
-                            flexible_text_dist(&local.title, cname)
+                            flexible_text_dist(&query_title, cname)
                         };
-                        Some((count_pen * 0.5 + name_pen, cid))
+                        let karaoke_pen = if !allow_karaoke
+                            && is_karaoke_or_instrumental_candidate(cname, None)
+                        {
+                            2.5
+                        } else {
+                            0.0
+                        };
+                        Some((count_pen * 0.5 + name_pen + karaoke_pen, cid))
                     })
                     .collect();
                 scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1627,14 +1702,13 @@ impl MetadataProvider for AppleMusicProvider {
             }
 
             // Title-only fallback search when title+artist missed or produced weak phonetic matches
-            let has_artist_in_primary =
-                !is_placeholder_value(&local.artist) && !is_va_artist(&local.artist);
-            let needs_fallback = !self.gates.is_quick_pass() && !is_placeholder_value(&local.title)
+            let has_artist_in_primary = query_artist.is_some();
+            let needs_fallback = !self.gates.is_quick_pass() && !is_placeholder_value(&query_title)
                 && has_artist_in_primary
                 && (out.is_empty()
                     || out
                         .iter()
-                        .all(|c| flexible_text_dist(&local.title, &c.album) > 0.35));
+                        .all(|c| flexible_text_dist(&query_title, &c.album) > 0.35));
             if needs_fallback {
                 let fallback_json = match gated_get_json(
                     &self.client,
@@ -1642,7 +1716,7 @@ impl MetadataProvider for AppleMusicProvider {
                     "apple_music",
                     "https://itunes.apple.com/search",
                     &[
-                        ("term", local.title.trim().to_string()),
+                        ("term", query_title.trim().to_string()),
                         ("entity", "album".to_string()),
                         ("limit", "10".to_string()),
                     ],
@@ -1664,8 +1738,15 @@ impl MetadataProvider for AppleMusicProvider {
                                 let cname = r.get("collectionName").and_then(Value::as_str).unwrap_or("");
                                 let trk_cnt = r.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as isize;
                                 let count_pen = (trk_cnt - local.tracks.len() as isize).abs() as f64;
-                                let name_pen = flexible_text_dist(&local.title, cname);
-                                Some((count_pen * 0.5 + name_pen, cid))
+                                let name_pen = flexible_text_dist(&query_title, cname);
+                                let karaoke_pen = if !allow_karaoke
+                                    && is_karaoke_or_instrumental_candidate(cname, None)
+                                {
+                                    2.5
+                                } else {
+                                    0.0
+                                };
+                                Some((count_pen * 0.5 + name_pen + karaoke_pen, cid))
                             })
                             .collect();
                         scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1701,8 +1782,8 @@ impl MetadataProvider for AppleMusicProvider {
                 probe_tracks.truncate(2);
                 let mut song_cids = Vec::new();
                 for ttitle in probe_tracks {
-                    let song_term = if !is_placeholder_value(&local.artist) && !is_va_artist(&local.artist) {
-                        format!("{ttitle} {}", local.artist.trim())
+                    let song_term = if let Some(ref artist) = query_artist {
+                        format!("{ttitle} {}", artist.trim())
                     } else {
                         ttitle
                     };

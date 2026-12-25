@@ -46,6 +46,12 @@ pub struct LocalAlbum {
     pub raw_artist_alias: Option<String>,
     #[serde(default)]
     pub folder_evidence_mode: bool,
+    #[serde(default)]
+    pub placeholder_title_track_ids: HashSet<String>,
+    #[serde(default)]
+    pub has_genre: bool,
+    #[serde(default)]
+    pub has_composer: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -199,7 +205,15 @@ pub fn is_missing_track_artist(value: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let mut lower = trimmed.to_ascii_lowercase();
+    for marker in ["(16_", "(24_", "(32_", "[pggb", "(pggb"] {
+        if let Some(pos) = lower.find(marker) {
+            lower = lower[..pos].trim().to_string();
+        }
+    }
+    if lower.is_empty() {
+        return true;
+    }
     if matches!(
         lower.as_str(),
         "unknown"
@@ -234,7 +248,17 @@ pub fn is_missing_track_artist(value: &str) -> bool {
     if lower.chars().all(|c| c.is_ascii_digit() || c == '-' || c == ' ') {
         return true;
     }
-    for prefix in ["track ", "track", "audiotrack ", "track_", "cd ", "disc "] {
+    for prefix in [
+        "track no.",
+        "track no ",
+        "track no",
+        "track ",
+        "track",
+        "audiotrack ",
+        "track_",
+        "cd ",
+        "disc ",
+    ] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let digits = rest.trim();
             if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
@@ -247,6 +271,31 @@ pub fn is_missing_track_artist(value: &str) -> bool {
 
 pub fn is_placeholder_value(value: &str) -> bool {
     is_missing_track_artist(value)
+}
+
+pub fn is_defective_copied_artist(
+    artist: &str,
+    album_title: &str,
+    folder_hint: Option<&str>,
+) -> bool {
+    if is_missing_track_artist(artist) || is_structural_bucket_name(artist) {
+        return true;
+    }
+    let clean_artist = normalize_alnum_string(&clean_folder_album_title(artist).0);
+    if clean_artist.is_empty() {
+        return true;
+    }
+    let clean_album = normalize_alnum_string(&clean_folder_album_title(album_title).0);
+    if !clean_album.is_empty() && clean_artist == clean_album {
+        return true;
+    }
+    if let Some(folder) = folder_hint {
+        let clean_folder = normalize_alnum_string(&clean_folder_album_title(folder).0);
+        if !clean_folder.is_empty() && clean_artist == clean_folder {
+            return true;
+        }
+    }
+    false
 }
 
 fn fold_latin_char(ch: char) -> char {
@@ -329,12 +378,85 @@ fn strip_ep_single_tag(input: &str) -> String {
         s = s.replace(tag, "");
     }
     let trimmed = s.trim_end();
-    for suffix in [" ep", " single"] {
+    for suffix in [" - ep", " - single", " ep", " single"] {
         if let Some(prefix) = trimmed.strip_suffix(suffix) {
-            return prefix.to_string();
+            return prefix.trim_end().to_string();
         }
     }
     s
+}
+
+fn strip_soundtrack_tag(input: &str) -> String {
+    let mut s = input.to_string();
+    for tag in [
+        "(original motion picture soundtrack)",
+        "[original motion picture soundtrack]",
+        "(original motion picture score)",
+        "(original film soundtrack)",
+        "(original soundtrack)",
+        "(motion picture soundtrack)",
+        "(soundtrack)",
+        "[soundtrack]",
+        "(ost)",
+        "[ost]",
+        "(original soundtrack recording)",
+        "(music from the motion picture)",
+        "(songs from the motion picture)",
+    ] {
+        if s.contains(tag) {
+            s = s.replace(tag, "");
+        }
+    }
+    let trimmed = s.trim_end();
+    if let Some(prefix) = trimmed.strip_suffix(" - original motion picture soundtrack") {
+        return prefix.trim_end().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn find_trailing_from_work(input: &str) -> Option<(usize, String)> {
+    let trimmed = input.trim_end();
+    let (open, close) = if trimmed.ends_with(')') {
+        ('(', ')')
+    } else if trimmed.ends_with(']') {
+        ('[', ']')
+    } else {
+        return None;
+    };
+    let open_idx = trimmed.rfind(open)?;
+    let inner = trimmed[open_idx + open.len_utf8()..trimmed.len() - close.len_utf8()].trim();
+    let lower_inner = inner.to_ascii_lowercase();
+    let rest = lower_inner.strip_prefix("from ")?;
+    let work_len = rest.len();
+    let work = inner[inner.len() - work_len..]
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’'))
+        .trim();
+    if work.is_empty() {
+        return None;
+    }
+    Some((open_idx, work.to_string()))
+}
+
+fn strip_from_work_tag(input: &str) -> String {
+    if let Some((open_idx, _)) = find_trailing_from_work(input) {
+        return input[..open_idx].trim_end().to_string();
+    }
+    input.to_string()
+}
+
+pub fn strip_self_referential_from_suffix(track_title: &str, album_title: &str) -> String {
+    let Some((open_idx, work)) = find_trailing_from_work(track_title) else {
+        return track_title.to_string();
+    };
+    let album_stem = clean_folder_album_title(album_title).0;
+    if !album_stem.is_empty() && phonetic_string_dist(&work, &album_stem) <= 0.18 {
+        let stripped = track_title[..open_idx].trim_end();
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    track_title.to_string()
 }
 
 fn strip_feat_suffix(input: &str) -> String {
@@ -406,15 +528,7 @@ fn strip_rip_noise(input: &str) -> String {
     trimmed.to_string()
 }
 
-/// Port of Beets' `string_dist` (`beets/autotag/distance.py`), preserving Unicode letters.
-pub fn string_dist(str1: Option<&str>, str2: Option<&str>) -> f64 {
-    let (Some(s1), Some(s2)) = (str1, str2) else {
-        return match (str1, str2) {
-            (None, None) => 0.0,
-            _ => 1.0,
-        };
-    };
-
+fn run_string_dist_steps(s1: &str, s2: &str) -> (String, String, f64, f64) {
     let move_end_word = |mut s: String| -> String {
         for word in ["the", "a", "an"] {
             let suffix = format!(", {word}");
@@ -436,6 +550,8 @@ pub fn string_dist(str1: Option<&str>, str2: Option<&str>) -> f64 {
     let steps: Vec<(fn(&str) -> String, f64)> = vec![
         (|s| s.strip_prefix("the ").unwrap_or(s).to_string(), 0.1),
         (strip_ep_single_tag, 0.0),
+        (strip_soundtrack_tag, 0.0),
+        (strip_from_work_tag, 0.0),
         (strip_rip_noise, 0.05),
         (strip_feat_suffix, 0.1),
         (|s| strip_paired_delimited(s, '(', ')'), 0.3),
@@ -458,7 +574,28 @@ pub fn string_dist(str1: Option<&str>, str2: Option<&str>) -> f64 {
         }
     }
 
+    (cur1, cur2, base_dist, penalty)
+}
+
+/// Port of Beets' `string_dist` (`beets/autotag/distance.py`), preserving Unicode letters.
+pub fn string_dist(str1: Option<&str>, str2: Option<&str>) -> f64 {
+    let (Some(s1), Some(s2)) = (str1, str2) else {
+        return match (str1, str2) {
+            (None, None) => 0.0,
+            _ => 1.0,
+        };
+    };
+    let (_, _, base_dist, penalty) = run_string_dist_steps(s1, s2);
     (base_dist + penalty).min(1.0)
+}
+
+/// Phonetic-aware string distance that preserves structural penalties (e.g. parentheticals/rip tags)
+/// while collapsing Indic transliteration spelling variants on the stripped stems.
+pub fn phonetic_text_dist(s1: &str, s2: &str) -> f64 {
+    let (cur1, cur2, base_dist, penalty) = run_string_dist_steps(s1, s2);
+    let exact = (base_dist + penalty).min(1.0);
+    let phonetic_with_penalty = (phonetic_string_dist(&cur1, &cur2) + penalty).min(1.0);
+    exact.min(phonetic_with_penalty)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -581,7 +718,16 @@ pub fn track_distance_with_mode(
                 filename_title_dist(&local.title, &cand.title, dur_diff),
             );
         } else {
-            d.add_string("track_title", Some(&local.title), Some(&cand.title));
+            let mut td = phonetic_text_dist(&local.title, &cand.title);
+            if td > 0.12 {
+                if let Some((head, _)) = local.title.split_once(" - ") {
+                    let head_trim = head.trim();
+                    if head_trim.chars().count() >= 4 {
+                        td = td.min(phonetic_text_dist(head_trim, &cand.title));
+                    }
+                }
+            }
+            d.add("track_title", td);
         }
     } else {
         // Placeholder track title cannot corroborate by title alone, penalize mildly if empty
@@ -595,16 +741,11 @@ pub fn track_distance_with_mode(
         if folder_evidence_mode {
             d.add(
                 "track_artist",
-                flexible_text_dist(&local.artist, &cand.artist),
+                flexible_text_dist(&local.artist, &cand.artist)
+                    .min(phonetic_text_dist(&local.artist, &cand.artist)),
             );
         } else {
-            d.add_string("track_artist", Some(&local.artist), Some(&cand.artist));
-        }
-    }
-    if cand.index > 0 {
-        if let Some(local_trk) = local.track_number.filter(|&t| t > 0) {
-            let index_changed = local_trk != cand.medium_index && local_trk != cand.index;
-            d.add_expr("track_index", index_changed);
+            d.add("track_artist", phonetic_text_dist(&local.artist, &cand.artist));
         }
     }
     if cand.medium > 0 {
@@ -770,18 +911,22 @@ fn compute_album_distance_pair(
     let mut strict = Distance::default();
     let mut relaxed = Distance::default();
 
-    if !cand.is_va && !is_placeholder_value(&local.artist) {
+    if !cand.is_va && !is_defective_copied_artist(&local.artist, &local.title, None) {
         let sd = if local.folder_evidence_mode {
-            let d1 = flexible_text_dist(&local.artist, &cand.artist);
+            let d1 = flexible_text_dist(&local.artist, &cand.artist)
+                .min(phonetic_text_dist(&local.artist, &cand.artist));
             let d2 = local
                 .raw_artist_alias
                 .as_deref()
-                .filter(|a| !is_placeholder_value(a))
-                .map(|a| flexible_text_dist(a, &cand.artist))
+                .filter(|a| !is_defective_copied_artist(a, &local.title, None))
+                .map(|a| {
+                    flexible_text_dist(a, &cand.artist)
+                        .min(phonetic_text_dist(a, &cand.artist))
+                })
                 .unwrap_or(1.0);
             d1.min(d2)
         } else {
-            string_dist(Some(&local.artist), Some(&cand.artist))
+            phonetic_text_dist(&local.artist, &cand.artist)
         };
         strict.add("artist", sd);
         relaxed.add("artist", sd);
@@ -790,8 +935,9 @@ fn compute_album_distance_pair(
     if !is_placeholder_value(&local.title) {
         let mut sd = if local.folder_evidence_mode {
             flexible_text_dist(&local.title, &cand.album)
+                .min(phonetic_text_dist(&local.title, &cand.album))
         } else {
-            string_dist(Some(&local.title), Some(&cand.album))
+            phonetic_text_dist(&local.title, &cand.album)
         };
         if let Some(ref lang_hint) = local.language_hint {
             if has_conflicting_language_marker(&cand.album, lang_hint) {
@@ -903,6 +1049,38 @@ fn has_strong_track_corroboration(
     non_placeholder_titles == 1 && duration_checks == 1 && duration_close == 1 && avg_td <= 0.12
 }
 
+fn same_work_lyricist_variant(a: &CandidateAlbum, b: &CandidateAlbum) -> bool {
+    let stem_a = clean_folder_album_stem(&a.album);
+    let stem_b = clean_folder_album_stem(&b.album);
+    if stem_a.is_empty() || stem_a != stem_b || a.tracks.len() != b.tracks.len() || a.tracks.is_empty() {
+        return false;
+    }
+    let art_a = normalize_alnum_string(&a.artist);
+    let art_b = normalize_alnum_string(&b.artist);
+    if art_a.len() < 4 || art_b.len() < 4 || art_a == art_b {
+        return false;
+    }
+    if !(art_b.starts_with(&art_a) || art_a.starts_with(&art_b)) {
+        return false;
+    }
+    let mut ta: Vec<(String, Option<f64>)> = a
+        .tracks
+        .iter()
+        .map(|t| (normalize_alnum_string(&strip_from_work_tag(&t.title.to_lowercase())), t.duration_secs))
+        .collect();
+    let mut tb: Vec<(String, Option<f64>)> = b
+        .tracks
+        .iter()
+        .map(|t| (normalize_alnum_string(&strip_from_work_tag(&t.title.to_lowercase())), t.duration_secs))
+        .collect();
+    ta.sort_by(|x, y| x.0.cmp(&y.0));
+    tb.sort_by(|x, y| x.0.cmp(&y.0));
+    ta.iter().zip(tb.iter()).all(|((_, da), (_, db))| match (da, db) {
+        (Some(xa), Some(xb)) if *xa > 0.0 && *xb > 0.0 => (xa - xb).abs() <= 3.0,
+        _ => false,
+    })
+}
+
 struct ScoredCandidate<'a> {
     cand: &'a CandidateAlbum,
     pairs: Vec<(usize, usize, Distance)>,
@@ -958,9 +1136,20 @@ pub fn evaluate_album_candidates(
     }
 
     scored.sort_by(|a, b| {
-        a.relaxed_dist
-            .distance()
-            .partial_cmp(&b.relaxed_dist.distance())
+        let ra = a.relaxed_dist.distance();
+        let rb = b.relaxed_dist.distance();
+        if (ra - rb).abs() <= 0.015 && same_work_lyricist_variant(a.cand, b.cand) {
+            let a_has_amp = a.cand.artist.contains('&');
+            let b_has_amp = b.cand.artist.contains('&');
+            if a_has_amp != b_has_amp {
+                return a_has_amp.cmp(&b_has_amp);
+            }
+            let len_ord = a.cand.artist.len().cmp(&b.cand.artist.len());
+            if len_ord != std::cmp::Ordering::Equal {
+                return len_ord;
+            }
+        }
+        ra.partial_cmp(&rb)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| {
                 a.strict_dist
@@ -1098,24 +1287,29 @@ pub fn evaluate_album_candidates(
     let album_div = if !is_placeholder_value(&local.title) {
         if local.folder_evidence_mode {
             flexible_text_dist(&local.title, &best.cand.album)
+                .min(phonetic_text_dist(&local.title, &best.cand.album))
         } else {
-            string_dist(Some(&local.title), Some(&best.cand.album))
+            phonetic_text_dist(&local.title, &best.cand.album)
         }
     } else {
         0.0
     };
-    let artist_div = if !is_placeholder_value(&local.artist) && !best.cand.is_va {
+    let artist_div = if !is_defective_copied_artist(&local.artist, &local.title, None) && !best.cand.is_va {
         if local.folder_evidence_mode {
-            let d1 = flexible_text_dist(&local.artist, &best.cand.artist);
+            let d1 = flexible_text_dist(&local.artist, &best.cand.artist)
+                .min(phonetic_text_dist(&local.artist, &best.cand.artist));
             let d2 = local
                 .raw_artist_alias
                 .as_deref()
-                .filter(|a| !is_placeholder_value(a))
-                .map(|a| flexible_text_dist(a, &best.cand.artist))
+                .filter(|a| !is_defective_copied_artist(a, &local.title, None))
+                .map(|a| {
+                    flexible_text_dist(a, &best.cand.artist)
+                        .min(phonetic_text_dist(a, &best.cand.artist))
+                })
                 .unwrap_or(1.0);
             d1.min(d2)
         } else {
-            string_dist(Some(&local.artist), Some(&best.cand.artist))
+            phonetic_text_dist(&local.artist, &best.cand.artist)
         }
     } else {
         0.0
@@ -1157,9 +1351,68 @@ pub fn evaluate_album_candidates(
         && !has_blocking_release_veto
         && !best.pairs.is_empty()
         && !is_placeholder_value(&local.title)
-        && flexible_text_dist(&local.title, &best.cand.album) <= 0.25
+        && flexible_text_dist(&local.title, &best.cand.album)
+            .min(phonetic_text_dist(&local.title, &best.cand.album))
+            <= 0.25
         && avg_track_dist <= 0.22
         && relaxed_d <= 0.32;
+
+    let all_pairs_dur_tight = !best.pairs.is_empty()
+        && best.pairs.iter().all(|&(li, ci, _)| {
+            let ld = local.tracks[li].duration_secs;
+            best.cand.tracks[ci]
+                .duration_secs
+                .is_some_and(|cd| ld > 0.0 && cd > 0.0 && (ld - cd).abs() <= 4.0)
+        });
+    let has_subset_veto_only = !vetoes.iter().any(|v| {
+        matches!(
+            v.code,
+            VetoCode::DurationMismatch
+                | VetoCode::AmbiguousRunnerUp
+                | VetoCode::CompilationOrVaFlip
+                | VetoCode::DestructiveOrEmptyReplacement
+                | VetoCode::UserHistoryLocked
+                | VetoCode::SevereTextDivergence
+        )
+    });
+    let subset_corroborated = !local.album_locked
+        && !has_blocking_release_veto
+        && has_subset_veto_only
+        && vetoes.iter().any(|v| v.code == VetoCode::TrackCountMismatch)
+        && best.pairs.len() >= 3
+        && !is_placeholder_value(&local.title)
+        && album_div <= 0.10
+        && avg_track_dist <= 0.08
+        && all_pairs_dur_tight
+        && (best.pairs.len() == local.tracks.len()
+            || (local.tracks.len().saturating_sub(best.pairs.len()) <= 2
+                && best.pairs.len() * 5 >= local.tracks.len() * 4));
+    let va_soundtrack_backfill = !local.album_locked
+        && best.cand.is_va
+        && !local_is_va_or_comp
+        && has_soundtrack_title_cue(&best.cand.album)
+        && best.pairs.len() == local.tracks.len()
+        && best.pairs.len() >= 3
+        && !is_placeholder_value(&local.title)
+        && album_div <= 0.10
+        && avg_track_dist <= 0.08
+        && max_dur_diff <= 4.0
+        && all_pairs_dur_tight
+        && !vetoes.iter().any(|v| {
+            matches!(
+                v.code,
+                VetoCode::DurationMismatch
+                    | VetoCode::AmbiguousRunnerUp
+                    | VetoCode::DestructiveOrEmptyReplacement
+                    | VetoCode::UserHistoryLocked
+                    | VetoCode::SevereTextDivergence
+            )
+        });
+    let missing_release_backfill_ok =
+        (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+            || folder_release_corroborated
+            || subset_corroborated
+            || va_soundtrack_backfill;
 
     // Evaluate per-field decisions with asymmetric thresholds
     let mut auto_apply_release_fields = Vec::new();
@@ -1179,10 +1432,23 @@ pub fn evaluate_album_candidates(
         if local.locked_release_fields.contains(field_key) || local.album_locked {
             return;
         }
-        let is_missing = is_placeholder_value(local_val) || local.folder_evidence_mode;
+        if va_soundtrack_backfill && field_key == "album_artist" {
+            rev_fields.push(field_key.to_string());
+            return;
+        }
+        let is_missing = if field_key == "album_artist" {
+            is_defective_copied_artist(local_val, &local.title, None) || local.folder_evidence_mode
+        } else {
+            is_placeholder_value(local_val) || local.folder_evidence_mode
+        };
         let eligible = if is_missing {
-            (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
-                || folder_release_corroborated
+            if subset_corroborated && field_key == "album" && !is_placeholder_value(local_val) {
+                false
+            } else if va_soundtrack_backfill && field_key == "album" && !is_placeholder_value(local_val) && !local.folder_evidence_mode {
+                false
+            } else {
+                missing_release_backfill_ok
+            }
         } else {
             vetoes.is_empty() && strict_d <= STRICT_OVERWRITE_THRESHOLD
         };
@@ -1213,9 +1479,7 @@ pub fn evaluate_album_candidates(
             && !local.locked_release_fields.contains("year")
             && !local.album_locked
         {
-            if (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
-                || folder_release_corroborated
-            {
+            if missing_release_backfill_ok {
                 auto_apply_release_fields.push("year".to_string());
             } else {
                 review_release_fields.push("year".to_string());
@@ -1227,9 +1491,7 @@ pub fn evaluate_album_candidates(
         && !local.locked_release_fields.contains("composer")
         && !local.album_locked
     {
-        if (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
-            || folder_release_corroborated
-        {
+        if missing_release_backfill_ok && !local.has_composer {
             auto_apply_release_fields.push("composer".to_string());
         } else if local.folder_evidence_mode {
             review_release_fields.push("composer".to_string());
@@ -1239,9 +1501,7 @@ pub fn evaluate_album_candidates(
         && !local.locked_release_fields.contains("genre")
         && !local.album_locked
     {
-        if (vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
-            || folder_release_corroborated
-        {
+        if missing_release_backfill_ok && !local.has_genre {
             auto_apply_release_fields.push("genre".to_string());
         } else if local.folder_evidence_mode {
             review_release_fields.push("genre".to_string());
@@ -1274,12 +1534,14 @@ pub fn evaluate_album_candidates(
         let mut proposed_artist: Option<String> = None;
         let mut review_reason: Option<String> = None;
 
+        let local_artist_defective =
+            is_defective_copied_artist(&lt.artist, &local.title, None);
         if matches!(
             ct.artist_provenance,
             CreditProvenance::ReleaseInferred | CreditProvenance::Missing
         ) || is_missing_track_artist(&ct.artist)
         {
-            if is_missing_track_artist(&lt.artist)
+            if local_artist_defective
                 && ct.artist_provenance == CreditProvenance::ReleaseInferred
             {
                 review_reason = Some("provider_credit_release_inferred".to_string());
@@ -1301,16 +1563,23 @@ pub fn evaluate_album_candidates(
             && !local.album_locked
         {
             proposed_artist = Some(ct.artist.clone());
-            let is_missing = is_placeholder_value(&lt.artist) || local.folder_evidence_mode;
+            let is_missing = local_artist_defective || local.folder_evidence_mode;
+            let folder_track_ok = local.folder_evidence_mode
+                && folder_release_corroborated
+                && avg_track_dist <= 0.14;
             let eligible = if is_missing {
-                relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing
+                (relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+                    || folder_track_ok
             } else {
                 strict_d <= STRICT_OVERWRITE_THRESHOLD
             };
             if vetoes.is_empty() && eligible {
                 auto_fields.push("track_artist".to_string());
                 any_track_auto = true;
-            } else if !has_blocking_release_veto && is_missing_track_artist(&lt.artist) {
+            } else if (subset_corroborated || va_soundtrack_backfill) && local_artist_defective {
+                auto_fields.push("track_artist".to_string());
+                any_track_auto = true;
+            } else if !has_blocking_release_veto && local_artist_defective {
                 let dur_diff_opt = ct
                     .duration_secs
                     .filter(|&d| d > 0.0 && lt.duration_secs > 0.0)
@@ -1318,7 +1587,7 @@ pub fn evaluate_album_candidates(
                 let title_dist = if local.folder_evidence_mode {
                     filename_title_dist(&lt.title, &ct.title, dur_diff_opt)
                 } else {
-                    string_dist(Some(&lt.title), Some(&ct.title))
+                    phonetic_text_dist(&lt.title, &ct.title)
                 };
                 let title_thresh = if local.folder_evidence_mode { 0.10 } else { 0.08 };
                 let title_ok = !is_placeholder_value(&lt.title) && title_dist <= title_thresh;
@@ -1353,6 +1622,7 @@ pub fn evaluate_album_candidates(
 
                 let runner_up_disagrees = runner_up
                     .filter(|ru| (ru.relaxed_dist.distance() - relaxed_d) < 0.15)
+                    .filter(|ru| !same_work_lyricist_variant(best.cand, ru.cand))
                     .and_then(|ru| {
                         ru.pairs
                             .iter()
@@ -1390,15 +1660,25 @@ pub fn evaluate_album_candidates(
             }
         }
 
+        let cleaned_cand_title = strip_self_referential_from_suffix(&ct.title, &best.cand.album);
+        let local_title_missing = is_placeholder_value(&lt.title)
+            || local.placeholder_title_track_ids.contains(&lt.track_id);
         // Track title is auto-filled when currently empty/placeholder or in folder_evidence_mode (where local title came from filename, not trusted tags)
-        if !ct.title.trim().is_empty()
-            && !is_placeholder_value(&ct.title)
-            && (is_placeholder_value(&lt.title) || local.folder_evidence_mode)
-            && (local.folder_evidence_mode || lt.title.trim() != ct.title.trim())
+        if !cleaned_cand_title.trim().is_empty()
+            && !is_placeholder_value(&cleaned_cand_title)
+            && (local_title_missing || local.folder_evidence_mode)
+            && (local.folder_evidence_mode || local_title_missing || lt.title.trim() != cleaned_cand_title.trim())
             && !lt.locked_fields.contains("track_title")
             && !local.album_locked
         {
-            if vetoes.is_empty() && relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing {
+            let folder_title_ok = local.folder_evidence_mode
+                && folder_release_corroborated
+                && avg_track_dist <= 0.14;
+            if (vetoes.is_empty()
+                && ((relaxed_d <= RELAXED_MISSING_THRESHOLD && corroborates_missing)
+                    || folder_title_ok))
+                || (subset_corroborated && local_title_missing)
+            {
                 auto_fields.push("track_title".to_string());
                 any_track_auto = true;
             } else {
@@ -1409,10 +1689,12 @@ pub fn evaluate_album_candidates(
 
         track_proposals.push(TrackProposal {
             local_track_id: lt.track_id.clone(),
-            candidate_title: ct.title.clone(),
+            candidate_title: cleaned_cand_title.clone(),
             candidate_artist: ct.artist.clone(),
-            proposed_title: (local.folder_evidence_mode || lt.title.trim() != ct.title.trim())
-                .then(|| ct.title.clone()),
+            proposed_title: (local.folder_evidence_mode
+                || local_title_missing
+                || lt.title.trim() != cleaned_cand_title.trim())
+                .then_some(cleaned_cand_title),
             proposed_artist,
             track_distance: (td.distance() * 10_000.0).round() / 10_000.0,
             auto_apply_fields: auto_fields,
@@ -1729,15 +2011,15 @@ pub fn evaluate_recording_candidates_for_track(
     let local_release = album_identity(&local_album.title);
     let unique_local_title = local_album.tracks.iter().filter(|t| exact_text(&t.title)==local_title).count() == 1;
     let strong_apple = if album_non_placeholder && !local_release.is_empty() && unique_local_title
-        && !local_album.is_compilation && !local_track.is_compilation && !local_album.folder_evidence_mode
-        && is_missing_track_artist(&local_track.artist) {
+        && !local_album.is_compilation && !local_track.is_compilation
+        && is_defective_copied_artist(&local_track.artist, &local_album.title, None) {
         group.iter().copied().find(|cand| {
             cand.provider == "apple_music"
                 && cand.recording_id.parse::<u64>().is_ok_and(|id| id > 0)
                 && cand.artist_provenance == CreditProvenance::ExplicitTrack
                 && !is_va_artist(&cand.artist)
                 && exact_text(&cand.title) == local_title
-                && cand.duration_secs.is_some_and(|d| (d-local_track.duration_secs).abs() <= 2.0)
+                && cand.duration_secs.is_some_and(|d| (d-local_track.duration_secs).abs() <= 2.5)
                 && cand.release_titles.iter().any(|title| album_identity(title)==local_release)
                 && !norm_album_artist.as_ref().is_some_and(|artist| *artist == crate::db::DbOperations::normalize_artist_alias(&cand.artist))
                 && !local_track.album_artist.as_deref().filter(|artist| !is_placeholder_value(artist) && !is_va_artist(artist))
@@ -2095,6 +2377,9 @@ pub fn is_structural_bucket_name(segment: &str) -> bool {
             | "tmp"
             | "mnt"
             | "media"
+            | "oriental"
+            | "alai osai"
+            | "alai osai [pggb]"
     )
 }
 
@@ -2125,6 +2410,7 @@ pub fn phonetic_fold_alnum(input: &str) -> Vec<char> {
     }
     // Fold common Indian/transliteration phonetic variants, aspirated/voiced stops, and geminated consonants
     let mut s = raw
+        .replace("aiy", "ay")
         .replace("aa", "a")
         .replace("ee", "i")
         .replace("oo", "u")
@@ -2183,7 +2469,15 @@ pub fn filename_title_dist(
     candidate_title: &str,
     duration_diff_secs: Option<f64>,
 ) -> f64 {
-    let base = flexible_text_dist(local_filename_title, candidate_title);
+    let mut base = flexible_text_dist(local_filename_title, candidate_title);
+    if base > 0.12 {
+        if let Some((head, _)) = local_filename_title.split_once(" - ") {
+            let head_trim = head.trim();
+            if head_trim.chars().count() >= 4 {
+                base = base.min(flexible_text_dist(head_trim, candidate_title));
+            }
+        }
+    }
     if base <= 0.12 {
         return base;
     }
@@ -2379,6 +2673,14 @@ pub fn clean_folder_album_title(raw: &str) -> (String, Option<i32>, Option<Strin
             .and_then(|idx| tokens.get(idx))
             .map(|p| p.to_ascii_lowercase());
         if l == "cdrip" || l == "cd-rip" || l == "v2.0" || l == "pggb" || l == "flac" || l == "dsd" {
+            tokens.pop();
+            continue;
+        }
+        if matches!(l.as_str(), "ep" | "single")
+            && matches!(prev.as_deref(), Some("-" | "–"))
+            && tokens.len() >= 3
+        {
+            tokens.pop();
             tokens.pop();
             continue;
         }

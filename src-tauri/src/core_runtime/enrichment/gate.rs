@@ -10,6 +10,7 @@ pub const BREAKER_THRESHOLD: u32 = 5;
 pub const BREAKER_PROBE_AFTER: Duration = Duration::from_secs(60);
 pub const BREAKER_RECOVERIES: u32 = 3;
 pub const BREAKER_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
+pub const RAW_RESPONSE_RETENTION_SECS: i64 = 365 * 86_400;
 const UNKNOWN_DISPATCH_QUARANTINE_SECS: i64 = 24 * 3600;
 const LOCAL_MODEL_DISPATCH_QUARANTINE_SECS: i64 = 5 * 60;
 
@@ -427,7 +428,7 @@ impl GateRegistry {
         let guard=self.journal.lock();
         let Some(journal)=guard.as_ref() else {return Ok(None);};
         let Some((release,signature))=self.album_request_scope(journal,provider)? else {return Ok(None);};
-        let row:Option<(bool,String)>=journal.conn.query_row("SELECT not_found,response_json FROM enrichment_album_request_evidence WHERE release_id=?1 AND provider=?2 AND evidence_signature=?3 AND request_key=?4 AND updated_at>?5",rusqlite::params![release,provider,signature,key,super::schema::epoch_secs()-30*86400],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|ProviderError::Transient("album request checkpoint unavailable".into()))?;
+        let row:Option<(bool,String)>=journal.conn.query_row("SELECT not_found,response_json FROM enrichment_album_request_evidence WHERE release_id=?1 AND provider=?2 AND evidence_signature=?3 AND request_key=?4 AND updated_at>?5",rusqlite::params![release,provider,signature,key,super::schema::epoch_secs()-RAW_RESPONSE_RETENTION_SECS],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|ProviderError::Transient("album request checkpoint unavailable".into()))?;
         Ok(row.and_then(|(missing,payload)| if missing {Some(None)} else {serde_json::from_str(&payload).ok().map(Some)}))
     }
 
@@ -445,7 +446,7 @@ impl GateRegistry {
         let tx=journal.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|ProviderError::Transient("album checkpoint busy".into()))?;
         if !journal.idle.upgrade().is_some_and(|g|g.is_idle_now() && g.deep_work_current()) { return Err(ProviderError::Cancelled); }
         tx.execute("DELETE FROM enrichment_album_request_evidence WHERE release_id=?1 AND provider=?2 AND evidence_signature<>?3",rusqlite::params![release,provider,signature]).map_err(|_|ProviderError::Transient("album checkpoint cleanup failed".into()))?;
-        tx.execute("DELETE FROM enrichment_album_request_evidence WHERE rowid IN (SELECT rowid FROM enrichment_album_request_evidence WHERE updated_at<=?1 ORDER BY updated_at LIMIT 16)",[now-30*86400]).map_err(|_|ProviderError::Transient("album checkpoint cleanup failed".into()))?;
+        tx.execute("DELETE FROM enrichment_album_request_evidence WHERE rowid IN (SELECT rowid FROM enrichment_album_request_evidence WHERE updated_at<=?1 ORDER BY updated_at LIMIT 16)",[now-RAW_RESPONSE_RETENTION_SECS]).map_err(|_|ProviderError::Transient("album checkpoint cleanup failed".into()))?;
         tx.execute("INSERT INTO enrichment_album_request_evidence(release_id,provider,evidence_signature,request_key,not_found,response_json,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(release_id,provider,evidence_signature,request_key) DO UPDATE SET not_found=excluded.not_found,response_json=excluded.response_json,updated_at=excluded.updated_at",rusqlite::params![release,provider,signature,key,result.is_none(),payload,now]).map_err(|_|ProviderError::Transient("album checkpoint write failed".into()))?;
         tx.execute("DELETE FROM enrichment_album_request_evidence WHERE rowid IN (SELECT rowid FROM enrichment_album_request_evidence WHERE release_id=?1 AND provider=?2 AND evidence_signature=?3 ORDER BY updated_at DESC,rowid DESC LIMIT -1 OFFSET 16)",rusqlite::params![release,provider,signature]).map_err(|_|ProviderError::Transient("album checkpoint bound failed".into()))?;
         tx.commit().map_err(|_|ProviderError::Transient("album checkpoint commit failed".into()))

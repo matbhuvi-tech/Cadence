@@ -280,11 +280,10 @@ pub(crate) fn reap_orphan_provider_jobs(conn:&mut Connection,now:i64)->Result<us
     }
     let removed=tx.execute("DELETE FROM enrichment_album_request_evidence WHERE rowid IN(
         SELECT e.rowid FROM enrichment_album_request_evidence e LEFT JOIN enrichment_album_state a ON a.release_id=e.release_id
-        WHERE e.updated_at<=?1-2592000 OR a.release_id IS NULL OR (a.status='user_locked' OR (a.status='no_match' AND NOT EXISTS(SELECT 1 FROM enrichment_jobs d WHERE d.release_id=a.release_id AND d.pass='deep' AND d.strategy='album_lookup' AND d.status IN ('pending','leased') AND d.evidence_signature=a.raw_signature))) OR
-        substr(e.evidence_signature,1,length(a.raw_signature)+1)<>a.raw_signature||':' OR
-        (a.status='auto_applied' AND a.next_retry_at<=0) OR
-        (a.status='needs_review' AND a.next_retry_at<=0 AND NOT EXISTS(SELECT 1 FROM enrichment_jobs d WHERE d.release_id=a.release_id AND d.pass='deep' AND d.strategy='album_lookup' AND d.status IN ('pending','leased') AND d.evidence_signature=a.raw_signature))
-        LIMIT 100)",[now])?;
+        WHERE e.updated_at<=?1-?2
+           OR a.release_id IS NULL
+           OR substr(e.evidence_signature,1,length(a.raw_signature)+1)<>a.raw_signature||':'
+        LIMIT 100)",params![now, super::gate::RAW_RESPONSE_RETENTION_SECS])?;
     tx.commit()?;
     Ok(ids.len()+removed)
 }

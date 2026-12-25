@@ -2,10 +2,11 @@ use super::artwork_worker::{process_album_artwork_item, process_artist_artwork_i
 use super::gate::GateRegistry;
 use super::image_store::ImageStore;
 use super::matcher::{
-    evaluate_album_candidates, evaluate_recording_candidates_for_track, is_missing_track_artist,
-    is_placeholder_value, is_va_artist, parse_filename_evidence, parse_folder_path_evidence,
-    CandidateAlbum, CatalogueFolderVocabulary, CreditProvenance, LocalAlbum, LocalTrack,
-    MatchOutcome, ParsedFolderEvidence, TrackProposal, TrackResolutionDecision,
+    clean_folder_album_title, evaluate_album_candidates, evaluate_recording_candidates_for_track,
+    is_defective_copied_artist, is_missing_track_artist, is_placeholder_value, is_va_artist,
+    normalize_alnum_string, parse_filename_evidence, parse_folder_path_evidence,
+    phonetic_text_dist, CandidateAlbum, CatalogueFolderVocabulary, CreditProvenance, LocalAlbum,
+    LocalTrack, MatchOutcome, ParsedFolderEvidence, TrackProposal, TrackResolutionDecision,
     TrackResolutionOutcome,
 };
 use super::providers::{
@@ -1294,20 +1295,174 @@ pub(crate) fn next_pending_track(conn: &Connection) -> Option<(String, String)> 
     .flatten()
 }
 
+fn has_explicit_rip_noise(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("cd rip")
+        || lower.contains("cd-rip")
+        || lower.contains("cdrip")
+        || lower.contains("[pggb")
+        || lower.contains("(pggb")
+}
+
+fn extract_missing_featured_artists(track_title: &str, current_artist: &str) -> Option<String> {
+    let lower = track_title.to_ascii_lowercase();
+    let (marker_pos, marker_len) = ["featuring ", "feat. ", "feat ", "ft. ", "ft "]
+        .iter()
+        .filter_map(|m| {
+            lower.find(m).and_then(|pos| {
+                let prev_ok = pos == 0
+                    || !track_title[..pos]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric());
+                prev_ok.then_some((pos, m.len()))
+            })
+        })
+        .min_by_key(|&(pos, _)| pos)?;
+    let tail = &track_title[marker_pos + marker_len..];
+    let end = tail.find([')', ']', '(' , '[']).unwrap_or(tail.len());
+    let raw_list = tail[..end].trim();
+    if raw_list.is_empty() {
+        return None;
+    }
+    let norm_current = normalize_alnum_string(current_artist);
+    let mut missing = Vec::new();
+    for part in raw_list.split([',', ';', '&']) {
+        for sub in part.split(" and ") {
+            let candidate = sub.trim().trim_matches(|c: char| matches!(c, '.' | '-' | ' '));
+            let norm_cand = normalize_alnum_string(candidate);
+            if !norm_cand.is_empty() && !norm_current.contains(&norm_cand) {
+                missing.push(candidate.to_string());
+            }
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let base = if is_missing_track_artist(current_artist) {
+        String::new()
+    } else {
+        current_artist.trim().to_string()
+    };
+    if base.is_empty() {
+        Some(missing.join(", "))
+    } else {
+        Some(format!("{base}, {}", missing.join(", ")))
+    }
+}
+
+fn backfill_missing_fields_from_siblings(
+    local: &LocalAlbum,
+    eval: &mut super::matcher::MatchEvaluation,
+    all_candidates: &[CandidateAlbum],
+) {
+    let Some(ref mut prop) = eval.proposal else {
+        return;
+    };
+    if prop.genre.is_some() && prop.year.is_some() && prop.composer.is_some() {
+        return;
+    }
+    let target_album = prop.album.as_deref().unwrap_or(&local.title);
+    let allow_auto = eval.outcome == MatchOutcome::AutoApply
+        || !prop.auto_apply_release_fields.is_empty();
+
+    for cand in all_candidates {
+        if cand.provider == prop.provider || cand.tracks.is_empty() {
+            continue;
+        }
+        if phonetic_text_dist(target_album, &cand.album) > 0.12 {
+            continue;
+        }
+        let mut corroborated_tracks = 0usize;
+        for lt in &local.tracks {
+            if is_placeholder_value(&lt.title) || lt.duration_secs <= 0.0 {
+                continue;
+            }
+            if cand.tracks.iter().any(|ct| {
+                phonetic_text_dist(&lt.title, &ct.title) <= 0.12
+                    && ct.duration_secs
+                        .is_some_and(|cd| cd > 0.0 && (lt.duration_secs - cd).abs() <= 5.0)
+            }) {
+                corroborated_tracks += 1;
+            }
+        }
+        if corroborated_tracks < 2 {
+            continue;
+        }
+        if prop.genre.is_none() {
+            if let Some(g) = cand.genre.as_ref().filter(|s| !s.trim().is_empty()) {
+                prop.genre = Some(g.clone());
+                if allow_auto
+                    && !local.has_genre
+                    && !local.locked_release_fields.contains("genre")
+                    && !local.album_locked
+                    && !prop.auto_apply_release_fields.iter().any(|f| f == "genre")
+                {
+                    prop.auto_apply_release_fields.push("genre".to_string());
+                }
+            }
+        }
+        if prop.year.is_none() {
+            if let Some(y) = cand.year.or(cand.original_year) {
+                prop.year = Some(y);
+                if allow_auto
+                    && local.year.unwrap_or(0) < 1889
+                    && !local.locked_release_fields.contains("year")
+                    && !local.album_locked
+                    && !prop.auto_apply_release_fields.iter().any(|f| f == "year")
+                {
+                    prop.auto_apply_release_fields.push("year".to_string());
+                }
+            }
+        }
+        if prop.composer.is_none() {
+            if let Some(c) = cand.composer.as_ref().filter(|s| !s.trim().is_empty()) {
+                prop.composer = Some(c.clone());
+                if allow_auto
+                    && !local.has_composer
+                    && !local.locked_release_fields.contains("composer")
+                    && !local.album_locked
+                    && !prop.auto_apply_release_fields.iter().any(|f| f == "composer")
+                {
+                    prop.auto_apply_release_fields.push("composer".to_string());
+                }
+            }
+        }
+        if prop.genre.is_some() && prop.year.is_some() && prop.composer.is_some() {
+            break;
+        }
+    }
+}
+
 pub fn load_local_album_for_matching(
     conn: &Connection,
     release_id: &str,
 ) -> rusqlite::Result<Option<LocalAlbum>> {
-    let rel: Option<(String, String, Option<i64>, Option<i64>)> = conn
-        .query_row(
-            "SELECT title, artist_credit, release_year, is_compilation FROM releases WHERE id = ?1",
+    let rel: Option<(String, String, Option<i64>, Option<i64>, Option<String>, Option<String>)> =
+        conn.query_row(
+            "SELECT title, artist_credit, release_year, is_compilation, genre_tags, composer_name
+             FROM releases WHERE id = ?1",
             params![release_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((title, artist, year, is_comp)) = rel else {
+    let Some((title, artist, year, is_comp, genre_tags, composer_name)) = rel else {
         return Ok(None);
     };
+
+    let has_genre = genre_tags
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|g| {
+            !g.is_empty()
+                && g != "[]"
+                && !is_placeholder_value(g)
+                && !g.eq_ignore_ascii_case("unclassified")
+                && !g.eq_ignore_ascii_case("library import")
+        });
+    let has_composer = composer_name
+        .as_deref()
+        .is_some_and(|c| !is_placeholder_value(c));
 
     let album_locked = is_entity_or_field_user_locked(conn, "release", release_id, "*")?;
     let mut locked_release_fields = HashSet::new();
@@ -1318,10 +1473,12 @@ pub fn load_local_album_for_matching(
     }
 
     let mut tracks = Vec::new();
+    let mut placeholder_title_track_ids = HashSet::new();
     let mut max_disc = 1u32;
     let mut stmt = conn.prepare(
         "SELECT id, title, artist_credit, album_artist, track_number, disc_number,
-                duration_secs, release_year, musicbrainz_recording_id, original_album, is_compilation
+                duration_secs, release_year, musicbrainz_recording_id, original_album,
+                is_compilation, file_name
          FROM tracks
          WHERE release_id = ?1 AND is_online != 0
          ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, title ASC, id ASC",
@@ -1339,11 +1496,12 @@ pub fn load_local_album_for_matching(
             r.get::<_, Option<String>>(8)?,
             r.get::<_, Option<String>>(9)?,
             r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
+            r.get::<_, String>(11)?,
         ))
     })? {
         let (
             track_id,
-            t_title,
+            mut t_title,
             t_artist,
             t_album_artist,
             track_number,
@@ -1353,7 +1511,15 @@ pub fn load_local_album_for_matching(
             mb_recording_id,
             original_album,
             is_track_comp,
+            file_name,
         ) = row?;
+        if is_placeholder_value(&t_title) {
+            placeholder_title_track_ids.insert(track_id.clone());
+            let fn_ev = parse_filename_evidence(&file_name);
+            if !is_placeholder_value(&fn_ev.clean_title) {
+                t_title = fn_ev.clean_title;
+            }
+        }
         if let Some(d) = disc_number {
             max_disc = max_disc.max(d);
         }
@@ -1383,7 +1549,7 @@ pub fn load_local_album_for_matching(
         return Ok(None);
     }
 
-    let effective_artist = if is_placeholder_value(&artist) {
+    let raw_effective_artist = if is_placeholder_value(&artist) {
         tracks
             .iter()
             .find_map(|t| t.album_artist.as_deref().filter(|a| !is_placeholder_value(a)))
@@ -1391,6 +1557,16 @@ pub fn load_local_album_for_matching(
             .to_string()
     } else {
         artist
+    };
+    let effective_artist = if !is_placeholder_value(&raw_effective_artist)
+        && !is_defective_copied_artist(&raw_effective_artist, &title, None)
+    {
+        build_catalogue_folder_vocabulary(conn)
+            .ok()
+            .and_then(|vocab| vocab.match_artist(&raw_effective_artist))
+            .unwrap_or(raw_effective_artist)
+    } else {
+        raw_effective_artist
     };
 
     Ok(Some(LocalAlbum {
@@ -1403,6 +1579,9 @@ pub fn load_local_album_for_matching(
         locked_release_fields,
         album_locked,
         tracks,
+        placeholder_title_track_ids,
+        has_genre,
+        has_composer,
         ..Default::default()
     }))
 }
@@ -1505,6 +1684,7 @@ pub fn load_local_album_from_folder_evidence(
         language_hint: folder_ev.language.clone(),
         raw_artist_alias: folder_ev.raw_artist_folder.clone(),
         folder_evidence_mode: true,
+        ..Default::default()
     };
 
     Ok(Some((local, folder_ev)))
@@ -1647,6 +1827,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
 
     let mut eval = evaluate_album_candidates(&local, &all_candidates);
+    backfill_missing_fields_from_siblings(&local, &mut eval, &all_candidates);
 
     if eval.outcome != MatchOutcome::AutoApply && deep_job.is_none()
         && !(scheduled_pass.is_some() && eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some()) {
@@ -1930,6 +2111,89 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
 
+    // Deterministic local hygiene overlays: strip explicit CD RIP / [PGGB] suffixes
+    // and merge inline (feat. ...) credits into missing/incomplete track_artist tags.
+    if !local.album_locked {
+        if !wrote_release_album
+            && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
+        {
+            let cur_title: Option<String> = tx
+                .query_row(
+                    "SELECT COALESCE(
+                        (SELECT value_text FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='album'),
+                        (SELECT title FROM releases WHERE id=?1)
+                    )",
+                    params![release_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(cur) = cur_title.filter(|t| has_explicit_rip_noise(t)) {
+                let cleaned = clean_folder_album_title(&cur).0;
+                if !cleaned.trim().is_empty() && cleaned.trim() != cur.trim() {
+                    let _ = tx.execute(
+                        "INSERT INTO metadata_overlays
+                            (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
+                         VALUES('release', ?1, 'album', ?2, 'auto', 'local_hygiene', 0.99, 0.0, 0, ?3, CURRENT_TIMESTAMP)
+                         ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                            value_text = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.value_text ELSE excluded.value_text END,
+                            origin = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.origin ELSE 'auto' END,
+                            provider = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.provider ELSE excluded.provider END,
+                            confidence = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.confidence ELSE excluded.confidence END,
+                            distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
+                            source_signature = excluded.source_signature,
+                            updated_at = CURRENT_TIMESTAMP",
+                        params![release_id, cleaned.trim(), sig],
+                    );
+                    applied_any = true;
+                }
+            }
+        }
+
+        let track_hygiene_rows: Vec<(String, String, String)> = tx
+            .prepare(
+                "SELECT t.id,
+                        COALESCE((SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id=t.id AND field_name='track_title'), t.title),
+                        COALESCE((SELECT value_text FROM metadata_overlays WHERE entity_type='track' AND entity_id=t.id AND field_name='track_artist'), t.artist_credit)
+                 FROM tracks t
+                 WHERE t.release_id = ?1 AND t.is_online != 0",
+            )
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map(params![release_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    ))
+                })?;
+                Ok(rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        for (tid, eff_title, eff_artist) in track_hygiene_rows {
+            if is_entity_or_field_user_locked(&tx, "track", &tid, "track_artist").unwrap_or(true) {
+                continue;
+            }
+            if let Some(merged) = extract_missing_featured_artists(&eff_title, &eff_artist) {
+                let _ = tx.execute(
+                    "INSERT INTO metadata_overlays
+                        (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
+                     VALUES('track', ?1, 'track_artist', ?2, 'auto', 'local_hygiene', 0.96, 0.0, 0, ?3, CURRENT_TIMESTAMP)
+                     ON CONFLICT(entity_type, entity_id, field_name) DO UPDATE SET
+                        value_text = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.value_text ELSE excluded.value_text END,
+                        origin = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.origin ELSE 'auto' END,
+                        provider = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.provider ELSE excluded.provider END,
+                        confidence = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.confidence ELSE excluded.confidence END,
+                        distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
+                        source_signature = excluded.source_signature,
+                        updated_at = CURRENT_TIMESTAMP",
+                    params![tid, merged, sig],
+                );
+                applied_any = true;
+            }
+        }
+    }
+
     let status_str = match eval.outcome {
         // An independently matcher-approved Apple result is applied now;
         // the persisted sibling retry remains eligible for missing evidence.
@@ -1996,8 +2260,8 @@ pub(super) async fn process_text_enrichment_album_inner(
         if super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
         // Quick may finish while a deep handoff waits for expensive idle.
         if pass=="quick" && status_str=="auto_applied" && super::schedule::consume_provider_album_evidence(&tx,release_id,"deep",&provider_signature,epoch_secs()).is_err() {return false;}
-        if (pass=="deep" || status_str=="auto_applied")
-            && tx.execute("DELETE FROM enrichment_album_request_evidence WHERE release_id=?1 AND evidence_signature=?2",params![release_id,provider_signature]).is_err(){return false;}
+        // Retain raw provider JSON responses in enrichment_album_request_evidence
+        // for 365 days (pruned by age, release deletion, or raw_signature change).
     }
     // A committed deep evaluation now owns the retries. Retire the quick
     // lane so its pending children cannot be stranded under a review parent.
@@ -2216,7 +2480,7 @@ fn sync_release_track_states_after_album(
             continue;
         }
 
-        if !is_missing_track_artist(&eff_artist) {
+        if !is_defective_copied_artist(&eff_artist, &local.title, None) {
             let tp_opt = track_prop_map.get(tid.as_str()).copied();
             let auto_by_pair = tp_opt.is_some_and(|tp| {
                 tp.auto_apply_fields.iter().any(|f| f == "track_artist")
@@ -3172,7 +3436,8 @@ pub async fn process_track_artist_resolution_with_acoustid(
             }
         }
         if let Some((provider, credit)) = selected {
-            let missing_artist = is_missing_track_artist(&local_track.artist);
+            let missing_artist =
+                is_defective_copied_artist(&local_track.artist, &local_album.title, None);
             let auto_apply = missing_artist
                 && match provider {
                     "wikimedia" => true,
@@ -3592,6 +3857,7 @@ mod tests {
             language_hint: None,
             raw_artist_alias: None,
             folder_evidence_mode: false,
+            ..Default::default()
         };
         let eval = super::super::matcher::MatchEvaluation {
             outcome: MatchOutcome::AutoApply,

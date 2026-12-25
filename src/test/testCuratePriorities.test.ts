@@ -110,6 +110,41 @@ test('persists priority changes and ranks using the highest matching priority', 
   assert.deepEqual(loadPrioritySettings(storage), DEFAULT_PRIORITY_SETTINGS)
 })
 
+test('ignores self-referential (From "<Same Album>") suffix for compilation detection', () => {
+  const athmaRelease = {
+    ...release,
+    id: 'athma',
+    title: 'Athma (Original Motion Picture Soundtrack) - EP',
+    artistCredit: 'Ilaiyaraaja',
+    composerName: 'Ilaiyaraaja',
+    releaseYear: 1993,
+  }
+  const athmaTrack = {
+    ...track,
+    releaseId: 'athma',
+    title: 'Kannale Kadhal Kavithai (From "Athma")',
+    artistCredit: 'K. J. Yesudas & S. Janaki',
+    originalAlbum: '',
+  }
+  const selfRef = evaluateCatalogProblems([athmaTrack], [athmaRelease], DEFAULT_PRIORITY_SETTINGS)
+  assert.equal(selfRef.categoryCounts.compilation_missing_original_album.count, 0)
+
+  const hitsRelease = {
+    ...release,
+    id: 'hits',
+    title: 'A. R. Rahman Hits',
+    releaseYear: 2005,
+  }
+  const hitsTrack = {
+    ...track,
+    releaseId: 'hits',
+    title: 'Chinna Chinna Aasai (From "Roja")',
+    originalAlbum: '',
+  }
+  const crossFilm = evaluateCatalogProblems([hitsTrack], [hitsRelease], DEFAULT_PRIORITY_SETTINGS)
+  assert.equal(crossFilm.categoryCounts.compilation_missing_original_album.count, 1)
+})
+
 test('isMissingTrackArtist and isPlaceholderTag flag placeholder tokens without rejecting real artists', () => {
   const missingTokens = [
     '',

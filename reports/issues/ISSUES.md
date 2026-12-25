@@ -1,5 +1,19 @@
 # Issue Log
 
+## Auto-Enrichment Matcher Tuning, Defective-Tag Query Hygiene, Subset/Cross-Provider Backfill & 365-Day Raw Evidence Retention
+
+- **Branch:** `feat/auto-enrichment-matcher-and-raw-evidence`
+- **Reported behavior:** On the TrueNAS Playback Engine (`192.168.1.6`, 902 online releases / 5,953 online tracks), valid albums such as *Athma* (`folder_evidence` route, tracks numbered 14–19 vs Apple Music 1–6) remain stuck in `needs_review` with 0 fields auto-applied, and the Curate dashboard reports 559 albums with metadata issues. Raw provider JSON responses are deleted after enrichment finishes, preventing offline re-scoring and forcing full re-fetches after matcher updates.
+- **Root causes:**
+  1. `track_index` distance penalty penalizes contiguous offset track numbers (e.g. `14–19` vs `1–6`) and pushes `avg_track_dist` above the `0.12` corroboration ceiling.
+  2. Soundtrack packaging suffixes (`(Original Motion Picture Soundtrack)`, `- EP`, `(From "<Album>")`) incur parenthetical penalties in `string_dist` and `clean_folder_album_title`, and `phonetic_fold_alnum` folds `"ay"` before `"aiy"` (causing `"Ilayaraja"` and `"Ilaiyaraaja"` to score `0.2222`).
+  3. Defective `artist == album` tags, `CD RIP` / `[PGGB]` noise, `"Oriental"` / `"Alai Osai"` folder buckets, and un-deprioritized Karaoke/Instrumental candidates poison provider queries and matching.
+  4. `TRACK_COUNT_MISMATCH` vetoes block missing `year`/`genre`/`composer`/`track_artist` backfill on strongly corroborated subset matches, Apple Music VA soundtrack flips block non-destructive field backfill, and cross-provider winner-take-all drops missing `genre`/`year`/`composer` from corroborating sibling candidates.
+  5. `enrichment_album_request_evidence` rows are purged on pass completion and after 30 days in `reap_orphan_provider_jobs`.
+  6. `curatePriorities.ts` treats self-referential `(From "<Same Film>")` track titles as compilation cues.
+- **Expected behavior:** Remove `track_index` penalty, fix `phonetic_fold_alnum` and apply phonetic+structural-penalty scoring to artist/album/track titles, discount soundtrack and `(From ...)` suffixes, clean defective tags/queries, strip self-referential `(From "<Same Album>")` suffixes on auto-applied titles, deprioritize Karaoke/Instrumental candidates, add subset/VA/cross-provider backfill and deterministic local hygiene (`CD RIP` strip, inline `(feat. ...)` merge), fix `curatePriorities.ts` self-referential compilation detection, and retain raw provider JSON responses in `enrichment_album_request_evidence` for 365 days.
+- **Status:** In progress on `feat/auto-enrichment-matcher-and-raw-evidence`.
+
 ## GitHub #98 — Curate screen flickers with 'Local metadata changed since this draft was saved' warning during background enrichment
 
 - [Issue #98](https://github.com/matbhuvi-tech/Cadence/issues/98)

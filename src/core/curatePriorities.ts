@@ -1,7 +1,7 @@
 import { curateReviewKeys } from './curateCommit'
 import {
   cleanRipNoise, disambiguateComboTitle, isDefectiveArtistTag, isMissingTrackArtist, isPlaceholderTag,
-  normalizeCanonicalAlbumTitle, stripRipNoiseAndTags,
+  isSameCanonicalAlbum, normalizeCanonicalAlbumTitle, stripRipNoiseAndTags,
 } from './taxonomyUtils'
 import type { Release, Track } from './types'
 
@@ -104,7 +104,11 @@ function collectAlbumProblems(
   const compilation = release?.isCompilation ||
     release?.genreTags?.some(genre => genre.toLowerCase().includes('compilation')) ||
     /\b(hits\s+of|best\s+of|golden\s+hits|anthology|collection|classics)\b/i.test(title) ||
-    tracks.some(track => track.isCompilation || /\(from\s+["'][^"']+["']\)/i.test(track.title))
+    tracks.some(track => {
+      if (track.isCompilation) return true
+      const fromMatch = track.title.match(/\(from\s+["']([^"']+)["']\)/i)
+      return Boolean(fromMatch && !isSameCanonicalAlbum(fromMatch[1], title))
+    })
 
   if (release) {
     const rawTitle = title.trim().toLowerCase()

@@ -6582,3 +6582,210 @@ fn continuous_rate_limit_uses_provider_deadline_not_legacy_deferral_count() {
     assert!(finish_provider_album(&mut conn,retry,now+120,&Err::<Vec<CandidateAlbum>,_>(ProviderError::Transient("genuine failure".into()))).unwrap());
     assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get::<_,i64>(0)).unwrap(),now+120+86400);
 }
+
+#[test]
+fn athma_offset_tracks_soundtrack_suffix_phonetic_and_from_strip_auto_apply() {
+    use super::matcher::{
+        clean_folder_album_title, phonetic_fold_alnum, phonetic_text_dist,
+        strip_self_referential_from_suffix,
+    };
+
+    assert_eq!(
+        phonetic_fold_alnum("Ilayaraja"),
+        phonetic_fold_alnum("Ilaiyaraaja")
+    );
+    assert_eq!(
+        phonetic_fold_alnum("Ilayaraja"),
+        phonetic_fold_alnum("Illayaraja")
+    );
+    assert_eq!(
+        clean_folder_album_title("Athma (Original Motion Picture Soundtrack) - EP").0,
+        "Athma"
+    );
+    assert_eq!(
+        phonetic_text_dist("Athma", "Athma (Original Motion Picture Soundtrack) - EP"),
+        0.0
+    );
+    assert_eq!(
+        strip_self_referential_from_suffix(
+            r#"Kannale Kadhal Kavithai (From "Athma")"#,
+            "Athma (Original Motion Picture Soundtrack) - EP"
+        ),
+        "Kannale Kadhal Kavithai"
+    );
+
+    let local = LocalAlbum {
+        release_id: "rel_athma".into(),
+        title: "Athma".into(),
+        artist: "Ilayaraja".into(),
+        year: None,
+        is_compilation: false,
+        discs_total: 1,
+        locked_release_fields: HashSet::new(),
+        album_locked: false,
+        tracks: vec![
+            sample_local_track("t1", 14, "Kannale Kadhal Kavithai", "Ilayaraja", 283.0),
+            sample_local_track("t2", 15, "Vilakku Vaipom", "Ilayaraja", 305.0),
+            sample_local_track("t3", 16, "Vidiyum Pozhudhu", "Ilayaraja", 199.0),
+            sample_local_track("t4", 17, "Vaarayo Unnake Saran", "Ilayaraja", 267.0),
+            sample_local_track("t5", 18, "Ninaikkindra Paadhaiyil", "Ilayaraja", 253.0),
+            sample_local_track("t6", 19, "Inarul Tharum", "Ilayaraja", 294.0),
+        ],
+        ..Default::default()
+    };
+    let clean_cand = CandidateAlbum {
+        provider: "apple_music".into(),
+        external_release_id: "1706010146".into(),
+        album: "Athma (Original Motion Picture Soundtrack) - EP".into(),
+        artist: "Ilaiyaraaja".into(),
+        is_va: false,
+        year: Some(1993),
+        original_year: Some(1993),
+        mediums: 1,
+        composer: None,
+        genre: Some("Soundtrack".into()),
+        artwork_url: None,
+        tracks: vec![
+            sample_cand_track(1, "Inarul Tharum", "Ilaiyaraaja & T. N. Seshagopalan", 293.7),
+            sample_cand_track(2, r#"Kannale Kadhal Kavithai (From "Athma")"#, "Ilaiyaraaja, K. J. Yesudas & S. Janaki", 282.9),
+            sample_cand_track(3, "Ninaikkindra Paadhaiyil", "Ilaiyaraaja & S. Janaki", 252.9),
+            sample_cand_track(4, "Vaarayo Unnake Saran", "Ilaiyaraaja & Mano", 267.0),
+            sample_cand_track(5, "Vidiyum Pozhudhu", "Ilaiyaraaja & Mano", 199.2),
+            sample_cand_track(6, "Vilakku Vaipom", "Ilaiyaraaja & S. Janaki", 305.3),
+        ],
+    };
+    let mut lyricist_ru = clean_cand.clone();
+    lyricist_ru.external_release_id = "1732436726".into();
+    lyricist_ru.artist = "Ilaiyaraaja & Vaalee".into();
+    for trk in &mut lyricist_ru.tracks {
+        trk.artist = format!("Vaalee & {}", trk.artist);
+    }
+
+    let eval = evaluate_album_candidates(&local, &[lyricist_ru.clone(), clean_cand.clone()]);
+    assert_eq!(eval.outcome, MatchOutcome::AutoApply, "vetoes={:?} eff={}", eval.vetoes, eval.effective_distance);
+    let prop = eval.proposal.unwrap();
+    assert_eq!(prop.external_release_id, "1706010146");
+    assert!(prop.auto_apply_release_fields.contains(&"year".to_string()));
+    assert!(prop.auto_apply_release_fields.contains(&"genre".to_string()));
+    let t1_prop = prop.tracks.iter().find(|t| t.local_track_id == "t1").unwrap();
+    assert_eq!(t1_prop.candidate_title, "Kannale Kadhal Kavithai");
+    assert_eq!(t1_prop.proposed_title, None);
+
+    // On folder_evidence route, proposed_title should be emitted with self-referential (From "Athma") stripped.
+    let mut fe_local = local.clone();
+    fe_local.folder_evidence_mode = true;
+    let fe_eval = evaluate_album_candidates(&fe_local, &[lyricist_ru, clean_cand]);
+    let fe_prop = fe_eval.proposal.unwrap();
+    let fe_t1 = fe_prop.tracks.iter().find(|t| t.local_track_id == "t1").unwrap();
+    assert_eq!(fe_t1.proposed_title.as_deref(), Some("Kannale Kadhal Kavithai"));
+}
+
+#[test]
+fn subset_corroboration_backfills_missing_fields_while_keeping_track_count_veto() {
+    let local = LocalAlbum {
+        release_id: "rel_roja_sub".into(),
+        title: "Roja".into(),
+        artist: "A. R. Rahman".into(),
+        year: None,
+        is_compilation: false,
+        discs_total: 1,
+        locked_release_fields: HashSet::new(),
+        album_locked: false,
+        tracks: vec![
+            sample_local_track("t1", 1, "Chinna Chinna Aasai", "Unknown Artist", 295.0),
+            sample_local_track("t2", 2, "Kadhal Rojave", "Unknown Artist", 302.0),
+            sample_local_track("t3", 3, "Pudhu Vellai Mazhai", "Unknown Artist", 315.0),
+            sample_local_track("t4", 4, "Rukkumani Rukkumani", "Unknown Artist", 360.0),
+            sample_local_track("t5", 5, "Thamizha Thamizha", "Unknown Artist", 190.0),
+        ],
+        ..Default::default()
+    };
+    let cand = CandidateAlbum {
+        provider: "apple_music".into(),
+        external_release_id: "am_roja".into(),
+        album: "Roja (Original Motion Picture Soundtrack)".into(),
+        artist: "A.R. Rahman".into(),
+        is_va: false,
+        year: Some(1992),
+        original_year: Some(1992),
+        mediums: 1,
+        composer: None,
+        genre: Some("Soundtrack".into()),
+        artwork_url: None,
+        tracks: vec![
+            sample_cand_track(1, "Chinna Chinna Aasai", "Minmini", 295.5),
+            sample_cand_track(2, "Kadhal Rojave", "S. P. Balasubrahmanyam", 302.2),
+            sample_cand_track(3, "Pudhu Vellai Mazhai", "Sujatha", 315.1),
+            sample_cand_track(4, "Rukkumani Rukkumani", "S. P. Balasubrahmanyam", 360.3),
+            sample_cand_track(5, "Thamizha Thamizha", "Hariharan", 190.4),
+            sample_cand_track(6, "Chinna Chinna Aasai (Reprise)", "Minmini", 210.0),
+        ],
+    };
+
+    let eval = evaluate_album_candidates(&local, &[cand]);
+    assert_eq!(eval.outcome, MatchOutcome::NeedsReview);
+    assert!(eval.vetoes.iter().any(|v| v.code == VetoCode::TrackCountMismatch));
+    let prop = eval.proposal.unwrap();
+    assert!(prop.auto_apply_release_fields.contains(&"year".to_string()));
+    assert!(prop.auto_apply_release_fields.contains(&"genre".to_string()));
+    assert!(prop.tracks.iter().all(|t| t.auto_apply_fields.contains(&"track_artist".to_string())));
+}
+
+#[test]
+fn defective_copied_artist_buckets_placeholders_and_inline_credits() {
+    use super::matcher::{
+        is_defective_copied_artist, is_placeholder_value, is_structural_bucket_name,
+    };
+
+    assert!(is_placeholder_value("Track No14"));
+    assert!(is_placeholder_value("Track No14 (16_44_1_DSD256 PGGB)"));
+    assert!(is_structural_bucket_name("Oriental"));
+    assert!(is_structural_bucket_name("Alai Osai"));
+    assert!(is_structural_bucket_name("Alai Osai [PGGB]"));
+    assert!(is_defective_copied_artist("GILLI", "Gilli", None));
+    assert!(is_defective_copied_artist("Mazhai", "Mazhai CD RIP", None));
+    assert!(!is_defective_copied_artist("Minmini", "Roja", None));
+
+    let lt = sample_local_track("t1", 1, "Kokkorakko - Yugabharathi - Uditnarayan+Sujatha", "GILLI", 260.0);
+    let ct = sample_cand_track(1, "Kokkorakko", "Udit Narayan & Sujatha", 260.0);
+    assert!(super::matcher::track_distance(&lt, &ct, false).distance() <= 0.05);
+}
+
+#[test]
+fn raw_album_request_evidence_retained_365_days_and_pruned_by_age_or_signature() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    let now = 1_800_000_000i64;
+    let within_365 = now - (364 * 86_400);
+    let expired = now - (366 * 86_400);
+
+    for (rid, status) in [("auto_ok", "auto_applied"), ("review_ok", "needs_review"), ("miss_ok", "no_match"), ("locked_ok", "user_locked")] {
+        conn.execute(
+            "INSERT INTO enrichment_album_state(release_id, status, raw_signature, next_retry_at) VALUES(?1, ?2, 'sig1', 0)",
+            params![rid, status],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO enrichment_album_request_evidence(release_id, provider, evidence_signature, request_key, not_found, response_json, updated_at)
+             VALUES(?1, 'apple_music', 'sig1:0:standard', 'k1', 0, '{}', ?2)",
+            params![rid, within_365],
+        ).unwrap();
+    }
+    // Expired (>365 days) and stale-signature rows must be pruned
+    conn.execute(
+        "INSERT INTO enrichment_album_request_evidence(release_id, provider, evidence_signature, request_key, not_found, response_json, updated_at)
+         VALUES('auto_ok', 'musicbrainz', 'sig1:0:standard', 'old', 0, '{}', ?1)",
+        params![expired],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO enrichment_album_request_evidence(release_id, provider, evidence_signature, request_key, not_found, response_json, updated_at)
+         VALUES('review_ok', 'musicbrainz', 'stale:0:standard', 'stale', 0, '{}', ?1)",
+        params![now],
+    ).unwrap();
+
+    let pruned = super::schedule::reap_orphan_provider_jobs(&mut conn, now).unwrap();
+    assert_eq!(pruned, 2);
+    let remaining: i64 = conn
+        .query_row("SELECT COUNT(*) FROM enrichment_album_request_evidence", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 4);
+}
