@@ -1264,7 +1264,7 @@ fn stage_p1_bug_b_external_hifi_rose_takeover_and_paused_reltime_sync() {
     let idle_report = rt.reconcile_renderer().unwrap();
     let snap_idle = rt.request(&wire(json!({ "operation": "session.snapshot" })));
     let playback_obj = snap_idle["data"]["playback"].as_object().unwrap();
-    let has_external_owner = playback_obj.get("takeoverRequired").and_then(Value::as_bool) == Some(true)
+    let has_external_owner = playback_obj.get("takeoverRequired").and_then(Value::as_bool) == Some(false)
         && playback_obj.get("owner").and_then(Value::as_str) == Some("external")
         && playback_obj["externalPlayback"]["active"].as_bool() == Some(true);
     println!(
@@ -1273,7 +1273,7 @@ fn stage_p1_bug_b_external_hifi_rose_takeover_and_paused_reltime_sync() {
         playback_obj.get("activity").and_then(Value::as_str).unwrap_or(""),
         has_external_owner
     );
-    assert!(has_external_owner, "Idle Core must expose external HiFi ROSE owner and takeoverRequired=true");
+    assert!(has_external_owner, "Idle Core must expose external HiFi ROSE owner with automatic takeover (takeoverRequired=false)");
 
     // Stage P1 B.2: Explicit Play automatically takes over the external RS130 session (issue #85)
     rt.admit_tracks(&["trk_b1".into()]).unwrap();
@@ -1322,7 +1322,7 @@ fn stage_p1_bug_b_external_hifi_rose_takeover_and_paused_reltime_sync() {
     );
     assert_eq!(takeover_activity, "idle");
     assert_eq!(snap_after_takeover["data"]["playback"]["owner"], "external");
-    assert_eq!(snap_after_takeover["data"]["playback"]["takeoverRequired"], true);
+    assert_eq!(snap_after_takeover["data"]["playback"]["takeoverRequired"], false);
 
     let reclaim_resp = rt.request(&wire(json!({
         "operation": "playback.control",

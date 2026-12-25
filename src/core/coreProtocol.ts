@@ -79,7 +79,7 @@ export interface EngineFolderRecord {
   id: string
   path: string
   displayName: string
-  scanMode: 'manual' | 'startup' | string
+  scanMode: 'auto_idle' | 'manual' | 'startup' | string
   lastScannedAt: string | null
   trackCount: number
   online: boolean
@@ -184,22 +184,25 @@ const errorMessages = {
   untrusted_peer: 'Core connection trust could not be verified.',
   incompatible_protocol: 'Core protocol version is incompatible.',
   unsupported_capability: 'Core does not support the required operation.',
-  not_ready: 'Core is not ready for activation.',
-  renderer_not_selected: 'No UPnP renderer is selected or available. Choose an output device first.',
-  takeover_required: 'The UPnP renderer is currently playing from an external controller. Confirm takeover before starting Core playback.',
+  not_ready: 'Playback Engine is not ready yet. Check engine health in Settings.',
+  renderer_not_selected: 'Audio output is unavailable. Check that your renderer is powered on or select another output.',
+  takeover_required: 'Switching playback to Cadence automatically.',
+  track_file_missing: 'Audio file not found in storage. It may have been moved or deleted — rescan the folder in Storage & Folders.',
+  storage_unreachable: 'Storage folder is offline or unreachable. Check the drive or network share and try again.',
+  insufficient_memory: 'Track exceeds the Playback Engine\'s available locked-RAM headroom.',
   invalid_payload: 'Core request or response is invalid or exceeds its limit.',
   identity_mismatch: 'Core or library identity does not match this session.',
   unauthorized: 'Core authorization is required.',
   stale_revision: 'The session changed. Review the fresh snapshot before retrying.',
   unavailable: 'Core connection is unavailable. Playback may still be continuing.',
-  deferred_until_idle: 'Engine storage is paused during active playback and the 30-second cooldown.',
+  deferred_until_idle: 'Storage is paused during playback and the 30-second cooldown. Stop playback and try again.',
   unauthorized_path: 'Requested path is outside the Engine authorized browse roots.',
   not_found: 'Requested Engine resource was not found.',
   read_only_root: 'Engine media root is mounted read-only; tag writes are disabled.',
   external_file_changed: 'Target audio file changed on disk since the dry-run inspection.',
   duplicate_approval: 'This Curate approval command was already submitted.',
   root_leased: 'Target root is currently leased by another writer.',
-  transport_busy: 'Playback transport is active or in cooldown; nonessential Engine operations are deferred.',
+  transport_busy: 'Storage is paused during playback and the 30-second cooldown. Stop playback and try again.',
   enrichment_seed_failed: 'Auto-Enrichment could not queue albums from the local library.',
 } as const
 export type CoreErrorCode = keyof typeof errorMessages

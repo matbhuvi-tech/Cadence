@@ -371,6 +371,23 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
     }
   }
 
+  const handleToggleScanMode = async (folder: EngineFolderRecord) => {
+    if (!engineClient) return
+    const nextMode: 'auto_idle' | 'manual' =
+      folder.scanMode === 'auto_idle' ? 'manual' : 'auto_idle'
+    try {
+      await engineClient.updateFolder({ folderId: folder.id, scanMode: nextMode })
+      showToast(
+        nextMode === 'auto_idle'
+          ? `"${folder.displayName}" set to Auto (Idle) sync.`
+          : `"${folder.displayName}" set to Manual scan.`,
+      )
+      await refreshEngineStorage()
+    } catch (err: any) {
+      showToast(err?.message || 'Could not update folder sync mode.')
+    }
+  }
+
   const handleRemoveFolder = async (folderId: string, displayName: string) => {
     if (!engineClient) return
     if (!confirm(`Remove watched folder "${displayName}" from Engine monitoring?`)) return
@@ -896,7 +913,15 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                                 </span>
                               )}
                               <span className="text-[10px] text-white/45 font-mono">
-                                {f.trackCount.toLocaleString()} tracks · {f.scanMode}
+                                {f.trackCount.toLocaleString()} tracks ·{' '}
+                                {f.scanMode === 'auto_idle'
+                                  ? 'Auto (Idle)'
+                                  : f.scanMode === 'startup'
+                                    ? 'On Startup'
+                                    : 'Manual'}
+                                {f.lastScannedAt
+                                  ? ` · Scanned ${new Date(f.lastScannedAt.replace(' ', 'T') + (f.lastScannedAt.endsWith('Z') ? '' : 'Z')).toLocaleDateString()}`
+                                  : ' · Never scanned'}
                               </span>
                             </div>
                             <div className="text-[11px] font-mono text-white/40 truncate">
@@ -906,6 +931,19 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleScanMode(f)}
+                            disabled={!engineClient}
+                            title="Toggle between automatic idle checks and manual-only scanning"
+                            className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                              f.scanMode === 'auto_idle'
+                                ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                : 'bg-white/[0.05] text-white/60 hover:bg-white/[0.1] hover:text-white'
+                            }`}
+                          >
+                            {f.scanMode === 'auto_idle' ? 'Auto (Idle)' : 'Manual'}
+                          </button>
                           <button
                             type="button"
                             onClick={() => void handleRerunEnrichment(f.id)}

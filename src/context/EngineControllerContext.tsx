@@ -900,24 +900,7 @@ export const EngineControllerProvider: React.FC<{
       })
     }
 
-    if (!forceTakeover && store.getState().view.snapshot?.playback.takeoverRequired) {
-      store.requestExternalRs130Takeover(trackId, () =>
-        commitCoreQueueAndPlayRef.current(trackId, queueTrackIds, true),
-      )
-      return
-    }
-
-    try {
-      await executeSequence(forceTakeover)
-    } catch (err) {
-      if (err instanceof CoreServiceError && err.code === 'takeover_required') {
-        store.requestExternalRs130Takeover(trackId, () =>
-          commitCoreQueueAndPlayRef.current(trackId, queueTrackIds, true),
-        )
-        return
-      }
-      throw err
-    }
+    await executeSequence(forceTakeover)
   }
 
   useEffect(() => {

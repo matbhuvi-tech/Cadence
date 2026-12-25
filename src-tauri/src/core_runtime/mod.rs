@@ -384,6 +384,53 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         self.arena.get_shared_buffer(track_id)
     }
 
+    pub(crate) fn mark_track_offline_if_mount_online(&mut self, public_track_id: &str) -> bool {
+        let Some(raw_id) = self.track_db_ids.get(public_track_id).cloned() else {
+            return false;
+        };
+        let Some(db) = self.db.as_ref() else {
+            return false;
+        };
+        let mount_path: Option<String> = db
+            .conn
+            .lock()
+            .query_row(
+                "SELECT m.mount_path FROM tracks t JOIN storage_mounts m ON m.id = t.mount_id WHERE t.id = ?1",
+                rusqlite::params![raw_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(mount_path) = mount_path else {
+            return false;
+        };
+        if !std::path::Path::new(&mount_path).is_dir() {
+            return false;
+        }
+        let updated = db
+            .conn
+            .lock()
+            .execute(
+                "UPDATE tracks SET is_online = 0 WHERE id = ?1 AND is_online != 0",
+                rusqlite::params![raw_id],
+            )
+            .unwrap_or(0);
+        if updated > 0 {
+            self.idle_gate.catalogue_changed();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn check_auto_idle_roots_and_queue_scan(&mut self, now: Instant) -> bool {
+        if self.ensure_storage_idle_at(now).is_err() {
+            return false;
+        }
+        let Some(library) = &mut self.library else {
+            return false;
+        };
+        library.check_auto_idle_roots_and_queue_scan().unwrap_or(false)
+    }
+
     /// Bounded explicit user-action admission helper used by live Core nodes so
     /// manual track/album switches work immediately without relaxing background
     /// `admit_tracks` / `reload_catalog` cooldown enforcement.

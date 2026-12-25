@@ -100,8 +100,12 @@ export interface EngineClient {
   addFolder(input: {
     path: string
     displayName?: string
-    scanMode?: 'manual' | 'startup'
+    scanMode?: 'auto_idle' | 'manual' | 'startup'
   }): Promise<{ id: string }>
+  updateFolder(input: {
+    folderId: string
+    scanMode: 'auto_idle' | 'manual' | 'startup'
+  }): Promise<{ id: string; scanMode: string }>
   removeFolder(folderId: string): Promise<void>
   scanFolders(input?: { folderId?: string; forceFull?: boolean }): Promise<EngineScanStatus>
   getScanStatus(): Promise<EngineScanStatus>
@@ -209,7 +213,11 @@ const KNOWN_ERROR_CODES = new Set<string>([
   'incompatible_protocol',
   'unsupported_capability',
   'not_ready',
+  'renderer_not_selected',
   'takeover_required',
+  'track_file_missing',
+  'storage_unreachable',
+  'insufficient_memory',
   'invalid_payload',
   'identity_mismatch',
   'unauthorized',
@@ -356,7 +364,13 @@ export function createEngineClient(
       call<{ id: string }>('folders.add', {
         path: input.path,
         ...(input.displayName ? { displayName: input.displayName } : {}),
-        scanMode: input.scanMode ?? 'manual',
+        scanMode: input.scanMode ?? 'auto_idle',
+      }),
+
+    updateFolder: (input) =>
+      call<{ id: string; scanMode: string }>('folders.update', {
+        folderId: input.folderId,
+        scanMode: input.scanMode,
       }),
 
     removeFolder: async (folderId) => {

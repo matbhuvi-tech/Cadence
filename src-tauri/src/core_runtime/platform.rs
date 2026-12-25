@@ -97,6 +97,14 @@ pub enum AdmissionError {
     LockUnavailable,
     TrackNotFound(String),
     TrackNotAdmitted(String),
+    FileNotFound {
+        track_id: String,
+        path: PathBuf,
+    },
+    StorageUnreachable {
+        track_id: String,
+        reason: String,
+    },
     IoError(String),
 }
 
@@ -108,14 +116,14 @@ impl AdmissionError {
                 available_lock_bytes,
                 ..
             } => format!(
-                "Requested {} bytes exceeds locked-memory limit ({} bytes). Grant CAP_IPC_LOCK or raise RLIMIT_MEMLOCK (ulimit -l) on the TrueNAS container.",
+                "Requested {} bytes exceeds locked-memory limit ({} bytes). Grant CAP_IPC_LOCK or raise RLIMIT_MEMLOCK (ulimit -l) on the Playback Engine.",
                 requested_bytes, available_lock_bytes
             ),
             Self::OverBudget {
                 requested_bytes,
                 available_budget_bytes,
             } => format!(
-                "Selection requires {} bytes but only {} bytes of locked RAM budget remain; choose a smaller selection.",
+                "Track exceeds the Playback Engine's available locked-RAM headroom ({} bytes requested, {} bytes available).",
                 requested_bytes, available_budget_bytes
             ),
             Self::LockUnavailable => {
@@ -126,8 +134,51 @@ impl AdmissionError {
             Self::TrackNotAdmitted(id) => {
                 format!("Track '{}' has not been admitted into locked RAM.", id)
             }
+            Self::FileNotFound { .. } => {
+                "Audio file not found in storage. It may have been moved or deleted — rescan the folder in Storage & Folders.".into()
+            }
+            Self::StorageUnreachable { .. } => {
+                "Storage folder is offline or unreachable. Check the drive or network share and try again.".into()
+            }
             Self::IoError(msg) => format!("Media read failed during idle admission: {}", msg),
         }
+    }
+}
+
+pub(crate) fn classify_media_io_error(
+    track_id: &str,
+    path: &Path,
+    err: std::io::Error,
+) -> AdmissionError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        // Distinguish a missing file/album inside an online storage root from a disconnected root/share.
+        let parent_or_ancestor_exists = path
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|anc| anc.components().count() >= 3 && anc.is_dir());
+        if parent_or_ancestor_exists {
+            return AdmissionError::FileNotFound {
+                track_id: track_id.to_string(),
+                path: path.to_path_buf(),
+            };
+        }
+        return AdmissionError::StorageUnreachable {
+            track_id: track_id.to_string(),
+            reason: err.to_string(),
+        };
+    }
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied
+        | std::io::ErrorKind::TimedOut
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::NotConnected => AdmissionError::StorageUnreachable {
+            track_id: track_id.to_string(),
+            reason: err.to_string(),
+        },
+        _ => AdmissionError::IoError(err.to_string()),
     }
 }
 
@@ -262,7 +313,8 @@ impl<P: PlatformProbe, L: MemoryLocker> LockedBytesArena<P, L> {
             let path = track_files
                 .get(id)
                 .ok_or_else(|| AdmissionError::TrackNotFound(id.clone()))?;
-            let meta = std::fs::metadata(path).map_err(|e| AdmissionError::IoError(e.to_string()))?;
+            let meta = std::fs::metadata(path)
+                .map_err(|e| classify_media_io_error(id, path, e))?;
             let len = meta.len();
             if !meta.is_file() || len == 0 {
                 return Err(AdmissionError::IoError("Track is not a nonempty regular file".into()));
@@ -300,7 +352,7 @@ impl<P: PlatformProbe, L: MemoryLocker> LockedBytesArena<P, L> {
         let mut newly_locked = Vec::with_capacity(to_load.len());
         for (id, path, expected_len) in to_load {
             let (mut storage, bytes) = read_media_file_hygienic(&path, expected_len as usize)
-                .map_err(|e| AdmissionError::IoError(e.to_string()))?;
+                .map_err(|e| classify_media_io_error(&id, &path, e))?;
             if !self.locker.lock_and_prefault(&mut storage[bytes.clone()]) {
                 return Err(AdmissionError::LockUnavailable);
             }
@@ -681,5 +733,44 @@ fn os_unlock_memory(data: &[u8]) {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
     unsafe {
         VirtualUnlock(data.as_ptr() as *const c_void, data.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_media_io_error_distinguishes_missing_file_from_unreachable_storage() {
+        let base = std::env::temp_dir().join(format!("cadence-platform-err-{}", uuid::Uuid::new_v4()));
+        let album_dir = base.join("Artist").join("Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let missing_file = album_dir.join("01.flac");
+        let err = classify_media_io_error(
+            "trk_1",
+            &missing_file,
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(matches!(err, AdmissionError::FileNotFound { .. }));
+        assert!(err.user_message().contains("Audio file not found in storage"));
+        assert!(!err.user_message().to_ascii_lowercase().contains("truenas"));
+
+        let perm_err = classify_media_io_error(
+            "trk_2",
+            &missing_file,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        assert!(matches!(perm_err, AdmissionError::StorageUnreachable { .. }));
+        assert!(perm_err.user_message().contains("offline or unreachable"));
+
+        let _ = std::fs::remove_dir_all(&base);
+        let gone_path = base.join("Sub").join("01.flac");
+        let unreachable = classify_media_io_error(
+            "trk_3",
+            &gone_path,
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(matches!(unreachable, AdmissionError::StorageUnreachable { .. }));
     }
 }

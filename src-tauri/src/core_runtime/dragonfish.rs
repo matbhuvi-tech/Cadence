@@ -2636,7 +2636,7 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
     let (admitted, effective_keep) =
         match rt.admit_tracks_for_explicit_user_play(&ids_to_admit, &keep_ids, require_idle_admission) {
             Ok(bufs) => (bufs, keep_ids),
-            Err(_) if ids_to_admit.len() > 1 => {
+            Err(err) if ids_to_admit.len() > 1 => {
                 // Fall back to admitting only the immediate primary track if lookahead exceeds locked-RAM headroom.
                 let primary_only = vec![ids_to_admit[0].clone()];
                 let mut primary_keep = HashSet::new();
@@ -2644,13 +2644,18 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
                 if let Some(current_id) = rt.current_queue_track_id() {
                     primary_keep.insert(current_id);
                 }
-                let bufs = rt
-                    .admit_tracks_for_explicit_user_play(&primary_only, &primary_keep, require_idle_admission)
-                    .map_err(|_| json!({ "ok": false, "error": { "code": "not_ready" } }))?;
-                (bufs, primary_keep)
+                match rt.admit_tracks_for_explicit_user_play(&primary_only, &primary_keep, require_idle_admission) {
+                    Ok(bufs) => (bufs, primary_keep),
+                    Err(primary_err) => {
+                        self_heal_missing_track(rt, &primary_err);
+                        let _ = err;
+                        return Err(admission_error_json(&primary_err));
+                    }
+                }
             }
-            Err(_) => {
-                return Err(json!({ "ok": false, "error": { "code": "not_ready" } }));
+            Err(err) => {
+                self_heal_missing_track(rt, &err);
+                return Err(admission_error_json(&err));
             }
         };
     if let Ok(mut guard) = shared_buffers.lock() {
@@ -2660,6 +2665,48 @@ fn admit_requested_tracks_for_v1_command<R: Renderer, P: PlatformProbe, L: Memor
         }
     }
     Ok(())
+}
+
+fn admission_error_json(err: &RuntimeError) -> Value {
+    let (code, message) = match err {
+        RuntimeError::Admission(super::platform::AdmissionError::FileNotFound { .. }) => (
+            "track_file_missing",
+            "Audio file not found in storage. It may have been moved or deleted — rescan the folder in Storage & Folders.",
+        ),
+        RuntimeError::Admission(super::platform::AdmissionError::StorageUnreachable { .. }) => (
+            "storage_unreachable",
+            "Storage folder is offline or unreachable. Check the drive or network share and try again.",
+        ),
+        RuntimeError::Admission(
+            super::platform::AdmissionError::LockLimitTooLow { .. }
+            | super::platform::AdmissionError::OverBudget { .. }
+            | super::platform::AdmissionError::LockUnavailable,
+        ) => (
+            "insufficient_memory",
+            "Track exceeds the Playback Engine's available locked-RAM headroom.",
+        ),
+        RuntimeError::TransportNotIdle | RuntimeError::CooldownActive { .. } => (
+            "deferred_until_idle",
+            "Storage is paused during playback and the 30-second cooldown. Stop playback and try again.",
+        ),
+        _ => (
+            "not_ready",
+            "Playback Engine is not ready yet. Check engine health in Settings.",
+        ),
+    };
+    json!({ "ok": false, "error": { "code": code, "message": message } })
+}
+
+fn self_heal_missing_track<R: Renderer, P: PlatformProbe, L: MemoryLocker>(
+    rt: &mut HeadlessCoreRuntime<R, P, L>,
+    err: &RuntimeError,
+) {
+    if let RuntimeError::Admission(super::platform::AdmissionError::FileNotFound {
+        track_id, ..
+    }) = err
+    {
+        let _ = rt.mark_track_offline_if_mount_online(track_id);
+    }
 }
 
 fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
@@ -2678,6 +2725,10 @@ fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
     let mut idle_probe_failures: u32 = 0;
     let mut last_rediscovery_at: Option<std::time::Instant> = None;
     let mut rediscovery_backoff_secs: u64 = 30;
+    let started_at = std::time::Instant::now();
+    let mut last_root_check_at: Option<std::time::Instant> = None;
+    const AUTO_IDLE_INITIAL_DELAY: Duration = Duration::from_secs(60);
+    const AUTO_IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(900);
     while !stop_flag.load(Ordering::Acquire) {
         let session = active_session.lock().ok().and_then(|g| g.clone());
         let control_url = control_url_ref.lock().ok().and_then(|g| g.clone());
@@ -2746,6 +2797,19 @@ fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
                     rediscovery_backoff_secs = 30;
                 } else {
                     rediscovery_backoff_secs = (rediscovery_backoff_secs * 2).min(300);
+                }
+            }
+
+            // Idle-gated watched-root mtime reconciliation (local disks and SMB/CIFS shares).
+            let initial_ready = started_at.elapsed() >= AUTO_IDLE_INITIAL_DELAY;
+            let interval_ready = last_root_check_at
+                .is_none_or(|t| t.elapsed() >= AUTO_IDLE_CHECK_INTERVAL);
+            if initial_ready && interval_ready {
+                last_root_check_at = Some(std::time::Instant::now());
+                if let Ok(mut rt) = runtime.lock() {
+                    if !idle_gate.is_transport_active() && idle_gate.cooldown_remaining_ms() == 0 {
+                        let _ = rt.check_auto_idle_roots_and_queue_scan(std::time::Instant::now());
+                    }
                 }
             }
         }

@@ -597,9 +597,15 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
     void refreshPlaylists()
   }, [refreshPlaylists])
 
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const showToast = (msg: string) => {
     setToastMessage(msg)
-    setTimeout(() => setToastMessage(null), 3500)
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    const durationMs = msg.length > 55 ? 5000 : 3500
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage(null)
+      toastTimerRef.current = null
+    }, durationMs)
   }
 
   // Global Audio Playback & Navigation Keyboard Shortcuts

@@ -79,7 +79,7 @@ export const EngineFolderBrowser: React.FC<EngineFolderBrowserProps> = ({
       const added = await engineClient.addFolder({
         path,
         displayName,
-        scanMode: 'manual',
+        scanMode: 'auto_idle',
       })
       await engineClient.scanFolders({ folderId: added.id, forceFull: false })
       showToast?.(`Added "${displayName}" on Engine and queued scan.`)

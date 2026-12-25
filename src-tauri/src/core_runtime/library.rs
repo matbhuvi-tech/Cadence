@@ -47,6 +47,46 @@ impl EngineProgressSink for std::sync::Mutex<VecDeque<Value>> {
     }
 }
 
+fn latest_dir_mtime_bounded(root: &Path, max_depth: usize) -> Option<chrono::DateTime<chrono::Utc>> {
+    let mut best: Option<std::time::SystemTime> = std::fs::metadata(root).ok().and_then(|m| m.modified().ok());
+    if max_depth == 0 {
+        return best.map(chrono::DateTime::<chrono::Utc>::from);
+    }
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    const MAX_DIRS: usize = 512;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= max_depth || visited >= MAX_DIRS {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_DIRS {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            visited += 1;
+            let p = entry.path();
+            if let Ok(mtime) = std::fs::metadata(&p).and_then(|m| m.modified()) {
+                if best.is_none_or(|cur| mtime > cur) {
+                    best = Some(mtime);
+                }
+            }
+            if depth + 1 < max_depth {
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+    best.map(chrono::DateTime::<chrono::Utc>::from)
+}
+
 pub fn token(prefix: &str, raw: &str) -> String {
     let hash = Sha256::digest(raw.as_bytes());
     format!(
@@ -421,9 +461,9 @@ impl Library {
                 let mode = req
                     .get("scanMode")
                     .and_then(Value::as_str)
-                    .unwrap_or("manual");
-                if !matches!(mode, "manual" | "startup") {
-                    return Err("Supported headless scan modes: manual or startup".into());
+                    .unwrap_or("auto_idle");
+                if !matches!(mode, "auto_idle" | "manual" | "startup") {
+                    return Err("Supported scan modes: auto_idle, manual, or startup".into());
                 }
                 let id = token("folder", &path.to_string_lossy());
                 let mount = token("mount", &path.to_string_lossy());
@@ -442,6 +482,26 @@ impl Library {
                 tx.commit().map_err(|e| e.to_string())?;
                 self.browse_cache.clear();
                 Ok(json!({"id":id}))
+            }
+            "folders.update" => {
+                let id = required(req, "folderId")?;
+                let mode = required(req, "scanMode")?;
+                if !matches!(mode, "auto_idle" | "manual" | "startup") {
+                    return Err("Supported scan modes: auto_idle, manual, or startup".into());
+                }
+                let updated = self
+                    .db
+                    .conn
+                    .lock()
+                    .execute(
+                        "UPDATE watched_folders SET scan_mode=?1 WHERE id=?2",
+                        params![mode, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if updated == 0 {
+                    return Err("Folder not found".into());
+                }
+                Ok(json!({"id":id,"scanMode":mode}))
             }
             "folders.remove" => {
                 let id = required(req, "folderId")?;
@@ -707,6 +767,85 @@ impl Library {
         };
         tx.commit().map_err(|e| e.to_string())?;
         Ok(json!({"id":id,"title":title,"description":description,"trackIds":ids}))
+    }
+
+    /// Checks enabled `auto_idle` watched roots using bounded directory `mtime` probes
+    /// (works on local disks and SMB/CIFS shares where inotify does not fire).
+    /// Queues an incremental quick scan only for roots whose directory timestamps changed.
+    /// Caller MUST enforce storage-idle and 30s post-playback cooldown before calling.
+    pub fn check_auto_idle_roots_and_queue_scan(&mut self) -> Result<bool> {
+        if !self.pending.is_empty() {
+            return Ok(false);
+        }
+        let rows: Vec<(String, PathBuf, Option<String>)> = {
+            let conn = self.db.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT id, folder_path, last_scanned_timestamp FROM watched_folders WHERE is_enabled=1 AND scan_mode='auto_idle' ORDER BY id")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        PathBuf::from(r.get::<_, String>(1)?),
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            mapped
+        };
+        if rows.is_empty() {
+            return Ok(false);
+        }
+
+        let mut changed_roots: Vec<(String, PathBuf)> = Vec::new();
+        for (id, path, last_scanned) in rows {
+            if !path.is_dir() {
+                continue;
+            }
+            let last_dt = last_scanned
+                .as_deref()
+                .and_then(|raw| chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok())
+                .map(|ndt| ndt.and_utc());
+            let should_scan = match last_dt {
+                None => true,
+                Some(since) => {
+                    let latest = latest_dir_mtime_bounded(&path, 2);
+                    latest.is_some_and(|t| t > since)
+                }
+            };
+            if should_scan {
+                changed_roots.push((id, path));
+            }
+        }
+
+        if changed_roots.is_empty() {
+            return Ok(false);
+        }
+        let root_jobs = changed_roots
+            .iter()
+            .map(|(id, path)| json!({"id": id, "path": path}))
+            .collect::<Vec<_>>();
+        self.pending = changed_roots.into();
+        let (id, path) = self.pending.front().unwrap();
+        self.scan = json!({
+            "status": "queued",
+            "folderId": id,
+            "path": path,
+            "processed": 0,
+            "errorCount": 0,
+            "errors": [],
+            "forceFull": false,
+            "roots": root_jobs
+        });
+        self.db
+            .conn
+            .lock()
+            .execute("DELETE FROM engine_scan_seen", [])
+            .map_err(|e| e.to_string())?;
+        self.persist()?;
+        Ok(true)
     }
 
     /// Exactly one directory/file per dispatcher turn; the runtime mutex is also
@@ -2013,5 +2152,49 @@ mod artwork_regression_tests {
         let (track_new_etag, track_new_bytes) = lib.artwork(&track_id, false).unwrap();
         assert_eq!(track_new_etag, new_etag);
         assert_eq!(track_new_bytes, new_jpeg);
+    }
+
+    #[test]
+    fn folders_update_and_auto_idle_mtime_check_queue_only_changed_roots() {
+        let (root, mut lib, _wav) = fixture();
+        // Default fixture root starts as 'manual' -> must not queue
+        assert_eq!(lib.check_auto_idle_roots_and_queue_scan().unwrap(), false);
+
+        // Update mode to auto_idle via API
+        let updated = lib
+            .request(
+                "folders.update",
+                &json!({ "folderId": "w", "scanMode": "auto_idle" }),
+                true,
+            )
+            .unwrap();
+        assert_eq!(updated["scanMode"], "auto_idle");
+
+        // last_scanned_timestamp is NULL -> queues scan
+        assert_eq!(lib.check_auto_idle_roots_and_queue_scan().unwrap(), true);
+        while lib.step().is_ok_and(|done| !done) {}
+
+        // Set last_scanned_timestamp into the future -> directory mtime is older -> does not queue
+        lib.db
+            .conn
+            .lock()
+            .execute(
+                "UPDATE watched_folders SET last_scanned_timestamp = '2099-01-01 00:00:00' WHERE id = 'w'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(lib.check_auto_idle_roots_and_queue_scan().unwrap(), false);
+
+        // Set last_scanned_timestamp into the past -> directory mtime is newer -> queues scan
+        lib.db
+            .conn
+            .lock()
+            .execute(
+                "UPDATE watched_folders SET last_scanned_timestamp = '2000-01-01 00:00:00' WHERE id = 'w'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(lib.check_auto_idle_roots_and_queue_scan().unwrap(), true);
+        let _ = root;
     }
 }

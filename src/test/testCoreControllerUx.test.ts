@@ -646,13 +646,9 @@ test('Phase 7 RS130 UPnP takeover guard requires explicit confirmation before Th
     claimedCount++
   })
 
-  assert.equal(intercepted, true)
-  assert.equal(store.getState().switchPrompt?.kind, 'rs130_takeover')
-  assert.equal(claimedCount, 0)
-
-  await store.confirmRs130Takeover()
-  assert.equal(claimedCount, 1)
+  assert.equal(intercepted, false)
   assert.equal(store.getState().switchPrompt, null)
+  assert.equal(claimedCount, 0)
 })
 
 test('Phase 7 Per-controller independence: Windows returning to This PC leaves Core playing for Android controller, and closing both sends no Stop', async () => {
@@ -885,7 +881,8 @@ test('Issue #87: executeCoreCommand preserves connection on renderer_not_selecte
     /renderer/i,
   )
   assert.equal(store.getState().view.session.connected, true)
-  assert.equal(store.getState().lastError?.includes('Connection lost'), false)
+  assert.equal(store.getState().lastError, null)
+  assert.match(store.getState().statusAnnouncement, /renderer/i)
   store.dispose()
 })
 
@@ -1006,35 +1003,45 @@ test('Stage P1: mapCoreCatalogToUi separates editions by releaseId and serialize
   assert.equal(seenExpectedRevisions.length, 2)
   assert.equal(seenExpectedRevisions[1], (seenExpectedRevisions[0] ?? 0) + 1)
 
-  // takeover_required opens external_rs130_takeover prompt; dismissing leaves Core undisturbed
+  // Track/storage errors must not overwrite connection-level lastError on the Playback Engine card
+  const trackCore = createFakeCoreNode()
+  const trackStore = createDesktopCoreControllerStore({
+    channelFactory: () => ({
+      ...trackCore.channel,
+      async request(req) {
+        if (req.operation === 'playback.control' && req.action === 'play') {
+          throw new CoreServiceError('track_file_missing')
+        }
+        return trackCore.channel.request(req)
+      },
+    }),
+    localOwner: {
+      getActivity: () => 'idle',
+      stopAndAcknowledge: async () => true,
+      request: async () => ({ ok: true, data: {} }),
+    },
+  })
+  await trackStore.stageCandidate({
+    engineId: 'core_living_room',
+    libraryId: 'lib_nas_master',
+    label: 'Music Room Core',
+    baseUrl: 'https://192.168.1.50:4040',
+    musicRoots: ['/music'],
+  })
+  await trackStore.activateStagedCore()
   await assert.rejects(
     () =>
-      store.executeCoreCommand({
+      trackStore.executeCoreCommand({
         operation: 'playback.control',
         action: 'play',
         trackId: 'trk_1',
       }),
-    /UPnP renderer is currently playing|external/i,
+    /Audio file not found in storage/i,
   )
-  assert.equal(store.getState().switchPrompt?.kind, 'external_rs130_takeover')
-  store.dismissSwitchPrompt()
-  assert.equal(store.getState().switchPrompt, null)
-
-  // Confirming external takeover issues forceTakeover play via onConfirm callback
-  let callbackInvoked = false
-  store.requestExternalRs130Takeover('trk_1', async () => {
-    callbackInvoked = true
-    await store.executeCoreCommand({
-      operation: 'playback.control',
-      action: 'play',
-      trackId: 'trk_1',
-      forceTakeover: true,
-    })
-  })
-  assert.equal(store.getState().switchPrompt?.kind, 'external_rs130_takeover')
-  await store.confirmRs130Takeover()
-  assert.equal(callbackInvoked, true)
-  assert.equal(store.getState().view.snapshot?.playback.activity, 'playing')
+  assert.equal(trackStore.getState().lastError, null)
+  assert.equal(trackStore.getState().switchPrompt, null)
+  assert.match(trackStore.getState().statusAnnouncement, /Audio file not found in storage/i)
+  trackStore.dispose()
 
   store.dispose()
 })

@@ -436,7 +436,7 @@ impl<R: Renderer> SessionOwner<R> {
         } else {
             PlaybackOwner::None
         };
-        let takeover_required = matches!(owner, PlaybackOwner::External);
+        let takeover_required = false;
         let mut playback = json!({
             "activity": state.activity,
             "positionSeconds": state.position,

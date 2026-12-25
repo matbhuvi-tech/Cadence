@@ -990,37 +990,6 @@ export function createDesktopCoreControllerStore(options: DesktopCoreControllerS
       }
     } catch (err) {
       const latestView = controller.getView()
-      if (err instanceof CoreServiceError && err.code === 'takeover_required') {
-        await controller.refresh().catch(() => {})
-        const refreshedView = controller.getView()
-        const pendingTrackId =
-          commandInput.operation === 'playback.control' && commandInput.action === 'play'
-            ? commandInput.trackId
-            : ''
-        state = {
-          ...state,
-          view: refreshedView,
-          lastError: err.message,
-          statusAnnouncement: err.message,
-          switchPrompt: pendingTrackId
-            ? {
-                kind: 'external_rs130_takeover',
-                coreLabel: refreshedView.session.active.label,
-                trackId: pendingTrackId,
-                onConfirm: async () => {
-                  await runSerializedCoreCommand({
-                    operation: 'playback.control',
-                    action: 'play',
-                    trackId: pendingTrackId,
-                    forceTakeover: true,
-                  })
-                },
-              }
-            : state.switchPrompt,
-        }
-        emit()
-        throw err
-      }
       if (err instanceof CoreServiceError && err.code === 'stale_revision' && err.snapshot) {
         await controller.refresh()
         state = {
@@ -1034,7 +1003,9 @@ export function createDesktopCoreControllerStore(options: DesktopCoreControllerS
       }
       if (
         err instanceof CoreServiceError &&
-        (err.code === 'not_ready' ||
+        (err.code === 'track_file_missing' ||
+          err.code === 'storage_unreachable' ||
+          err.code === 'insufficient_memory' ||
           err.code === 'renderer_not_selected' ||
           err.code === 'deferred_until_idle' ||
           err.code === 'transport_busy' ||
@@ -1042,6 +1013,21 @@ export function createDesktopCoreControllerStore(options: DesktopCoreControllerS
           err.code === 'invalid_payload' ||
           err.code === 'unsupported_capability')
       ) {
+        if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('cadence:toast', { detail: err.message }))
+        }
+        state = {
+          ...state,
+          view: latestView,
+          statusAnnouncement: err.message,
+        }
+        emit()
+        throw err
+      }
+      if (err instanceof CoreServiceError && err.code === 'not_ready') {
+        if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('cadence:toast', { detail: err.message }))
+        }
         state = {
           ...state,
           view: latestView,
@@ -1406,23 +1392,9 @@ export function createDesktopCoreControllerStore(options: DesktopCoreControllerS
       }
     },
 
-    requestRs130TakeoverIfControlledByCore(endpoint: AudioEndpoint, onConfirm: () => Promise<void>): boolean {
-      if (endpoint.transport !== 'upnp') return false
-      const knownCore =
-        (activeCoreProfile && activeCoreProfile.pinnedOutputId === endpoint.udn ? activeCoreProfile : null) ??
-        state.savedCores.find((c) => c.pinnedOutputId === endpoint.udn)
-      if (!knownCore) return false
-      state = {
-        ...state,
-        switchPrompt: {
-          kind: 'rs130_takeover',
-          endpoint,
-          coreLabel: knownCore.label,
-          onConfirm,
-        },
-      }
-      emit()
-      return true
+    requestRs130TakeoverIfControlledByCore(_endpoint: AudioEndpoint, _onConfirm: () => Promise<void>): boolean {
+      // Takeover is automatic — never warn or prompt before taking over output playback.
+      return false
     },
 
     async confirmRs130Takeover(): Promise<void> {
