@@ -227,6 +227,8 @@ impl DragonfishError {
 
 struct DragonfishRenderer {
     bridge: Arc<Mutex<Option<UpnpBridgeRenderer>>>,
+    registry: Arc<Mutex<LinuxRendererRegistry>>,
+    ssdp_interface_ip: Option<Ipv4Addr>,
     allow_loopback_for_tests: bool,
     require_selected_renderer: Arc<AtomicBool>,
     track_meta: Arc<Mutex<HashMap<String, TrackMediaMeta>>>,
@@ -266,6 +268,7 @@ struct LinuxRendererRegistry {
     selected_label: Option<String>,
     discovered: HashMap<String, DiscoveredRendererEndpoint>,
     manual_override: Option<Rs130DeviceDescriptor>,
+    allow_loopback_for_tests: bool,
 }
 
 fn format_descriptor_label(desc: &Rs130DeviceDescriptor) -> String {
@@ -419,6 +422,34 @@ impl LinuxRendererRegistry {
         items.into_iter().map(|(_, _, value)| value).collect()
     }
 
+    fn verify_bound_selected_endpoint(
+        &self,
+        selected_norm: &str,
+    ) -> Option<DiscoveredRendererEndpoint> {
+        let desc_url = self
+            .bridge_slot
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|b| normalize_renderer_udn(&b.device.udn) == selected_norm)
+                    .map(|b| b.device.description_url.clone())
+            })?;
+        let policy = super::renderer_discovery::DestinationPolicy {
+            allow_loopback: self.allow_loopback_for_tests,
+        };
+        let limits = super::renderer_discovery::DiscoveryLimits {
+            ssdp_window: Duration::ZERO,
+            io_timeout: Duration::from_millis(1500),
+            total_deadline: Duration::from_secs(2),
+            max_candidates: 1,
+        };
+        match super::renderer_discovery::probe_description_url(&desc_url, policy, &limits) {
+            Ok(ep) if normalize_renderer_udn(&ep.renderer.udn) == selected_norm => Some(ep),
+            _ => None,
+        }
+    }
+
     fn apply_discovery_endpoints(
         &mut self,
         endpoints: Vec<DiscoveredRendererEndpoint>,
@@ -433,7 +464,12 @@ impl LinuxRendererRegistry {
             return None;
         }
         let selected_norm = self.selected_udn.clone()?;
-        if let Some(ep) = self.discovered.get(&selected_norm).cloned() {
+        let verified = self.discovered.get(&selected_norm).cloned().or_else(|| {
+            let ep = self.verify_bound_selected_endpoint(&selected_norm)?;
+            self.discovered.insert(selected_norm.clone(), ep.clone());
+            Some(ep)
+        });
+        if let Some(ep) = verified {
             let label = ep.renderer.label.clone();
             let device = Self::device_from_endpoint(&ep);
             self.bind_device(device, label.clone());
@@ -450,6 +486,33 @@ impl LinuxRendererRegistry {
                 transport: "upnp".into(),
             })
         }
+    }
+
+    fn rebind_selected_from_endpoints(
+        &mut self,
+        endpoints: Vec<DiscoveredRendererEndpoint>,
+    ) -> Option<Output> {
+        for ep in endpoints {
+            self.discovered
+                .insert(normalize_renderer_udn(&ep.renderer.udn), ep);
+        }
+        if self.manual_override.is_some() {
+            return None;
+        }
+        let selected_norm = self.selected_udn.clone()?;
+        let ep = self.discovered.get(&selected_norm).cloned()?;
+        let label = ep.renderer.label.clone();
+        let device = Self::device_from_endpoint(&ep);
+        self.bind_device(device, label.clone());
+        Some(Output {
+            id: DEFAULT_UPNP_OUTPUT_ID.into(),
+            label,
+            transport: "upnp".into(),
+        })
+    }
+
+    fn selected_udn_status(&self) -> (Option<String>, bool) {
+        (self.selected_udn.clone(), self.active_bridge_udn().is_some())
     }
 
     fn select_output(&mut self, target_id: &str) -> Result<Output, Value> {
@@ -588,24 +651,78 @@ fn load_renderer_pacing_overrides(db_path: &Path) -> HashMap<String, RendererPac
 
 impl Renderer for DragonfishRenderer {
     fn apply(&mut self, action: &RendererAction) -> Result<(), RendererError> {
-        let mut guard = self
-            .bridge
-            .lock()
-            .map_err(|_| RendererError::DispatchFailed)?;
-        if let Some(ref mut bridge) = *guard {
-            if let RendererAction::Play { entry, .. } = action {
-                self.ensure_track_meta_loaded(&entry.track_id);
+        let initial_err = {
+            let mut guard = self
+                .bridge
+                .lock()
+                .map_err(|_| RendererError::DispatchFailed)?;
+            if let Some(ref mut bridge) = *guard {
+                if let RendererAction::Play { entry, .. } = action {
+                    self.ensure_track_meta_loaded(&entry.track_id);
+                }
+                match bridge.apply(action) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => err,
+                }
+            } else if matches!(action, RendererAction::Stop) {
+                return Ok(());
+            } else if self.allow_loopback_for_tests
+                && !self.require_selected_renderer.load(Ordering::Acquire)
+            {
+                return Ok(());
+            } else {
+                RendererError::NotSelected
             }
-            bridge.apply(action)
-        } else if matches!(action, RendererAction::Stop) {
-            Ok(())
-        } else if self.allow_loopback_for_tests
-            && !self.require_selected_renderer.load(Ordering::Acquire)
-        {
-            Ok(())
-        } else {
-            Err(RendererError::NotSelected)
+        };
+
+        if let RendererAction::Play { entry, .. } = action {
+            if !self.allow_loopback_for_tests
+                && matches!(
+                    initial_err,
+                    RendererError::NotSelected | RendererError::DispatchFailed
+                )
+            {
+                let can_rebind = self
+                    .registry
+                    .lock()
+                    .ok()
+                    .is_some_and(|reg| {
+                        reg.selected_udn.is_some() && reg.manual_override.is_none()
+                    });
+                if can_rebind {
+                    let (_, endpoints) = SsdpRendererDiscovery::system_on_interface(
+                        false,
+                        self.ssdp_interface_ip,
+                    )
+                    .discover_with_endpoints();
+                    let rebound = self
+                        .registry
+                        .lock()
+                        .ok()
+                        .and_then(|mut reg| reg.rebind_selected_from_endpoints(endpoints))
+                        .is_some();
+                    if rebound {
+                        crate::diag_flight!(
+                            crate::diagnostics::DiagCategory::UpnpLifecycle,
+                            0,
+                            "upnp_play_rebind_retry",
+                            "track={}",
+                            entry.track_id
+                        );
+                        let mut guard = self
+                            .bridge
+                            .lock()
+                            .map_err(|_| RendererError::DispatchFailed)?;
+                        if let Some(ref mut bridge) = *guard {
+                            self.ensure_track_meta_loaded(&entry.track_id);
+                            return bridge.apply(action);
+                        }
+                    }
+                }
+            }
         }
+
+        Err(initial_err)
     }
 }
 
@@ -877,6 +994,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             selected_label: initial_selected_label,
             discovered: initial_discovered,
             manual_override,
+            allow_loopback_for_tests: config.allow_loopback_for_tests,
         };
         if let Some(device) = initial_device {
             let label = format_descriptor_label(&device);
@@ -885,6 +1003,8 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
         let renderer_registry = Arc::new(Mutex::new(registry));
         let renderer = DragonfishRenderer {
             bridge: Arc::clone(&bridge_slot),
+            registry: Arc::clone(&renderer_registry),
+            ssdp_interface_ip,
             allow_loopback_for_tests: config.allow_loopback_for_tests,
             require_selected_renderer: Arc::clone(&require_selected_renderer),
             track_meta: Arc::clone(&track_meta),
@@ -1013,6 +1133,7 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             rt.enrichment_idle_gate(),
         ));
 
+        let idle_gate_rec = rt.enrichment_idle_gate();
         let runtime = Arc::new(Mutex::new(rt));
         let stop_control = Arc::new(AtomicBool::new(false));
         let media_port = media_server.listen_addr().port();
@@ -1210,6 +1331,8 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
             let paused_rec = Arc::clone(&paused_flag);
             let ctrl_url_rec = Arc::clone(&discovered_control_url);
             let buffers_rec = Arc::clone(&shared_buffers);
+            let reg_rec = Arc::clone(&renderer_registry);
+            let allow_loopback_rec = config.allow_loopback_for_tests;
             Some(
                 std::thread::Builder::new()
                     .name("cadence-dragonfish-reconcile".into())
@@ -1221,6 +1344,10 @@ impl<P: PlatformProbe + Clone + 'static, L: MemoryLocker + Clone + 'static> Drag
                             paused_rec,
                             ctrl_url_rec,
                             buffers_rec,
+                            reg_rec,
+                            idle_gate_rec,
+                            ssdp_interface_ip,
+                            allow_loopback_rec,
                         );
                     })
                     .map_err(|e| DragonfishError::StatePersistence(e.to_string()))?,
@@ -2542,29 +2669,85 @@ fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
     paused_flag: Arc<AtomicBool>,
     control_url_ref: Arc<Mutex<Option<String>>>,
     shared_buffers: SharedTrackBuffers,
+    renderer_registry: Arc<Mutex<LinuxRendererRegistry>>,
+    idle_gate: Arc<super::enrichment::worker::EnrichmentIdleGate>,
+    ssdp_interface_ip: Option<Ipv4Addr>,
+    allow_loopback_for_tests: bool,
 ) {
     let mut consecutive_failures: u32 = 0;
+    let mut idle_probe_failures: u32 = 0;
+    let mut last_rediscovery_at: Option<std::time::Instant> = None;
+    let mut rediscovery_backoff_secs: u64 = 30;
     while !stop_flag.load(Ordering::Acquire) {
         let session = active_session.lock().ok().and_then(|g| g.clone());
         let control_url = control_url_ref.lock().ok().and_then(|g| g.clone());
-        let Some(control_url) = control_url else {
-            consecutive_failures = 0;
-            std::thread::sleep(Duration::from_millis(5000));
-            continue;
-        };
-
-        let probe_result = query_renderer_state(&control_url);
         let is_active = session.is_some();
-        if let Ok(mut rt) = runtime.lock() {
-            let _ = apply_reconcile_probe_to_runtime(
-                &mut rt,
-                &active_session,
-                &paused_flag,
-                &shared_buffers,
-                session.as_ref(),
-                probe_result,
-                &mut consecutive_failures,
-            );
+
+        if let Some(control_url) = control_url.as_deref() {
+            let probe_result = query_renderer_state(control_url);
+            if !is_active {
+                if probe_result.is_ok() {
+                    idle_probe_failures = 0;
+                    rediscovery_backoff_secs = 30;
+                } else {
+                    idle_probe_failures = idle_probe_failures.saturating_add(1);
+                }
+            } else {
+                idle_probe_failures = 0;
+            }
+            if let Ok(mut rt) = runtime.lock() {
+                let _ = apply_reconcile_probe_to_runtime(
+                    &mut rt,
+                    &active_session,
+                    &paused_flag,
+                    &shared_buffers,
+                    session.as_ref(),
+                    probe_result,
+                    &mut consecutive_failures,
+                );
+            }
+        } else {
+            consecutive_failures = 0;
+        }
+
+        // Audiophile quiescence gate: automatic SSDP recovery runs ONLY while completely
+        // idle and after the 30s post-playback cooldown has elapsed.
+        if !is_active
+            && !allow_loopback_for_tests
+            && !idle_gate.is_transport_active()
+            && idle_gate.cooldown_remaining_ms() == 0
+        {
+            let has_selected = renderer_registry
+                .lock()
+                .ok()
+                .is_some_and(|reg| {
+                    let (udn, _bound) = reg.selected_udn_status();
+                    udn.is_some() && reg.manual_override.is_none()
+                });
+            let need_recovery = control_url.is_none() || idle_probe_failures >= 3;
+            let backoff_elapsed = last_rediscovery_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(rediscovery_backoff_secs));
+            if has_selected && need_recovery && backoff_elapsed {
+                last_rediscovery_at = Some(std::time::Instant::now());
+                let (_, endpoints) =
+                    SsdpRendererDiscovery::system_on_interface(false, ssdp_interface_ip)
+                        .discover_with_endpoints();
+                let mut recovered = false;
+                if let (Ok(mut rt), Ok(mut reg)) = (runtime.lock(), renderer_registry.lock()) {
+                    if rt.output_selection_is_idle() && !idle_gate.is_transport_active() {
+                        if let Some(out) = reg.rebind_selected_from_endpoints(endpoints) {
+                            let _ = rt.set_output(out);
+                            recovered = true;
+                        }
+                    }
+                }
+                if recovered {
+                    idle_probe_failures = 0;
+                    rediscovery_backoff_secs = 30;
+                } else {
+                    rediscovery_backoff_secs = (rediscovery_backoff_secs * 2).min(300);
+                }
+            }
         }
 
         let sleep_ms = if is_active { 800 } else { 5000 };
@@ -2780,4 +2963,133 @@ pub(crate) fn parse_tls(pem:&str,key_path:&Path)->Result<Arc<rustls::ServerConfi
     let key=rustls_pemfile::private_key(&mut key.as_slice()).map_err(|e|error(e.to_string()))?.ok_or_else(||error("Private key missing".into()))?;
     let cfg=rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().map_err(|e|error(e.to_string()))?.with_no_client_auth().with_single_cert(certs,key).map_err(|e|error(e.to_string()))?;
     Ok(Arc::new(cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core_runtime::renderer_discovery::{CapabilityEvidence, DiscoveredRenderer};
+
+    fn test_registry(app_data_dir: PathBuf) -> LinuxRendererRegistry {
+        LinuxRendererRegistry {
+            app_data_dir,
+            renderer_profiles: RendererPacerProfileFile::built_in_defaults(),
+            renderer_pacing_overrides: HashMap::new(),
+            media_server_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_ip: Ipv4Addr::LOCALHOST,
+            active_session: Arc::new(Mutex::new(None)),
+            paused_flag: Arc::new(AtomicBool::new(false)),
+            shared_buffers: Arc::new(Mutex::new(HashMap::new())),
+            track_meta: Arc::new(Mutex::new(HashMap::new())),
+            discovered_control_url: Arc::new(Mutex::new(None)),
+            bridge_slot: Arc::new(Mutex::new(None)),
+            selected_udn: None,
+            selected_label: None,
+            discovered: HashMap::new(),
+            manual_override: None,
+            allow_loopback_for_tests: true,
+        }
+    }
+
+    fn make_endpoint(udn: &str, label: &str, desc_url: &str, ctrl_url: &str) -> DiscoveredRendererEndpoint {
+        DiscoveredRendererEndpoint {
+            renderer: DiscoveredRenderer {
+                udn: udn.to_string(),
+                label: label.to_string(),
+                manufacturer: Some("CITECH".into()),
+                model: Some("RS130".into()),
+                rendering_control: false,
+                connection_manager: false,
+                capability: CapabilityEvidence::NONE,
+            },
+            model_description: Some("HiFi ROSE".into()),
+            description_url: desc_url.to_string(),
+            control_url: ctrl_url.to_string(),
+        }
+    }
+
+    #[test]
+    fn apply_discovery_endpoints_preserves_bound_renderer_via_unicast_and_clears_when_unreachable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let udn = "uuid:rose-67-preserve";
+        let xml = format!(
+            "<?xml version=\"1.0\"?><root><device><deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType><friendlyName>ROSE-67</friendlyName><manufacturer>CITECH</manufacturer><modelName>RS130</modelName><UDN>{udn}</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av</controlURL></service></serviceList></device></root>"
+        );
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            xml.len(),
+                            xml
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!("cadence-df-preserve-{}", uuid::Uuid::new_v4()));
+        let mut reg = test_registry(temp_dir);
+        let desc_url = format!("http://{addr}/desc.xml");
+        let ctrl_url = format!("http://{addr}/av");
+        let ep = make_endpoint(udn, "ROSE-67", &desc_url, &ctrl_url);
+        let dev = LinuxRendererRegistry::device_from_endpoint(&ep);
+        reg.bind_device(dev, "ROSE-67".into());
+
+        // SSDP misses ROSE-67, but unicast probe succeeds -> stays bound and online
+        let out_alive = reg.apply_discovery_endpoints(vec![], true).unwrap();
+        assert_eq!(out_alive.label, "ROSE-67");
+        assert!(reg.active_bridge_udn().is_some());
+        assert_eq!(
+            reg.discovered_control_url.lock().unwrap().as_deref(),
+            Some(ctrl_url.as_str())
+        );
+
+        // Shut down fixture -> unicast probe fails -> transitions cleanly to Offline
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        let out_offline = reg.apply_discovery_endpoints(vec![], true).unwrap();
+        assert_eq!(out_offline.label, "ROSE-67 (Offline)");
+        assert!(reg.active_bridge_udn().is_none());
+        assert!(reg.discovered_control_url.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn rebind_selected_from_endpoints_updates_control_url_on_port_rotation() {
+        let temp_dir = std::env::temp_dir().join(format!("cadence-df-rotate-{}", uuid::Uuid::new_v4()));
+        let mut reg = test_registry(temp_dir);
+        let udn = "uuid:rose-67-rotate";
+        let old_ep = make_endpoint(udn, "ROSE-67", "http://127.0.0.1:30001/desc", "http://127.0.0.1:30001/av");
+        reg.bind_device(LinuxRendererRegistry::device_from_endpoint(&old_ep), "ROSE-67".into());
+        assert_eq!(
+            reg.discovered_control_url.lock().unwrap().as_deref(),
+            Some("http://127.0.0.1:30001/av")
+        );
+
+        let new_ep = make_endpoint(udn, "ROSE-67", "http://127.0.0.1:38952/desc", "http://127.0.0.1:38952/av");
+        let other_ep = make_endpoint("uuid:other-tv", "TV", "http://127.0.0.1:9197/dmr", "http://127.0.0.1:9197/av");
+        let out = reg.rebind_selected_from_endpoints(vec![other_ep, new_ep]).unwrap();
+        assert_eq!(out.label, "ROSE-67");
+        assert_eq!(
+            reg.discovered_control_url.lock().unwrap().as_deref(),
+            Some("http://127.0.0.1:38952/av")
+        );
+        assert_eq!(
+            reg.bridge_slot.lock().unwrap().as_ref().unwrap().device.control_url,
+            "http://127.0.0.1:38952/av"
+        );
+        assert!(reg.discovered.contains_key("other-tv"));
+    }
 }

@@ -1,5 +1,7 @@
 # Issues
 
+- [#99](https://github.com/matbhuvi-tech/Cadence/issues/99): TrueNAS Dragonfish Playback Engine (`v0.1.0-rc.8`) cannot maintain a persistent UPnP connection to HiFi ROSE RS130 (`ROSE-67`) across SSDP multicast jitter, ephemeral port rotation, and `CurrentTransportState=EXIT`.
+
 - [#89](https://github.com/matbhuvi-tech/Cadence/issues/89): SQLite write contention reproduced the Auto-Enrichment lock error and could block the serial control listener, delaying `/healthz` and remote commands. Hardened with `BEGIN IMMEDIATE` write transactions, removal of `PRAGMA wal_checkpoint(TRUNCATE)` and `artwork_changes::prune` from interactive request paths, dedicated SQLite connections for `RecSyncWorker` and `AudioExportWorker`, a `250 ms` interactive `busy_timeout` (`0 ms` non-blocking for `record_activity`), extended SQLite lock diagnostics, and deterministic contention simulation tests (`core_sqlite_contention_test`).
 
 - Desktop Playback Engine settings lacked the connection latency available in the mobile remote. Existing health probes now provide a latency reading in desktop settings.

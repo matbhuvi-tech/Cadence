@@ -2701,7 +2701,7 @@ pub(crate) fn apply_reconcile_probe_to_runtime<R: Renderer, P: PlatformProbe, L:
                 TransportReport::Steady
             }
         }
-        "STOPPED" | "NO_MEDIA_PRESENT" => {
+        "STOPPED" | "NO_MEDIA_PRESENT" | "EXIT" => {
             let streamed = session.has_streamed_audio.load(Ordering::Acquire);
             let end_offset = session.last_audio_end_offset.load(Ordering::Acquire);
             if streamed && end_offset >= session.audio_payload_end {

@@ -1148,3 +1148,63 @@ fn mid_stream_stop_cancellation_and_bounded_retry_renderer_loss_quarantine() {
 
     session_rt.shutdown().unwrap();
 }
+
+#[test]
+fn exit_transport_state_is_treated_as_stopped_during_reconciliation() {
+    let fx = Phase5Fixture::create("exit_state_reconcile");
+    let rs130 = FakeRs130Simulator::start("uuid:rs130-exit");
+    let desc = inspect_rs130_description(&rs130.description_url(), Some("uuid:rs130-exit")).unwrap();
+    let locker = FakeLocker::new();
+
+    let mut session_rt = UpnpSessionRuntime::open_with_platform(
+        HeadlessConfig {
+            db_path: fx.db_path.clone(),
+            engine_id: "truenas-core".into(),
+            library_id: "main-library".into(),
+            label: "TrueNAS Core".into(),
+            output: Some(Output {
+                id: "rs130-exit".into(),
+                label: "HiFi ROSE RS130".into(),
+                transport: "upnp".into(),
+            }),
+            headroom_bytes: 16 * 1024 * 1024,
+        },
+        UpnpSessionConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            advertised_ip: "127.0.0.1".into(),
+            allow_loopback_advertise: true,
+            max_concurrent_streams: 2,
+            pacer_config: CorePacerConfig::default(),
+            target_device: desc,
+        },
+        GenerousProbe,
+        locker,
+    )
+    .expect("open UpnpSessionRuntime");
+
+    session_rt.admit_tracks(&["trk-pcm-1".to_string()]).unwrap();
+    let play_resp = session_rt.request(&wire(json!({
+        "operation": "playback.control",
+        "action": "play",
+        "trackId": "trk-pcm-1",
+        "commandId": "cmd-play-exit",
+        "expectedRevision": 0
+    })));
+    assert_eq!(play_resp["ok"], true);
+
+    rs130.state.lock().unwrap().transport_state = "PLAYING".into();
+    assert_eq!(
+        session_rt.reconcile_renderer().unwrap(),
+        TransportReport::StartedPlaying
+    );
+
+    // Cling / HiFi ROSE emits EXIT when leaving the DLNA player screen before audio finishes.
+    rs130.state.lock().unwrap().transport_state = "EXIT".into();
+    assert_eq!(session_rt.reconcile_renderer().unwrap(), TransportReport::Steady);
+    assert_eq!(
+        session_rt.reconcile_renderer().unwrap(),
+        TransportReport::RendererFailed
+    );
+
+    session_rt.shutdown().unwrap();
+}

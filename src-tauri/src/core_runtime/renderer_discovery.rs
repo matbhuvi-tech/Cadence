@@ -54,9 +54,9 @@ pub struct DiscoveryLimits {
 impl Default for DiscoveryLimits {
     fn default() -> Self {
         Self {
-            ssdp_window: Duration::from_millis(1200),
+            ssdp_window: Duration::from_millis(2200),
             io_timeout: Duration::from_millis(1500),
-            total_deadline: Duration::from_secs(4),
+            total_deadline: Duration::from_secs(5),
             max_candidates: 16,
         }
     }
@@ -369,25 +369,47 @@ impl SsdpSource for UdpSsdpSource {
         let Ok(socket) = bind_ssdp_search_socket(self.interface_ip) else {
             return Vec::new();
         };
-        let msearch = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
-        if socket
-            .send_to(msearch, (Ipv4Addr::new(239, 255, 255, 250), 1900))
-            .is_err()
-        {
+        let mx = if window >= Duration::from_millis(1800) { 2 } else { 1 };
+        let msearch = format!(
+            "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: {mx}\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+        );
+        let dest = (Ipv4Addr::new(239, 255, 255, 250), 1900);
+        if socket.send_to(msearch.as_bytes(), dest).is_err() {
             return Vec::new();
         }
-        let deadline = Instant::now() + window;
+        let started = Instant::now();
+        let deadline = started + window;
+        let retry_at = (window >= Duration::from_millis(600))
+            .then(|| started + Duration::from_millis(300));
+        let mut second_sent = false;
         let mut out = Vec::new();
         let mut buf = [0u8; MAX_SSDP_DATAGRAM_BYTES];
         let mut datagrams = 0usize;
         while datagrams < MAX_SSDP_DATAGRAMS {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let now = Instant::now();
+            if !second_sent {
+                if let Some(at) = retry_at {
+                    if now >= at {
+                        let _ = socket.send_to(msearch.as_bytes(), dest);
+                        second_sent = true;
+                    }
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(now) else {
                 break;
             };
             if remaining.is_zero() {
                 break;
             }
-            let _ = socket.set_read_timeout(Some(remaining.min(Duration::from_millis(250))));
+            let mut wait = remaining.min(Duration::from_millis(250));
+            if !second_sent {
+                if let Some(at) = retry_at {
+                    if let Some(until_retry) = at.checked_duration_since(now) {
+                        wait = wait.min(until_retry);
+                    }
+                }
+            }
+            let _ = socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))));
             match socket.recv_from(&mut buf) {
                 Ok((n, SocketAddr::V4(src))) => {
                     datagrams += 1;
@@ -830,6 +852,28 @@ fn probe_candidate(
     })
 }
 
+/// Validates and read-only probes a known device description URL directly over HTTP.
+/// Enforces the exact same destination, XML, redirect, and controlURL invariants as SSDP.
+pub fn probe_description_url(
+    location: &str,
+    policy: DestinationPolicy,
+    limits: &DiscoveryLimits,
+) -> Result<DiscoveredRendererEndpoint, Reject> {
+    let rest = location
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &location[7..])
+        .ok_or(Reject::BadLocation)?;
+    let slash = rest.find('/').ok_or(Reject::BadLocation)?;
+    let authority = &rest[..slash];
+    let (ip, _port) = parse_authority(authority).ok_or(Reject::BadLocation)?;
+    let announcement = SsdpAnnouncement {
+        source: IpAddr::V4(ip),
+        location: location.to_string(),
+    };
+    probe_candidate(&announcement, policy, limits, Instant::now() + limits.total_deadline)
+}
+
 /// Runs one bounded discovery pass, returning both the public report and server-side endpoints.
 pub fn discover_with_endpoints_using<S: SsdpSource + ?Sized>(
     source: &mut S,
@@ -1089,5 +1133,48 @@ mod tests {
             sock_fallback.local_addr().unwrap().ip(),
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         );
+    }
+
+    #[test]
+    fn default_limits_and_probe_description_url() {
+        let limits = DiscoveryLimits::default();
+        assert_eq!(limits.ssdp_window, Duration::from_millis(2200));
+        assert_eq!(limits.total_deadline, Duration::from_secs(5));
+
+        assert_eq!(
+            probe_description_url("https://192.168.1.10:8080/desc.xml", PROD, &limits),
+            Err(Reject::BadLocation)
+        );
+        assert_eq!(
+            probe_description_url("http://127.0.0.1:8080/desc.xml", PROD, &limits),
+            Err(Reject::Destination)
+        );
+        assert_eq!(
+            probe_description_url("http://8.8.8.8:8080/desc.xml", PROD, &limits),
+            Err(Reject::Destination)
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let xml = description(&svc("AVTransport", "/av"), "urn:schemas-upnp-org:device:MediaRenderer:1", "uuid:rose-test");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml.len(),
+                    xml
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let desc_url = format!("http://{addr}/desc.xml");
+        let ep = probe_description_url(&desc_url, LOOP, &limits).expect("loopback probe ok");
+        assert_eq!(ep.renderer.udn, "uuid:rose-test");
+        assert_eq!(ep.description_url, desc_url);
+        assert_eq!(ep.control_url, format!("http://{addr}/av"));
+        let _ = server.join();
     }
 }
