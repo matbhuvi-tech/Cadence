@@ -859,6 +859,19 @@ pub async fn export_one_chunk(
     Err(format!("Audio chunk export failed ({status}): {parsed}"))
 }
 
+fn wait_backoff_until_shutdown(gate: &EnrichmentIdleGate, duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !gate.is_shutdown() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        gate.wait_curate(remaining);
+    }
+}
+
 /// Independently disableable Phase 5 background audio export worker.
 pub struct AudioExportWorker {
     handle: Option<JoinHandle<()>>,
@@ -926,9 +939,10 @@ impl AudioExportWorker {
                                         last_queue_refresh = Instant::now();
                                     }
                                     Err(err) => {
-                                        eprintln!("[audio-export] queue refresh failed (retry in {backoff_secs}s): {err}");
+                                        let wait_secs = backoff_secs;
                                         backoff_secs = (backoff_secs * 2).min(300);
-                                        gate_clone.wait_curate(Duration::from_secs(backoff_secs));
+                                        eprintln!("[audio-export] queue refresh failed (retry in {wait_secs}s): {err}");
+                                        wait_backoff_until_shutdown(&gate_clone, Duration::from_secs(wait_secs));
                                         continue;
                                     }
                                 }
@@ -939,9 +953,10 @@ impl AudioExportWorker {
                                 continue;
                             }
                             Err(err) => {
-                                eprintln!("[audio-export] coverage check deferred (retry in {backoff_secs}s): {err}");
+                                let wait_secs = backoff_secs;
                                 backoff_secs = (backoff_secs * 2).min(300);
-                                gate_clone.wait_curate(Duration::from_secs(backoff_secs));
+                                eprintln!("[audio-export] coverage check deferred (retry in {wait_secs}s): {err}");
+                                wait_backoff_until_shutdown(&gate_clone, Duration::from_secs(wait_secs));
                                 continue;
                             }
                         }
@@ -968,14 +983,16 @@ impl AudioExportWorker {
                             gate_clone.wait_curate(Duration::from_secs(5));
                         }
                         Ok(ExportStepOutcome::Backoff(msg)) => {
-                            eprintln!("[audio-export] {msg} (retry in {backoff_secs}s)");
+                            let wait_secs = backoff_secs;
                             backoff_secs = (backoff_secs * 2).min(300);
-                            gate_clone.wait_curate(Duration::from_secs(backoff_secs));
+                            eprintln!("[audio-export] {msg} (retry in {wait_secs}s)");
+                            wait_backoff_until_shutdown(&gate_clone, Duration::from_secs(wait_secs));
                         }
                         Err(err) => {
-                            eprintln!("[audio-export] deferred (retry in {backoff_secs}s): {err}");
+                            let wait_secs = backoff_secs;
                             backoff_secs = (backoff_secs * 2).min(300);
-                            gate_clone.wait_curate(Duration::from_secs(backoff_secs));
+                            eprintln!("[audio-export] deferred (retry in {wait_secs}s): {err}");
+                            wait_backoff_until_shutdown(&gate_clone, Duration::from_secs(wait_secs));
                         }
                     }
                 }
@@ -1158,5 +1175,52 @@ mod tests {
             let next = next_pending_item(&conn, "lib1", "gen1").unwrap().unwrap();
             assert_eq!(next.track_id, "trk-missing");
         }
+    }
+
+    #[test]
+    fn wait_backoff_ignores_spurious_wake_curate() {
+        let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+        let waker_gate = Arc::clone(&gate);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waker_done = Arc::clone(&done);
+        let waker = thread::spawn(move || {
+            while !waker_done.load(Ordering::Acquire) {
+                waker_gate.wake_curate();
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let start = Instant::now();
+        wait_backoff_until_shutdown(&gate, Duration::from_millis(120));
+        let elapsed = start.elapsed();
+
+        done.store(true, Ordering::Release);
+        waker.join().unwrap();
+
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "backoff returned early on wake_curate: elapsed={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_backoff_exits_promptly_on_shutdown() {
+        let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+        let stopper_gate = Arc::clone(&gate);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            stopper_gate.shutdown();
+        });
+
+        let start = Instant::now();
+        wait_backoff_until_shutdown(&gate, Duration::from_secs(5));
+        let elapsed = start.elapsed();
+
+        stopper.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "backoff did not exit promptly on shutdown: elapsed={elapsed:?}"
+        );
     }
 }
