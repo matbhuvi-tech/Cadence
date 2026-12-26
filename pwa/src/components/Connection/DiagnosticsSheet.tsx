@@ -35,6 +35,7 @@ import {
   formatRecommendationHostDisplay,
   pairRecommendationService,
   readRecommendationHost,
+  readRecommendationToken,
   readRecommendationVoiceLanguage,
   writeRecommendationHost,
   writeRecommendationVoiceLanguage,
@@ -146,6 +147,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     formatRecommendationHostDisplay(readRecommendationHost())
   );
   const [recTesting, setRecTesting] = useState(false);
+  const [recTokenInput, setRecTokenInput] = useState('');
   const [recStatus, setRecStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
   const [voiceLanguage, setVoiceLanguage] = useState<RecommendationVoiceLanguage>(() =>
     readRecommendationVoiceLanguage(),
@@ -311,7 +313,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     }
     let origin = '';
     try {
-      origin = writeRecommendationHost(recHostInput);
+      origin = writeRecommendationHost(recHostInput, recTokenInput);
     } catch (err) {
       setRecStatus({
         kind: 'error',
@@ -320,6 +322,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
       return;
     }
     setRecSavedOrigin(origin);
+    setRecTokenInput('');
     setRecHostInput(formatRecommendationHostDisplay(origin));
     setRecTesting(true);
     setRecStatus(null);
@@ -343,6 +346,7 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
     writeRecommendationHost('');
     setRecSavedOrigin('');
     setRecHostInput('');
+    setRecTokenInput('');
     setRecStatus(null);
   };
 
@@ -917,11 +921,14 @@ export const DiagnosticsSheet: React.FC<DiagnosticsSheetProps> = ({
                 disabled={recTesting}
                 onChange={(e) => {
                   setRecHostInput(e.target.value);
+                  setRecTokenInput('');
                   setRecStatus(null);
                 }}
                 placeholder="192.168.1.50"
                 className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-700 px-3 text-xs font-mono text-zinc-100 focus:outline-none focus:border-[#D4AF37]"
               />
+              <input type="password" aria-label="Recommendation Engine query token" autoComplete="off" value={recTokenInput} disabled={recTesting} onChange={(e) => setRecTokenInput(e.target.value)} placeholder={readRecommendationToken(recSavedOrigin) ? 'Token saved for this address' : 'Query token (if required)'} className="w-full min-h-[44px] rounded-xl bg-zinc-950 border border-zinc-700 px-3 text-xs text-zinc-100" />
+              <p className="text-[11px] text-zinc-400">Saved on this device and used only for this engine address.</p>
               {recSavedOrigin && (
                 <p className="text-[11px] font-mono text-zinc-400 break-all">
                   Saved: {recSavedOrigin}

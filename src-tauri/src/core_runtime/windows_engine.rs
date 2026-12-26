@@ -1439,7 +1439,7 @@ mod tests {
             "expectedRevision": accepted["data"]["revision"],
             "entries": [{"entryId": "missing-entry", "trackId": "missing"}],
         }));
-        assert_eq!(rejected["error"]["code"], "not_ready", "{rejected}");
+        assert_eq!(rejected["error"]["code"], "track_file_missing", "{rejected}");
         assert_eq!(request(json!({"operation": "session.snapshot"})), accepted);
 
         node.shutdown();

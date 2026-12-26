@@ -1,0 +1,10 @@
+.venv
+__pycache__
+*.pyc
+*.sqlite3*
+*.db*
+models
+collection
+audio_staging
+*.key
+*.pem

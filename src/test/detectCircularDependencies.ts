@@ -4,6 +4,29 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import ts from 'typescript'
+
+/** Collect static runtime dependencies, excluding imports and exports erased as types. */
+export function runtimeModuleSpecifiers(content: string, fileName: string): string[] {
+  const source = ts.createSourceFile(fileName, content, ts.ScriptTarget.Latest, true)
+  const result: string[] = []
+  for (const node of source.statements) {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause
+      if (clause?.isTypeOnly) continue
+      const bindings = clause?.namedBindings
+      if (clause && !clause.name && bindings && ts.isNamedImports(bindings) &&
+          bindings.elements.length > 0 && bindings.elements.every((item) => item.isTypeOnly)) continue
+      result.push(node.moduleSpecifier.text)
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      if (node.isTypeOnly) continue
+      if (node.exportClause && ts.isNamedExports(node.exportClause) &&
+          node.exportClause.elements.length > 0 && node.exportClause.elements.every((item) => item.isTypeOnly)) continue
+      result.push(node.moduleSpecifier.text)
+    }
+  }
+  return result
+}
 
 function findTsFiles(dir: string): string[] {
   const files: string[] = []
@@ -39,14 +62,11 @@ export function detectCircularDependencies(): { cycle: string[] }[] {
   const allFiles = findTsFiles(srcDir)
   const graph = new Map<string, string[]>()
 
-  const importRegex = /(?:import\s+(?:[\w*\s{},]*\s+from\s+)?|export\s+[\w*\s{},]*\s+from\s+)["']([^"']+)["']/g
-
   for (const file of allFiles) {
     const content = fs.readFileSync(file, 'utf-8')
     const deps: string[] = []
-    let match: RegExpExecArray | null
-    while ((match = importRegex.exec(content)) !== null) {
-      const depPath = resolveImport(file, match[1])
+    for (const specifier of runtimeModuleSpecifiers(content, file)) {
+      const depPath = resolveImport(file, specifier)
       if (depPath) {
         deps.push(depPath)
       }
@@ -54,6 +74,10 @@ export function detectCircularDependencies(): { cycle: string[] }[] {
     graph.set(file, deps)
   }
 
+  return findDependencyCycles(graph, srcDir)
+}
+
+export function findDependencyCycles(graph: Map<string, string[]>, srcDir: string): { cycle: string[] }[] {
   // Find cycles using DFS
   const cycles: { cycle: string[] }[] = []
   const visited = new Set<string>()
@@ -84,7 +108,7 @@ export function detectCircularDependencies(): { cycle: string[] }[] {
     inStack.delete(node)
   }
 
-  for (const file of allFiles) {
+  for (const file of graph.keys()) {
     if (!visited.has(file)) {
       dfs(file)
     }
