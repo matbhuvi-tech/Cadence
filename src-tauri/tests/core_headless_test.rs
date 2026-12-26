@@ -396,7 +396,7 @@ fn strict_admission_rejects_over_budget_and_lock_failures_without_windowed_or_pa
             available_budget_bytes: 65_536
         }
     ));
-    assert!(over.user_message().contains("smaller selection"));
+    assert!(over.user_message().contains("locked-RAM headroom"));
     // Previously admitted track remains locked; failed batch did not allocate or lock
     assert_eq!(arena.retained_locked_bytes(), 64 * 1024);
 

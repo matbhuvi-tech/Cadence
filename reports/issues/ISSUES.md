@@ -1,5 +1,13 @@
 # Issue Log
 
+## GitHub #102 — Startup cycle check flags type-only imports
+
+- [Issue #102](https://github.com/matbhuvi-tech/Cadence/issues/102)
+- **Branch:** `fix/102-startup-cycle-check`
+- **Reported behavior:** The startup check reports two cycles through type-only imports; CI also fails an outdated locked-memory error-message assertion.
+- **Expected behavior:** Detect runtime dependencies and real cycles while excluding erased type-only imports; test the current admission message without changing playback behavior.
+- **Status:** In progress.
+
 ## GitHub #100 — Audio-export 507 backoff storm and audio_index FileNotFoundError crash
 
 - [Issue #100](https://github.com/matbhuvi-tech/Cadence/issues/100)
