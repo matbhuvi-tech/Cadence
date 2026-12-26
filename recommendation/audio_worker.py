@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import wave
 
@@ -56,6 +57,15 @@ def _read_json(path: Path):
 def _default_essentia_runner(collection_root: Path, essentia_script: Path | None = None) -> None:
     col = collection_root.resolve()
     script_path = (essentia_script or (ROOT / "essentia_pilot.py")).resolve()
+    if sys.platform.startswith("linux"):
+        env = os.environ.copy()
+        env.update(TF_CPP_MIN_LOG_LEVEL="3", TF_NUM_INTRAOP_THREADS="1",
+                   TF_NUM_INTEROP_THREADS="1", OPENBLAS_NUM_THREADS="1")
+        subprocess.run(
+            [env.get("CADENCE_ESSENTIA_PYTHON", sys.executable), str(script_path), str(col)],
+            cwd=script_path.parent, env=env, check=True,
+        )
+        return
     script_dir = script_path.parent
     if col.parent == ROOT.resolve() and script_dir == ROOT.resolve():
         arg = shlex.quote(col.name)
