@@ -47,6 +47,14 @@ Cadence splits responsibilities across three distinct roles. Windows never mount
 - **Loopback-only Setup UI:** The Setup & AI Models Dashboard (`http://127.0.0.1:8444/`) binds strictly to loopback so configuration, token management, and AI pack installs are accessible only from the local Windows machine.
 - **No public endpoints & zero request retention:** Keep TCP `8443` restricted to your private LAN via Windows Defender Firewall. Ordinary typed/voice requests do not persist audio recordings or transcripts.
 
+## Enrichment boundary
+
+The Playback Engine owns enrichment and the authoritative catalogue. Ordinary recommendation queries consume its synced metadata and do not write tags or automatically correct the library. Better source-backed credits and dates improve filters and explanations after a subsequent idle sync.
+
+A separate optional integration lets the Playback Engine request local Qwen assistance for unresolved soundtrack track-artist credits. After conventional providers and Wikimedia have been considered, the worker sends bounded album/track context and explicit credit evidence to the Recommendation Engine using its configured origin, ingest token, and trusted certificate. The endpoint requires a configured local model. Qwen selects an evidence-row index or abstains; the Playback Engine validates the index and retains source evidence. Existing matching and safety rules determine whether the result is eligible for a catalogue overlay or remains a review proposal. File-tag commits still follow the separate user-approved commit workflow.
+
+This integration is idle-gated and cancellable. Without the service, model, connection, or usable source evidence, the model step cannot contribute; other configured enrichment paths remain independent. Online metadata providers have their own network and privacy boundaries and are not made local by the Recommendation Engine.
+
 ## 5. HTTP API Reference (`server.py`)
 
 | Endpoint | Auth | Purpose |
@@ -55,6 +63,7 @@ Cadence splits responsibilities across three distinct roles. Windows never mount
 | `POST /v1/query` | Origin (+ Query key if enabled) | Run typed search, structured filters, rediscovery, timed mixes, or **More Like This** previews. |
 | `POST /v1/transcribe` | Origin (+ Query key if enabled) | Transcribe up to 15 s of mono 16 kHz PCM (`application/octet-stream`, optional `X-Language: ta|en`). |
 | `POST /v1/feedback` | Origin (+ Query key if enabled) | Record explicit reversible recommendation feedback. |
+| `POST /v1/enrichment/credit-review` | Bearer `ingest.key` | Select or abstain from supplied source evidence for soundtrack credit review, when a local model is configured. |
 | `POST /v1/catalogue/batches` | Bearer `ingest.key` | Ingest paged catalogue snapshots, upserts, and deletions. |
 | `POST /v1/history/batches` | Bearer `ingest.key` | Ingest ordered listening history events and coverage gaps. |
 | `POST /v1/audio/needed` | Bearer `ingest.key` | Query which track IDs still require staged audio extraction. |
