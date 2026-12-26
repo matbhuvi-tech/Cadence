@@ -24,7 +24,7 @@
   1. `src-tauri/src/core_runtime/audio_export.rs` sleeps with a single `gate_clone.wait_curate(Duration::from_secs(backoff_secs))` without a deadline loop, so shared `curate_wake_cond` notifications from `cadence-enrichment` wake it milliseconds into its 300s backoff.
   2. `recommendation/audio_index.py` `build_index()` unconditionally loads `features-v1/<sha>.json` and model JSONs for every entry in `ready.json` (5,730 of 5,733 entries missing locally), throwing `FileNotFoundError`. `recommendation/audio_worker.py` calls `build_index()` without `try/except`, terminating the extraction and staging purge loop.
 - **Expected behavior:** Enforce a full `Instant`-deadline backoff wait (waking early only on shutdown) in `audio_export.rs`, skip missing entries safely in `audio_index.py` without overwriting an existing index if none remain, and catch/log `build_index()` failures in `audio_worker.py` so staging purge keeps running.
-- **Status:** In progress on `fix/100-audio-export-backoff-and-index-crash`.
+- **Status:** Ready for user verification on `fix/100-audio-export-backoff-and-index-crash`.
 
 ## Auto-Enrichment Matcher Tuning, Defective-Tag Query Hygiene, Subset/Cross-Provider Backfill & 365-Day Raw Evidence Retention
 
