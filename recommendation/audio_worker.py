@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import wave
 
@@ -56,6 +57,15 @@ def _read_json(path: Path):
 def _default_essentia_runner(collection_root: Path, essentia_script: Path | None = None) -> None:
     col = collection_root.resolve()
     script_path = (essentia_script or (ROOT / "essentia_pilot.py")).resolve()
+    if sys.platform.startswith("linux"):
+        env = os.environ.copy()
+        env.update(TF_CPP_MIN_LOG_LEVEL="3", TF_NUM_INTRAOP_THREADS="1",
+                   TF_NUM_INTEROP_THREADS="1", OPENBLAS_NUM_THREADS="1")
+        subprocess.run(
+            [env.get("CADENCE_ESSENTIA_PYTHON", sys.executable), str(script_path), str(col)],
+            cwd=script_path.parent, env=env, check=True,
+        )
+        return
     script_dir = script_path.parent
     if col.parent == ROOT.resolve() and script_dir == ROOT.resolve():
         arg = shlex.quote(col.name)
@@ -462,8 +472,15 @@ def _run_collection_pass(
         if new_ready_entries or aliases_by_sha:
             _merge_ready_entries(ready_path, new_ready_entries, aliases_by_sha)
             if rebuild_index and new_ready_entries and index_path is not None and ready_path.is_file():
-                build_index(collection_root, Path(index_path), top_k=DEFAULT_TOP_K)
-                stats["index_rebuilt"] = True
+                try:
+                    result = build_index(collection_root, Path(index_path), top_k=DEFAULT_TOP_K)
+                    if result.get("track_count", 0) > 0:
+                        stats["index_rebuilt"] = True
+                except Exception as exc:
+                    print(
+                        f"[audio-worker] index rebuild failed (continuing worker loop): {exc}",
+                        flush=True,
+                    )
     finally:
         for tmp_wav in temp_dsd_wavs:
             tmp_wav.unlink(missing_ok=True)
@@ -669,10 +686,19 @@ def main():
             )
         )
         if should_rebuild and (args.collection / "ready.json").is_file():
-            build_index(args.collection, args.audio_index, top_k=DEFAULT_TOP_K)
-            stats["index_rebuilt"] = True
-            print(f"[audio-worker] rebuilt audio_index.sqlite3 after {pending_index_tracks} new tracks", flush=True)
-            pending_index_tracks = 0
+            try:
+                result = build_index(args.collection, args.audio_index, top_k=DEFAULT_TOP_K)
+                if result.get("track_count", 0) > 0:
+                    stats["index_rebuilt"] = True
+                    print(f"[audio-worker] rebuilt audio_index.sqlite3 after {pending_index_tracks} new tracks", flush=True)
+                    pending_index_tracks = 0
+                else:
+                    print("[audio-worker] skipped audio_index.sqlite3 rebuild (no valid tracks found)", flush=True)
+            except Exception as exc:
+                print(
+                    f"[audio-worker] index rebuild failed (continuing worker loop): {exc}",
+                    flush=True,
+                )
         print(f"[audio-worker] pass={stats}", flush=True)
         if args.once:
             break

@@ -14,6 +14,7 @@ import {
   pairRecommendationService,
   postRecommendation,
   readRecommendationCertFingerprint,
+  readRecommendationToken,
   readRecommendationVoiceLanguage,
   writeRecommendationCertFingerprint,
   writeRecommendationHost,
@@ -52,6 +53,21 @@ describe('recommendationSettings TLS pinning & transport', () => {
     writeRecommendationCertFingerprint('https://192.168.1.50:8443', fp2);
     writeRecommendationHost('');
     expect(window.localStorage.getItem(RECOMMENDATION_CERT_FP_STORAGE_KEY)).toBeNull();
+  });
+
+  it('scopes the query token to the engine and forwards it on Android', async () => {
+    writeRecommendationHost(origin, 'query-secret');
+    expect(readRecommendationToken(origin)).toBe('query-secret');
+    expect(readRecommendationToken('https://192.168.1.50:8443')).toBe('');
+    mockIsNativeAndroid.mockReturnValue(true);
+    mockNativeRecommendationRequest.mockResolvedValue({ ok: true, status: 200, body: JSON.stringify({ library: 'demo' }), observedFingerprint: fp1 });
+    await pairRecommendationService(origin);
+    expect(mockNativeRecommendationRequest).toHaveBeenCalledWith(expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer query-secret' }) }));
+    writeRecommendationHost('192.168.1.50');
+    expect(readRecommendationToken(origin)).toBe('');
+    writeRecommendationHost(origin, 'another-token');
+    writeRecommendationHost('');
+    expect(readRecommendationToken(origin)).toBe('');
   });
 
   it('always defaults and normalizes spoken voice recognition language to English', () => {

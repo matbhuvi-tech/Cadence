@@ -142,6 +142,8 @@ class GpuCoordinator:
             return False, f"interactive_cooldown:{st['cooldown_remaining_secs']}s"
         if require_cuda_headroom:
             free_mib, total_mib = self._vram_probe()
-            if free_mib is not None and free_mib < self.min_free_vram_mib:
+            if free_mib is None or total_mib is None:
+                return False, "cuda_unavailable"
+            if free_mib < self.min_free_vram_mib:
                 return False, f"low_vram:{free_mib}MiB<{self.min_free_vram_mib}MiB"
         return True, "ok"

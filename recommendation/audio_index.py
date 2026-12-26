@@ -50,17 +50,36 @@ def build_index(
     items, groups, vec = [], [], [[], []]
     shas = []
     source_to_sha = {}
+    skipped_missing = 0
     for t in tracks:
         sha = t["sha"]
         name = sha + ".json"
-        data = load(collection_root / "features-v1" / name)
-        models = [load(collection_root / m / name) for m in MODELS]
+        feat_path = collection_root / "features-v1" / name
+        model_paths = [collection_root / m / name for m in MODELS]
+        if not feat_path.is_file() or not all(p.is_file() for p in model_paths):
+            skipped_missing += 1
+            continue
+        data = load(feat_path)
+        models = [load(p) for p in model_paths]
         items.append(t)
         shas.append(sha)
         source_to_sha[t["source"]] = sha
         groups.append(data["track"])
         for arr, m in zip(vec, models):
             arr.append(m["track"])
+
+    if skipped_missing > 0:
+        print(
+            f"[audio-index] skipped {skipped_missing}/{len(tracks)} ready.json entries with missing feature/model files",
+            flush=True,
+        )
+    if not items:
+        return {
+            "built_at": _utc_now(),
+            "track_count": 0,
+            "skipped_missing": skipped_missing,
+            "index_rebuilt": False,
+        }
 
     years = np.array([t.get("year") or t.get("release_year") or 0 for t in items])
     albums = np.array([t["album"].casefold() for t in items])
@@ -169,6 +188,8 @@ def build_index(
         "version": INDEX_VERSION,
         "built_at": built_at,
         "track_count": len(items),
+        "skipped_missing": skipped_missing,
+        "index_rebuilt": True,
         "top_k": top_k,
         "manifest_sha256": manifest_sha,
         "csv_checked": csv_checked,

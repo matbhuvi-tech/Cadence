@@ -1,6 +1,21 @@
 import { isNativeAndroid, nativeRecommendationRequest } from '../platform/cadenceBridge';
 
 export const RECOMMENDATION_HOST_STORAGE_KEY = 'cadence.recommendation.host.v1';
+const RECOMMENDATION_TOKEN_STORAGE_KEY = 'cadence.recommendation.query-token.v1';
+
+export function readRecommendationToken(origin: string): string {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(RECOMMENDATION_TOKEN_STORAGE_KEY) || 'null');
+    return saved?.origin === origin && typeof saved.token === 'string' ? saved.token : '';
+  } catch { return ''; }
+}
+
+export function writeRecommendationToken(origin: string, token: string): void {
+  try {
+    if (!origin || !token.trim()) window.localStorage.removeItem(RECOMMENDATION_TOKEN_STORAGE_KEY);
+    else window.localStorage.setItem(RECOMMENDATION_TOKEN_STORAGE_KEY, JSON.stringify({ origin, token: token.trim() }));
+  } catch { /* Storage may be unavailable. */ }
+}
 export const RECOMMENDATION_CERT_FP_STORAGE_KEY = 'cadence.recommendation.cert_fp.v1';
 export const RECOMMENDATION_HOST_CHANGED_EVENT = 'cadence:recommendation-host-changed';
 export const RECOMMENDATION_VOICE_LANG_STORAGE_KEY = 'cadence.recommendation.voice_lang.v1';
@@ -151,7 +166,7 @@ export function readRecommendationHost(): string {
   return '';
 }
 
-export function writeRecommendationHost(rawInput: string): string {
+export function writeRecommendationHost(rawInput: string, token?: string): string {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     try {
@@ -162,6 +177,7 @@ export function writeRecommendationHost(rawInput: string): string {
       // Ignore storage write failures.
     }
     clearRecommendationCertFingerprint();
+    writeRecommendationToken('', '');
     emitRecommendationHostChanged('');
     return '';
   }
@@ -170,7 +186,9 @@ export function writeRecommendationHost(rawInput: string): string {
   const previous = readRecommendationHost();
   if (previous !== normalized) {
     clearRecommendationCertFingerprint();
+    writeRecommendationToken('', '');
   }
+  if (token?.trim()) writeRecommendationToken(normalized, token);
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(RECOMMENDATION_HOST_STORAGE_KEY, normalized);
@@ -242,12 +260,13 @@ export async function postRecommendation<T = Record<string, unknown>>(
 ): Promise<T> {
   const url = new URL(hostOrigin.trim());
   if (url.protocol !== 'https:' || url.href !== url.origin + '/') {
-    throw new Error('Enter the HTTPS origin of your Windows Recommendation PC.');
+    throw new Error('Enter the HTTPS origin of your Recommendation Engine.');
   }
 
   const cleanPath = path.trim().replace(/^\/+/, '').replace(/^v1\//, '');
   const endpoint = `${url.origin}/v1/${cleanPath}`;
   const { body, headers, signal, timeoutMs, allowTofu } = options;
+  const token = readRecommendationToken(url.origin);
   const contentType =
     getHeaderValue(headers, 'Content-Type') ??
     (typeof body === 'string' ? 'application/json' : 'application/octet-stream');
@@ -261,6 +280,7 @@ export async function postRecommendation<T = Record<string, unknown>>(
     const fingerprint = allowTofu ? '' : savedFp;
 
     const nativeHeaders: Record<string, string> = { ...(headers ?? {}) };
+    if (token) nativeHeaders.Authorization = `Bearer ${token}`;
     if (!getHeaderValue(nativeHeaders, 'Origin')) {
       nativeHeaders.Origin =
         typeof window !== 'undefined' &&
@@ -299,7 +319,7 @@ export async function postRecommendation<T = Record<string, unknown>>(
       }
       if (res.errorKind === 'timeout') {
         throw new Error(
-          'Connection timed out. Check that the Recommendation Engine is running and port 8443 is open on your Windows firewall.',
+          'Connection timed out. Check that the Recommendation Engine is running and port 8443 is reachable.',
         );
       }
       throw new Error(res.errorMessage || 'Could not reach Recommendation Engine.');
@@ -332,12 +352,13 @@ export async function postRecommendation<T = Record<string, unknown>>(
     headers: {
       'Content-Type': contentType,
       ...headers,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     throw new Error(
-      typeof data.error === 'string' ? data.error : 'Check the Windows recommendation connection.',
+      typeof data.error === 'string' ? data.error : 'Check the Recommendation Engine connection.',
     );
   }
   return data as T;

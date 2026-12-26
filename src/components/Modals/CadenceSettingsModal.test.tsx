@@ -101,7 +101,7 @@ describe('CadenceSettingsModal', () => {
       />,
     )
 
-    expect(screen.queryByPlaceholderText(/query token/i)).not.toBeInTheDocument()
+    expect(screen.getByLabelText(/Recommendation Engine query token/i)).toBeInTheDocument()
     const ipInput = screen.getByRole('textbox', { name: /Recommendation Engine IP address/i })
     await user.type(ipInput, '192.168.1.50')
     await user.click(screen.getByRole('button', { name: /Save & Test Connection/i }))
@@ -118,6 +118,18 @@ describe('CadenceSettingsModal', () => {
     expect(headers.Authorization).toBeUndefined()
     expect(await screen.findByText(/Connected · Library: lib-tamil/i)).toBeVisible()
 
+    fetchSpy.mockRestore()
+  })
+
+  it('sends the query token when pairing with its configured engine', async () => {
+    window.localStorage.clear()
+    const user = userEvent.setup()
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ library: 'lib' }), { status: 200 }))
+    render(<CadenceSettingsModal isOpen onClose={vi.fn()} initialTab="recommendation" prioritySettings={DEFAULT_PRIORITY_SETTINGS} prioritySummary={emptySummary} onSavePrioritySettings={vi.fn()} />)
+    await user.type(screen.getByRole('textbox', { name: /Recommendation Engine IP address/i }), '192.168.1.50')
+    await user.type(screen.getByLabelText(/Recommendation Engine query token/i), 'test-token')
+    await user.click(screen.getByRole('button', { name: /Save & Test Connection/i }))
+    expect((fetchSpy.mock.calls[0][1]?.headers as Record<string, string>).Authorization).toBe('Bearer test-token')
     fetchSpy.mockRestore()
   })
 })

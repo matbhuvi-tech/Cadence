@@ -2,6 +2,21 @@ import { invoke } from '@tauri-apps/api/core'
 import { tauriBridge } from './tauriBridge'
 
 export const RECOMMENDATION_HOST_STORAGE_KEY = 'cadence.recommendation.host.v1'
+const RECOMMENDATION_TOKEN_STORAGE_KEY = 'cadence.recommendation.query-token.v1'
+
+export function readRecommendationToken(origin: string): string {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(RECOMMENDATION_TOKEN_STORAGE_KEY) || 'null')
+    return saved?.origin === origin && typeof saved.token === 'string' ? saved.token : ''
+  } catch { return '' }
+}
+
+export function writeRecommendationToken(origin: string, token: string): void {
+  try {
+    if (!origin || !token.trim()) window.localStorage.removeItem(RECOMMENDATION_TOKEN_STORAGE_KEY)
+    else window.localStorage.setItem(RECOMMENDATION_TOKEN_STORAGE_KEY, JSON.stringify({ origin, token: token.trim() }))
+  } catch { /* Storage may be unavailable. */ }
+}
 export const RECOMMENDATION_HOST_CHANGED_EVENT = 'cadence:recommendation-host-changed'
 export const RECOMMENDATION_VOICE_LANG_STORAGE_KEY = 'cadence.recommendation.voice_lang.v1'
 export const RECOMMENDATION_VOICE_LANG_CHANGED_EVENT = 'cadence:recommendation-voice-lang-changed'
@@ -89,7 +104,7 @@ export function readRecommendationHost(): string {
   return ''
 }
 
-export function writeRecommendationHost(rawInput: string): string {
+export function writeRecommendationHost(rawInput: string, token?: string): string {
   const trimmed = rawInput.trim()
   if (!trimmed) {
     try {
@@ -99,11 +114,14 @@ export function writeRecommendationHost(rawInput: string): string {
     } catch {
       // Ignore storage write failures.
     }
+    writeRecommendationToken('', '')
     emitRecommendationHostChanged('')
     return ''
   }
 
   const normalized = normalizeRecommendationHost(trimmed)
+  if (readRecommendationHost() !== normalized) writeRecommendationToken('', '')
+  if (token?.trim()) writeRecommendationToken(normalized, token)
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(RECOMMENDATION_HOST_STORAGE_KEY, normalized)
@@ -152,7 +170,7 @@ export async function postRecommendationService<T = Record<string, unknown>>(
 ): Promise<T> {
   const url = new URL(hostOrigin.trim())
   if (url.protocol !== 'https:' || url.href !== url.origin + '/') {
-    throw new Error('Enter the HTTPS origin of your Windows Recommendation PC (e.g. https://192.168.1.50:8443).')
+    throw new Error('Enter the HTTPS origin of your Recommendation Engine (e.g. https://192.168.1.50:8443).')
   }
 
   const signal = options?.signal
@@ -164,12 +182,14 @@ export async function postRecommendationService<T = Record<string, unknown>>(
       ? JSON.stringify(options.excludeTrackIds.slice(0, 4096))
       : ''
   const body = options?.body
+  const token = readRecommendationToken(url.origin)
 
   if (tauriBridge.isTauri()) {
     const res = await invoke<{ status: number; body: Record<string, unknown> }>('rec_proxy_request', {
       req: {
         host: url.origin,
         path,
+        token: token || null,
         language: isVoicePath && language ? language : null,
         currentTrack: currentTrack || null,
         excludeTracks: excludeTracks || null,
@@ -179,7 +199,7 @@ export async function postRecommendationService<T = Record<string, unknown>>(
     })
     signal?.throwIfAborted()
     if (res.status < 200 || res.status >= 300) {
-      throw new Error(String(res.body?.error || `Windows returned HTTP ${res.status}`))
+      throw new Error(String(res.body?.error || `Recommendation Engine returned HTTP ${res.status}`))
     }
     return res.body as T
   }
@@ -195,12 +215,13 @@ export async function postRecommendationService<T = Record<string, unknown>>(
       ...(isVoicePath && language ? { 'X-Language': language } : {}),
       ...(currentTrack ? { 'X-Current-Track': currentTrack } : {}),
       ...(excludeTracks ? { 'X-Exclude-Tracks': excludeTracks } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
     },
   })
   const data = await response.json()
   if (!response.ok) {
-    throw new Error(data.error || 'Check the Windows recommendation connection.')
+    throw new Error(data.error || 'Check the Recommendation Engine connection.')
   }
   signal?.throwIfAborted()
   return data as T

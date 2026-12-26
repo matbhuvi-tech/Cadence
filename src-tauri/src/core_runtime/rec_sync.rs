@@ -138,11 +138,11 @@ impl ListeningEventBuffer {
             .unwrap_or(false)
     }
 
-    pub fn can_sync_now(&self, idle_gate: &EnrichmentIdleGate, now: Instant) -> bool {
+    pub fn can_sync_now(&self, idle_gate: &EnrichmentIdleGate, _now: Instant) -> bool {
         if idle_gate.is_shutdown() {
             return false;
         }
-        idle_gate.is_transport_storage_idle() || self.is_paused_cooldown_elapsed(now)
+        idle_gate.is_transport_storage_idle()
     }
 
     fn push_event(state: &mut BufferState, capacity: usize, ev: ListeningEvent) {
@@ -1255,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn paused_cooldown_allows_sync_after_30s_and_cancels_on_resume() {
+    fn paused_transport_never_allows_sync_even_after_30s() {
         let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
         gate.set_transport_active(true);
         let buf = ListeningEventBuffer::new();
@@ -1267,8 +1267,8 @@ mod tests {
         buf.on_paused(t0 + Duration::from_secs(5));
         assert!(!buf.can_sync_now(&gate, t0 + Duration::from_secs(34)));
 
-        // Paused for >= 30s: eligible for RecSyncWorker
-        assert!(buf.can_sync_now(&gate, t0 + Duration::from_secs(35)));
+        // A long pause is not an idle transport, regardless of elapsed time.
+        assert!(!buf.can_sync_now(&gate, t0 + Duration::from_secs(35)));
 
         // Resumed: immediately blocked again
         buf.on_resumed(t0 + Duration::from_secs(36));

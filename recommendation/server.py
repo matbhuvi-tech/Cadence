@@ -203,7 +203,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
         auth = request.headers.get("Authorization", "")
         if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
                 hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
-            return reply(401, error="Check your Windows ingest token")
+            return reply(401, error="Check your Recommendation Engine ingest token")
         if request.content_type != "application/json" or request.content_length is None or request.content_length > 65536:
             return reply(400, error="Invalid credit review request")
         try:
@@ -249,7 +249,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
         auth = request.headers.get("Authorization", "")
         if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
                 hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
-            return reply(401, error="Check your Windows ingest token")
+            return reply(401, error="Check your Recommendation Engine ingest token")
         if not audio_stage:
             return reply(503, error="Audio staging disabled")
         if request.content_type != "application/octet-stream":
@@ -303,7 +303,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
         auth = request.headers.get("Authorization", "")
         if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
                 hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
-            return reply(401, error="Check your Windows ingest token")
+            return reply(401, error="Check your Recommendation Engine ingest token")
         if request.content_type != "application/json":
             return reply(415, error="Unsupported format")
         if request.content_length is None or request.content_length > MAX_INGEST:
@@ -340,7 +340,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
         auth = request.headers.get("Authorization", "")
         if not ingest_digest or not auth.startswith("Bearer ") or not secrets.compare_digest(
                 hashlib.sha256(auth[7:].encode()).hexdigest(), ingest_digest):
-            return reply(401, error="Check your Windows ingest token")
+            return reply(401, error="Check your Recommendation Engine ingest token")
         if request.content_length and request.content_length > MAX_QUERY:
             return reply(413, error="Request too large")
         try:
@@ -414,7 +414,7 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
             auth = request.headers.get("Authorization", "")
             if not auth.startswith("Bearer ") or not secrets.compare_digest(
                     hashlib.sha256(auth[7:].encode()).hexdigest(), digest):
-                return reply(401, error="Check your Windows query token")
+                return reply(401, error="Check your Recommendation Engine query token")
         if request.path == "/v1/pair":
             active_lib = (store.committed_catalogue_state() or snapshot)["library"] if store else snapshot["library"]
             return reply(library=active_lib, voice=bool(recognize), guided=bool(guided), llm=bool(llm_parser))
@@ -634,6 +634,13 @@ def isolate(mask):
                 and kernel.SetPriorityClass(process, 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
                 and kernel.SetThreadPriority(ctypes.c_void_p(-2), 0x10000)):  # THREAD_MODE_BACKGROUND_BEGIN
             raise ctypes.WinError(ctypes.get_last_error())
+    elif sys.platform.startswith("linux"):
+        cpus = {cpu for cpu in range(mask.bit_length()) if mask & (1 << cpu)}
+        allowed = os.sched_getaffinity(0)
+        if not cpus.issubset(allowed):
+            raise ValueError("CPU affinity mask includes CPUs unavailable to this process")
+        os.sched_setaffinity(0, cpus)
+        os.nice(10)
     for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[var] = "1"
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -701,6 +708,9 @@ def main():
     config_path = args.config.resolve() if args.config else (data_dir / "config.json" if args.data_dir else None)
     cfg = read_json_dict(config_path) if config_path else {}
 
+    if cfg.get("deployment_mode", "separate_host") != "separate_host":
+        parser.error("Co-located recommendation hosting is not supported: playback isolation is not yet available")
+
     if args.issue:
         token = secrets.token_urlsafe(32)
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -752,7 +762,11 @@ def main():
         print("Temporary voice test token (expires on stop):", token, flush=True)
     else:
         qkey_path = data_dir / "query.key"
+        if require_query_key and not qkey_path.is_file():
+            parser.error("Query authentication is enabled but query.key is missing")
         digest = qkey_path.read_text().strip() if (require_query_key and qkey_path.is_file()) else None
+        if require_query_key and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+            parser.error("Query authentication is enabled but query.key is invalid")
     ingest_key_path = data_dir / "ingest.key"
     ingest_digest = ingest_key_path.read_text().strip() if ingest_key_path.is_file() else None
     store = None
@@ -811,6 +825,8 @@ def main():
             str(index_path),
             "--mask",
             hex(mask),
+            "--device",
+            cfg.get("acoustic_device", "cuda"),
         ]
         worker_proc = subprocess.Popen(worker_cmd, cwd=ROOT)
         print(f"[server] started audio_worker.py (pid={worker_proc.pid})", flush=True)

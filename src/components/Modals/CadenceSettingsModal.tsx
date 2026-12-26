@@ -11,6 +11,7 @@ import {
   formatRecommendationHostDisplay,
   postRecommendationService,
   readRecommendationHost,
+  readRecommendationToken,
   readRecommendationVoiceLanguage,
   writeRecommendationHost,
   writeRecommendationVoiceLanguage,
@@ -81,6 +82,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
     formatRecommendationHostDisplay(readRecommendationHost()),
   )
   const [recTesting, setRecTesting] = useState(false)
+  const [recTokenInput, setRecTokenInput] = useState('')
   const [recStatus, setRecStatus] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
   const [voiceLanguage, setVoiceLanguage] = useState<RecommendationVoiceLanguage>(() =>
     readRecommendationVoiceLanguage(),
@@ -92,6 +94,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
       const saved = readRecommendationHost()
       setRecSavedOrigin(saved)
       setRecHostInput(formatRecommendationHostDisplay(saved))
+      setRecTokenInput('')
       setVoiceLanguage(readRecommendationVoiceLanguage())
       setRecStatus(null)
     }
@@ -105,7 +108,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
     }
     let origin = ''
     try {
-      origin = writeRecommendationHost(recHostInput)
+      origin = writeRecommendationHost(recHostInput, recTokenInput)
     } catch (err) {
       setRecStatus({
         kind: 'error',
@@ -114,6 +117,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
       return
     }
     setRecSavedOrigin(origin)
+    setRecTokenInput('')
     setRecHostInput(formatRecommendationHostDisplay(origin))
     setRecTesting(true)
     setRecStatus(null)
@@ -168,6 +172,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
     writeRecommendationHost('')
     setRecSavedOrigin('')
     setRecHostInput('')
+    setRecTokenInput('')
     setRecStatus(null)
   }
 
@@ -433,7 +438,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
               <div className="rounded-xl border border-white/[0.08] bg-black/35 p-4">
                 <h2 className="mb-1 text-sm font-semibold text-white">Recommendation Engine</h2>
                 <p className="mb-4 text-xs text-white/50">
-                  Connect to your local Windows Recommendation service by IP address.
+                  Connect to a Recommendation Engine by IP address.
                 </p>
                 <form onSubmit={(e) => void handleSaveAndTestRecommendation(e)} className="space-y-3">
                   <div>
@@ -451,6 +456,7 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                       disabled={recTesting}
                       onChange={(e) => {
                         setRecHostInput(e.target.value)
+                        setRecTokenInput('')
                         setRecStatus(null)
                       }}
                       placeholder="192.168.1.50"
@@ -460,6 +466,12 @@ export const CadenceSettingsModal: React.FC<CadenceSettingsModalProps> = ({
                       Enter the LAN IP address (defaults to https://&lt;ip&gt;:8443) or a full HTTPS origin.
                       {recSavedOrigin ? ` Saved: ${recSavedOrigin}` : ''}
                     </p>
+                  </div>
+
+                  <div>
+                    <label htmlFor={`${baseId}-rec-token`} className="mb-1.5 block text-xs font-medium text-white/80">Query token (if required)</label>
+                    <input id={`${baseId}-rec-token`} aria-label="Recommendation Engine query token" type="password" autoComplete="off" value={recTokenInput} disabled={recTesting} onChange={(e) => setRecTokenInput(e.target.value)} placeholder={readRecommendationToken(recSavedOrigin) ? 'Token saved for this address' : 'Enter query token'} className="w-full rounded-xl border border-white/15 bg-black/50 px-3 py-2 text-sm text-white" />
+                    <p className="mt-1.5 text-[11px] text-white/45">Saved on this device and used only for this engine address.</p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">

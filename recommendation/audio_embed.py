@@ -471,6 +471,9 @@ class MertExtractor(BaseAcousticExtractor):
         import torch
         from transformers import AutoModel, Wav2Vec2FeatureExtractor
 
+        if self.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested for MERT but is unavailable")
+
         self.processor = Wav2Vec2FeatureExtractor.from_pretrained(
             self.model_source, trust_remote_code=True, local_files_only=self.local_files_only
         )
@@ -512,6 +515,9 @@ class ClapExtractor(BaseAcousticExtractor):
             return
         import torch
         from transformers import ClapModel, ClapProcessor
+
+        if self.device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested for CLAP but is unavailable")
 
         self.processor = ClapProcessor.from_pretrained(
             self.model_source, local_files_only=self.local_files_only
