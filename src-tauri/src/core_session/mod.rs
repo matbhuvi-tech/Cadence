@@ -497,9 +497,11 @@ impl<R: Renderer> SessionOwner<R> {
             command.action,
             Action::Play { .. } | Action::PlaySelection(_) | Action::Jump(_)
         );
+        let can_recover_idle_play = explicit_play_takeover
+            && (external_active || session.state.activity == Activity::Idle);
         if !session.state.ready
             && !matches!(command.action, Action::Stop)
-            && !(explicit_play_takeover && external_active)
+            && !can_recover_idle_play
         {
             return Err(ErrorCode::NotReady);
         }

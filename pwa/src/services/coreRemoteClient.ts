@@ -67,6 +67,8 @@ export type CoreErrorCode =
   | 'untrusted_peer'
   | 'identity_mismatch'
   | 'not_ready'
+  | 'track_file_missing'
+  | 'insufficient_memory'
   | 'not_found'
   | 'renderer_not_selected'
   | 'discovery_deferred'
@@ -254,6 +256,10 @@ function defaultMessageForCode(code: CoreErrorCode): string {
       return 'The responder does not match the selected Core engine and library identity.';
     case 'not_ready':
       return 'Cadence Core is not ready yet.';
+    case 'track_file_missing':
+      return 'Audio file not found in storage. It may have been moved, deleted, or the storage/share may be offline — rescan the folder in Storage & Folders.';
+    case 'insufficient_memory':
+      return 'Track exceeds available locked-RAM headroom on the Playback Engine.';
     case 'not_found':
       return 'Requested resource or active UPnP renderer was not found on this Core.';
     case 'renderer_not_selected':
@@ -312,8 +318,8 @@ export function parseCoreDescriptor(
       throw new CoreClientError('unsupported_capability');
     }
   }
-  if (obj.ready !== true) {
-    throw new CoreClientError('not_ready');
+  if (typeof obj.ready !== 'boolean') {
+    throw new CoreClientError('invalid_payload');
   }
   return {
     protocolVersion: obj.protocolVersion,
@@ -321,7 +327,7 @@ export function parseCoreDescriptor(
     libraryId,
     label: nonEmptyString(obj.label),
     capabilities,
-    ready: true,
+    ready: obj.ready,
   };
 }
 
@@ -798,6 +804,8 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       code === 'untrusted_peer' ||
       code === 'identity_mismatch' ||
       code === 'not_ready' ||
+      code === 'track_file_missing' ||
+      code === 'insufficient_memory' ||
       code === 'not_found' ||
       code === 'renderer_not_selected' ||
       code === 'discovery_deferred' ||

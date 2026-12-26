@@ -24,6 +24,7 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
             selected = await reviewer({"album": "Roja", "track": "Song", "rows": [{"index": 0, "title": "Song", "artist": "Minmini"}]})
             self.assertEqual(selected, 0)
             self.assertEqual(received[0]["model"], "qwen2.5:7b")
+            self.assertIs(received[0]["think"], False)
             self.assertEqual(received[0]["keep_alive"], "5m")
             self.assertEqual(received[0]["format"]["required"], ["index"])
 

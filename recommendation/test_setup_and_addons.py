@@ -261,5 +261,92 @@ class SetupUiTests(AioHTTPTestCase):
         self.assertIn("BEGIN CERTIFICATE", await cert_resp.text())
 
 
+class AudioWorkerEnvTests(unittest.TestCase):
+    def test_audio_worker_sets_hf_home_fallback_and_survives_pass_error(self):
+        import os
+        import sys
+        from unittest import mock
+        import audio_worker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            stage_dir = data_dir / "audio_staging"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            hf_cache = data_dir / "models" / "hf_cache"
+            hf_cache.mkdir(parents=True, exist_ok=True)
+            db_path = data_dir / "ingest.sqlite3"
+            collection = data_dir / "collection"
+            collection.mkdir(parents=True, exist_ok=True)
+            index_path = data_dir / "audio_index.sqlite3"
+
+            calls = []
+
+            def fake_pass(**_kwargs):
+                calls.append(os.environ.get("HF_HOME"))
+                raise RuntimeError("boom")
+
+            argv = [
+                "audio_worker.py",
+                "--db", str(db_path),
+                "--stage-dir", str(stage_dir),
+                "--collection", str(collection),
+                "--audio-index", str(index_path),
+                "--poll-secs", "2",
+            ]
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("HF_HOME", None)
+                with mock.patch.object(sys, "argv", argv), \
+                     mock.patch.object(audio_worker, "run_extraction_pass", side_effect=fake_pass), \
+                     mock.patch.object(audio_worker.time, "sleep", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        audio_worker.main()
+            self.assertEqual(calls, [str(hf_cache.resolve())])
+
+    def test_server_passes_hf_home_to_audio_worker(self):
+        src = (Path(__file__).resolve().parent / "server.py").read_text(encoding="utf8")
+        self.assertIn('hf_cache_dir = data_dir / "models" / "hf_cache"', src)
+        self.assertIn('worker_env["HF_HOME"] = str(hf_cache_dir)', src)
+        self.assertIn("subprocess.Popen(worker_cmd, cwd=ROOT, env=worker_env)", src)
+
+    def test_llm_intent_sends_think_false_and_5m_keep_alive(self):
+        from unittest import mock
+        import io
+        import llm_intent
+
+        captured = {}
+
+        class DummyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "message": {
+                        "content": json.dumps({
+                            "action": "play_now",
+                            "mode": "search",
+                            "title": "Roja",
+                            "use_current_seed": False,
+                        })
+                    }
+                }).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None):
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return DummyResp()
+
+        with mock.patch.object(llm_intent, "urlopen", side_effect=fake_urlopen):
+            parser = llm_intent.make_ollama_parser("qwen3.5:9b")
+            parser("Play Roja")
+
+        self.assertEqual(captured["payload"]["model"], "qwen3.5:9b")
+        self.assertIs(captured["payload"]["think"], False)
+        self.assertEqual(captured["payload"]["keep_alive"], "5m")
+
+
 if __name__ == "__main__":
     unittest.main()

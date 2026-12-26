@@ -1,5 +1,31 @@
 # Issue Log
 
+## GitHub #103 — Mobile Remote locked out by `ready: false` after UPnP renderer loss; Windows Recommendation Engine `audio_worker` missing `HF_HOME`
+
+- [Issue #103](https://github.com/matbhuvi-tech/Cadence/issues/103)
+- **Branch:** `feat/cross-platform-recommendation`
+- **Reported behavior:**
+  1. Cadence Remote Android APK showed disconnected and failed every reconnect with `code=not_ready` (`Cadence Core is not ready yet.`) while TrueNAS (`192.168.1.6:4040`) answered `HTTP 200 OK` on `/healthz`.
+  2. `docker.log` repeatedly showed `[audio-export] Windows staging backpressure (507 Insufficient Storage) ... (retry in 300s)` and Windows Recommendation Engine `engine.log` showed `OSError: Can't load feature extractor for 'm-a-p/MERT-v1-95M'`.
+- **Root causes:**
+  1. After `RendererEvent::Failed` or `RendererEvent::ExternalTakeover`, `core_session` sets `ready = false` and `activity = Idle`. Mobile Remote's `parseCoreDescriptor()` rejects `core.hello` whenever `obj.ready !== true`, permanently locking out reconnects until container restart.
+  2. `core_session` blocked explicit `Play`/`PlaySelection`/`Jump` recovery after `RendererEvent::Failed` unless `external_playback` was active.
+  3. `pwa/src/services/coreRemoteClient.ts` and `pwa/src/hooks/useRemoteSocket.ts` lacked `track_file_missing` / `insufficient_memory` handling, falling through to `setIsConnected(false)`.
+  4. `recommendation/server.py` spawned `audio_worker.py` without setting `HF_HOME=<data_dir>/models/hf_cache`, so cached `m-a-p/MERT-v1-95M` could not be found; `audio_worker.py` also exited permanently on unhandled pass exceptions, letting `audio_staging` stay full.
+- **Expected behavior:** Mobile Remote connects when `core.hello` returns `ready: false`, `core_session` allows explicit `Play`/`PlaySelection`/`Jump` recovery when idle (preserving `DispatchFailed` quarantine and `Resume` guard), track-level errors keep Remote connected, and `server.py` / `audio_worker.py` resolve `HF_HOME` and survive unexpected pass errors.
+- **Status:** Verified and merged to `main`.
+
+## GitHub #100 — Audio-export 507 backoff storm and audio_index FileNotFoundError crash
+
+- [Issue #100](https://github.com/matbhuvi-tech/Cadence/issues/100)
+- **Branch:** `fix/100-audio-export-backoff-and-index-crash`
+- **Reported behavior:** TrueNAS Playback Engine (`192.168.1.6`) stalled/logged ~8.4 req/sec of `[audio-export] Windows staging backpressure (507 Insufficient Storage) ... (retry in 300s)`, while Windows Recommendation Engine `audio_staging` accumulated ~3.7 GB (7 `.dsf` files) and stopped purging.
+- **Root causes:**
+  1. `src-tauri/src/core_runtime/audio_export.rs` sleeps with a single `gate_clone.wait_curate(Duration::from_secs(backoff_secs))` without a deadline loop, so shared `curate_wake_cond` notifications from `cadence-enrichment` wake it milliseconds into its 300s backoff.
+  2. `recommendation/audio_index.py` `build_index()` unconditionally loads `features-v1/<sha>.json` and model JSONs for every entry in `ready.json` (5,730 of 5,733 entries missing locally), throwing `FileNotFoundError`. `recommendation/audio_worker.py` calls `build_index()` without `try/except`, terminating the extraction and staging purge loop.
+- **Expected behavior:** Enforce a full `Instant`-deadline backoff wait (waking early only on shutdown) in `audio_export.rs`, skip missing entries safely in `audio_index.py` without overwriting an existing index if none remain, and catch/log `build_index()` failures in `audio_worker.py` so staging purge keeps running.
+- **Status:** In progress on `fix/100-audio-export-backoff-and-index-crash`.
+
 ## Auto-Enrichment Matcher Tuning, Defective-Tag Query Hygiene, Subset/Cross-Provider Backfill & 365-Day Raw Evidence Retention
 
 - **Branch:** `feat/auto-enrichment-matcher-and-raw-evidence`

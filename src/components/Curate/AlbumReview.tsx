@@ -53,6 +53,7 @@ export function AlbumReview({
   const changed = new Set(rows.filter((r) => r.explicit && r.value !== r.original))
   const available = providers.filter((p) => p !== 'local' && rows.some((r) => r.options[p]))
   const preview = source && available.includes(source) ? source : undefined
+  const previewTotal = preview ? rows.filter((r) => r.options[preview]).length : 0
   const offered = rows.filter(
     (r) => preview && r.options[preview] && r.options[preview] !== r.original && !r.explicit,
   )
@@ -312,19 +313,25 @@ export function AlbumReview({
               {preview ? (
                 <div className="mt-3 flex gap-3 items-center">
                   <span className="mr-auto">
-                    {offered.length} available fields. Keeps your edits and fills only where the source has data.
+                    {offered.length > 0
+                      ? `${offered.length} new ${offered.length === 1 ? 'field' : 'fields'}. Keeps your edits and fills only where the source has data.`
+                      : `All ${previewTotal} ${previewTotal === 1 ? 'field' : 'fields'} from ${sources[preview]} already match or are already applied.`}
                   </span>
-                  <button type="button" className="secondary" onClick={() => setSource(undefined)}>Cancel</button>
-                  <button
-                    className="primary"
-                    disabled={!offered.length}
-                    onClick={() => {
-                      apply(rows, preview)
-                      setSource(undefined)
-                    }}
-                  >
-                    Use {sources[preview]}
+                  <button type="button" className="secondary" onClick={() => setSource(undefined)}>
+                    {offered.length > 0 ? 'Cancel' : 'Close'}
                   </button>
+                  {offered.length > 0 && (
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => {
+                        apply(rows, preview)
+                        setSource(undefined)
+                      }}
+                    >
+                      Use {sources[preview]}
+                    </button>
+                  )}
                 </div>
               ) : (
                 <p className="mt-2 text-zinc-400">

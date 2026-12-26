@@ -1,0 +1,18 @@
+# Preview only: replace POOL and the dataset path before installing.
+# Build cadence-recommendation:local and bootstrap /data first.
+services:
+  recommendation:
+    image: cadence-recommendation:local
+    pull_policy: never
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - /mnt/POOL/cadence-recommendation:/data

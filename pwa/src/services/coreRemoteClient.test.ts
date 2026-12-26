@@ -485,3 +485,55 @@ it('reads and updates the UPnP pacer and renderer configuration through Core', a
   expect(requests.map(r => r.operation)).toEqual(['player.upnp_pacer', 'player.upnp_pacer', 'core.hello', 'renderer.pacing.get', 'renderer.pacing.save'])
   expect(requests[4]).toMatchObject({ rendererId: 'speaker', config, engineId: 'engine', libraryId: 'library', protocolVersion: 2 })
 })
+
+it('accepts core.hello with ready=false so Remote stays connected for recovery', async () => {
+  const post: CorePostFn = async (_url, body) => {
+    const req = JSON.parse(body)
+    const data = req.operation === 'core.hello'
+      ? {
+          protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core',
+          capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'],
+          ready: false,
+        }
+      : {
+          engineId: 'engine', libraryId: 'library', revision: 3,
+          catalog: { revision: 0, tracks: [], nextCursor: null },
+          queue: { entries: [], currentEntryId: null, repeat: 'off', shuffle: false },
+          playback: { activity: 'idle', positionSeconds: 0 },
+          output: null,
+        }
+    return { ok: true, status: 200, statusText: 'OK', errorKind: 'ok', body: JSON.stringify({ ok: true, data }) }
+  }
+  const client = createPwaCoreClient(profile, post)
+  const prepared = await client.prepare()
+  expect(prepared.descriptor.ready).toBe(false)
+})
+
+it('parses track_file_missing and insufficient_memory as structured CoreClientErrors', async () => {
+  for (const code of ['track_file_missing', 'insufficient_memory'] as const) {
+    const post: CorePostFn = async (_url, body) => {
+      const req = JSON.parse(body)
+      if (req.operation === 'core.hello') {
+        return {
+          ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+          body: JSON.stringify({
+            ok: true,
+            data: {
+              protocolVersion: 1, engineId: 'engine', libraryId: 'library', label: 'Core',
+              capabilities: ['catalog.read', 'session.read', 'playback.control', 'queue.write'],
+              ready: true,
+            },
+          }),
+        }
+      }
+      return {
+        ok: true, status: 200, statusText: 'OK', errorKind: 'ok',
+        body: JSON.stringify({ ok: false, error: { code } }),
+      }
+    }
+    const client = createPwaCoreClient(profile, post)
+    await expect(client.execute({
+      operation: 'playback.control', action: 'play', trackId: 't1', commandId: 'c1', expectedRevision: 0,
+    })).rejects.toMatchObject({ code })
+  }
+})

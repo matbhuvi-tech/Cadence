@@ -387,6 +387,41 @@ fn renderer_loss_or_external_takeover_never_triggers_play_retries() {
 }
 
 #[test]
+fn idle_explicit_play_and_play_selection_recover_after_renderer_failure() {
+    for use_selection in [false, true] {
+        let (owner, fake) = fixture();
+        queue(&owner);
+        let run = play(&owner, &fake);
+        assert!(owner.on_renderer_event(RendererEvent::Failed(run)).unwrap());
+        assert_eq!(request(&owner, json!({"operation":"core.hello"}))["data"]["ready"], false);
+        assert_eq!(
+            mutate(&owner, "resume-blocked", json!({"operation":"playback.control","action":"resume"}))["error"]["code"],
+            "not_ready"
+        );
+        let recover = if use_selection {
+            mutate(
+                &owner,
+                "recover-selection",
+                json!({
+                    "operation": "playback.control",
+                    "action": "play_selection",
+                    "entries": [{"entryId": "rec-1", "trackId": "song-b"}]
+                }),
+            )
+        } else {
+            mutate(
+                &owner,
+                "recover-play",
+                json!({"operation":"playback.control","action":"play","trackId":"song-b"}),
+            )
+        };
+        assert_eq!(recover["ok"], true, "{recover}");
+        assert_eq!(recover["data"]["playback"]["activity"], "loading");
+        assert_eq!(request(&owner, json!({"operation":"core.hello"}))["data"]["ready"], true);
+    }
+}
+
+#[test]
 fn paused_renderer_loss_and_takeover_remain_correlated_including_after_seek() {
     for seek in [false, true] {
         for takeover in [false, true] {

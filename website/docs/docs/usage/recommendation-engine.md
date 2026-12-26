@@ -11,8 +11,54 @@ Cadence playback works completely without the Recommendation Engine. When enable
 - **Natural-language & voice search (*Ask for music*):** Type or use push-to-talk voice requests in Tamil, English, or mixed Tamil/English. Recordings (up to 15 seconds, mono 16 kHz PCM) are transcribed locally with Whisper `large-v3` and discarded after processing. Optional local Ollama (`qwen2.5:7b`) improves intent parsing for complex natural-language requests.
 - **Structured filtering, rediscovery & timed mixes:** Filter by exact title, film, composer, required singers, duet status, and original year range, rediscover neglected tracks when history is available, or build duration-bounded listening mixes.
 - **Acoustic *More Like This* & passage similarity:** Open **More Like This** from any seed track on Desktop (side panel) or Mobile Remote (sheet). Combines **MERT** (`m-a-p/MERT-v1-95M`), **CLAP** (`laion/larger_clap_music`), and optional **Essentia** descriptors (tempo, onset rate, key/mode, timbre, and vocal/instrumental passage boundaries).
-- **Recording deduplication & preferred DSD editions:** Duplicate editions and queued recordings are excluded from results. When both an original WAV and a verified **PGGB DSD** conversion exist and are playable, Cadence prefers the DSD edition automatically at preview time and falls back to WAV when DSD is unavailable.
+- **Recording deduplication & preferred DSD editions:** Duplicate editions and queued recordings are excluded from results. When both an original WAV and a verified corresponding **DSD** edition exist and are playable, Cadence prefers the DSD edition automatically at preview time and falls back to WAV when DSD is unavailable.
 - **Preview-first queue safety:** Every suggestion returns ranked Playback Engine track IDs with transparent reasons and catalogue freshness. Nothing mutates your queue automatically — only an explicit **Add to queue** (or **Replace**) submits revision-checked IDs to the Playback Engine. Once submitted, playback continues even if Windows sleeps or your phone disconnects.
+
+## From a request to a listening session
+
+The Recommendation Engine helps you find music **already in your Cadence library**. It uses a copy of the catalogue and available listening history; the Playback Engine remains responsible for the library, queue, and playback.
+
+1. Connect the optional Recommendation Engine and open **Ask for music** on Desktop or Mobile Remote. Type a request, or use the microphone when the Voice Search pack is installed. Ask for a composer, singers, a decade, or a listening duration.
+2. For voice, start a recording and finish within 15 seconds. Cadence transcribes it locally and lets you check and correct the text before searching. Tamil, English, and mixed requests are supported, but names and interpretation can still be wrong.
+3. Review the interpreted request, suggestions, and their reasons. Explicit filters stay in force; incomplete catalogue data can make a valid track difficult to find. A timed mix can be shorter than requested when suitable tracks or known durations are unavailable.
+4. Choose **Add to queue** or **Replace** when the preview is right for you. The Playback Engine checks the submitted track IDs and queue revision. It continues to own playback after the request, even if the Recommendation Engine or controller disconnects.
+
+To start from a track instead, open **More Like This**. When acoustic analysis is available, Cadence can compare how tracks sound; otherwise it can use catalogue details such as shared credits and era. Indexing takes time, so recently added or updated music may not appear immediately.
+
+Voice is an alternative way to express a music request, not a requirement for controlling playback. You can type, browse the library, or use the normal playback and queue controls instead.
+
+## How recommendations are made
+
+Cadence combines several kinds of evidence:
+
+- **Catalogue facts:** Titles, films, composers, singers, years, and other available fields help resolve a request and enforce its filters. Alias and transliteration handling help match different spellings.
+- **Listening and feedback:** Where history and explicit feedback are available, signals such as favourites, replays, skips, and time since last play can inform ranking or rediscovery. Missing history is not proof that a track has never been played.
+- **Sound:** Optional audio analysis compares indexed tracks for *More Like This*. A result based on metadata alone is identified as such.
+- **Your choices:** Results are a preview, and strict constraints are not silently dropped to fill a list. The queue changes only when you choose an action.
+
+| Component | Role | If unavailable |
+| :--- | :--- | :--- |
+| **Rules and catalogue index** | Interpret supported requests and rank using known metadata and history. | The Recommendation Engine needs a synced catalogue to return library results. |
+| **Whisper large-v3** | Transcribes voice locally through faster-whisper. | Type your request; the rest of Cadence remains available. |
+| **Qwen 2.5 7B via Ollama** | Optional local interpretation fallback for complex requests and source-backed credit review. | Supported rule-based searches and other enrichment providers can still work. |
+| **MERT and CLAP** | Produce complementary acoustic representations for similarity. | Similarity can fall back to catalogue metadata. |
+| **Essentia** | Adds audio descriptors and optional vocal/instrumental passage analysis. | Its additional analysis is unavailable; other installed capabilities remain separate. |
+
+The guided installer offers these as separate packs. Downloads require an internet connection, but ordinary voice transcription and model inference run locally after setup. Availability and quality depend on the installed packs, indexed material, and your hardware.
+
+## How it helps catalogue enrichment
+
+Better catalogue information makes recommendations more useful: reliable titles, singers, composers, film associations, and years help Cadence find and explain relevant matches. Enrichment and recommendations are separate processes. The Playback Engine manages enrichment and the authoritative catalogue; a later idle sync makes updated catalogue data available to the Recommendation Engine.
+
+The optional Qwen model can also assist with **soundtrack track-artist credit review** when conventional matching and Wikimedia review have not resolved a credit. Cadence supplies bounded track and album details with explicit source evidence. The model selects a supplied evidence row or abstains; Cadence validates the selection and retains the source. Depending on the evidence and existing safeguards, a result may become a catalogue overlay or a proposal for review. Writing changes to audio-file tags remains a separate, user-approved action.
+
+Online providers used for enrichment are separate from local recommendation inference and may receive the relevant lookup information. An unavailable Recommendation Engine or Qwen model does not disable the Playback Engine's other enrichment paths, although a credit that needs model assistance may remain unresolved.
+
+## Cadence without the Recommendation Engine
+
+The Recommendation Engine is entirely optional. You can install and use the Playback Engine, Desktop, and Mobile Remote without installing, pairing, or starting it. Browsing the catalogue, ordinary search, managing the queue, choosing an output, playback, and the Playback Engine's other enrichment paths remain available. Existing queues stay under Playback Engine control.
+
+Without the service, **Ask for music**, its voice requests, and Recommendation Engine *More Like This* previews are unavailable, as is its optional Qwen credit assistance. Installing the service also does not require installing every model: typed, rule-based requests can work without voice or acoustic packs. Audio export for acoustic indexing is a separate opt-in.
 
 ## How to install (Windows)
 
@@ -95,6 +141,6 @@ Catalogue and history sync run whenever `CADENCE_REC_URL` and `CADENCE_REC_INGES
 - **Frozen similarity blend:** When acoustic features are indexed, **song similarity** weights **45% MERT, 30% Essentia, 25% CLAP**, and **passage similarity** weights **50% MERT, 40% Essentia, 10% CLAP**.
 - **Metadata-only fallback:** If a seed track does not yet have acoustic vectors (or acoustic packs are not installed), previews fall back clearly to metadata-based ranking without claiming acoustic evidence.
 - **Strict filters win:** Explicit constraints (composer, required singers, duet, year range, exclusions) are never silently relaxed. When matches run out, Cadence returns a shorter or empty list rather than violating your filters.
-- **DSD preference at runtime:** Acoustic analysis never weights audio formats. When previewing a matched recording that has both a WAV and a verified PGGB DSD edition, Cadence selects the playable DSD track ID automatically and falls back to WAV if DSD is unavailable or unsupported.
+- **DSD preference at runtime:** Acoustic analysis never weights audio formats. When previewing a matched recording that has both a WAV and a verified corresponding DSD edition, Cadence selects the playable DSD track ID automatically and falls back to WAV if DSD is unavailable or unsupported.
 
 For ownership boundaries, idle-only transport gates, GPU scheduling, staging quotas, and API contracts, see [Recommendation Engine Architecture](/docs/architecture/recommendation-engine).

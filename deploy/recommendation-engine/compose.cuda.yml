@@ -1,0 +1,5 @@
+services:
+  recommendation:
+    image: cadence-recommendation:cuda-local
+    gpus: all
+    command: ["--data-dir", "/data"]

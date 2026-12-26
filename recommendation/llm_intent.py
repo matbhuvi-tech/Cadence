@@ -356,7 +356,8 @@ def make_ollama_parser(model, base_url="http://127.0.0.1:11434", timeout=DEFAULT
         payload = json.dumps({
             "model": model,
             "stream": False,
-            "keep_alive": "30m",
+            "think": False,
+            "keep_alive": "5m",
             "format": INTENT_SCHEMA,
             "options": {"temperature": 0},
             "messages": [

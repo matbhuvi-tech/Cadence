@@ -45,9 +45,9 @@ For a fresh run from `recommendation/`, choose an unused integer and keep playba
 & ".venv\Scripts\python.exe" -m unittest test_listening_set test_phase5 test_preview test_phase4
 ```
 
-### Runtime only — prefer PGGB DSD when constructing the queue
+### Runtime only — prefer DSD when constructing the queue
 
-Milestone 1 uses the existing 5,135 ready files unchanged. No DSD inventory, decoding, embedding, or PGGB mapping is required for the pilot. Rank each recording once without format weighting. At runtime, after ranking and before queue confirmation, resolve each recording against the current prepared catalogue. When the original WAV and its verified PGGB DSD conversion are both playable, preview and queue the DSD track ID. A newly linked conversion needs no reanalysis. Keep both files independently selectable in the catalogue.
+Milestone 1 uses the existing 5,135 ready files unchanged. No DSD inventory, decoding, embedding, or edition mapping is required for the pilot. Rank each recording once without format weighting. At runtime, after ranking and before queue confirmation, resolve each recording against the current prepared catalogue. When the original WAV and its verified corresponding DSD edition are both playable, preview and queue the DSD track ID. A newly linked conversion needs no reanalysis. Keep both files independently selectable in the catalogue.
 
 - Link conversions using verified source provenance or a confirmed mapping. Matching titles alone are insufficient. Keep the analysis source separate from the playback ID so a WAV embedding can recommend its DSD counterpart even when only the WAV was analysed. Verify timing alignment before transferring passage timestamps.
 - Apply seed, queue and recent-play exclusions across both versions. If WAV is already queued, skip the pair and leave the existing queue untouched.
@@ -66,7 +66,7 @@ Build a read-only reconciliation report in the Windows recommendation project. U
 
 1. Inspect the existing Core export and track ID projection in `core_runtime/rec_sync.rs` and `core_runtime/mod.rs`. Use a verified export if available. Otherwise extend the guarded export with a versioned digest of the path relative to the configured Tamil root, using identical separator and Unicode rules on both ends. Keep absolute paths private. Include library, generation, revision, public track ID, availability, edition format and any established recording link.
 2. Join unique keys and check duration and available source revision evidence. Flag collisions, moved files and conflicting evidence for review. Reuse verified mappings across unchanged revisions. Invalidate stale links on rescan. Album, title and duration alone stay provisional.
-3. Preserve separate playable IDs for each edition. Test the Aayitha Ezhuthu reissue, distinct vocal versions, a compilation, a moved track and a verified PGGB pair. Record one status per source and account for all 5,135. Only verified, available IDs qualify for audio previews. Require one real seed with five verified follow-ups for the first end-to-end demo. Report remaining gaps explicitly.
+3. Preserve separate playable IDs for each edition. Test the Aayitha Ezhuthu reissue, distinct vocal versions, a compilation, a moved track and a verified WAV/DSD pair. Record one status per source and account for all 5,135. Only verified, available IDs qualify for audio previews. Require one real seed with five verified follow-ups for the first end-to-end demo. Report remaining gaps explicitly.
 
 ### 2B — Build and verify the Windows index
 
@@ -79,7 +79,7 @@ Build a versioned index offline. Store a proposed 100 ranked candidates per seed
 Pass an explicit More Like This request through `recommendation/server.py`, `intent.py` and `engine.py`. Use the existing authenticated query route and keep ordinary text and voice requests working. The current default is metadata only. Preserve the approved audio order without a second hybrid weighting pass.
 
 - Accept a pinned seed ID, catalogue identity, excluded queue IDs and limit. Resolve the seed to its recording even when the current track is DSD. Filter the seed, alternate editions, queued groups, unavailable tracks and explicit exclusions. Refill from the ranked candidates.
-- Resolve the preferred playable edition at runtime using the PGGB rules above. Return ordered public IDs, title, album, format, supported reasons, catalogue freshness and ranking source. If output support is unknown, require confirmation before claiming compatibility.
+- Resolve the preferred playable edition at runtime using the edition selection rules above. Return ordered public IDs, title, album, format, supported reasons, catalogue freshness and ranking source. If output support is unknown, require confirmation before claiming compatibility.
 - For missing coverage, offer clearly labelled metadata suggestions or a shorter list. Fail closed on a library mismatch. Test stale revisions, empty results, repeated requests and Windows unavailability. No preview request may mutate the queue.
 
 ## Milestone 3 — More like this

@@ -217,6 +217,25 @@ it('keeps Core connected and shows an actionable error on renderer_not_selected'
   expect(result.current.getLastCommandError()).toMatch(/No UPnP renderer is selected/i)
 })
 
+it('keeps Core connected on track_file_missing and insufficient_memory', async () => {
+  const { client, result } = setup()
+  await waitFor(() => expect(result.current.isConnected).toBe(true))
+
+  client.execute.mockRejectedValueOnce(new CoreClientError('track_file_missing'))
+  await act(async () => {
+    expect(await result.current.playTrack('same-track')).toBe(false)
+  })
+  expect(result.current.isConnected).toBe(true)
+  expect(result.current.error).toMatch(/not found in storage/i)
+
+  client.execute.mockRejectedValueOnce(new CoreClientError('insufficient_memory'))
+  await act(async () => {
+    expect(await result.current.playTrack('same-track')).toBe(false)
+  })
+  expect(result.current.isConnected).toBe(true)
+  expect(result.current.error).toMatch(/locked-RAM headroom/i)
+})
+
 it('auto-bootstraps same-origin Cadence Core in browser mode when no saved profile exists', async () => {
   localStorage.clear()
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(

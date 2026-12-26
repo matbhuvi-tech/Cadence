@@ -1543,6 +1543,8 @@ export function useRemoteSocket() {
               err instanceof CoreClientError &&
               (err.code === 'takeover_required' ||
                 err.code === 'not_ready' ||
+                err.code === 'track_file_missing' ||
+                err.code === 'insufficient_memory' ||
                 err.code === 'not_found' ||
                 err.code === 'renderer_not_selected' ||
                 err.code === 'deferred_until_idle' ||

@@ -73,7 +73,7 @@ test('CadenceSettingsModal renders Playback Engine tab cleanly on This PC by def
   assert.match(html, /Connect to Cadence Core/)
 })
 
-test('CadenceSettingsModal renders Recommendation Engine tab with IP input and no query token', () => {
+test('CadenceSettingsModal renders Recommendation Engine tab with IP and optional query token', () => {
   const html = renderToStaticMarkup(
     createElement(CadenceSettingsModal, {
       isOpen: true,
@@ -88,8 +88,8 @@ test('CadenceSettingsModal renders Recommendation Engine tab with IP input and n
   const recPanel = html.split(/role="tabpanel"[^>]*aria-labelledby="[^"]*-tab-recommendation"/)[1]?.split(/role="tabpanel"/)[0] ?? html
   assert.match(recPanel, /Recommendation Engine IP address/)
   assert.match(recPanel, /Save &amp; Test Connection/)
-  assert.doesNotMatch(recPanel, /type="password"/i)
-  assert.doesNotMatch(recPanel, /query token/i)
+  assert.match(recPanel, /type="password"/i)
+  assert.match(recPanel, /query token/i)
   assert.doesNotMatch(recPanel, /secure key/i)
 })
 
