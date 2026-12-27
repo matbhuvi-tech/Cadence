@@ -125,6 +125,14 @@ public class CadenceWebViewClient extends BridgeWebViewClient {
                 if (cacheControl != null) {
                     headers.put("Cache-Control", cacheControl);
                 }
+                String etag = resp.header("ETag");
+                if (etag != null) {
+                    headers.put("ETag", etag);
+                }
+                String vary = resp.header("Vary");
+                if (vary != null) {
+                    headers.put("Vary", vary);
+                }
 
                 byte[] bytes = new byte[0];
                 ResponseBody body = resp.body();

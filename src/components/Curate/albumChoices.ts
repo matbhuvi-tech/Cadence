@@ -27,6 +27,7 @@ export type Choice = {
   value: string
   options: Partial<Record<Provider, string>>
   explicit: boolean
+  manual?: boolean
   citation?: string
 }
 type Archive = {
@@ -89,6 +90,7 @@ export function albumChoices(
       original: releaseValues.get(names[key]) ?? String(f.local ?? ''),
       value: String(f.selected ?? ''),
       explicit: !!f.userOverridden,
+      manual: Boolean(f.userOverridden && f.source === 'manual_override'),
       options: {
         local: String(f.local ?? ''),
         apple: clean(f.apple) || clean(cached?.provider === 'apple' ? candidate : previous) || clean(previous),
@@ -121,15 +123,17 @@ export function albumChoices(
           : (hit?.proposedArtist ?? hit?.artist)
       const conflict = (provider: string) =>
         t.providerDecisions?.some((d) => d.mapping?.provider === provider && d.mapping.status === 'conflicted')
+      const explicit =
+        !!(t.userOverridden && !t.selectedOverrides?.length) ||
+        !!t.selectedOverrides?.includes(title ? 'matchedTitle' : 'matchedArtists')
       choices.push({
         key,
         trackId: id,
         label: title ? 'Track title' : 'Track artist',
         original: trackValues.get(id + '/' + (title ? 'track_title' : 'track_artist')) ?? original,
         value: (title ? t.matchedTitle : t.matchedArtists) ?? original,
-        explicit:
-          !!(t.userOverridden && !t.selectedOverrides?.length) ||
-          !!t.selectedOverrides?.includes(title ? 'matchedTitle' : 'matchedArtists'),
+        explicit,
+        manual: Boolean(explicit && t.source === 'manual_override'),
         citation: title ? undefined : wiki?.sourceUrl,
         options: {
           local: original,
@@ -151,10 +155,10 @@ export function albumChoices(
   return choices
 }
 
-export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider | 'manual', manual?: string) {
+export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider | 'cadence' | 'manual', manual?: string) {
   const next = { ...album }
   const source =
-    provider === 'local'
+    provider === 'local' || provider === 'cadence'
       ? 'local_fallback'
       : provider === 'manual'
         ? 'manual_override'
@@ -163,22 +167,34 @@ export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider |
           : 'single_provider_match'
   const edits = new Map<string, { title?: string; artists?: string }>()
   for (const row of rows) {
-    const v = provider === 'manual' ? manual?.trim() : row.options[provider]
-    if (
-      !v ||
-      (provider !== 'local' && provider !== 'manual' && rows.length > 1 && (row.explicit || v === row.original))
-    )
-      continue
+    const v =
+      provider === 'cadence'
+        ? row.original
+        : provider === 'manual'
+          ? manual?.trim()
+          : row.options[provider]
+    if (provider !== 'cadence' && !v) continue
+    if (provider === 'cadence' && rows.length > 1 && row.manual) continue
+    const isBulkProvider =
+      provider !== 'cadence' && provider !== 'local' && provider !== 'manual' && rows.length > 1
+    if (isBulkProvider && (row.manual || (v === row.value && v === row.original))) continue
     const key = row.key
     if (key === 'title' || key === 'artists') {
-      if (row.trackId) edits.set(row.trackId, { ...edits.get(row.trackId), [key]: v })
+      if (row.trackId) edits.set(row.trackId, { ...edits.get(row.trackId), [key]: v ?? '' })
     } else {
-      if (key === 'year' && !/^[1-9]\d{3}$/.test(v)) continue
+      if (provider !== 'cadence' && key === 'year' && !/^[1-9]\d{3}$/.test(v ?? '')) continue
+      const isRevertToOriginal =
+        provider === 'cadence' || (provider !== 'manual' && v === row.original)
       Object.assign(next, {
         [key]: {
           ...album[key],
-          selected: key === 'year' ? Number(v) : v,
-          userOverridden: true,
+          selected:
+            key === 'year'
+              ? /^[1-9]\d{3}$/.test(v ?? '')
+                ? Number(v)
+                : undefined
+              : (v ?? ''),
+          userOverridden: !isRevertToOriginal,
           requiresHumanReview: false,
           source,
         },

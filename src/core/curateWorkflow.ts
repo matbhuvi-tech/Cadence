@@ -46,15 +46,33 @@ export function resolveAlbumSelectionDraftState(
 export function applyAcceptedSuggestionsToDraft(
   draft: CurateDraft, proposal: CurateDraft | undefined,
   fallback: Partial<Record<keyof CurateDraft['fields'], string | number | undefined>>,
+  options?: {
+    overwriteProviderChoices?: boolean
+    localValues?: Partial<Record<keyof CurateDraft['fields'], string | number | undefined>>
+  },
 ): CurateDraft {
+  const overwriteProviderChoices = Boolean(options?.overwriteProviderChoices)
   const fields = { ...draft.fields }
   for (const key of Object.keys(fields) as (keyof typeof fields)[]) {
     const current = fields[key]
-    if (current.userOverridden) continue
+    if (
+      overwriteProviderChoices
+        ? current.userOverridden && current.source === 'manual_override'
+        : current.userOverridden
+    ) continue
     const candidate = proposal?.fields[key]
     const selected = candidate?.selected === current.selected ? fallback[key] : candidate?.selected ?? fallback[key]
     if (!selected || selected === current.selected) continue
-    fields[key] = { ...current, ...candidate, selected, userOverridden: true, requiresHumanReview: false }
+    const localValue = options?.localValues?.[key]
+    fields[key] = {
+      ...current,
+      ...candidate,
+      selected,
+      userOverridden: overwriteProviderChoices
+        ? localValue === undefined || selected !== localValue
+        : true,
+      requiresHumanReview: false,
+    }
   }
   const proposals = new Map(proposal?.tracks.map(track => [track.trackId, track]))
   const tracks = draft.tracks.map(track => {
@@ -63,7 +81,10 @@ export function applyAcceptedSuggestionsToDraft(
     const changes = {} as Partial<typeof track>
     const overrides = new Set(track.selectedOverrides)
     for (const key of ['matchedTitle', 'matchedArtists', 'originalAlbum', 'originalYear'] as const) {
-      if (overrides.has(key) || !candidate[key] || track[key] === candidate[key]) continue
+      const skipLocked = overwriteProviderChoices
+        ? overrides.has(key) && track.source === 'manual_override'
+        : overrides.has(key)
+      if (skipLocked || !candidate[key] || track[key] === candidate[key]) continue
       Object.assign(changes, { [key]: candidate[key] })
       overrides.add(key)
     }

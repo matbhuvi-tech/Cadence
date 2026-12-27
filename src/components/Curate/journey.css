@@ -5,7 +5,7 @@
   line-height: 1.55;
 }
 .journey main {
-  padding-bottom: 104px;
+  padding-bottom: 112px;
 }
 .album-review-shell {
   container-type: inline-size;
@@ -18,59 +18,89 @@
 }
 @container (inline-size >= 760px) {
   .album-review-grid {
-    grid-template-columns: 224px minmax(0, 1fr);
-    gap: 2rem;
+    grid-template-columns: 248px minmax(0, 1fr);
+    gap: 2.25rem;
   }
   .album-review-art {
     grid-column: 1;
     position: sticky;
     top: 1.25rem;
   }
-  .album-review-details {
-    grid-column: 2;
-  }
-  .album-review-tracks {
+  .album-review-main {
     grid-column: 2;
   }
 }
-@container (inline-size >= 1080px) {
-  .album-review-grid {
-    grid-template-columns: 248px minmax(0, 1.08fr) minmax(0, 0.92fr);
-    gap: 2rem;
-  }
-  .album-review-art {
-    grid-column: 1;
-    position: sticky;
-    top: 1.25rem;
-  }
-  .album-review-details {
-    grid-column: 2;
-  }
-  .album-review-tracks {
-    grid-column: 3;
-    grid-column-start: 3;
-  }
+.album-review-source-strip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: #141518;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+.album-review-diff-chip {
+  color: #f7d56b;
+  font-weight: 500;
+}
+.album-review-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  margin-top: 1.5rem;
+  padding: 12px 16px;
+  background: #101113;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0;
+}
+.journey button.compare-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #d4d4d8;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.journey button.compare-cell:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f4f4f5;
+}
+.journey button.compare-cell-selected,
+.journey button.compare-cell-selected:hover:not(:disabled) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid #e6c257;
+  background: rgba(230, 194, 87, 0.12);
+  color: #f4f1ea;
+  font-size: 13px;
+  line-height: 1.35;
 }
 .album-art-canvas {
   aspect-ratio: 1 / 1;
   width: 100%;
   padding: 14px;
-  border-radius: 14px;
-  background: linear-gradient(145deg, #212328 0%, #141518 100%);
+  border-radius: 10px;
+  background: #141518;
   border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.45),
-    0 14px 30px rgba(0, 0, 0, 0.45);
 }
 .album-art-canvas-inner {
   width: 100%;
   height: 100%;
-  border-radius: 8px;
+  border-radius: 6px;
   overflow: hidden;
-  box-shadow:
-    0 6px 18px rgba(0, 0, 0, 0.6),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 .journey button,
 .journey input,
@@ -104,21 +134,21 @@
   color: #f7d56b;
 }
 .journey button.source-chip {
-  padding: 6px 12px;
-  border-radius: 9999px;
+  padding: 5px 10px;
+  border-radius: 7px;
   font-size: 13px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: #f4f4f5;
+  background: transparent;
+  border: 1px solid transparent;
+  color: #b4b4bc;
 }
 .journey button.source-chip:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(230, 194, 87, 0.5);
-  color: #f7d56b;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f4f4f5;
 }
 .journey button.source-chip[aria-pressed='true'] {
-  background: rgba(230, 194, 87, 0.18);
-  border-color: #e6c257;
+  background: rgba(230, 194, 87, 0.14);
+  border-color: rgba(230, 194, 87, 0.55);
   color: #f7d56b;
 }
 .journey input,

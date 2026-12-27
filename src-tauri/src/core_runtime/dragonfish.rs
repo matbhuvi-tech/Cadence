@@ -37,9 +37,10 @@ use super::renderer_discovery::{
 };
 use super::upnp_session::{
     apply_reconcile_probe_to_runtime, inspect_rs130_description, load_or_seed_renderer_profiles,
-    load_track_media_meta, query_renderer_state, validate_advertised_lan_ip, ActiveMediaSession,
-    CoreMediaServer, CorePacerConfig, RendererPacerProfileFile, RendererPacingValues,
-    Rs130DeviceDescriptor, TrackMediaMeta, UpnpBridgeRenderer,
+    load_track_media_meta, query_renderer_state, send_simple_avtransport_action,
+    validate_advertised_lan_ip, ActiveMediaSession, CoreMediaServer, CorePacerConfig,
+    RendererPacerProfileFile, RendererPacingValues, Rs130DeviceDescriptor, TrackMediaMeta,
+    TransportReport, UpnpBridgeRenderer,
 };
 use super::{
     AsyncDiscoveryTask, DiscoveryRequestKind, HeadlessConfig, HeadlessCoreRuntime, MemoryLocker,
@@ -2780,8 +2781,8 @@ fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
             } else {
                 idle_probe_failures = 0;
             }
-            if let Ok(mut rt) = runtime.lock() {
-                let _ = apply_reconcile_probe_to_runtime(
+            let report = if let Ok(mut rt) = runtime.lock() {
+                apply_reconcile_probe_to_runtime(
                     &mut rt,
                     &active_session,
                     &paused_flag,
@@ -2789,7 +2790,12 @@ fn run_reconcile_loop<P: PlatformProbe, L: MemoryLocker>(
                     session.as_ref(),
                     probe_result,
                     &mut consecutive_failures,
-                );
+                )
+            } else {
+                TransportReport::Steady
+            };
+            if matches!(report, TransportReport::PausedTimeout) {
+                let _ = send_simple_avtransport_action(control_url, "Stop", "");
             }
         } else {
             consecutive_failures = 0;

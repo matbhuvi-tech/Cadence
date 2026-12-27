@@ -134,6 +134,7 @@ export interface DbRelease {
   genreTags?: string | null;
   frontCoverUrl?: string | null;
   backdropUrl?: string | null;
+  hasCoverArt?: boolean;
   isCompilation: boolean;
   isFavorite?: boolean;
   masterAlbumId?: string | null;

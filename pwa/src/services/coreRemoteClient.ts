@@ -52,6 +52,20 @@ export interface CoreFolderScanStatus {
   deferred: boolean;
 }
 
+export interface CoreArtworkChange {
+  offset: number;
+  kind: string;
+  id: string;
+}
+
+export interface CoreArtworkChangesPage {
+  databaseId: string;
+  lowWater: number;
+  highWater: number;
+  gap: boolean;
+  changes: CoreArtworkChange[];
+}
+
 export const CORE_PROTOCOL_VERSION = 1;
 export const CORE_MAX_MESSAGE_BYTES = 1048576;
 const REQUIRED_CAPABILITIES = [
@@ -555,6 +569,8 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
       release: DbRelease;
       formats: Set<string>;
       tracks: DbTrack[];
+      sawCoverArtTrue: boolean;
+      sawCoverArtFalse: boolean;
     }
   >();
 
@@ -592,12 +608,16 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
         },
         formats: new Set([displayFmt]),
         tracks: [],
+        sawCoverArtTrue: ct.hasCoverArt === true,
+        sawCoverArtFalse: ct.hasCoverArt === false,
       };
       releaseMap.set(releaseId, bucket);
     } else {
       if (isDsd) bucket.release.hasDsd = true;
       if (isHighRes) bucket.release.hasHighRes = true;
       if (isFlac) bucket.release.hasFlac = true;
+      if (ct.hasCoverArt === true) bucket.sawCoverArtTrue = true;
+      else if (ct.hasCoverArt === false) bucket.sawCoverArtFalse = true;
       bucket.formats.add(displayFmt);
       if (!bucket.release.releaseYear && ct.releaseYear) {
         bucket.release.releaseYear = ct.releaseYear;
@@ -633,6 +653,11 @@ export function projectCoreCatalogToReleases(tracks: readonly CoreCatalogTrack[]
   const tracksByRelease = new Map<string, DbTrack[]>();
   for (const [id, entry] of releaseMap.entries()) {
     entry.release.formats = Array.from(entry.formats);
+    if (entry.sawCoverArtTrue) {
+      entry.release.hasCoverArt = true;
+    } else if (entry.sawCoverArtFalse) {
+      entry.release.hasCoverArt = false;
+    }
     entry.tracks.sort(
       (a, b) => (a.discNumber ?? 1) - (b.discNumber ?? 1) || (a.trackNumber ?? 0) - (b.trackNumber ?? 0)
     );
@@ -789,6 +814,7 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
     // Engines without the v2 output-list/scan or pacing operations reject these requests as invalid payloads.
     if ((payload.operation === 'outputs.list' ||
       payload.operation === 'outputs.scan' ||
+      payload.operation === 'artwork.changes' ||
       payload.operation === 'renderer.pacing.get' ||
       payload.operation === 'renderer.pacing.save') &&
         (code === 'invalid_payload' || code === 'incompatible_protocol')) {
@@ -1095,6 +1121,25 @@ export function createPwaCoreClient(profile: ServerProfile, postJson?: CorePostF
       return parseCoreFolderScanStatus(raw);
     },
 
+    async fetchArtworkChanges(input: {
+      databaseId: string | null;
+      after: number;
+      limit?: number;
+    }): Promise<CoreArtworkChangesPage> {
+      const hello = await ensureHello(false);
+      if (!hello.capabilities.includes('artwork.changes')) {
+        throw new CoreClientError('unsupported_capability');
+      }
+      const raw = await requestCore({
+        protocolVersion: 2,
+        operation: 'artwork.changes',
+        databaseId: input.databaseId,
+        after: input.after,
+        limit: input.limit ?? 256,
+      });
+      return parseCoreArtworkChangesPage(raw);
+    },
+
     async getRendererPacing(rendererId: string): Promise<CoreRendererPacingSettings> {
       await ensureHello(false);
       const raw = await requestCore({
@@ -1216,4 +1261,33 @@ function parseCoreFolderScanStatus(raw: unknown): CoreFolderScanStatus {
     errors: Array.isArray(obj.errors) ? obj.errors.filter((e): e is string => typeof e === 'string') : [],
     deferred: Boolean(obj.deferred),
   };
+}
+
+function parseCoreArtworkChangesPage(raw: unknown): CoreArtworkChangesPage {
+  const obj = assertRecord(raw);
+  const databaseId = nonEmptyString(obj.databaseId);
+  const lowWater =
+    typeof obj.lowWater === 'number' && Number.isSafeInteger(obj.lowWater) && obj.lowWater >= 0
+      ? obj.lowWater
+      : 0;
+  const highWater =
+    typeof obj.highWater === 'number' && Number.isSafeInteger(obj.highWater) && obj.highWater >= 0
+      ? obj.highWater
+      : 0;
+  const gap = Boolean(obj.gap);
+  if (!Array.isArray(obj.changes)) {
+    throw new CoreClientError('invalid_payload');
+  }
+  const changes: CoreArtworkChange[] = obj.changes.map((item) => {
+    const c = assertRecord(item);
+    if (typeof c.offset !== 'number' || !Number.isSafeInteger(c.offset) || c.offset < 0) {
+      throw new CoreClientError('invalid_payload');
+    }
+    return {
+      offset: c.offset,
+      kind: nonEmptyString(c.kind),
+      id: nonEmptyString(c.id),
+    };
+  });
+  return { databaseId, lowWater, highWater, gap, changes };
 }

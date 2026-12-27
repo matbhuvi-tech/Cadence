@@ -1684,10 +1684,13 @@ pub(crate) fn discover_rs130_device(
     None
 }
 
+pub(crate) const STALE_PAUSE_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Clone, Debug)]
 pub(crate) struct PlaybackClockState {
     pub(crate) base_position_secs: f64,
     pub(crate) playing_since: Option<Instant>,
+    pub(crate) paused_since: Option<Instant>,
     pub(crate) last_seek_at: Option<Instant>,
     pub(crate) duration_secs: f64,
 }
@@ -1698,6 +1701,7 @@ impl PlaybackClockState {
         Self {
             base_position_secs: 0.0,
             playing_since: None,
+            paused_since: None,
             last_seek_at: None,
             duration_secs: duration_secs.max(0.0),
         }
@@ -1735,10 +1739,12 @@ impl PlaybackClockState {
         };
         self.base_position_secs = chosen;
         self.playing_since = None;
+        self.paused_since.get_or_insert_with(Instant::now);
         chosen
     }
 
     fn mark_resumed(&mut self) {
+        self.paused_since = None;
         if self.playing_since.is_none() {
             self.playing_since = Some(Instant::now());
         }
@@ -1747,10 +1753,16 @@ impl PlaybackClockState {
     fn mark_seek(&mut self, pos_secs: f64, is_paused: bool) {
         self.base_position_secs = Self::clamp_pos(self.duration_secs, pos_secs);
         self.playing_since = if is_paused { None } else { Some(Instant::now()) };
+        self.paused_since = if is_paused { Some(Instant::now()) } else { None };
         self.last_seek_at = Some(Instant::now());
     }
 
+    fn paused_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.paused_since.map(|t| now.saturating_duration_since(t))
+    }
+
     fn effective_playing_position(&mut self, reported_pos: Option<f64>) -> f64 {
+        self.paused_since = None;
         let current = self.current_position();
         let within_seek_settle = self
             .last_seek_at
@@ -1798,6 +1810,13 @@ impl ActiveMediaSession {
             .lock()
             .map(|mut c| c.mark_paused(reported_pos))
             .unwrap_or(0.0)
+    }
+
+    pub(crate) fn paused_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.playback_clock
+            .lock()
+            .ok()
+            .and_then(|c| c.paused_elapsed(now))
     }
 
     pub(crate) fn mark_resumed(&self) {
@@ -2192,6 +2211,7 @@ pub enum TransportReport {
     ExternalActive,
     StartedPlaying,
     Paused,
+    PausedTimeout,
     Steady,
     CompletedAndAdvanced,
     ExternalTakeover,
@@ -2325,6 +2345,7 @@ impl Renderer for UpnpBridgeRenderer {
                     playback_clock: Mutex::new(PlaybackClockState {
                         base_position_secs: 0.0,
                         playing_since: None,
+                        paused_since: None,
                         last_seek_at: None,
                         duration_secs: meta.duration_secs.max(0.0),
                     }),
@@ -2535,7 +2556,7 @@ impl<P: PlatformProbe, L: MemoryLocker> UpnpSessionRuntime<P, L> {
             .and_then(|g| g.clone());
         let probe_result = query_renderer_state(&self.device.control_url);
         let paused_flag = self.media_server.paused_flag_arc();
-        Ok(apply_reconcile_probe_to_runtime(
+        let report = apply_reconcile_probe_to_runtime(
             &mut self.inner,
             &self.media_server.active_session,
             &paused_flag,
@@ -2543,7 +2564,11 @@ impl<P: PlatformProbe, L: MemoryLocker> UpnpSessionRuntime<P, L> {
             active.as_ref(),
             probe_result,
             &mut self.consecutive_failures,
-        ))
+        );
+        if matches!(report, TransportReport::PausedTimeout) {
+            let _ = send_simple_avtransport_action(&self.device.control_url, "Stop", "");
+        }
+        Ok(report)
     }
 
     /// Inspects the renderer state after a Core restart without seizing the renderer or
@@ -2597,6 +2622,31 @@ pub(crate) fn apply_reconcile_probe_to_runtime<R: Renderer, P: PlatformProbe, L:
     active_session: Option<&Arc<ActiveMediaSession>>,
     probe_result: Result<RestartProbeSnapshot, String>,
     consecutive_failures: &mut u32,
+) -> TransportReport {
+    apply_reconcile_probe_to_runtime_at(
+        rt,
+        active_session_ref,
+        paused_flag,
+        shared_buffers,
+        active_session,
+        probe_result,
+        consecutive_failures,
+        Instant::now(),
+        STALE_PAUSE_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_reconcile_probe_to_runtime_at<R: Renderer, P: PlatformProbe, L: MemoryLocker>(
+    rt: &mut HeadlessCoreRuntime<R, P, L>,
+    active_session_ref: &Arc<Mutex<Option<Arc<ActiveMediaSession>>>>,
+    paused_flag: &Arc<AtomicBool>,
+    shared_buffers: &SharedTrackBuffers,
+    active_session: Option<&Arc<ActiveMediaSession>>,
+    probe_result: Result<RestartProbeSnapshot, String>,
+    consecutive_failures: &mut u32,
+    now: Instant,
+    stale_pause_timeout: Duration,
 ) -> TransportReport {
     let Some(session) = active_session else {
         *consecutive_failures = 0;
@@ -2692,6 +2742,25 @@ pub(crate) fn apply_reconcile_probe_to_runtime<R: Renderer, P: PlatformProbe, L:
             session.stopped_polls.store(0, Ordering::Release);
             paused_flag.store(true, Ordering::Release);
             let effective_pos = session.mark_paused(pos);
+            if let Some(elapsed) = session.paused_elapsed(now) {
+                if elapsed >= stale_pause_timeout {
+                    crate::diag_flight!(
+                        crate::diagnostics::DiagCategory::UpnpLifecycle,
+                        0,
+                        "upnp_stale_pause_timeout",
+                        "paused_secs={}",
+                        elapsed.as_secs()
+                    );
+                    if let Ok(mut guard) = active_session_ref.lock() {
+                        if let Some(prev) = guard.take() {
+                            prev.cancelled.store(true, Ordering::Release);
+                        }
+                    }
+                    paused_flag.store(false, Ordering::Release);
+                    let _ = rt.on_renderer_event(RendererEvent::Failed(token));
+                    return TransportReport::PausedTimeout;
+                }
+            }
             let changed = rt
                 .sync_active_playback(&token, "PAUSED_PLAYBACK", Some(effective_pos))
                 .unwrap_or(false);
@@ -2921,7 +2990,7 @@ fn send_set_avtransport_uri_and_play(
     Ok(())
 }
 
-fn send_simple_avtransport_action(
+pub(crate) fn send_simple_avtransport_action(
     control_url: &str,
     action: &str,
     extra_xml: &str,
@@ -3403,5 +3472,200 @@ mod tests {
             Some(dipped),
         );
         assert_eq!(metrics_b.snapshot().flow_control_events, 1);
+    }
+
+    #[test]
+    fn stale_pause_auto_releases_after_timeout_and_starts_cooldown() {
+        use crate::core_runtime::{
+            HostMemoryLimits, PlatformLimits, DEFAULT_CONTAINER_HEADROOM_BYTES,
+        };
+        use crate::core_session::{CatalogTrack, Output};
+
+        struct NoopRenderer(Arc<Mutex<Option<RunToken>>>);
+        impl Renderer for NoopRenderer {
+            fn apply(&mut self, action: &RendererAction) -> Result<(), RendererError> {
+                if let RendererAction::Play { token, .. } = action {
+                    *self.0.lock().unwrap() = Some(token.clone());
+                }
+                Ok(())
+            }
+        }
+        struct TestProbe;
+        impl PlatformProbe for TestProbe {
+            fn query_limits(&self) -> PlatformLimits {
+                PlatformLimits {
+                    host: HostMemoryLimits {
+                        total_bytes: 4 * 1024 * 1024 * 1024,
+                        available_bytes: 2 * 1024 * 1024 * 1024,
+                        zfs_arc_reclaimable_bytes: 0,
+                    },
+                    rlimit_memlock_bytes: Some(2 * 1024 * 1024 * 1024),
+                    cap_ipc_lock: true,
+                    ..Default::default()
+                }
+            }
+        }
+        struct NoopLocker;
+        impl MemoryLocker for NoopLocker {
+            fn lock_and_prefault(&self, _data: &mut [u8]) -> bool {
+                true
+            }
+            fn unlock(&self, _data: &[u8]) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("cadence_stale_pause_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("test.wav");
+        std::fs::write(&wav_path, vec![0u8; 64]).unwrap();
+
+        let captured_token = Arc::new(Mutex::new(None));
+        let config = HeadlessConfig {
+            db_path: dir.join("cadence.db"),
+            engine_id: "eng_pause".into(),
+            library_id: "lib_pause".into(),
+            label: "Pause test".into(),
+            output: Some(Output {
+                id: "out1".into(),
+                label: "Test Out".into(),
+                transport: "upnp".into(),
+            }),
+            headroom_bytes: DEFAULT_CONTAINER_HEADROOM_BYTES,
+        };
+        let mut rt = HeadlessCoreRuntime::open_with_platform(
+            config,
+            NoopRenderer(Arc::clone(&captured_token)),
+            TestProbe,
+            NoopLocker,
+        )
+        .unwrap();
+        rt.owner
+            .replace_catalog(vec![CatalogTrack {
+                id: "t1".into(),
+                title: "Song 1".into(),
+                album: "Album".into(),
+                artist: "Artist".into(),
+                duration_seconds: 120.0,
+                ..Default::default()
+            }])
+            .unwrap();
+        rt.track_files.insert("t1".into(), wav_path);
+        rt.admit_tracks(&["t1".into()]).unwrap();
+        let locked_buf = rt.shared_track_buffer("t1").unwrap();
+
+        let snap = rt.owner.request(
+            br#"{"protocolVersion":1,"engineId":"eng_pause","libraryId":"lib_pause","operation":"session.snapshot"}"#,
+        );
+        let rev = snap["data"]["revision"].as_u64().unwrap();
+        let play_req = serde_json::json!({
+            "protocolVersion": 1,
+            "engineId": "eng_pause",
+            "libraryId": "lib_pause",
+            "operation": "playback.control",
+            "commandId": "cmd_play_pause_test",
+            "expectedRevision": rev,
+            "action": "play",
+            "trackId": "t1"
+        });
+        let play_res = rt.request_at(&serde_json::to_vec(&play_req).unwrap(), Instant::now());
+        assert_eq!(play_res["ok"], true, "play failed: {play_res}");
+        let run_token = captured_token.lock().unwrap().clone().expect("run token captured");
+
+        let stream_url = "http://127.0.0.1:4041/stream/test.wav".to_string();
+        let session = Arc::new(ActiveMediaSession {
+            capability_path: "/stream/test.wav".into(),
+            stream_url: stream_url.clone(),
+            run_token: Mutex::new(run_token),
+            buffer: locked_buf,
+            content_type: "audio/wav",
+            realtime_bytes_per_sec: None,
+            preroll_bytes: 0,
+            steady_sndbuf_bytes: 32768,
+            fast_start_sndbuf_bytes: CORE_FAST_START_SNDBUF_BYTES,
+            chunk_bytes: 4096,
+            metadata_offset: None,
+            audio_payload_end: 64,
+            pacer_config: None,
+            has_streamed_audio: AtomicBool::new(false),
+            last_audio_end_offset: AtomicU64::new(0),
+            saw_playing: AtomicBool::new(true),
+            stopped_polls: AtomicU32::new(0),
+            cancelled: AtomicBool::new(false),
+            playback_clock: Mutex::new(PlaybackClockState {
+                base_position_secs: 55.0,
+                playing_since: None,
+                paused_since: None,
+                last_seek_at: None,
+                duration_secs: 120.0,
+            }),
+        });
+        let active_session_ref = Arc::new(Mutex::new(Some(Arc::clone(&session))));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let shared_buffers: SharedTrackBuffers = Arc::new(Mutex::new(HashMap::new()));
+        let mut consecutive_failures = 0u32;
+
+        let paused_probe = RestartProbeSnapshot {
+            transport_state: "PAUSED_PLAYBACK".into(),
+            current_uri: stream_url.clone(),
+            rel_time: "00:00:55".into(),
+        };
+
+        // First pause poll latches paused_since and transitions to Paused.
+        let r1 = apply_reconcile_probe_to_runtime_at(
+            &mut rt,
+            &active_session_ref,
+            &paused_flag,
+            &shared_buffers,
+            Some(&session),
+            Ok(paused_probe.clone()),
+            &mut consecutive_failures,
+            Instant::now(),
+            STALE_PAUSE_TIMEOUT,
+        );
+        assert_eq!(r1, TransportReport::Paused);
+        assert_eq!(rt.current_activity(), "paused");
+        assert!(paused_flag.load(Ordering::Acquire));
+
+        let paused_at = session.playback_clock.lock().unwrap().paused_since.unwrap();
+
+        // At 60s (< 120s), session remains paused.
+        let r2 = apply_reconcile_probe_to_runtime_at(
+            &mut rt,
+            &active_session_ref,
+            &paused_flag,
+            &shared_buffers,
+            Some(&session),
+            Ok(paused_probe.clone()),
+            &mut consecutive_failures,
+            paused_at + Duration::from_secs(60),
+            STALE_PAUSE_TIMEOUT,
+        );
+        assert_eq!(r2, TransportReport::Steady);
+        assert_eq!(rt.current_activity(), "paused");
+        assert!(!session.cancelled.load(Ordering::Acquire));
+
+        // At 120s (>= STALE_PAUSE_TIMEOUT), session auto-releases to idle and starts the 30s cooldown.
+        let r3 = apply_reconcile_probe_to_runtime_at(
+            &mut rt,
+            &active_session_ref,
+            &paused_flag,
+            &shared_buffers,
+            Some(&session),
+            Ok(paused_probe),
+            &mut consecutive_failures,
+            paused_at + STALE_PAUSE_TIMEOUT,
+            STALE_PAUSE_TIMEOUT,
+        );
+        assert_eq!(r3, TransportReport::PausedTimeout);
+        assert_eq!(rt.current_activity(), "idle");
+        assert!(session.cancelled.load(Ordering::Acquire));
+        assert!(!paused_flag.load(Ordering::Acquire));
+        assert!(active_session_ref.lock().unwrap().is_none());
+        assert!(matches!(
+            rt.ensure_storage_idle_at(Instant::now()),
+            Err(RuntimeError::CooldownActive { .. })
+        ));
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

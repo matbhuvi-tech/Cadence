@@ -35,6 +35,7 @@ interface CatalogViewProps {
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   sharedCatalog?: SharedCatalogState;
   coreReleases?: DbRelease[];
   coreCatalogAvailable?: boolean;
@@ -87,6 +88,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   token,
   baseUrl,
   engineKind,
+  getArtworkVersion,
   sharedCatalog,
   coreReleases,
   coreCatalogAvailable = true,
@@ -481,6 +483,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         {browseBy === 'tracks' ? <>
           {trackAction?.error && <p role="alert" className="px-3 text-rose-300">{trackAction.message}</p>}
           <MobileTracks key={searchQuery} query={searchQuery} token={token} baseUrl={baseUrl} engineKind={engineKind}
+            getArtworkVersion={getArtworkVersion}
             releases={releases} tracks={coreTracksByRelease} searchPage={searchPage} incomplete={catalogIncomplete}
             aiMatchedTrackIds={aiMatchedTrackIds} aiFallbackTracks={aiFallbackTracks} sortBy={sortBy}
             resultSelection={resultSelection} onToast={onTriggerToast}
@@ -622,7 +625,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               }`}
             >
               {filteredReleases.slice(0, visibleCount).map((release) => {
-                const artUrl = getArtworkUrl(release.id, token, baseUrl, engineKind);
+                const artUrl = release.hasCoverArt === false
+                  ? ''
+                  : getArtworkUrl(release.id, token, baseUrl, engineKind, getArtworkVersion?.(release.id));
                 const versionCount = release.versions ? release.versions.length : 0;
                 const isSelected = selectedRelease?.id === release.id;
                 return (
@@ -735,6 +740,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             token={token}
             baseUrl={baseUrl}
             engineKind={engineKind}
+            getArtworkVersion={getArtworkVersion}
             preloadedTracks={
               isCoreMode ? coreTracksByRelease?.get(selectedRelease.id) : undefined
             }
@@ -760,6 +766,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           token={token}
           baseUrl={baseUrl}
           engineKind={engineKind}
+          getArtworkVersion={getArtworkVersion}
           preloadedTracks={
             selectedRelease && isCoreMode
               ? coreTracksByRelease?.get(selectedRelease.id)

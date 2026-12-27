@@ -11,6 +11,7 @@ interface HomeViewProps {
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   loading: boolean;
   loadError: string | null;
   catalogAvailable: boolean;
@@ -32,6 +33,7 @@ interface ShelfProps {
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   onOpenRelease: (release: DbRelease) => void;
 }
 
@@ -42,6 +44,7 @@ const ReleaseShelf: React.FC<ShelfProps> = ({
   token,
   baseUrl,
   engineKind,
+  getArtworkVersion,
   onOpenRelease,
 }) => {
   if (items.length === 0) return null;
@@ -54,7 +57,9 @@ const ReleaseShelf: React.FC<ShelfProps> = ({
       </div>
       <div className="flex gap-3 overflow-x-auto px-4 pb-1 no-scrollbar">
         {items.map((release) => {
-          const artUrl = getArtworkUrl(release.id, token, baseUrl, engineKind);
+          const artUrl = release.hasCoverArt === false
+            ? ''
+            : getArtworkUrl(release.id, token, baseUrl, engineKind, getArtworkVersion?.(release.id));
           const versionCount = release.versions?.length ?? 0;
           return (
             <button
@@ -107,6 +112,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   token,
   baseUrl,
   engineKind,
+  getArtworkVersion,
   loading,
   loadError,
   catalogAvailable,
@@ -297,6 +303,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             token={token}
             baseUrl={baseUrl}
             engineKind={engineKind}
+            getArtworkVersion={getArtworkVersion}
             onOpenRelease={onOpenRelease}
           />
 
@@ -308,6 +315,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               token={token}
               baseUrl={baseUrl}
               engineKind={engineKind}
+              getArtworkVersion={getArtworkVersion}
               onOpenRelease={onOpenRelease}
             />
           )}
@@ -320,6 +328,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               token={token}
               baseUrl={baseUrl}
               engineKind={engineKind}
+              getArtworkVersion={getArtworkVersion}
               onOpenRelease={onOpenRelease}
             />
           )}
@@ -331,6 +340,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             token={token}
             baseUrl={baseUrl}
             engineKind={engineKind}
+            getArtworkVersion={getArtworkVersion}
             onOpenRelease={onOpenRelease}
           />
 

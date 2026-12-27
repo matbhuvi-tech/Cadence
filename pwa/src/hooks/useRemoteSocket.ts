@@ -33,6 +33,14 @@ import {
   type CoreWatchedFolder,
 } from '../services/coreRemoteClient';
 import {
+  EMPTY_ARTWORK_SYNC_STATE,
+  applyArtworkChangesPage,
+  loadArtworkSyncState,
+  resolveArtworkVersion,
+  saveArtworkSyncState,
+  type ArtworkSyncState,
+} from '../services/artworkVersionStore';
+import {
   extractHostAndPort,
   isSameProfileScope,
   loadActiveServerProfile,
@@ -279,6 +287,10 @@ export function useRemoteSocket() {
     availableDevices: string[];
   } | null>(null);
   const [coreSnapshot, setCoreSnapshot] = useState<CoreSnapshot | null>(null);
+  const [artworkSyncState, setArtworkSyncState] = useState<ArtworkSyncState>(() => ({
+    ...EMPTY_ARTWORK_SYNC_STATE,
+    releaseVersions: {},
+  }));
 
   const token = activeProfile?.token || '';
   const baseUrl = activeProfile?.baseUrl || '';
@@ -286,6 +298,10 @@ export function useRemoteSocket() {
   const activeProfileRef = useRef<ServerProfile | null>(activeProfile);
   const coreSnapshotRef = useRef<CoreSnapshot | null>(coreSnapshot);
   const coreClientRef = useRef<ReturnType<typeof createPwaCoreClient> | null>(null);
+  const artworkSyncStateRef = useRef<ArtworkSyncState>(artworkSyncState);
+  const artworkSyncInFlightRef = useRef<boolean>(false);
+  const artworkSyncUnsupportedRef = useRef<WeakSet<object>>(new WeakSet());
+  const artworkSyncIdentityRef = useRef<string>('');
   const coreConnectAttemptRef = useRef<object | null>(null);
   const coreOutputsRef = useRef<CoreOutputDevice[]>([]);
   const coreSyncFailuresRef = useRef(0);
@@ -314,10 +330,148 @@ export function useRemoteSocket() {
   useEffect(() => {
     activeProfileRef.current = activeProfile;
     coreSnapshotRef.current = coreSnapshot;
+    artworkSyncStateRef.current = artworkSyncState;
     lockScreenControlsRef.current = lockScreenControls;
     statusRef.current = status;
     isConnectedRef.current = isConnected;
-  }, [activeProfile, coreSnapshot, lockScreenControls, status, isConnected]);
+  }, [activeProfile, coreSnapshot, artworkSyncState, lockScreenControls, status, isConnected]);
+
+  useEffect(() => {
+    if (
+      activeProfile?.engineKind === 'core' &&
+      coreSnapshot?.engineId &&
+      coreSnapshot?.libraryId
+    ) {
+      const nextKey = `${coreSnapshot.engineId}:${coreSnapshot.libraryId}`;
+      if (artworkSyncIdentityRef.current !== nextKey) {
+        artworkSyncIdentityRef.current = nextKey;
+        const loaded = loadArtworkSyncState(coreSnapshot.engineId, coreSnapshot.libraryId);
+        artworkSyncStateRef.current = loaded;
+        setArtworkSyncState(loaded);
+      }
+      return;
+    }
+    if (artworkSyncIdentityRef.current !== '') {
+      artworkSyncIdentityRef.current = '';
+      const empty = { ...EMPTY_ARTWORK_SYNC_STATE, releaseVersions: {} };
+      artworkSyncStateRef.current = empty;
+      setArtworkSyncState(empty);
+    }
+  }, [activeProfile?.engineKind, coreSnapshot?.engineId, coreSnapshot?.libraryId]);
+
+  const syncCoreArtworkChanges = useCallback(async () => {
+    if (artworkSyncInFlightRef.current) return;
+    const profile = activeProfileRef.current;
+    const client = coreClientRef.current;
+    const initialSnap = coreSnapshotRef.current;
+    if (
+      profile?.engineKind !== 'core' ||
+      !client ||
+      !initialSnap ||
+      !isForegroundRef.current ||
+      manualDisconnectRef.current ||
+      initialSnap.playback.activity !== 'idle' ||
+      artworkSyncUnsupportedRef.current.has(client)
+    ) {
+      return;
+    }
+    const expectedEngineId = initialSnap.engineId;
+    const expectedLibraryId = initialSnap.libraryId;
+    const expectedIdentity = `${expectedEngineId}:${expectedLibraryId}`;
+    if (artworkSyncIdentityRef.current !== expectedIdentity) {
+      artworkSyncIdentityRef.current = expectedIdentity;
+      const loaded = loadArtworkSyncState(expectedEngineId, expectedLibraryId);
+      artworkSyncStateRef.current = loaded;
+      setArtworkSyncState(loaded);
+    }
+
+    artworkSyncInFlightRef.current = true;
+    try {
+      for (let pageIdx = 0; pageIdx < 8; pageIdx++) {
+        const curSnap = coreSnapshotRef.current;
+        if (
+          activeProfileRef.current?.engineKind !== 'core' ||
+          coreClientRef.current !== client ||
+          !curSnap ||
+          curSnap.engineId !== expectedEngineId ||
+          curSnap.libraryId !== expectedLibraryId ||
+          curSnap.playback.activity !== 'idle' ||
+          !isForegroundRef.current ||
+          manualDisconnectRef.current ||
+          artworkSyncUnsupportedRef.current.has(client)
+        ) {
+          break;
+        }
+        const curState = artworkSyncStateRef.current;
+        const initialSync = curState.databaseId === null;
+        const page = await client.fetchArtworkChanges({
+          databaseId: curState.databaseId,
+          after: curState.offset,
+          limit: 256,
+        });
+        if (
+          coreClientRef.current !== client ||
+          artworkSyncIdentityRef.current !== expectedIdentity
+        ) {
+          break;
+        }
+        const { state: nextState, changed } = applyArtworkChangesPage(curState, page);
+        const stateMoved =
+          nextState.databaseId !== curState.databaseId ||
+          nextState.offset !== curState.offset ||
+          nextState.resetVersion !== curState.resetVersion;
+        if (changed) {
+          artworkSyncStateRef.current = nextState;
+          saveArtworkSyncState(expectedEngineId, expectedLibraryId, nextState);
+          setArtworkSyncState(nextState);
+        } else if (stateMoved) {
+          artworkSyncStateRef.current = nextState;
+          saveArtworkSyncState(expectedEngineId, expectedLibraryId, nextState);
+        }
+        if (
+          page.gap ||
+          initialSync ||
+          page.changes.length < 256 ||
+          nextState.offset >= page.highWater
+        ) {
+          break;
+        }
+      }
+    } catch (err) {
+      if (err instanceof CoreClientError) {
+        if (err.code === 'unsupported_capability') {
+          artworkSyncUnsupportedRef.current.add(client);
+        } else if (err.code === 'deferred_until_idle') {
+          // Silently stop until the next idle trigger.
+        }
+      }
+    } finally {
+      artworkSyncInFlightRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (
+      activeProfile?.engineKind === 'core' &&
+      isConnected &&
+      coreSnapshot?.playback.activity === 'idle'
+    ) {
+      void syncCoreArtworkChanges();
+    }
+  }, [
+    activeProfile?.engineKind,
+    isConnected,
+    coreSnapshot?.engineId,
+    coreSnapshot?.libraryId,
+    coreSnapshot?.catalog.revision,
+    coreSnapshot?.playback.activity,
+    syncCoreArtworkChanges,
+  ]);
+
+  const getArtworkVersion = useCallback(
+    (releaseId: string) => resolveArtworkVersion(artworkSyncState, releaseId),
+    [artworkSyncState]
+  );
 
   const applyCoreSnapshot = useCallback((snap: CoreSnapshot, targetProfile?: ServerProfile) => {
     const catalog = coreSnapshotRef.current?.catalog;
@@ -2238,6 +2392,7 @@ export function useRemoteSocket() {
     disconnect,
     sendCommand,
     getLastCommandError,
+    getArtworkVersion,
     playPause,
     nextTrack,
     prevTrack,

@@ -18,6 +18,7 @@ interface SearchViewProps {
   releases: DbRelease[];
   coreTracksByRelease?: Map<string, DbTrack[]>;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   token: string;
   baseUrl?: string;
   loading: boolean;
@@ -51,6 +52,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
   releases,
   coreTracksByRelease,
   engineKind,
+  getArtworkVersion,
   token,
   baseUrl,
   loading,
@@ -399,7 +401,9 @@ export const SearchView: React.FC<SearchViewProps> = ({
                 </h2>
                 <div className="space-y-1.5">
                   {matchingAlbums.map((release) => {
-                    const artUrl = getArtworkUrl(release.id, token, baseUrl, engineKind);
+                    const artUrl = release.hasCoverArt === false
+                      ? ''
+                      : getArtworkUrl(release.id, token, baseUrl, engineKind, getArtworkVersion?.(release.id));
                     const editions = release.versions?.length ?? 0;
                     return (
                       <button

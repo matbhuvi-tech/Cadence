@@ -85,4 +85,45 @@ describe('CurateCommitPreviewModal', () => {
     expect(screen.getByText('No staged albums.')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Confirm Commit' })).toBeDisabled()
   })
+
+  it('shows committing progress with disabled controls and renders inline errors', () => {
+    const eligibleInput: CommitPreviewAlbumInput = {
+      albumId: 'album-1',
+      title: 'Kind of Blue',
+      draft: makeDraft(),
+      rawTracks,
+      rawRelease,
+      currentBaseline: 'baseline-v1',
+    }
+    const view = render(
+      <CurateCommitPreviewModal
+        isOpen
+        albumsToCommit={[eligibleInput]}
+        isTransportBusy={false}
+        isCommitting
+        commitProgress={{ current: 2, total: 6 }}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Committing 2/6…' })).toBeDisabled()
+
+    view.rerender(
+      <CurateCommitPreviewModal
+        isOpen
+        albumsToCommit={[eligibleInput]}
+        isTransportBusy={false}
+        errorMessage="No file-tag changes are eligible for Engine file writes."
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'No file-tag changes are eligible for Engine file writes.',
+    )
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled()
+  })
 })

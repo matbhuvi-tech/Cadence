@@ -18,6 +18,7 @@ export interface AlbumDetailPaneProps {
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   preloadedTracks?: DbTrack[];
   activeTrackPath?: string | null;
   isPlaybackPlaying?: boolean;
@@ -58,6 +59,7 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
   token,
   baseUrl,
   engineKind,
+  getArtworkVersion,
   preloadedTracks,
   activeTrackPath = null,
   isPlaybackPlaying = false,
@@ -150,7 +152,11 @@ export const AlbumDetailPane: React.FC<AlbumDetailPaneProps> = ({
 
   const activeVersion = versions.find((v) => v.releaseId === activeReleaseId);
   const isSelectedOffline = activeVersion ? !activeVersion.isOnline : false;
-  const artworkUrl = getArtworkUrl(activeReleaseId || release.id, token, baseUrl, engineKind);
+  const artId = activeReleaseId || release.id;
+  const artworkUrl =
+    (!activeReleaseId || activeReleaseId === release.id) && release.hasCoverArt === false
+      ? ''
+      : getArtworkUrl(artId, token, baseUrl, engineKind, getArtworkVersion?.(artId));
 
   const dispatchRemoteAction = async (
     action: () => Promise<boolean> | boolean | void,

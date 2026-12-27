@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef } from 'react'
+import { Loader2 } from 'lucide-react'
 import { getExplicitCurateCommitPreviewTracks } from '../../core/curateCommit'
 import type { CurateDraft } from '../../core/curateDraft'
 import type { Release, Track } from '../../core/types'
@@ -54,6 +55,9 @@ interface CurateCommitPreviewModalProps {
   isOpen: boolean
   albumsToCommit: readonly CommitPreviewAlbumInput[]
   isTransportBusy: boolean
+  isCommitting?: boolean
+  commitProgress?: { current: number; total: number } | null
+  errorMessage?: string | null
   onCancel: () => void
   onConfirm: (eligibleAlbumIds: readonly string[]) => void
 }
@@ -64,7 +68,14 @@ function displayValue(value: string | number | undefined) {
 }
 
 export function CurateCommitPreviewModal({
-  isOpen, albumsToCommit, isTransportBusy, onCancel, onConfirm,
+  isOpen,
+  albumsToCommit,
+  isTransportBusy,
+  isCommitting = false,
+  commitProgress = null,
+  errorMessage = null,
+  onCancel,
+  onConfirm,
 }: CurateCommitPreviewModalProps) {
   const id = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -123,10 +134,23 @@ export function CurateCommitPreviewModal({
           </section>
         ))}
       </div>
+      {errorMessage && (
+        <p role="alert" className="mt-3 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+          {errorMessage}
+        </p>
+      )}
       <div className="mt-3 flex justify-end gap-2 border-t border-white/10 pt-3 text-sm">
-        <button type="button" onClick={onCancel} className="rounded-md px-3 py-1.5 hover:bg-white/10">Cancel</button>
-        <button type="button" disabled={!summary.eligibleAlbumIds.length} onClick={() => onConfirm(summary.eligibleAlbumIds)}
-          className="rounded-md bg-amber-400 px-3 py-1.5 font-medium text-black disabled:opacity-50">Confirm Commit</button>
+        <button type="button" disabled={isCommitting} onClick={onCancel} className="rounded-md px-3 py-1.5 hover:bg-white/10 disabled:opacity-50">Cancel</button>
+        {isCommitting ? (
+          <button type="button" disabled aria-busy="true"
+            className="inline-flex items-center gap-1.5 rounded-md bg-amber-400 px-3 py-1.5 font-medium text-black disabled:opacity-70 disabled:cursor-wait">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            {commitProgress ? `Committing ${commitProgress.current}/${commitProgress.total}…` : 'Committing…'}
+          </button>
+        ) : (
+          <button type="button" disabled={!summary.eligibleAlbumIds.length} onClick={() => onConfirm(summary.eligibleAlbumIds)}
+            className="rounded-md bg-amber-400 px-3 py-1.5 font-medium text-black disabled:opacity-50">Confirm Commit</button>
+        )}
       </div>
     </dialog>
   )

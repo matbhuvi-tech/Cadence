@@ -19,6 +19,7 @@ type Page = { releases: DbRelease[]; tracksByRelease: Map<string, DbTrack[]>; to
 export type SearchPage = (query: string, offset: number) => Promise<Page>
 type Props = {
   query: string; token: string; baseUrl?: string; engineKind?: EngineKind
+  getArtworkVersion?: (releaseId: string) => number | undefined
   releases: DbRelease[]; tracks?: Map<string, DbTrack[]>; searchPage?: SearchPage
   aiMatchedTrackIds?: ReadonlySet<string> | null
   aiFallbackTracks?: AiFallbackTrack[]
@@ -33,7 +34,7 @@ const metrics = { header: 92, columns: 0, row: 64, gap: 12 }
 const normalize = (text: string) => text.toLowerCase().replace(/[\s.,\-_–—'"()/\\&:]+/g, '')
 const time = (s: number) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0')
 
-export function MobileTracks({ query, token, baseUrl, engineKind, releases, tracks, searchPage, aiMatchedTrackIds, aiFallbackTracks, sortBy = 'year_desc', active, pending, incomplete, open, act, resultSelection, onToast }: Props) {
+export function MobileTracks({ query, token, baseUrl, engineKind, getArtworkVersion, releases, tracks, searchPage, aiMatchedTrackIds, aiFallbackTracks, sortBy = 'year_desc', active, pending, incomplete, open, act, resultSelection, onToast }: Props) {
   const aiActive = Boolean(aiMatchedTrackIds)
   const remote = !aiActive && (engineKind !== 'core' || !!searchPage)
   const [history, setHistory] = useState([0])
@@ -179,14 +180,18 @@ export function MobileTracks({ query, token, baseUrl, engineKind, releases, trac
       <div className="relative" style={{height: heightTotal}}>
         {items.map(({i,first,last,top,height}) => {
           const { release, tracks: rows, id } = groups[i]
-          const url = getArtworkUrl(id, token, baseUrl, engineKind)
+          const url = release.hasCoverArt === false
+            ? ''
+            : getArtworkUrl(id, token, baseUrl, engineKind, getArtworkVersion?.(id))
           const expanded = !closed.has(id)
           return <article key={id} style={{top,height}} className="absolute inset-x-0 overflow-hidden rounded-2xl bg-[#12151d] ring-1 ring-inset ring-white/10">
             <div className="relative flex h-[92px] items-center gap-3 overflow-hidden pl-3">
-              <img src={url || undefined} alt="" className="absolute inset-0 w-full h-full object-cover opacity-25 blur-lg scale-110 pointer-events-none" />
+              {url && <img src={url} alt="" className="absolute inset-0 w-full h-full object-cover opacity-25 blur-lg scale-110 pointer-events-none" />}
               <div className="absolute inset-0 bg-gradient-to-t from-[#12151d] to-transparent" />
               <button disabled={incomplete || !release.id} onClick={()=>open(release)} aria-label={'Open '+release.title} className="relative shrink-0">
-                <img src={url || undefined} alt="" className="w-16 h-16 rounded-lg object-cover bg-zinc-800"/>
+                {url
+                  ? <img src={url} alt="" className="w-16 h-16 rounded-lg object-cover bg-zinc-800"/>
+                  : <div className="w-16 h-16 rounded-lg bg-zinc-800"/>}
               </button>
               <button className="relative flex items-center flex-1 min-w-0 text-left h-full" aria-expanded={expanded}
                 onClick={()=>setClosed(old=>{const next = new Set(old); if (expanded) next.add(id); else next.delete(id); return next})}>

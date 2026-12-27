@@ -479,13 +479,11 @@ test('album journey finds a song and stages only the connected Wikimedia credit'
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Overture' } })
   fireEvent.click(await screen.findByText('Fixture 00'))
   await waitFor(() => expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalled())
-  expect(screen.queryByText(/Wikimedia · 1/)).toBeNull()
+  expect(screen.queryByText(/Wikimedia \d+\//)).toBeNull()
   view.rerender(<UnifiedCurateCockpit {...props} recommendationPaired />)
-  fireEvent.click(await screen.findByText(/Wikimedia · 1/))
+  fireEvent.click(await screen.findByText(/Wikimedia 1\//))
   expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
-  fireEvent.click(screen.getByText('Use Wikimedia'))
-  fireEvent.click(screen.getByText('Review changes'))
-  fireEvent.click(screen.getByText('Save in Cadence'))
+  fireEvent.click(screen.getByRole('button', { name: 'Apply 1 change' }))
   await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
   expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
     { trackId: 'r0-7', field: 'track_artist', operation: 'set', value: 'Guest singer' },
@@ -532,24 +530,231 @@ test('source preview keeps manual choices and leaves absent and inferred credits
       onBackToLibrary={vi.fn()}
     />,
   )
-  await screen.findByRole('button', { name: /Apple Music ·/ })
+  await screen.findByRole('button', { name: /Apple Music \d+\// })
   fireEvent.click(screen.getByRole('button', { name: 'Album title album' }))
   fireEvent.change(screen.getByLabelText('Edit Album title'), { target: { value: 'My edition' } })
   fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
-  fireEvent.click(screen.getByRole('button', { name: /Apple Music ·/ }))
-  fireEvent.click(screen.getByText('Use Apple Music'))
+  fireEvent.click(screen.getByRole('button', { name: /Apple Music \d+\// }))
+  expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
   fireEvent.click(screen.getByText('Undo last edit'))
   expect(screen.queryByText('New movement')).toBeNull()
-  fireEvent.click(screen.getByRole('button', { name: /Apple Music ·/ }))
-  fireEvent.click(screen.getByText('Use Apple Music'))
-  fireEvent.click(screen.getByText('Review changes'))
+  fireEvent.click(screen.getByRole('button', { name: /Apple Music \d+\// }))
   expect(screen.getAllByText('My edition').length).toBeGreaterThan(0)
   expect(screen.getByText('New movement')).toBeTruthy()
   expect(screen.getByText('2005')).toBeTruthy()
   expect(screen.queryByText('Do not infer')).toBeNull()
   expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
+
+  // Compare sources matrix allows cherry-picking back to Local
+  fireEvent.click(screen.getByRole('button', { name: 'Compare sources' }))
+  const localTitleBtn = screen.getByRole('button', { name: 'Fixture 00' })
+  expect(localTitleBtn.getAttribute('aria-pressed')).toBe('false')
+  fireEvent.click(localTitleBtn)
+  expect(screen.getByRole('button', { name: 'Fixture 00' }).getAttribute('aria-pressed')).toBe('true')
+  fireEvent.click(screen.getByRole('button', { name: 'Compare sources' }))
+
+  // Find another match expands inline (no nested modal dialog)
+  const findMatchBtn = screen.getByRole('button', { name: 'Find another match' })
+  fireEvent.click(findMatchBtn)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(findMatchBtn.getAttribute('aria-expanded')).toBe('true')
+  expect(screen.getByLabelText('Album link')).toBeTruthy()
+  expect(screen.getByLabelText('Album')).toBeTruthy()
+  expect(screen.getByLabelText('Composer')).toBeTruthy()
+  expect(screen.getByLabelText('Year')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Search providers' })).toBeTruthy()
+  expect(screen.getByText('New movement')).toBeTruthy()
+  fireEvent.click(findMatchBtn)
+  expect(findMatchBtn.getAttribute('aria-expanded')).toBe('false')
+  expect(screen.queryByLabelText('Album link')).toBeNull()
   view.unmount()
 })
+
+test('source strip switches values between providers while preserving manual edits', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const detail = {
+    releaseId: 'r0',
+    status: 'needs_review',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    rawYear: 2004,
+    decisionRevision: '1',
+    sourceSignature: 'sig',
+    artworkTrace: [],
+    userActions: [],
+    overlays: [],
+    vetoes: [],
+    tracks: raw
+      .filter((t) => t.releaseId === 'r0')
+      .map((t) => ({ trackId: t.id, title: t.title, artist: t.artistCredit })),
+    proposal: {
+      provider: 'apple_music',
+      album: 'Apple Edition',
+      year: 2005,
+      tracks: [
+        { localTrackId: 'r0-0', candidateTitle: 'Apple Track One', candidateArtist: 'Apple Singer' },
+      ],
+    },
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  const view = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={raw}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+      recommendationPaired
+    />,
+  )
+  await screen.findByRole('button', { name: /Apple Music \d+\// })
+  // Make a manual edit to Album title
+  fireEvent.click(screen.getByRole('button', { name: 'Album title album' }))
+  fireEvent.change(screen.getByLabelText('Edit Album title'), { target: { value: 'Manual Title' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+
+  // Clicking Apple Music applies Apple year/track while preserving Manual Title
+  fireEvent.click(screen.getByRole('button', { name: /Apple Music \d+\// }))
+  expect(screen.getAllByText('Manual Title').length).toBeGreaterThan(0)
+  expect(screen.getByText('2005')).toBeTruthy()
+  expect(screen.getByText('Apple Track One')).toBeTruthy()
+
+  // Clicking Cadence reverts non-manual provider fields back to Cadence baseline while preserving Manual Title
+  fireEvent.click(screen.getByRole('button', { name: /Cadence \d+\// }))
+  expect(screen.getAllByText('Manual Title').length).toBeGreaterThan(0)
+  expect(screen.queryByText('2005')).toBeNull()
+  expect(screen.queryByText('Apple Track One')).toBeNull()
+  expect(screen.queryByText('Apple Singer')).toBeNull()
+  expect(screen.getByText('2004')).toBeTruthy()
+  expect(screen.getByText(raw.find((t) => t.id === 'r0-0')!.title)).toBeTruthy()
+
+  // Clicking Apple Music again re-applies Apple fields while preserving Manual Title
+  fireEvent.click(screen.getByRole('button', { name: /Apple Music \d+\// }))
+  expect(screen.getAllByText('Manual Title').length).toBeGreaterThan(0)
+  expect(screen.getByText('2005')).toBeTruthy()
+  expect(screen.getByText('Apple Track One')).toBeTruthy()
+  expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
+  view.unmount()
+})
+test('clicking Original in inline track editor applies raw file tag over a saved overlay', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const rawWithArtist = raw.map((t) =>
+    t.id === 'r0-0' ? { ...t, artistCredit: 'Raw File Singer' } : t,
+  )
+  const tracksWithArtist = tracks.map((t) =>
+    t.id === 'r0-0' ? { ...t, artistCredit: 'Raw File Singer' } : t,
+  )
+  const detail = {
+    releaseId: 'r0',
+    status: 'needs_review',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    rawYear: 2004,
+    decisionRevision: '1',
+    sourceSignature: 'sig',
+    artworkTrace: [],
+    userActions: [],
+    overlays: [
+      {
+        entityType: 'track',
+        entityId: 'r0-0',
+        fieldName: 'track_artist',
+        valueText: 'Overlay Singer',
+        origin: 'auto',
+      },
+    ],
+    vetoes: [],
+    tracks: rawWithArtist
+      .filter((t) => t.releaseId === 'r0')
+      .map((t) => ({ trackId: t.id, title: t.title, artist: t.artistCredit })),
+    proposal: {
+      provider: 'apple_music',
+      tracks: [{ localTrackId: 'r0-0', candidateArtist: 'Overlay Singer' }],
+    },
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  const view = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracksWithArtist}
+      rawTracks={rawWithArtist}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  await screen.findByRole('button', { name: /Apple Music \d+\// })
+  fireEvent.click(screen.getByRole('button', { name: 'All tracks (8)' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Edit track 1' }))
+  fireEvent.click(screen.getByRole('button', { name: /Original.*Raw File Singer/ }))
+  expect(screen.getByText('Raw File Singer')).toBeTruthy()
+  expect((screen.getByRole('button', { name: 'Apply 1 change' }) as HTMLButtonElement).disabled).toBe(false)
+  view.unmount()
+})
+
+test('editing first track on an album with zero initial changes keeps all tracks visible', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const rawWithArtists = raw.map((t) =>
+    t.releaseId === 'r0' && !t.artistCredit ? { ...t, artistCredit: 'Existing Singer' } : t,
+  )
+  const tracksWithArtists = tracks.map((t) =>
+    t.releaseId === 'r0' && !t.artistCredit ? { ...t, artistCredit: 'Existing Singer' } : t,
+  )
+  const detail = {
+    releaseId: 'r0',
+    status: 'needs_review',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    rawYear: 2004,
+    decisionRevision: '1',
+    sourceSignature: 'sig',
+    artworkTrace: [],
+    userActions: [],
+    overlays: [],
+    vetoes: [],
+    tracks: rawWithArtists
+      .filter((t) => t.releaseId === 'r0')
+      .map((t) => ({ trackId: t.id, title: t.title, artist: t.artistCredit })),
+    proposal: null,
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  const view = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracksWithArtists}
+      rawTracks={rawWithArtists}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  // Default tab should be All tracks (8) with Changed (0)
+  await screen.findByRole('button', { name: 'Changed (0)' })
+  expect(screen.getByRole('button', { name: 'All tracks (8)' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Edit track 1' })).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Edit track 2' })).toBeTruthy()
+
+  // Edit track 1
+  fireEvent.click(screen.getByRole('button', { name: 'Edit track 1' }))
+  fireEvent.change(screen.getByLabelText('Edit Track artist'), { target: { value: 'Edited Singer' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+
+  // Changed increments to 1, and track 2 remains visible
+  expect(screen.getByRole('button', { name: 'Changed (1)' })).toBeTruthy()
+  expect(screen.getByText('Edited Singer')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Edit track 2' })).toBeTruthy()
+
+  // Switching to Changed (1) shows only the changed track and hides empty state confusion
+  fireEvent.click(screen.getByRole('button', { name: 'Changed (1)' }))
+  expect(screen.queryByRole('button', { name: 'Edit track 2' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'Edit track 1' })).toBeTruthy()
+  view.unmount()
+})
+
 test('album browsing does not read details while playback is busy', async () => {
   const { tracks, releases, raw } = reviewFixture()
   render(
@@ -566,7 +771,7 @@ test('album browsing does not read details while playback is busy', async () => 
   fireEvent.click(screen.getByText('All albums'))
   fireEvent.click(await screen.findByText('Fixture 00'))
   fireEvent.click(await screen.findByText('Find another match'))
-  expect((screen.getByText('Search providers') as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: 'Search providers' }) as HTMLButtonElement).disabled).toBe(true)
   expect(controller.engineClient.getEnrichmentAlbumDetail).not.toHaveBeenCalled()
   expect(controller.engineClient.listEnrichmentReview).not.toHaveBeenCalled()
 })

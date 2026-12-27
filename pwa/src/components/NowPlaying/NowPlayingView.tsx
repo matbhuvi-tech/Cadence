@@ -9,6 +9,7 @@ interface NowPlayingViewProps {
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   onClose?: () => void;
   onOpenQueue?: () => void;
   onOpenMoreLikeThis?: () => void;
@@ -55,6 +56,7 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   token,
   baseUrl,
   engineKind,
+  getArtworkVersion,
   onClose,
   onOpenQueue,
   onOpenMoreLikeThis,
@@ -160,7 +162,9 @@ export const NowPlayingView: React.FC<NowPlayingViewProps> = ({
   const albumName = stream?.album || 'Ready for Playback';
 
   const artworkId = stream?.releaseId || status.currentFile || '';
-  const artworkUrl = artworkId ? getArtworkUrl(artworkId, token, baseUrl, engineKind) : '';
+  const artworkUrl = artworkId
+    ? getArtworkUrl(artworkId, token, baseUrl, engineKind, getArtworkVersion?.(artworkId))
+    : '';
   const upnpRouteLocked = Boolean(status.isPlaying && status.activeDevice?.startsWith('[UPnP]'));
   const hideOutputSelector = upnpRouteLocked || Boolean(engineKind === 'core' && (status.isPlaying || status.isPaused));
 

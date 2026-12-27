@@ -41,6 +41,7 @@ export interface MoreLikeThisViewProps {
   token: string;
   baseUrl?: string;
   engineKind?: EngineKind;
+  getArtworkVersion?: (releaseId: string) => number | undefined;
   initialHost?: string;
   submitSession?: (
     snapshot: CoreSnapshot,
@@ -113,6 +114,7 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
   token,
   baseUrl,
   engineKind,
+  getArtworkVersion,
   initialHost,
   submitSession,
   enqueue,
@@ -332,7 +334,9 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
   const miniTitle = stream?.title || (status.currentFile ? status.currentFile.split(/[/\\]/).pop() : seedTitle);
   const miniOutput = status.activeDevice ? status.activeDevice.replace(/^\[.*?\]\s*/, '') : 'Cadence';
   const miniArtworkId = stream?.releaseId || status.currentFile || '';
-  const miniArtworkUrl = miniArtworkId ? getArtworkUrl(miniArtworkId, token, baseUrl, engineKind) : '';
+  const miniArtworkUrl = miniArtworkId
+    ? getArtworkUrl(miniArtworkId, token, baseUrl, engineKind, getArtworkVersion?.(miniArtworkId))
+    : '';
 
   return (
     <div
@@ -427,7 +431,7 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
                 const liveTrack = catalogById.get(item.id);
                 const releaseId = item.release_id || liveTrack?.releaseId || '';
                 const artworkUrl = releaseId
-                  ? getArtworkUrl(releaseId, token, baseUrl, engineKind)
+                  ? getArtworkUrl(releaseId, token, baseUrl, engineKind, getArtworkVersion?.(releaseId))
                   : '';
                 const albumLabel = item.album || liveTrack?.album || '';
                 const composerLabel =

@@ -62,13 +62,23 @@ export function getArtworkUrl(
   id: string,
   token: string,
   baseUrl?: string,
-  engineKind?: 'local' | 'core'
+  engineKind?: 'local' | 'core',
+  version?: string | number
 ): string {
   if (!id) return '';
   const cleanId = id.replace(/^core_rel_/, '');
   const base = resolveBaseUrl(baseUrl);
   if (engineKind === 'core') {
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+    const params: string[] = [];
+    if (token) {
+      params.push(`token=${encodeURIComponent(token)}`);
+    }
+    const cleanVersion =
+      version !== undefined && version !== null ? String(version).trim() : '';
+    if (cleanVersion !== '') {
+      params.push(`v=${encodeURIComponent(cleanVersion)}`);
+    }
+    const qs = params.length > 0 ? `?${params.join('&')}` : '';
     return `${base}/v1/artwork/${encodeURIComponent(cleanId)}${qs}`;
   }
   return `${base}/api/remote/library/artwork/${encodeURIComponent(id)}?token=${encodeURIComponent(token)}`;

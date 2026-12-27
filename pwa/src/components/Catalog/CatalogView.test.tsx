@@ -2,8 +2,8 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { CatalogView } from './CatalogView'
-import { fetchReleases } from '../../services/api'
-vi.mock('../../services/api', () => ({ fetchReleases: vi.fn(), fetchTracks: vi.fn(), getArtworkUrl: () => '' }))
+import { fetchReleases, getArtworkUrl } from '../../services/api'
+vi.mock('../../services/api', () => ({ fetchReleases: vi.fn(), fetchTracks: vi.fn(), getArtworkUrl: vi.fn(() => '') }))
 
 it('opens matching performer tracks and plays or queues the chosen track', async () => {
   const user = userEvent.setup()
@@ -143,4 +143,33 @@ it('shows matches beyond 60 in grouped Tracks, preserving play and queue targets
   await userEvent.click(screen.getByRole('button',{name:'Queue Song 149'}))
   expect(play).toHaveBeenCalledWith('149')
   expect(queue).toHaveBeenCalledWith('149',false)
+})
+
+it('passes artwork version to getArtworkUrl and suppresses img when hasCoverArt is false', () => {
+  vi.mocked(getArtworkUrl).mockImplementation(
+    (id, token, baseUrl, engineKind, version) =>
+      engineKind === 'core'
+        ? `${baseUrl || ''}/v1/artwork/${id}?token=${token}${version !== undefined ? `&v=${version}` : ''}`
+        : ''
+  )
+  const releases = [
+    { id: 'rel_with', title: 'With Cover', artistCredit: 'Artist', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true, hasCoverArt: true },
+    { id: 'rel_none', title: 'No Cover', artistCredit: 'Artist', folderPath: '', folderName: '', isCompilation: false, hasDsd: false, hasHighRes: false, hasFlac: true, hasCoverArt: false },
+  ]
+  render(
+    <CatalogView
+      token="tok"
+      baseUrl="https://nas:4040"
+      engineKind="core"
+      coreReleases={releases}
+      getArtworkVersion={(id) => (id === 'rel_with' ? 77 : undefined)}
+      onPlayRelease={vi.fn()}
+      onQueueRelease={vi.fn()}
+      onPlayTrack={vi.fn()}
+      onQueueTrack={vi.fn()}
+    />
+  )
+  const withImg = screen.getByRole('img', { name: 'With Cover' })
+  expect(withImg).toHaveAttribute('src', 'https://nas:4040/v1/artwork/rel_with?token=tok&v=77')
+  expect(screen.queryByRole('img', { name: 'No Cover' })).toBeNull()
 })

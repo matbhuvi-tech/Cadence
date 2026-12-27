@@ -37,6 +37,7 @@ import {
   FileText,
   FolderOpen,
   Disc,
+  Loader2,
   SlidersHorizontal,
 } from 'lucide-react'
 import { CurateArtworkThumbnail } from './CurateArtworkThumbnail'
@@ -995,6 +996,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
   // Commit progress state
   const [isBatchCommitting, setIsBatchCommitting] = useState(false)
+  const [commitProgress, setCommitProgress] = useState<{ current: number; total: number } | null>(null)
+  const [commitPreviewError, setCommitPreviewError] = useState<string | null>(null)
   const batchAbort = useRef<AbortController | null>(null)
   useEffect(() => {
     if (isPlaying) batchAbort.current?.abort()
@@ -2041,8 +2044,9 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     showToast(`Loaded ${formatProviderDisplayName(proposal.provider)} suggestions — review and click Stage & Next or Commit Album.`)
   }, [selectedAlbum, showToast])
 
-  const acceptSuggestions = () => {
+  const acceptSuggestions = (overwriteProviderChoices?: boolean) => {
     if (!selectedAlbum) return
+    const shouldOverwrite = overwriteProviderChoices === true
     const apple = savedAppleEvidence?.albumId === selectedAlbum.id && !savedAppleEvidence.rejectionReason ? savedAppleEvidence : undefined
     const cached = cachedProposal
     const learned = behavioralLearningService.applySoundtrackConventions({
@@ -2059,38 +2063,51 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       genre: apple?.genre ?? cached?.genre ?? learned.genre,
       coverArt: apple?.artworkUrl ?? cached?.coverArtUrl,
     }
-    setAlbumItems(previous => {
-      const current = previous.get(selectedAlbum.id)
-      if (!current) return previous
-      const currentDraft = captureAlbumDraft(current)
-      const trackSuggestions = new Map(current.proposal?.tracks.map(track => [track.trackId, track]))
-      for (const track of currentDraft.tracks) {
-        const saved = apple?.trackRows.get(track.trackId)
-        const cachedTrack = cached?.tracksById.get(track.trackId)
-        if (!trackSuggestions.has(track.trackId)) {
-          if (saved && !saved.conflicted) {
-            trackSuggestions.set(track.trackId, {
-              ...track,
-              matchedTitle: saved.title || track.matchedTitle,
-              matchedArtists: saved.artist || track.matchedArtists,
-            })
-          } else if (cachedTrack) {
-            const isReleaseInferred =
-              (cachedTrack.provenance ?? cachedTrack.creditProvenance)?.toLowerCase() === 'release_inferred'
-            trackSuggestions.set(track.trackId, {
-              ...track,
-              matchedTitle: cachedTrack.proposedTitle || cachedTrack.title || track.matchedTitle,
-              matchedArtists: isReleaseInferred
-                ? track.matchedArtists
-                : (cachedTrack.proposedArtist || cachedTrack.artist || track.matchedArtists),
-            })
-          }
+    const current = selectedAlbum
+    const currentDraft = captureAlbumDraft(current)
+    const trackSuggestions = new Map(current.proposal?.tracks.map(track => [track.trackId, track]))
+    for (const track of currentDraft.tracks) {
+      const saved = apple?.trackRows.get(track.trackId)
+      const cachedTrack = cached?.tracksById.get(track.trackId)
+      if (!trackSuggestions.has(track.trackId)) {
+        if (saved && !saved.conflicted) {
+          trackSuggestions.set(track.trackId, {
+            ...track,
+            matchedTitle: saved.title || track.matchedTitle,
+            matchedArtists: saved.artist || track.matchedArtists,
+          })
+        } else if (cachedTrack) {
+          const isReleaseInferred =
+            (cachedTrack.provenance ?? cachedTrack.creditProvenance)?.toLowerCase() === 'release_inferred'
+          trackSuggestions.set(track.trackId, {
+            ...track,
+            matchedTitle: cachedTrack.proposedTitle || cachedTrack.title || track.matchedTitle,
+            matchedArtists: isReleaseInferred
+              ? track.matchedArtists
+              : (cachedTrack.proposedArtist || cachedTrack.artist || track.matchedArtists),
+          })
         }
       }
-      const proposal = { ...currentDraft, ...current.proposal, tracks: [...trackSuggestions.values()] }
-      const draft = applyAcceptedSuggestionsToDraft(currentDraft, proposal, candidates)
-      return new Map(previous).set(current.id, restoreCurateDraft(current, draft))
+    }
+    const proposal = { ...currentDraft, ...current.proposal, tracks: [...trackSuggestions.values()] }
+    const draft = applyAcceptedSuggestionsToDraft(currentDraft, proposal, candidates, {
+      overwriteProviderChoices: shouldOverwrite,
+      localValues: {
+        albumTitle: current.albumTitle.local,
+        albumArtist: current.albumArtist.local,
+        composer: current.composer.local,
+        year: current.year.local,
+        genre: current.genre.local,
+        coverArt: current.coverArt.local,
+      },
     })
+    const after = restoreCurateDraft(current, draft)
+    if (shouldOverwrite) {
+      setLastEdit({ before: current, after })
+    }
+    setAlbumItems(previous =>
+      previous.get(current.id) === current ? new Map(previous).set(current.id, after) : previous,
+    )
   }
 
   // Dynamically detect album language based on tags, file path, and title
@@ -2459,6 +2476,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     const controller = new AbortController()
     batchAbort.current = controller
     setIsBatchCommitting(true)
+    setCommitPreviewError(null)
+    setCommitProgress(null)
     try {
       await Promise.all([...loadedDrafts.current.values()].map(state => state.pending))
       const drafts = listUiCurateDrafts(activeEngineId, activeLibraryId)
@@ -2517,6 +2536,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     if (!preview || batchAbort.current || stagingAlbumId || queuingAlbumId) return
     batchAbort.current = new AbortController()
     setIsBatchCommitting(true)
+    setCommitPreviewError(null)
+    setCommitProgress(null)
     try {
       if (!engineClient) throw new Error('Connect to a Playback Engine to queue tag writes.')
       if (isEngineReadOnly) throw new Error('Read-Only Media Root — Tag writes disabled on this Engine.')
@@ -2554,15 +2575,22 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         tracks: batchTracks.length ? batchTracks : rawTracks,
         releases: batchReleases.length ? batchReleases : rawReleases,
         rawBaselineByRelease: previewRawBaselinesRef.current,
+        onProgress: (current, total) => setCommitProgress({ current, total }),
       })
       if (submittedJobs.length === 0 && blockedReasons.length > 0) {
         throw new Error(blockedReasons[0])
+      }
+      if (submittedJobs.length === 0 && blockedReasons.length === 0) {
+        throw new Error(
+          'No file-tag changes are eligible for Engine file writes (cover art is stored in Cadence overlays).',
+        )
       }
       for (const d of drafts) {
         saveUiCurateDraft(d.albumId, d.draft, activeEngineId, activeLibraryId)
       }
       markDraftsQueued(drafts)
       setPreview(null)
+      setCommitPreviewError(null)
       setEnrichmentRefreshNonce((n) => n + 1)
       showToast(
         blockedReasons.length > 0
@@ -2573,11 +2601,13 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       void engine?.coreRefreshCatalog().catch(() => {})
       void refreshEnrichmentState()
     } catch (err) {
-      setPreview(null)
-      showToast(`Could not queue staged albums: ${String(err)}`)
+      const message = err instanceof Error ? err.message : String(err)
+      setCommitPreviewError(message)
+      showToast(`Could not queue staged albums: ${message}`)
     } finally {
       batchAbort.current = null
       setIsBatchCommitting(false)
+      setCommitProgress(null)
     }
   }
 
@@ -3080,7 +3110,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                         cachedEnrichmentDetail,
                         recommendationPaired,
                       )}
-                      suggest={acceptSuggestions}
+                      suggest={() => acceptSuggestions(true)}
                       numbers={selectedAlbum.tracks.map((t) => t.trackNumber)}
                       busy={transportBusy}
                       history={toggleTraceDrawer}
@@ -3118,41 +3148,100 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                                   ? 'Already saved'
                                   : ''
                       }
+                      onStopPlayback={
+                        engine?.isCoreActive &&
+                        (engine.activeCoreSnapshot?.playback.activity === 'paused' ||
+                          engine.activeCoreSnapshot?.playback.activity === 'playing')
+                          ? () => {
+                              void engine.coreStop().catch((err) => {
+                                console.error('[Curate] Stop playback failed:', err)
+                                const message =
+                                  err instanceof Error && err.message
+                                    ? err.message
+                                    : 'Unable to stop playback on the engine.'
+                                if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+                                  window.dispatchEvent(new CustomEvent('cadence:toast', { detail: message }))
+                                }
+                              })
+                            }
+                          : undefined
+                      }
                       save={() => void handleStage()}
                       fetching={isSteeringLoading}
+                      formatSummary={(() => {
+                        const t0 = selectedAlbum.rawTracks[0]
+                        if (!t0) return selectedAlbum.tracks[0]?.format?.toUpperCase() || undefined
+                        const fmt = (t0.format || selectedAlbum.tracks[0]?.format || '').toUpperCase()
+                        const spec = t0.sampleRateStr || (t0.bitDepth && t0.sampleRate ? `${t0.bitDepth}-bit / ${t0.sampleRate / 1000} kHz` : '')
+                        return [fmt, spec].filter(Boolean).join(' ') || undefined
+                      })()}
                       assist={
-                        <form className="mb-6 space-y-3" onSubmit={submitProviderSearch}>
-                          <p>Paste an Apple Music or Spotify album link, or search by album and composer.</p>
-                          <input
-                            className="w-full"
-                            aria-label="Album link"
-                            placeholder="Album link"
-                            value={steerGroundingUrl}
-                            onChange={(e) => setSteerGroundingUrl(e.target.value)}
-                          />
-                          <div className="flex gap-2 flex-wrap">
+                        <form className="space-y-3" onSubmit={submitProviderSearch}>
+                          <div>
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <label htmlFor="curate-album-link" className="text-xs text-zinc-400">
+                                Album link
+                              </label>
+                              <span className="text-xs text-zinc-400">
+                                Apple Music, Spotify, or Wikipedia
+                              </span>
+                            </div>
                             <input
-                              aria-label="Album name"
-                              placeholder="Album name"
-                              value={steerAlbum}
-                              onChange={(e) => setSteerAlbum(e.target.value)}
+                              id="curate-album-link"
+                              className="w-full"
+                              aria-label="Album link"
+                              placeholder="https://..."
+                              value={steerGroundingUrl}
+                              onChange={(e) => setSteerGroundingUrl(e.target.value)}
                             />
-                            <input
-                              aria-label="Composer"
-                              placeholder="Composer"
-                              value={steerArtist}
-                              onChange={(e) => setSteerArtist(e.target.value)}
-                            />
-                            <input
-                              aria-label="Year"
-                              placeholder="Year"
-                              className="w-24"
-                              value={steerYear}
-                              onChange={(e) => setSteerYear(e.target.value)}
-                            />
+                          </div>
+                          <div className="flex items-center gap-3 text-xs text-zinc-400">
+                            <span className="h-px flex-1 bg-white/10" aria-hidden="true" />
+                            <span>or search by metadata</span>
+                            <span className="h-px flex-1 bg-white/10" aria-hidden="true" />
+                          </div>
+                          <div className="flex items-end gap-2 flex-wrap">
+                            <div className="flex-1 min-w-[160px]">
+                              <label htmlFor="curate-album-name" className="block text-xs text-zinc-400 mb-1">
+                                Album
+                              </label>
+                              <input
+                                id="curate-album-name"
+                                className="w-full"
+                                placeholder="Album name"
+                                value={steerAlbum}
+                                onChange={(e) => setSteerAlbum(e.target.value)}
+                              />
+                            </div>
+                            <div className="flex-1 min-w-[140px]">
+                              <label htmlFor="curate-album-composer" className="block text-xs text-zinc-400 mb-1">
+                                Composer
+                              </label>
+                              <input
+                                id="curate-album-composer"
+                                className="w-full"
+                                aria-label="Composer"
+                                placeholder="Composer"
+                                value={steerArtist}
+                                onChange={(e) => setSteerArtist(e.target.value)}
+                              />
+                            </div>
+                            <div className="w-24 shrink-0">
+                              <label htmlFor="curate-album-year" className="block text-xs text-zinc-400 mb-1">
+                                Year
+                              </label>
+                              <input
+                                id="curate-album-year"
+                                className="w-full"
+                                aria-label="Year"
+                                placeholder="Year"
+                                value={steerYear}
+                                onChange={(e) => setSteerYear(e.target.value)}
+                              />
+                            </div>
                             <button
                               type="submit"
-                              className="primary"
+                              className="primary inline-flex items-center gap-2 shrink-0"
                               disabled={
                                 transportBusy ||
                                 isSteeringLoading ||
@@ -3160,16 +3249,25 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                                 (!steerAlbum.trim() && !steerGroundingUrl.trim())
                               }
                             >
-                              Search providers
+                              {isSteeringLoading && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                              )}
+                              <span>
+                                {isSteeringLoading
+                                  ? 'Searching…'
+                                  : steerGroundingUrl.trim()
+                                    ? 'Resolve link'
+                                    : 'Search providers'}
+                              </span>
                             </button>
                           </div>
-                          <p role="status">
-                            {transportBusy
-                              ? 'Search is available after playback and cooldown.'
-                              : isSteeringLoading
-                                ? traceProgressMessage
-                                : 'Compare available sources below. If none match, edit a field directly.'}
-                          </p>
+                          {(transportBusy || isSteeringLoading) && (
+                            <p role="status" className="text-xs text-zinc-400">
+                              {transportBusy
+                                ? 'Search is available after playback and cooldown.'
+                                : traceProgressMessage || 'Searching providers…'}
+                            </p>
+                          )}
                         </form>
                       }
                       onReviewLater={() => {
@@ -4350,7 +4448,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                       <th className="py-2.5 px-4 w-1/5 text-cyan-400">Gemini AI Master</th>
                       <th className="py-2.5 px-4 w-1/4 text-emerald-400 font-semibold bg-emerald-500/[0.03]">
                         Selected Output
-                        <button type="button" onClick={acceptSuggestions}
+                        <button type="button" onClick={() => acceptSuggestions(false)}
                           disabled={Boolean(stagingAlbumId || queuingAlbumId || isBatchCommitting)}
                           className="mt-1 block rounded border border-emerald-500/40 px-2 py-1 text-[10px] hover:bg-emerald-500/15 disabled:opacity-50">
                           Accept Suggestions
@@ -4787,9 +4885,22 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       </div>
 
       </>}
-      <CurateCommitPreviewModal isOpen={preview !== null} albumsToCommit={preview ?? []}
-        isTransportBusy={isPlaying} onCancel={() => { if (!isBatchCommitting) setPreview(null) }}
-        onConfirm={ids => void confirmBatch(ids)} />
+      <CurateCommitPreviewModal
+        isOpen={preview !== null}
+        albumsToCommit={preview ?? []}
+        isTransportBusy={isPlaying}
+        isCommitting={isBatchCommitting}
+        commitProgress={commitProgress}
+        errorMessage={commitPreviewError}
+        onCancel={() => {
+          if (!isBatchCommitting) {
+            setPreview(null)
+            setCommitPreviewError(null)
+            setCommitProgress(null)
+          }
+        }}
+        onConfirm={ids => void confirmBatch(ids)}
+      />
       {/* 3. Learned Rules Modal */}
       {isRulesModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6">

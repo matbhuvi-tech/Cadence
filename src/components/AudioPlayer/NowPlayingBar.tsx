@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import {
   Play,
   Pause,
+  Square,
   SkipBack,
   SkipForward,
   Volume2,
@@ -193,6 +194,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     deviceType,
     togglePurityMode,
     togglePlayPause,
+    stop,
     nextTrack,
     prevTrack,
     seek,
@@ -212,6 +214,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   } = useAudioPlayer()
 
   const engine = useOptionalEngineController()
+  const [isStopping, setIsStopping] = useState(false)
   const isCoreActive = Boolean(engine?.isCoreActive)
   const coreSnapshot = engine?.activeCoreSnapshot ?? null
   const coreCurrentEntry =
@@ -241,6 +244,12 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     ? coreSnapshot?.output?.label || 'Core output'
     : getEndpointDisplayName(selectedEndpoint)
 
+  const canStop =
+    !isLoading &&
+    (isCoreActive
+      ? coreSnapshot?.playback.activity === 'playing' || coreSnapshot?.playback.activity === 'paused'
+      : Boolean(currentTrack))
+
   const handleTogglePlayPause = () => {
     if (isLoading) return
     if (isCoreActive && engine) {
@@ -248,6 +257,29 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
       return
     }
     togglePlayPause()
+  }
+
+  const handleStop = async () => {
+    if (isLoading || isStopping) return
+    setIsStopping(true)
+    try {
+      if (isCoreActive && engine) {
+        await engine.coreStop()
+      } else {
+        await stop()
+      }
+    } catch (err) {
+      console.error('[NowPlayingBar] Stop failed:', err)
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to stop playback on the engine.'
+      if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cadence:toast', { detail: message }))
+      }
+    } finally {
+      setIsStopping(false)
+    }
   }
 
   const handleNextTrack = () => {
@@ -485,6 +517,25 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
                 <Play className="w-3.5 h-3.5 fill-black stroke-black ml-0.5" />
               )}
             </button>
+
+            {/* Stop Button */}
+            {canStop && (
+              <button
+                type="button"
+                onClick={() => void handleStop()}
+                disabled={isStopping}
+                aria-busy={isStopping || undefined}
+                aria-label="Stop playback"
+                title={isStopping ? 'Stopping playback…' : 'Stop playback'}
+                className="p-1.5 rounded-md text-[#E5E5EA] hover:text-white hover:bg-white/10 active:bg-white/20 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-wait"
+              >
+                {isStopping ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Square className="w-3 h-3 fill-current" />
+                )}
+              </button>
+            )}
 
             {/* Next Track */}
             <button

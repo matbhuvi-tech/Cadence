@@ -122,6 +122,7 @@ export function App() {
     getCoreRendererPacing,
     saveCoreRendererPacing,
     getLastCommandError,
+    getArtworkVersion,
     playPause,
     nextTrack,
     prevTrack,
@@ -377,6 +378,7 @@ export function App() {
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}
+              getArtworkVersion={getArtworkVersion}
               loading={sharedCatalog.loading}
               loadError={sharedCatalog.loadError}
               catalogAvailable={sharedCatalog.catalogAvailable}
@@ -499,6 +501,7 @@ export function App() {
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}
+              getArtworkVersion={getArtworkVersion}
               sharedCatalog={sharedCatalog}
               coreTracksByRelease={coreTracksByRelease}
               activeTrackPath={activeTrackPath}
@@ -550,6 +553,7 @@ export function App() {
           token={token}
           baseUrl={baseUrl}
           engineKind={activeProfile.engineKind}
+          getArtworkVersion={getArtworkVersion}
           preloadedTracks={
             selectedRelease && coreTracksByRelease
               ? coreTracksByRelease.get(selectedRelease.id)
@@ -624,6 +628,7 @@ export function App() {
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}
+              getArtworkVersion={getArtworkVersion}
               submitSession={queueSession}
               enqueue={queuePreview}
               onBack={() => setMoreLikeThisSeed(null)}
@@ -641,6 +646,7 @@ export function App() {
               token={token}
               baseUrl={baseUrl}
               engineKind={activeProfile.engineKind}
+              getArtworkVersion={getArtworkVersion}
               onClose={() => {
                 setMoreLikeThisSeed(null);
                 setIsNowPlayingOpen(false);
