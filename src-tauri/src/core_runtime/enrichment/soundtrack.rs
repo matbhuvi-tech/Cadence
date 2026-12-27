@@ -87,7 +87,7 @@ fn title_key(s: &str) -> String {
 // Version markers survive folding. A short edit distance alone cannot
 // distinguish two versions of the same song.
 pub(super) fn safe_row(c: &SoundtrackCredit) -> bool {
-    !c.artist.is_empty()
+    super::discovery::singer(&c.artist).is_some() && !c.artist.is_empty()
         && !is_placeholder_value(&c.artist)
         && !c.artist.contains(['[', ']', '<', '>', '|'])
         && !c.artist.to_lowercase().contains("unknown")
@@ -345,7 +345,7 @@ fn film_plan(
     let mut used = HashSet::new();
     let mut tracks = Vec::new();
     let mut anchors = 0;
-    let film = film_title(&a.title);
+    let film = super::discovery::base(&a.title);
     let same_film: Vec<_> = candidates
         .iter()
         .filter(|v| {
@@ -685,7 +685,7 @@ pub(super) fn reconcile(
     {
         return;
     }
-    let film = film_title(&local.title);
+    let film = super::discovery::base(&local.title);
     if local.tracks.len() > 128 || film.len() > 256 || candidates.len() > 128 {
         return;
     }

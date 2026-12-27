@@ -1030,7 +1030,7 @@ fn run_worker_loop(
             // Reserve a deep slot after quick work so backlog cannot starve.
             let deep_eligible = gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS;
             if deep_eligible && !album_handoff_repaired && gate.is_idle_now() {
-                if let Ok(complete)=super::schedule::repair_album_handoff_batch(&mut conn,epoch_secs()) {
+                if let Ok(complete)=super::schedule::repair_album_handoff_idle(&mut conn,epoch_secs(),||gate.is_idle_now()) {
                     album_handoff_repaired=complete;
                     did_work |= !complete;
                 }
@@ -1833,6 +1833,11 @@ pub(super) async fn process_text_enrichment_album_inner(
     super::soundtrack::infer_language(&mut local, &all_candidates);
     let mut eval = evaluate_album_candidates(&local, &all_candidates);
     backfill_missing_fields_from_siblings(&local, &mut eval, &all_candidates);
+    let identity_conflict = if local.folder_evidence_mode && super::soundtrack::researchable(&local,&all_candidates) {
+        let Ok(conflict)=super::discovery::identity_conflict(conn,&local) else {return false;};
+        conflict
+    } else {false};
+    if identity_conflict {super::discovery::hold_identity(&mut eval);}
 
     if eval.outcome != MatchOutcome::AutoApply && deep_job.is_none()
         && !(scheduled_pass.is_some() && eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some()) {
@@ -1893,17 +1898,19 @@ pub(super) async fn process_text_enrichment_album_inner(
     // idle window, rather than terminating an eligible grounded investigation early.
     let mut soundtrack_sources = Vec::new();
     if !gate.is_idle_now(){return false;}
-    if gate.gates.is_deep_pass() && eval.outcome != MatchOutcome::AutoApply
+    if !identity_conflict && gate.gates.is_deep_pass() && eval.outcome != MatchOutcome::AutoApply
         && super::soundtrack::researchable(&local,&all_candidates) {
+        let mut matching = local.clone();
+        super::discovery::clean_tracks(&mut matching);
         if let Some(wiki) = providers.iter().find(|p| p.supports_soundtrack_credits()) {
             let evidence = scheduled_strategy(conn,gate,release_id,"","album_metadata",wiki.name(),
                 "film_soundtrack",&provider_signature,&source_revision,
-                wiki.lookup_soundtrack_credits(&local,gate.cancel_notify())).await;
+                wiki.lookup_film(&matching,&all_candidates,providers.iter().find(|p|p.supports_model_credit_review()).map(|p|p.as_ref()),gate.cancel_notify())).await;
             if !gate.is_idle_now() {return false;}
             match evidence {
                 Ok(rows) => {
                     if !rows.is_empty() {
-                        let mut film=local.clone();
+                        let mut film=matching.clone();
                         if super::soundtrack::protect_existing(conn,&mut film).is_err() || !gate.is_idle_now(){return false}
                         super::soundtrack::reconcile(&film,&all_candidates,&rows,&mut eval);
                     }
@@ -1922,7 +1929,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     if !gate.is_idle_now(){return false;}
     let mut expensive_due=None;
-    if soundtrack_sources.is_empty() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
+    if !identity_conflict && soundtrack_sources.is_empty() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
         let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
         if gate.is_idle_now() && remaining > 0 {
             let due=epoch_secs()+remaining;
@@ -1936,7 +1943,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     let mut grounding_sources = Vec::new();
     let mut active_grounding = None;
-    if let Some(config) = gemini_data_dir.filter(|_| soundtrack_sources.is_empty() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    if let Some(config) = gemini_data_dir.filter(|_| !identity_conflict && soundtrack_sources.is_empty() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
         let grounding_signature=format!("{provider_signature}:{config_signature}");
         let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
@@ -2107,7 +2114,7 @@ pub(super) async fn process_text_enrichment_album_inner(
 
     // Folder-path fallback overlay: when in folder_evidence mode, never leave polluted duplicate album titles/artists
     // in place just because an online provider returned NeedsReview or NoMatch.
-    if route == "folder_evidence" && !local.album_locked {
+    if route == "folder_evidence" && !local.album_locked && !identity_conflict {
         if !wrote_release_album
             && !is_placeholder_value(&local.title)
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
@@ -2152,7 +2159,7 @@ pub(super) async fn process_text_enrichment_album_inner(
 
     // Deterministic local hygiene overlays: strip explicit CD RIP / [PGGB] suffixes
     // and merge inline (feat. ...) credits into missing/incomplete track_artist tags.
-    if !local.album_locked {
+    if !local.album_locked && !identity_conflict {
         if !wrote_release_album
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
         {

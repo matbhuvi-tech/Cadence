@@ -228,18 +228,37 @@ pub(crate) fn wake_wikimedia_track_batch(conn: &mut Connection, now: i64, idle: 
 
 /// Promote legacy blocked quick albums to the deep lane without changing
 /// provider cooldowns. Current source signatures remain lease fences.
+#[cfg(test)]
 pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Result<bool> {
-    const KEY: &str = "independent_album_research_v1";
+    repair_album_handoff_idle(conn,now,||true)
+}
+
+pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: impl Fn()->bool) -> Result<bool> {
+    if !idle(){return Ok(false);}
+    const KEY: &str = "film_discovery_v2";
     let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key) VALUES(?1)",[KEY])?;
     let (cursor,done):(String,Option<String>)=tx.query_row("SELECT cursor_track_id,completed_at FROM enrichment_migration_checkpoints WHERE migration_key=?1",[KEY],|r|Ok((r.get(0)?,r.get(1)?)))?;
     if done.is_some() { return Ok(true); }
     let rows={
-        let mut stmt=tx.prepare("SELECT release_id,raw_signature FROM enrichment_album_state WHERE (status IN ('pending','needs_review','no_match') OR (status='auto_applied' AND next_retry_at>0)) AND release_id>?1 ORDER BY release_id LIMIT 100")?;
+        let mut stmt=tx.prepare("SELECT release_id,raw_signature FROM enrichment_album_state WHERE status IN ('pending','needs_review','no_match','auto_applied') AND release_id>?1 ORDER BY release_id LIMIT 100")?;
         let rows=stmt.query_map([cursor],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>>>()?;
         rows
     };
     for (release,sig) in &rows {
+        if !idle(){return Ok(false);}
+        if !sig.is_empty() {
+            super::discovery::repair_roles(&tx,release,sig)?;
+            // Retry previously empty Wikimedia jobs once. Preserve child backoff
+            // and never revive closed or locked album decisions.
+            tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?3
+                WHERE release_id=?1 AND evidence_signature=?2 AND pass='deep'
+                AND strategy='album_lookup' AND status IN ('pending','completed')
+                AND EXISTS(SELECT 1 FROM enrichment_album_state WHERE release_id=?1 AND status IN ('pending','needs_review','no_match'))
+                AND EXISTS(SELECT 1 FROM enrichment_jobs f WHERE f.release_id=?1 AND f.strategy='film_soundtrack'
+                    AND f.strategy_version=1 AND f.status IN ('completed','consumed')
+                    AND substr(f.evidence_signature,1,length(?2)+1)=?2||':')",params![release,sig,now])?;
+        }
         // Retire legacy Apple retries. Leave track-level research untouched.
         if tx.execute("UPDATE enrichment_album_state SET next_retry_at=0,last_error=NULL,attempt_count=0
             WHERE release_id=?1 AND status='auto_applied' AND next_retry_at>0",[release])? != 0 {
@@ -252,6 +271,7 @@ pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Res
         tx.execute("UPDATE enrichment_jobs SET next_attempt_at=?3
             WHERE release_id=?1 AND evidence_signature=?2 AND pass='deep'
             AND strategy='album_lookup' AND status='pending' AND next_attempt_at>?3
+            AND EXISTS(SELECT 1 FROM enrichment_album_state WHERE release_id=?1 AND status<>'auto_applied')
             AND EXISTS(SELECT 1 FROM enrichment_jobs child WHERE child.release_id=?1
                 AND child.field='album_metadata' AND child.provider<>'' AND child.status='pending'
                 AND substr(child.evidence_signature,1,length(?2)+1)=?2||':')",params![release,sig,now])?;
@@ -265,6 +285,7 @@ pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Res
     }
     let complete=rows.len()<100;
     if complete { tx.execute("UPDATE enrichment_migration_checkpoints SET completed_at=CURRENT_TIMESTAMP WHERE migration_key=?1",[KEY])?; }
+    if !idle(){return Ok(false);}
     tx.commit()?;
     Ok(complete)
 }
@@ -399,7 +420,17 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Apple v1 recording search was an unsupported no-op.
     let version = if (provider == "apple_music" && strategy == "recording_search")
-        || (provider == "wikimedia" && strategy == "soundtrack_credits") { 2 } else { 1 };
+        || (provider == "wikimedia" && matches!(strategy,"film_soundtrack"|"soundtrack_targeted_credits")) { 2 } else if provider=="wikimedia" && strategy=="soundtrack_credits" {3} else { 1 };
+    // A parser upgrade cannot shorten an already-issued provider restriction.
+    if provider=="wikimedia" {
+        let prior:Option<i64>=tx.query_row("SELECT MAX(CASE WHEN status='leased' THEN lease_expiry ELSE next_attempt_at END)
+            FROM enrichment_jobs WHERE release_id=?1 AND provider='wikimedia' AND pass=?2 AND strategy=?3
+            AND track_id=?4 AND field=?5 AND evidence_signature=?6 AND strategy_version<?7 AND status IN ('leased','pending')",
+            params![release_id,pass,strategy,track_id,field,signature,version],|r|r.get(0))?;
+        if let Some(due)=prior.filter(|v|*v>now){
+            return Ok(ProviderAlbumAdmission::Deferred(due-now));
+        }
+    }
     // Invalidate stale evidence only for this entity/provider/pass, never sibling jobs.
     tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0 WHERE release_id=?1 AND provider=?2 AND pass=?3 AND strategy=?5 AND track_id=?6 AND field=?7 AND (evidence_signature<>?4 OR strategy_version<>?8) AND status IN ('pending','leased','completed')",params![release_id,provider,pass,signature,strategy,track_id,field,version])?;
     tx.execute("INSERT OR IGNORE INTO enrichment_jobs(release_id,track_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,?6,?7,?2,?8,?3,10,'pending',?4,?5,?9,?4)",params![release_id,pass,provider,now,signature,track_id,field,strategy,version])?;

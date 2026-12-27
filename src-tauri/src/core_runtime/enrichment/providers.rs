@@ -171,6 +171,13 @@ pub trait MetadataProvider: Send + Sync {
         -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    fn film_spellings<'a>(&'a self, _local: &'a LocalAlbum, _cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<String>,ProviderError>> {
+        Box::pin(async {Ok(Vec::new())})
+    }
+    fn lookup_film<'a>(&'a self, local: &'a LocalAlbum, _candidates: &'a [CandidateAlbum], _model: Option<&'a dyn MetadataProvider>, cancel: &'a Notify)
+        -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
+        self.lookup_soundtrack_credits(local, cancel)
+    }
     fn lookup_targeted_soundtrack_credits<'a>(&'a self, _local: &'a LocalAlbum, _track: &'a super::matcher::LocalTrack, _cancel: &'a Notify)
         -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
         Box::pin(async { Ok(Vec::new()) })

@@ -10,6 +10,23 @@ from server import application
 
 
 class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_film_search_hints_are_bounded(self):
+        results = [["Ratchagan"], ["https://example.org"], ["a", "b", "c"]]
+
+        async def chat(request):
+            self.assertEqual((await request.json())["format"]["required"], ["spellings"])
+            return web.json_response({"message": {"content": json.dumps({"spellings": results.pop(0)})}})
+
+        app = web.Application()
+        app.router.add_post("/api/chat", chat)
+        async with TestServer(app) as server:
+            review = make_credit_reviewer("qwen2.5:7b", str(server.make_url("/")))
+            body = {"mode": "film_spellings", "album": "Ratchakan"}
+            self.assertEqual(await review(body), ["Ratchagan"])
+            for _ in range(2):
+                with self.assertRaises(ValueError):
+                    await review(body)
+
     async def test_ollama_request_selects_source_index_with_keep_alive(self):
         received = []
 
@@ -33,6 +50,8 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
 
         async def reviewer(body):
             calls.append(body)
+            if body.get("mode") == "film_spellings":
+                return ["Kaadhal Mannan"]
             return 0 if len(calls) == 1 else 99
 
         snapshot = json.loads((ROOT / "fixture.json").read_text("utf-8"))
@@ -48,3 +67,6 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), {"index": 0})
             self.assertEqual((await client.post(path, json=body, headers=headers)).status, 502)
+            hints = dict(body, mode="film_spellings", album="Kaadal Mannan")
+            response = await client.post(path, json=hints, headers=headers)
+            self.assertEqual(await response.json(), {"spellings": ["Kaadhal Mannan"]})

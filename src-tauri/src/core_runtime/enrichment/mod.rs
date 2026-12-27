@@ -9,6 +9,7 @@ pub mod providers;
 pub mod schema;
 mod schedule;
 mod qwen;
+mod discovery;
 mod wikimedia;
 mod soundtrack;
 pub mod worker;

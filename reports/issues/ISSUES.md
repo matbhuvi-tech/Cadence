@@ -815,3 +815,8 @@ Desktop mounts all expanded tracks, mobile search truncates results, and artwork
 - Delayed MusicBrainz or Gemini jobs could hold up unrelated album research and reopen matcher-approved results.
 - Give delayed unresolved parents one fresh deep evaluation in the existing idle migration. Keep provider deadlines, source signatures, playback guards and track jobs intact. Retire album retries on auto-apply.
 - Verify after redeployment that eligible film lookups run during a MusicBrainz cooldown and approved albums stay closed on recovery.
+
+### Film discovery and credit safety after the 114-release audit
+- Reproduce with a soundtrack search using a different Roman spelling, album-prefixed track titles, merged lyricist cells or a combined song and score credit. Unrelated folder and embedded identities must stay in review.
+- Added bounded search retries, optional Qwen spelling hints, table and title normalization, guarded repair of explicit Wikipedia song/score overlays, and a one-time idle retry for unresolved legacy film jobs.
+- Verified the headless Rust library (235 passed, 3 ignored), headless binary check and three Recommendation Engine API/model tests. Live deployment verification pending.

@@ -1,8 +1,8 @@
 //! Wikimedia soundtrack tables provide review evidence for missing performer credits.
 use super::gate::GateRegistry;
 use super::matcher::{
-    clean_folder_album_title, flexible_text_dist, is_missing_track_artist, is_placeholder_value,
-    normalize_alnum_string, CandidateAlbum, LocalAlbum,
+    flexible_text_dist, is_missing_track_artist, is_placeholder_value, normalize_alnum_string,
+    CandidateAlbum, LocalAlbum,
 };
 use super::providers::{gated_get_json, BoxFuture, MetadataProvider, ProviderError};
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
@@ -100,7 +100,14 @@ impl TokenSink for TableSink {
                             table.irregular_row = false;
                         }
                         ("tr", false) => {
-                            if let Some(row) = table.row.take() {
+                            if let Some(mut row) = table.row.take() {
+                                // A trailing rowspan has no following <td> to trigger padding.
+                                while let Some(span) =
+                                    table.spans.get_mut(row.len()).filter(|s| **s > 0)
+                                {
+                                    *span -= 1;
+                                    row.push(String::new());
+                                }
                                 if !table.irregular_row && table.rows.len() < 128 {
                                     table.rows.push(row);
                                 }
@@ -240,7 +247,7 @@ fn extract_infobox_metadata(tables: &[Vec<Vec<String>>]) -> (Option<i64>, Option
                         && !is_missing_track_artist(val)
                         && !is_placeholder_value(val)
                     {
-                        composer = Some(val.to_string());
+                        composer = super::discovery::song_composer(val);
                     }
                 }
                 _ => {}
@@ -342,7 +349,7 @@ pub(super) fn collect_credits(
                         .split_whitespace()
                         .all(|w| w.starts_with(char::is_uppercase))
                 {
-                    composer = Some(name.into());
+                    composer = super::discovery::song_composer(name);
                 }
             }
         }
@@ -352,12 +359,18 @@ pub(super) fn collect_credits(
     for table in tables {
         let Some((header_idx, title_col, singer_col)) =
             table.iter().take(4).enumerate().find_map(|(idx, row)| {
-                let title = row.iter().position(|s| {
-                    matches!(
-                        normalize_alnum_string(s).as_str(),
-                        "title" | "track" | "tracktitle" | "song" | "songtitle"
-                    )
-                })?;
+                let title = row
+                    .iter()
+                    .position(|s| {
+                        matches!(
+                            normalize_alnum_string(s).as_str(),
+                            "title" | "tracktitle" | "song" | "songs" | "songtitle"
+                        )
+                    })
+                    .or_else(|| {
+                        row.iter()
+                            .position(|s| normalize_alnum_string(s) == "track")
+                    })?;
                 let singer = row.iter().position(|s| {
                     matches!(
                         normalize_alnum_string(s).as_str(),
@@ -401,11 +414,8 @@ pub(super) fn collect_credits(
                     (m < 100 && s < 60).then(|| m * 60 + s)
                 });
             let title = row[title_col].trim_matches('"').trim();
-            let artist = &row[singer_col];
-            let artist = if normalize_alnum_string(artist) == "instrumental" {
-                "Instrumental"
-            } else {
-                artist.as_str()
+            let Some(artist) = super::discovery::singer(&row[singer_col]) else {
+                continue;
             };
             if title.is_empty() || is_missing_track_artist(artist) || artist.len() > 512 {
                 continue;
@@ -540,6 +550,9 @@ impl WikimediaProvider {
     async fn lookup(
         &self,
         local: &LocalAlbum,
+        candidates: &[CandidateAlbum],
+        model: Option<&dyn MetadataProvider>,
+        film_lookup: bool,
         targeted_title: Option<&str>,
         cancel: &Notify,
     ) -> Result<Vec<SoundtrackCredit>, ProviderError> {
@@ -552,6 +565,12 @@ impl WikimediaProvider {
         }
         let key = serde_json::to_string(&(
             &local.release_id,
+            film_lookup,
+            candidates
+                .iter()
+                .take(32)
+                .map(|c| &c.album)
+                .collect::<Vec<_>>(),
             &local.title,
             &local.language_hint,
             targeted_title,
@@ -572,72 +591,149 @@ impl WikimediaProvider {
         {
             return Ok(credits.clone());
         }
-        let album = clean_folder_album_title(&super::soundtrack::film_title(&local.title)).0;
+        let album = super::discovery::base(&local.title);
         if album.is_empty() || album.len() > 256 {
             return Ok(Vec::new());
         }
         let language = local.language_hint.as_deref().unwrap_or("");
         // Track and release artist tags are precisely the fields under repair.
         // Search by album and language, then establish identity with track overlap.
-        let query = if let Some(title) = targeted_title.filter(|title| title.len() <= 256) {
-            format!("{album} {language} {title} singer soundtrack")
+        let mut queries = if film_lookup {
+            super::discovery::queries(local, candidates)
+        } else if let Some(title) = targeted_title.filter(|t| t.len() <= 256) {
+            vec![format!("{album} {language} {title} singer soundtrack")]
         } else {
-            format!("{album} {language} film soundtrack")
+            vec![format!("{album} {language} film soundtrack")]
         };
-        let search = self
-            .get(
-                vec![
-                    ("action", "query".into()),
-                    ("list", "search".into()),
-                    ("srsearch", query),
-                    ("srlimit", "5".into()),
-                    ("srprop", "".into()),
-                ],
-                cancel,
-            )
-            .await?;
-        let results = search["query"]["search"].as_array().ok_or_else(|| {
-            ProviderError::Transient("Wikimedia search response missing results".into())
-        })?;
+        let mut seen = HashSet::new();
+        let mut searched = HashSet::new();
         let mut credits = Vec::new();
-        for result in results
-            .iter()
-            .filter(|r| {
-                r["title"].as_str().is_some_and(|t| {
-                    let base = t.split('(').next().unwrap_or(t).trim();
-                    title_matches(&album, base)
-                        && (language.is_empty()
-                            || !super::matcher::has_conflicting_language_marker(t, language))
-                })
-            })
-            .take(2)
-        {
-            let Some(page) = result["pageid"].as_u64() else {
+        let mut model = model;
+        let mut fallback = Vec::new();
+        while !queries.is_empty() && searched.len() < 5 && seen.len() < 5 {
+            if !self.gates.provider_work_current() {
+                return Err(ProviderError::Cancelled);
+            }
+            let query = queries.remove(0);
+            if !searched.insert(query.clone()) {
                 continue;
-            };
-            let parsed = self
+            }
+            let search = self
                 .get(
                     vec![
-                        ("action", "parse".into()),
-                        ("pageid", page.to_string()),
-                        ("prop", "text|revid".into()),
-                        ("disableeditsection", "1".into()),
+                        ("action", "query".into()),
+                        ("list", "search".into()),
+                        ("srsearch", query),
+                        ("srlimit", if film_lookup { "10" } else { "5" }.into()),
+                        ("srprop", "".into()),
                     ],
                     cancel,
                 )
                 .await?;
-            let revision = parsed["parse"]["revid"]
-                .as_u64()
-                .filter(|r| *r > 0)
-                .ok_or_else(|| {
-                    ProviderError::Transient("Wikimedia response missing revision".into())
-                })?;
-            let html = parsed["parse"]["text"].as_str().ok_or_else(|| {
-                ProviderError::Transient("Wikimedia response missing HTML".into())
+            let results = search["query"]["search"].as_array().ok_or_else(|| {
+                ProviderError::Transient("Wikimedia search response missing results".into())
             })?;
-            credits.extend(collect_credits(local, html, revision, &|| {
-                self.gates.provider_work_current()
-            })?);
+            let mut ranked = Vec::new();
+            for result in results.iter().take(10) {
+                let (Some(t), Some(page)) = (result["title"].as_str(), result["pageid"].as_u64())
+                else {
+                    continue;
+                };
+                if seen.contains(&page)
+                    || t.len() > 256
+                    || (!language.is_empty()
+                        && super::matcher::has_conflicting_language_marker(t, language))
+                {
+                    continue;
+                }
+                let base = t.split('(').next().unwrap_or(t).trim();
+                if !title_matches(&album, base)
+                    && !(film_lookup && super::discovery::plausible(&album, t))
+                {
+                    continue;
+                }
+                let score = (local.year.is_some_and(|y| t.contains(&y.to_string())) as i32) * 8
+                    + (t.contains("Tamil") as i32) * 4
+                    + (t.contains("(soundtrack)") as i32) * 2
+                    + (title_matches(&album, base) as i32);
+                ranked.push((score, page));
+            }
+            ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+            for (_, page) in ranked.into_iter().take(if film_lookup { 3 } else { 2 }) {
+                if seen.len() >= 5 || !seen.insert(page) {
+                    continue;
+                }
+                let parsed = self
+                    .get(
+                        vec![
+                            ("action", "parse".into()),
+                            ("pageid", page.to_string()),
+                            ("prop", "text|revid".into()),
+                            ("disableeditsection", "1".into()),
+                        ],
+                        cancel,
+                    )
+                    .await?;
+                let revision = parsed["parse"]["revid"]
+                    .as_u64()
+                    .filter(|r| *r > 0)
+                    .ok_or_else(|| {
+                        ProviderError::Transient("Wikimedia response missing revision".into())
+                    })?;
+                let html = parsed["parse"]["text"].as_str().ok_or_else(|| {
+                    ProviderError::Transient("Wikimedia response missing HTML".into())
+                })?;
+                let rows = collect_credits(local, html, revision, &|| {
+                    self.gates.provider_work_current()
+                })?;
+                if film_lookup {
+                    // Never combine language variants or revisions. Require source-backed
+                    // film evidence and let reconciliation enforce the stronger majority rule.
+                    if !rows.is_empty() && rows.iter().all(|r| r.film_evidence) {
+                        credits = rows;
+                        break;
+                    }
+                    // Keep the original exact-title edition path for articles
+                    // without a Tamil lead. A speculative alias cannot use it.
+                    if fallback.is_empty()
+                        && !rows.is_empty()
+                        && results.iter().any(|p| {
+                            p["pageid"].as_u64() == Some(page)
+                                && p["title"].as_str().is_some_and(|t| {
+                                    title_matches(&album, t.split('(').next().unwrap_or(t).trim())
+                                })
+                        })
+                    {
+                        fallback = rows;
+                    }
+                } else {
+                    credits.extend(rows);
+                }
+            }
+            if !credits.is_empty() || !film_lookup {
+                break;
+            }
+            if searched.len() >= 3 && searched.len() < 5 && seen.len() < 5 && fallback.is_empty() {
+                if !self.gates.provider_work_current() {
+                    return Err(ProviderError::Cancelled);
+                }
+                if let Some(qwen) = model.take() {
+                    match qwen.film_spellings(local, cancel).await {
+                        Ok(names) => {
+                            for name in names.into_iter().rev().take(2) {
+                                if !album.eq_ignore_ascii_case(&name) {
+                                    queries.insert(0, format!("{name} Tamil film soundtrack"));
+                                }
+                            }
+                        }
+                        Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
+                        Err(_) => {} // deterministic searches are independent of model availability
+                    }
+                }
+            }
+        }
+        if credits.is_empty() {
+            credits = fallback;
         }
         if targeted_title.is_none() {
             *self.cache.lock().unwrap() = Some((key, Instant::now(), credits.clone()));
@@ -668,7 +764,16 @@ impl MetadataProvider for WikimediaProvider {
         local: &'a LocalAlbum,
         cancel: &'a Notify,
     ) -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
-        Box::pin(self.lookup(local, None, cancel))
+        Box::pin(self.lookup(local, &[], None, false, None, cancel))
+    }
+    fn lookup_film<'a>(
+        &'a self,
+        local: &'a LocalAlbum,
+        candidates: &'a [CandidateAlbum],
+        model: Option<&'a dyn MetadataProvider>,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
+        Box::pin(self.lookup(local, candidates, model, true, None, cancel))
     }
     fn lookup_targeted_soundtrack_credits<'a>(
         &'a self,
@@ -676,7 +781,7 @@ impl MetadataProvider for WikimediaProvider {
         track: &'a super::matcher::LocalTrack,
         cancel: &'a Notify,
     ) -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
-        Box::pin(self.lookup(local, Some(&track.title), cancel))
+        Box::pin(self.lookup(local, &[], None, false, Some(&track.title), cancel))
     }
 }
 
@@ -713,6 +818,34 @@ mod tests {
       <tr><td>1</td><td>Chinna Chinna Aasai</td><td>Vairamuthu</td><td><a>Minmini</a><sup>[1]</sup></td></tr>
       <tr><td>2</td><td>Kadhal Rojave</td><td>Vairamuthu</td><td>S. P. Balasubrahmanyam &amp; Sujatha</td></tr>
       <tr><td colspan="4">Total length</td></tr></table>"#;
+
+    #[test]
+    fn trailing_spans_and_track_number_headers_preserve_singers() {
+        let html = r#"<table><tr><th>Track</th><th>Songs</th><th>Singer(s)</th><th>Lyrics</th></tr>
+        <tr><td>1</td><td>Chinna Chinna Aasai</td><td>Minmini</td><td rowspan="2">Vaali</td></tr>
+        <tr><td>2</td><td>Kadhal Rojave</td><td>SPB</td></tr></table>"#;
+        let rows = collect_credits(&album(), html, 1, &|| true).unwrap();
+        assert_eq!(unique_credit(&rows, "2").unwrap().artist, "SPB");
+        assert!(collect_credits(
+            &album(),
+            &html.replace("SPB", "Instrumental: Anirudh"),
+            2,
+            &|| true
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    #[test]
+    fn matching_copy_cleans_filenames_and_preserves_versions() {
+        let mut a = album();
+        a.title = "Ghajini".into();
+        a.tracks[0].title = "[CiA] Ghajini - 01 - Oru Maalai (Female)".into();
+        a.tracks[1].title = "1992 - Remix".into();
+        super::super::discovery::clean_tracks(&mut a);
+        assert_eq!(a.tracks[0].title, "Oru Maalai (Female)");
+        assert_eq!(a.tracks[1].title, "1992 - Remix");
+    }
 
     #[test]
     fn rowspan_lyricist_preserves_position_and_blank_singers_stay_blank() {

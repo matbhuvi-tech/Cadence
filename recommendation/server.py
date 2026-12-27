@@ -226,6 +226,10 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                                 return reply(499, error="Credit review cancelled")
                             await asyncio.wait({task}, timeout=0.25)
                         selected = task.result()
+                        if body.get("mode") == "film_spellings":
+                            if not isinstance(selected, list):
+                                return reply(502, error="Invalid film search hints")
+                            return reply(spellings=selected)
                         if selected is not None and (type(selected) is not int or not 0 <= selected < len(rows)):
                             return reply(502, error="Invalid model evidence index")
                         return reply(index=selected)
