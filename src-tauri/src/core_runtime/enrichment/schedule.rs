@@ -235,7 +235,7 @@ pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Res
 
 pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: impl Fn()->bool) -> Result<bool> {
     if !idle(){return Ok(false);}
-    const KEY: &str = "film_discovery_v2";
+    const KEY: &str = "album_reconciliation_v3";
     let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key) VALUES(?1)",[KEY])?;
     let (cursor,done):(String,Option<String>)=tx.query_row("SELECT cursor_track_id,completed_at FROM enrichment_migration_checkpoints WHERE migration_key=?1",[KEY],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -249,6 +249,12 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
         if !idle(){return Ok(false);}
         if !sig.is_empty() {
             super::discovery::repair_roles(&tx,release,sig)?;
+            let review:bool=tx.query_row("SELECT status='needs_review' AND proposal_json IS NOT NULL AND (vetoes_json='[]' OR (json_array_length(vetoes_json)=1 AND json_extract(vetoes_json,'$[0].code')='TRACK_COUNT_MISMATCH')) FROM enrichment_album_state WHERE release_id=?1",[release],|r|r.get(0))?;
+            if review && super::schema::compute_release_raw_signature(&tx,release)?.as_ref()==Some(sig){
+                if super::reconciliation::finish(&tx,release,sig)? {continue}
+                enqueue_deep_album(&tx,release,sig,now.saturating_sub(900))?;
+                tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?3 WHERE release_id=?1 AND evidence_signature=?2 AND pass='deep' AND strategy='album_lookup' AND status='completed'",params![release,sig,now])?;
+            }
             // Retry previously empty Wikimedia jobs once. Preserve child backoff
             // and never revive closed or locked album decisions.
             tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?3
@@ -256,7 +262,7 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
                 AND strategy='album_lookup' AND status IN ('pending','completed')
                 AND EXISTS(SELECT 1 FROM enrichment_album_state WHERE release_id=?1 AND status IN ('pending','needs_review','no_match'))
                 AND EXISTS(SELECT 1 FROM enrichment_jobs f WHERE f.release_id=?1 AND f.strategy='film_soundtrack'
-                    AND f.strategy_version=1 AND f.status IN ('completed','consumed')
+                    AND f.strategy_version IN (1,2) AND f.status IN ('completed','consumed')
                     AND substr(f.evidence_signature,1,length(?2)+1)=?2||':')",params![release,sig,now])?;
         }
         // Retire legacy Apple retries. Leave track-level research untouched.
@@ -419,8 +425,8 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
 ) -> Result<ProviderAlbumAdmission<T>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Apple v1 recording search was an unsupported no-op.
-    let version = if (provider == "apple_music" && strategy == "recording_search")
-        || (provider == "wikimedia" && matches!(strategy,"film_soundtrack"|"soundtrack_targeted_credits")) { 2 } else if provider=="wikimedia" && strategy=="soundtrack_credits" {3} else { 1 };
+    let version = if provider=="wikimedia" && strategy=="film_soundtrack" {3} else if (provider == "apple_music" && strategy == "recording_search")
+        || (provider == "wikimedia" && strategy=="soundtrack_targeted_credits") { 2 } else if provider=="wikimedia" && strategy=="soundtrack_credits" {3} else { 1 };
     // A parser upgrade cannot shorten an already-issued provider restriction.
     if provider=="wikimedia" {
         let prior:Option<i64>=tx.query_row("SELECT MAX(CASE WHEN status='leased' THEN lease_expiry ELSE next_attempt_at END)

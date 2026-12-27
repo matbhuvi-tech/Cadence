@@ -330,8 +330,29 @@ pub(super) fn collect_credits(
                     .find_map(|v| v.parse::<i64>().ok().filter(|n| (1920..=2035).contains(n)))
             });
         }
+        // Film introductions often give the theatrical year even when
+        // the soundtrack infobox dates an earlier album release.
+        if let Some((_, tail)) = lower.split_once(" is a ") {
+            let mut words = tail.split_whitespace();
+            if let Some(year) = words
+                .next()
+                .and_then(|w| w.parse::<i64>().ok())
+                .filter(|y| (1920..=2035).contains(y))
+            {
+                let context = words.take(10).collect::<Vec<_>>();
+                if context.contains(&"film")
+                    && !context.contains(&"soundtrack")
+                    && !context.contains(&"album")
+                {
+                    release_year = Some(year)
+                }
+            }
+        }
         if composer.is_none() {
-            if let Some((_, tail)) = lead.split_once("composed by ") {
+            if let Some((_, tail)) = lead
+                .split_once("composed by ")
+                .or_else(|| lead.split_once("music by "))
+            {
                 let name = [
                     " for ", " in ", " with ", ",", " and ", ".[", " whose ", ". The ",
                 ]
@@ -914,6 +935,14 @@ mod tests {
         assert!(matches!(result, Err(ProviderError::Cancelled)));
     }
 
+    #[test]
+    fn theatrical_year_wins_over_audio_release() {
+        let html = format!(
+            r#"<p>Example is a 2011 Indian Tamil-language drama film directed by a filmmaker and produced in India.</p><table><tr><th>Released</th><td>2010</td></tr></table>{TABLE}"#
+        );
+        let rows = collect_credits(&album(), &html, 42, &|| true).unwrap();
+        assert_eq!(unique_credit(&rows, "1").unwrap().release_year, Some(2011));
+    }
     #[test]
     fn wikimedia_extracts_infobox_release_year_and_composer() {
         let html = format!(

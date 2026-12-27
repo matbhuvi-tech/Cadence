@@ -16,7 +16,9 @@ pub struct QwenProvider {
 
 pub fn usable_evidence(track: &LocalTrack, row: &SoundtrackCredit) -> bool {
     row.title.len() <= 256 && track.title.len() <= 256 && row.artist.len() <= 512
-        && flexible_text_dist(&track.title, &row.title) <= 0.38
+        && (flexible_text_dist(&track.title, &row.title) <= 0.38
+            || (row.film_evidence && row.seconds.is_some_and(|s|(track.duration_secs-s as f64).abs()<=5.)
+                && super::soundtrack::embedded_title(track,row).is_some()))
 }
 
 impl QwenProvider {

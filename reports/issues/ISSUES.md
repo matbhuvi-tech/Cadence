@@ -820,3 +820,9 @@ Desktop mounts all expanded tracks, mobile search truncates results, and artwork
 - Reproduce with a soundtrack search using a different Roman spelling, album-prefixed track titles, merged lyricist cells or a combined song and score credit. Unrelated folder and embedded identities must stay in review.
 - Added bounded search retries, optional Qwen spelling hints, table and title normalization, guarded repair of explicit Wikipedia song/score overlays, and a one-time idle retry for unresolved legacy film jobs.
 - Verified the headless Rust library (235 passed, 3 ignored), headless binary check and three Recommendation Engine API/model tests. Live deployment verification pending.
+
+### Final album reconciliation after the 320-album review audit
+- Existing album reviews can outlive independent track decisions. Equal Apple artist values may still contain composer credits. Partial rips can match every local recording.
+- Recheck eligible reviews after album and track decisions and in a one-time deep-idle pass. Require current evidence, full local coverage, compatible roles and no unresolved versions. Preserve user decisions.
+- Use timed soundtrack rows for role and version checks, corroborated filename credits for song titles, explicit film years for soundtrack metadata and bounded evidence for the existing Qwen reviewer.
+- Integration checks after deployment include Hosanna, Goa, solo versus duet, year overlays, partial albums and untouched user locks. Live queue reduction remains unverified.

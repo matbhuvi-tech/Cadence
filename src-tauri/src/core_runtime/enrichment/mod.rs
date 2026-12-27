@@ -11,6 +11,7 @@ mod schedule;
 mod qwen;
 mod discovery;
 mod wikimedia;
+mod reconciliation;
 mod soundtrack;
 pub mod worker;
 

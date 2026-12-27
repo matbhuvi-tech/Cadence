@@ -6809,3 +6809,29 @@ fn independent_research_upgrade_wakes_only_unresolved_parents_once() {
     assert!(repair_album_handoff_batch(&mut conn,2000).unwrap());
     assert_eq!(conn.query_row("SELECT min(next_attempt_at) FROM enrichment_jobs",[],|r|r.get::<_,i64>(0)).unwrap(),9000);
 }
+
+#[test]
+fn final_album_check_matches_effective_values_and_requires_every_track() {
+    let dir=temp_dir("final-check");
+    let db=AppDb::new(dir.join("cadence.db")).unwrap();
+    let mut conn=db.conn.lock();
+    ensure_schema(&conn).unwrap();
+    let tx=conn.transaction().unwrap();
+    tx.execute_batch("INSERT INTO storage_mounts(id,name,mount_path,mount_type,file_system,last_seen_timestamp) VALUES('m','Root','root','local','ntfs',CURRENT_TIMESTAMP);
+    INSERT INTO releases(id,title,folder_path,folder_name,artist_credit,created_at) VALUES('r','Kind Of Blue','root','Blue','Miles Davis',CURRENT_TIMESTAMP);").unwrap();
+    let mut p=super::matcher::AlbumProposal{provider:"apple_music".into(),album:Some("Kind of Blue".into()),album_artist:Some("Miles Davis".into()),review_release_fields:vec!["album".into()],..Default::default()};
+    for title in ["Blue in Green","So What","All Blues","Flamenco Sketches"]{
+        tx.execute("INSERT INTO tracks(id,release_id,mount_id,folder_path,folder_name,file_path,file_name,file_size,mtime,title,artist_credit,album_title,track_number,disc_number,duration_secs,format,created_at)
+         VALUES(?1,'r','m','root','Blue',?1,?1,100,1,?1,'Miles Davis','Kind Of Blue',1,1,120.0,'WAV',CURRENT_TIMESTAMP)",[title]).unwrap();
+        if title!="Flamenco Sketches" {p.tracks.push(super::matcher::TrackProposal{local_track_id:title.into(),candidate_title:title.into(),candidate_artist:"Miles Davis".into(),..Default::default()});}
+    }
+    tx.execute("INSERT INTO enrichment_album_state(release_id,status,provider,proposal_json,raw_signature,vetoes_json) VALUES('r','needs_review','apple_music',?1,'sig','[{\"code\":\"TRACK_COUNT_MISMATCH\"}]')",[serde_json::to_string(&p).unwrap()]).unwrap();
+    assert!(!super::reconciliation::finish(&tx,"r","sig").unwrap());
+    tx.execute("UPDATE tracks SET is_online=0 WHERE id='Flamenco Sketches'",[]).unwrap();
+    assert!(!super::reconciliation::finish(&tx,"r","stale").unwrap());
+    tx.execute("INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,locked) VALUES('release','r','album','Different','auto',0)",[]).unwrap();
+    assert!(!super::reconciliation::finish(&tx,"r","sig").unwrap());
+    tx.execute("UPDATE metadata_overlays SET value_text='Kind of Blue'",[]).unwrap();
+    assert!(super::reconciliation::finish(&tx,"r","sig").unwrap());
+    assert!(!super::reconciliation::finish(&tx,"r","sig").unwrap());
+}

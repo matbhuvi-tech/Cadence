@@ -2367,6 +2367,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
 
+    if !gate.is_idle_now() || (!identity_conflict && status_str=="needs_review" && super::reconciliation::finish(&tx,release_id,&sig).is_err()) {return false;}
     if reconcile_release_effective_credits(&tx, release_id).is_err() {
         return false;
     }
@@ -3655,6 +3656,11 @@ pub async fn process_track_artist_resolution_with_acoustid(
     };
 
     if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
+    if decision.outcome==TrackResolutionOutcome::ResolvedAuto && decision.provider.as_deref()==Some("apple_music")
+        && decision.proposed_artist.as_deref().is_some_and(|v|super::soundtrack::singer_risk(&local_album,&local_track,v)){
+        decision.outcome=TrackResolutionOutcome::NeedsReview;
+        decision.reason_code=Some("soundtrack_composer_as_track_artist_suspect".into());
+    }
     let mut applied_overlay = false;
     match decision.outcome {
         TrackResolutionOutcome::ResolvedAuto => {
@@ -3824,6 +3830,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
         }
     }
 
+    if !gate.is_idle_now() || (applied_overlay && super::reconciliation::finish(&tx,release_id,&sig).is_err()){return false;}
     if reconcile_track_effective_credits(&tx, track_id).is_err() {
         return false;
     }

@@ -87,7 +87,8 @@ fn title_key(s: &str) -> String {
 // Version markers survive folding. A short edit distance alone cannot
 // distinguish two versions of the same song.
 pub(super) fn safe_row(c: &SoundtrackCredit) -> bool {
-    super::discovery::singer(&c.artist).is_some() && !c.artist.is_empty()
+    super::discovery::singer(&c.artist).is_some()
+        && !c.artist.is_empty()
         && !is_placeholder_value(&c.artist)
         && !c.artist.contains(['[', ']', '<', '>', '|'])
         && !c.artist.to_lowercase().contains("unknown")
@@ -194,7 +195,7 @@ fn descriptor(title: &str) -> Option<&'static str> {
     }
 }
 
-fn version(s: &str) -> Vec<String> {
+pub(super) fn version(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| {
@@ -227,11 +228,7 @@ fn version(s: &str) -> Vec<String> {
 fn apple_roles(artist: &str, composer: &str) -> bool {
     let key = title_key(composer);
     !key.is_empty()
-        && artist
-            .split([',', '&'])
-            .skip_while(|s| s.trim().is_empty())
-            .next()
-            .is_some_and(|v| title_key(v) == key)
+        && artist.split([',', '&']).any(|v| title_key(v) == key)
         && artist.contains([',', '&'])
 }
 
@@ -272,7 +269,7 @@ fn credit_for_song<'a>(
     Some(row)
 }
 
-fn equivalent_credit(a: &str, b: &str) -> bool {
+pub(super) fn equivalent_credit(a: &str, b: &str) -> bool {
     let parts = |s: &str| {
         s.split([',', '&', ';'])
             .map(title_key)
@@ -292,6 +289,10 @@ pub(super) fn protect_existing(
     conn: &rusqlite::Connection,
     local: &mut LocalAlbum,
 ) -> rusqlite::Result<()> {
+    let overlay_year:Option<String>=conn.query_row("SELECT MAX(value_text) FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='year'",[&local.release_id],|r|r.get(0))?;
+    if let Some(year) = overlay_year.and_then(|v| v.parse::<i32>().ok()) {
+        local.year = Some(year);
+    }
     let mut stmt = conn.prepare(
         "SELECT t.id, COALESCE(NULLIF(trim(m.value_text),''),t.artist_credit,'')
         FROM tracks t LEFT JOIN metadata_overlays m ON m.entity_type='track'
@@ -319,6 +320,61 @@ pub(super) fn protect_existing(
 
 // A film page and a dominant table can establish identity even when no
 // commercial release has the local sequence. Never consume the test oracle.
+// Use filename credits only when the table independently names the singers.
+pub(super) fn embedded_title(t: &LocalTrack, c: &SoundtrackCredit) -> Option<String> {
+    let (left, right) = t.title.split_once(" - ")?;
+    let (title, names) = if left.contains([',', '&']) {
+        (
+            right.trim_start_matches(|v: char| v.is_ascii_digit() || v == ' '),
+            left,
+        )
+    } else {
+        (left, right)
+    };
+    let base = c.title.split('(').next()?.trim().trim_matches('"');
+    let k = title_key(title);
+    if k.len() < 5
+        || !(k == title_key(base)
+            || (k.len() >= 9 && base.split_whitespace().next().map(title_key) == Some(k.clone())))
+    {
+        return None;
+    }
+    let singers: Vec<_> = c.artist.split([',', '&']).map(title_key).collect();
+    let tags: Vec<_> = names.split([',', '&']).map(title_key).collect();
+    if tags.len() != singers.len()
+        || !tags.iter().all(|x| {
+            x.len() >= 4
+                && singers
+                    .iter()
+                    .any(|y| x == y || (x.len() >= 9 && phonetic_string_dist(x, y) <= 0.22))
+        })
+        || !singers.iter().all(|y| {
+            tags.iter()
+                .any(|x| x == y || (x.len() >= 9 && phonetic_string_dist(x, y) <= 0.22))
+        })
+    {
+        return None;
+    }
+    Some(
+        if k == title_key(base) {
+            title.trim()
+        } else {
+            base
+        }
+        .into(),
+    )
+}
+
+fn name_match(a: &str, b: &str) -> bool {
+    let (x, y) = (title_key(a), title_key(b));
+    x == y
+        || (a.split_whitespace().count() == 1
+            && x.len() >= 5
+            && b.split_whitespace().next().map(title_key).as_ref() == Some(&x))
+        || (b.split_whitespace().count() == 1
+            && y.len() >= 7
+            && a.split_whitespace().next().map(title_key).as_ref() == Some(&y))
+}
 fn film_plan(
     a: &LocalAlbum,
     candidates: &[CandidateAlbum],
@@ -383,11 +439,9 @@ fn film_plan(
                 .is_some_and(|s| (s as f64 - t.duration_secs).abs() <= 5.)
         };
         let supports = |c: &SoundtrackCredit| {
-            c.artist.split([',', '&']).all(|s| {
-                t.artist
-                    .split([',', '&'])
-                    .any(|u| title_key(s) == title_key(u))
-            })
+            c.artist
+                .split([',', '&'])
+                .all(|s| t.artist.split([',', '&']).any(|u| name_match(s, u)))
         };
         let provider = |c: &SoundtrackCredit| {
             editions.iter().any(|e| {
@@ -406,7 +460,8 @@ fn film_plan(
         let related = |c: &SoundtrackCredit| {
             let x = title_key(&t.title);
             let y = title_key(&c.title);
-            alias(&t.title, &c.title)
+            (nearby(c) && embedded_title(t, c).is_some())
+                || alias(&t.title, &c.title)
                 || (nearby(c)
                     && descriptor(&t.title).is_some()
                     && descriptor(&t.title) == descriptor(&c.title))
@@ -458,8 +513,18 @@ fn film_plan(
         let mut matches: Vec<_> = table
             .iter()
             .copied()
-            .filter(|c| related(c) && version(&t.title) == version(&c.title))
+            .filter(|c| {
+                related(c)
+                    && version(embedded_title(t, c).as_deref().unwrap_or(&t.title))
+                        == version(&c.title)
+            })
             .collect();
+        if matches
+            .iter()
+            .any(|c| nearby(c) && embedded_title(t, c).is_some())
+        {
+            matches.retain(|c| nearby(c) && embedded_title(t, c).is_some());
+        }
         if matches.len() > 1
             && matches
                 .iter()
@@ -483,7 +548,15 @@ fn film_plan(
                         && nearby(c)
                         && supports(c)
                         && (version(&c.title).is_empty()
-                            || version(&c.title) == ["solo"]
+                            || (version(&c.title) == ["solo"]
+                                && !table.iter().any(|other| {
+                                    !std::ptr::eq(*other, *c) && related(other) && nearby(other)
+                                }))
+                            || (version(&c.title) == ["duet"]
+                                && c.artist.split([',', '&']).count() >= 2
+                                && !table.iter().any(|other| {
+                                    !std::ptr::eq(*other, *c) && related(other) && nearby(other)
+                                }))
                             || version(&c.title) == ["version", "1"]
                                 && equivalent_credit(&t.artist, &c.artist))
                 })
@@ -524,10 +597,18 @@ fn film_plan(
             .filter(|u| {
                 u.track_id != t.track_id
                     && alias(&u.title, &c.title)
+                    && !table.iter().any(|other| {
+                        other.title != c.title
+                            && embedded_title(u, other).is_some()
+                            && other
+                                .seconds
+                                .is_some_and(|s| (s as f64 - u.duration_secs).abs() <= 5.)
+                    })
                     && version(&u.title) == version(&c.title)
             })
             .collect();
         if !variant
+            && embedded_title(t, c).is_none()
             && !siblings.is_empty()
             && !(artist
                 && siblings.iter().all(|u| {
@@ -555,21 +636,28 @@ fn film_plan(
             artist_provenance: CreditProvenance::ExplicitTrack,
             ..Default::default()
         };
+        if close && !t.locked_fields.contains("track_title") {
+            if let Some(title) = embedded_title(t, c) {
+                p.proposed_title = Some(title);
+                p.auto_apply_fields.push("track_title".into());
+            }
+        }
         let abbreviated = c.seconds.is_none()
             && !c.artist.contains(' ')
             && title_key(&t.artist).ends_with(&title_key(&c.artist));
-        let final_word_conflict = c.title.rsplit_once(' ').is_some_and(|(prefix, last)| {
-            let prefix = title_key(prefix);
-            let local = title_key(&t.title);
-            prefix.len() >= 8
-                && t.title.split_whitespace().count() > c.title.split_whitespace().count()
-                && local.strip_prefix(&prefix).is_some_and(|suffix| {
-                    suffix.len() >= 4
-                        && !suffix.starts_with(&title_key(last))
-                        && !suffix.contains(&title_key(last))
-                        && phonetic_string_dist(suffix, last) > 0.35
-                })
-        });
+        let final_word_conflict = !(close && embedded_title(t, c).is_some())
+            && c.title.rsplit_once(' ').is_some_and(|(prefix, last)| {
+                let prefix = title_key(prefix);
+                let local = title_key(&t.title);
+                prefix.len() >= 8
+                    && t.title.split_whitespace().count() > c.title.split_whitespace().count()
+                    && local.strip_prefix(&prefix).is_some_and(|suffix| {
+                        suffix.len() >= 4
+                            && !suffix.starts_with(&title_key(last))
+                            && !suffix.contains(&title_key(last))
+                            && phonetic_string_dist(suffix, last) > 0.35
+                    })
+            });
         if !artist && !abbreviated && !t.locked_fields.contains("track_artist") {
             p.proposed_artist = Some(c.artist.clone());
             if !final_word_conflict
@@ -625,7 +713,8 @@ fn film_plan(
     if let Some(year) = rows[0].release_year.map(|y| y as i32) {
         if a.year != Some(year) && !a.locked_release_fields.contains("year") {
             result.year = Some(year);
-            let conflicting = editions.is_empty()
+            let conflicting = anchors < a.tracks.len()
+                && editions.is_empty()
                 && same_film
                     .iter()
                     .filter_map(|v| v.year)
@@ -657,9 +746,93 @@ fn film_plan(
     } else {
         MatchOutcome::AutoApply
     };
+    if !incomplete {
+        eval.vetoes
+            .retain(|v| v.code != VetoCode::TrackCountMismatch);
+    }
     eval.distance = 1. - result.tracks.len() as f64 / a.tracks.len() as f64;
     eval.effective_distance = eval.distance;
     eval.proposal = Some(result);
+    true
+}
+
+fn timed_roles(a: &LocalAlbum, rows: &[SoundtrackCredit], eval: &mut MatchEvaluation) -> bool {
+    if !eligible(a)
+        || a.tracks.len() < 4
+        || rows.len() > 256
+        || rows.is_empty()
+        || rows.iter().any(|r| {
+            r.film_evidence
+                || r.source_url != rows[0].source_url
+                || !r
+                    .source_url
+                    .starts_with("https://en.wikipedia.org/w/index.php?oldid=")
+        })
+    {
+        return false;
+    }
+    let table: Vec<_> = rows.iter().filter(|r| r.track_id.is_empty()).collect();
+    if table.len() != a.tracks.len() {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    let mut timed = 0;
+    let mut p = AlbumProposal {
+        provider: "wikimedia".into(),
+        external_release_id: rows[0].source_url.clone(),
+        ..Default::default()
+    };
+    for t in &a.tracks {
+        let mut hits = table
+            .iter()
+            .filter(|r| version(&r.title) == version(&t.title) && alias(&t.title, &r.title));
+        let Some(c) = hits.next() else { return false };
+        if hits.next().is_some() || !safe_row(c) || !seen.insert(title_key(&c.title)) {
+            return false;
+        }
+        let near = c
+            .seconds
+            .is_some_and(|s| (s as f64 - t.duration_secs).abs() <= 3.);
+        if near {
+            timed += 1;
+        }
+        let mut tp = TrackProposal {
+            local_track_id: t.track_id.clone(),
+            candidate_title: c.title.clone(),
+            candidate_artist: c.artist.clone(),
+            artist_provenance: CreditProvenance::ExplicitTrack,
+            ..Default::default()
+        };
+        if !equivalent_credit(&c.artist, &t.artist) {
+            if !near
+                || t.locked_fields.contains("track_artist")
+                || !t
+                    .artist
+                    .split([',', '&'])
+                    .any(|s| title_key(s) == title_key(&a.artist))
+                || !c
+                    .artist
+                    .split([',', '&'])
+                    .all(|s| t.artist.split([',', '&']).any(|v| name_match(s, v)))
+                || t.artist.split([',', '&']).any(|v| {
+                    title_key(v) != title_key(&a.artist)
+                        && !c.artist.split([',', '&']).any(|s| name_match(s, v))
+                })
+            {
+                return false;
+            }
+            tp.proposed_artist = Some(c.artist.clone());
+            tp.auto_apply_fields.push("track_artist".into());
+        }
+        p.tracks.push(tp);
+    }
+    if timed * 5 < a.tracks.len() * 4 || !p.tracks.iter().any(|t| t.proposed_artist.is_some()) {
+        return false;
+    }
+    eval.outcome = MatchOutcome::NeedsReview;
+    eval.distance = 1. - timed as f64 / a.tracks.len() as f64;
+    eval.effective_distance = eval.distance;
+    eval.proposal = Some(p);
     true
 }
 
@@ -713,6 +886,12 @@ pub(super) fn reconcile(
     // For works without a provider edition, require an exact title quorum
     // and expose the credits for inspection only.
     if editions.is_empty() && !candidates.is_empty() {
+        return;
+    }
+    // Some soundtrack articles lack a film lead. A single revision and
+    // a complete, timed table can still verify the playback roles. Never
+    // infer a theatrical year or a composer from these credits.
+    if timed_roles(local, rows, eval) {
         return;
     }
     let wiki_only = editions.is_empty() || local.language_hint.is_none();
@@ -811,11 +990,30 @@ pub(super) fn reconcile(
                         .all(|other| title_key(&other.artist) == title_key(composer))
             });
             let exact = title_key(&t.title) == title_key(&c.title);
-            if !wiki_only
-                && ((timing && exact)
-                    || exact_timing
-                    || (corroborated && local.tracks.len() >= 4 && exact))
-                && (is_missing_track_artist(&t.artist) || copied)
+            let explicit_roles = !wiki_only
+                && timing
+                && t.artist.split([',', '&']).all(|s| {
+                    title_key(s) == title_key(&local.artist)
+                        || c.artist.split([',', '&']).any(|v| name_match(v, s))
+                })
+                && safe_row(c)
+                && local.tracks.len() >= 3
+                && c.seconds
+                    .is_some_and(|s| (s as f64 - t.duration_secs).abs() <= 3.)
+                && version(&t.title) == version(&c.title)
+                && alias(&t.title, &c.title)
+                && t.artist
+                    .split([',', '&'])
+                    .any(|s| title_key(s) == title_key(&local.artist))
+                && c.artist
+                    .split([',', '&'])
+                    .all(|s| t.artist.split([',', '&']).any(|v| name_match(s, v)));
+            if explicit_roles
+                || !wiki_only
+                    && ((timing && exact)
+                        || exact_timing
+                        || (corroborated && local.tracks.len() >= 4 && exact))
+                    && (is_missing_track_artist(&t.artist) || copied)
             {
                 p.auto_apply_fields.push("track_artist".into());
             } else {
@@ -1072,6 +1270,71 @@ mod tests {
     }
 
     #[test]
+    fn timed_table_removes_only_corroborated_composer_extras() {
+        let mut a = film();
+        let mut t = a.tracks[0].clone();
+        t.track_id = "extra".into();
+        t.title = "Extra Song".into();
+        a.tracks.push(t);
+        let mut rows = table(&film());
+        let mut last = rows[0].clone();
+        last.title = "Extra Song".into();
+        rows.push(last);
+        for (t, c) in a.tracks.iter_mut().zip(&mut rows) {
+            c.track_id.clear();
+            c.seconds = Some(240);
+            t.artist = c.artist.clone();
+        }
+        a.tracks[0].artist = "A.R. Rahman & Unni Menon".into();
+        let e = run(&a, &[], &rows);
+        assert_eq!(e.outcome, MatchOutcome::NeedsReview);
+        let p = e.proposal.unwrap();
+        assert_eq!(p.tracks[0].auto_apply_fields, ["track_artist"]);
+        assert!(p.tracks[2].proposed_artist.is_none());
+        rows[0].seconds = Some(180);
+        assert!(!timed_roles(
+            &a,
+            &rows,
+            &mut evaluate_album_candidates(&a, &[])
+        ));
+    }
+    #[test]
+    fn contextual_tags_and_duets_require_independent_evidence() {
+        let mut a = film();
+        let mut rows = table(&a);
+        for c in &mut rows {
+            c.track_id.clear();
+            c.film_evidence = true;
+            c.seconds = Some(240);
+        }
+        a.tracks[0].title = "Vijayprakash,Suzanne,Blaaze - 04 Hosanna".into();
+        rows[0].title = "Hosanna\" (Rap lyrics: Blaaze)".into();
+        rows[0].artist = "Blaaze, Suzanne, Vijay Prakash".into();
+        let e = run(&a, &[], &rows);
+        assert_eq!(
+            e.proposal.unwrap().tracks[0].proposed_title.as_deref(),
+            Some("Hosanna")
+        );
+        rows[0].artist = "Other".into();
+        assert!(embedded_title(&a.tracks[0], &rows[0]).is_none());
+        a.tracks[0].title = "Un Paer Solla".into();
+        a.tracks[0].artist = "Deva, Vaalee, Hariharan & Sujatha".into();
+        rows[0].title = "Un Per Solla (duet)".into();
+        rows[0].artist = "Hariharan, Sujatha Mohan".into();
+        let mut solo = rows[0].clone();
+        solo.title = "Un Per Solla (solo)".into();
+        solo.seconds = Some(131);
+        solo.artist = "Sujatha Mohan".into();
+        rows.push(solo);
+        let e = run(&a, &[], &rows);
+        assert_eq!(
+            e.proposal.unwrap().tracks[0].proposed_artist.as_deref(),
+            Some("Hariharan, Sujatha Mohan")
+        );
+        rows[3].seconds = Some(240);
+        assert_ne!(run(&a, &[], &rows).outcome, MatchOutcome::AutoApply);
+    }
+    #[test]
     fn confirmed_film_resolves_credits_without_an_edition() {
         let mut a = film();
         let mut rows = table(&a);
@@ -1316,8 +1579,10 @@ mod tests {
         db.execute_batch("CREATE TABLE tracks(id TEXT, release_id TEXT, artist_credit TEXT, is_online INTEGER);
         CREATE TABLE metadata_overlays(entity_type TEXT,entity_id TEXT,field_name TEXT,value_text TEXT);
         INSERT INTO tracks VALUES('0','','Recorded singer',1),('1','','',1),('2','','',1);
-        INSERT INTO metadata_overlays VALUES('track','1','track_artist','Existing credit');").unwrap();
+        INSERT INTO metadata_overlays VALUES('track','1','track_artist','Existing credit');
+        INSERT INTO metadata_overlays VALUES('release','','year','2010');").unwrap();
         protect_existing(&db, &mut a).unwrap();
+        assert_eq!(a.year, Some(2010));
         let p = run(
             &a,
             &[edition(&["Nathiyae", "Anbae Idhu", "Kaatrae"])],
@@ -1340,6 +1605,11 @@ mod tests {
     fn composer_credit_is_a_warning_not_a_deletion() {
         let a = film();
         assert!(singer_risk(&a, &a.tracks[0], "A.R. Rahman, Vaali & Mano"));
+        assert!(singer_risk(
+            &a,
+            &a.tracks[0],
+            "Mano, A.R. Rahman & S. Janaki"
+        ));
         assert!(!singer_risk(&a, &a.tracks[0], "Mano & S. Janaki"));
     }
 }
