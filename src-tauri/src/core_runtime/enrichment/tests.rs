@@ -551,19 +551,12 @@ fn live_overlay_curate_backlog_sync_user_history_and_watched_root_progress() {
         gates.set_pass(true,false);
         let sibling = Arc::new(RetryAlbumSibling(AtomicUsize::new(0)));
         let providers:Vec<Arc<dyn MetadataProvider>> = vec![provider,sibling.clone()];
-        assert!(rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &providers, &idle_gate, None)));
-        let (status,due):(String,i64)=conn.query_row("SELECT status,next_retry_at FROM enrichment_album_state WHERE release_id='rel_1'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-        assert_eq!(status,"pending");
-        assert!(due>=epoch_secs()+21598);
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_job_evidence",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE provider='apple_music' AND status='pending'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        // Simulated expiry of the provider restriction: reuse healthy evidence.
-        conn.execute("UPDATE enrichment_jobs SET next_attempt_at=0 WHERE provider='apple_music'",[]).unwrap();
-        conn.execute("UPDATE enrichment_album_state SET next_retry_at=0 WHERE release_id='rel_1'",[]).unwrap();
         let result=rt.block_on(process_text_enrichment_album(&mut conn, "rel_1", &providers, &idle_gate, None));
+        let (status,due):(String,i64)=conn.query_row("SELECT status,next_retry_at FROM enrichment_album_state WHERE release_id='rel_1'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(status,"auto_applied");
+        assert_eq!(due,0);
         assert_eq!(provider_calls.load(Ordering::SeqCst),1);
-        assert_eq!(sibling.0.load(Ordering::SeqCst),2);
-        assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='rel_1'",[],|r|r.get::<_,String>(0)).unwrap(),"auto_applied");
+        assert_eq!(sibling.0.load(Ordering::SeqCst),1);
         gates.set_pass(false,false);
         result
     };
@@ -5682,11 +5675,11 @@ fn continuous_parent_retry_wakes_for_earliest_provider_without_bypassing_longer_
         let Ready(lease)=claim_provider_album(&mut conn,"r",provider,"quick","s",1000).unwrap() else {panic!()};
         assert!(finish_provider_album(&mut conn,lease,1001,&Err::<Vec<CandidateAlbum>,_>(ProviderError::RetryLater(Duration::from_secs(delay)))).unwrap());
     }
-    assert_eq!(next_album_provider_retry(&conn,"r","quick","s").unwrap(),Some(1301));
+    assert_eq!(next_album_provider_retry(&conn,"r","quick","s",None).unwrap(),Some(1301));
     assert!(matches!(claim_provider_album(&mut conn,"r","musicbrainz","quick","s",1301).unwrap(),Deferred(21300)));
     let Ready(lease)=claim_provider_album(&mut conn,"r","apple_music","quick","s",1301).unwrap() else {panic!()};
     assert!(finish_provider_album(&mut conn,lease,1302,&Ok(Vec::<CandidateAlbum>::new())).unwrap());
-    assert_eq!(next_album_provider_retry(&conn,"r","quick","s").unwrap(),Some(22601));
+    assert_eq!(next_album_provider_retry(&conn,"r","quick","s",None).unwrap(),Some(22601));
 }
 
 #[test]
@@ -6105,7 +6098,7 @@ impl MetadataProvider for DeferredThenAvailableMb {
 }
 
 #[test]
-fn continuous_apple_album_auto_applied_keeps_sibling_retry_eligible() {
+fn continuous_apple_album_auto_applied_retires_sibling_retry() {
     let dir=temp_dir("continuous-apple-album-auto");
     let db=AppDb::new(dir.join("cadence.db")).unwrap();
     let mut conn=db.conn.lock();
@@ -6126,14 +6119,10 @@ fn continuous_apple_album_auto_applied_keeps_sibling_retry_eligible() {
     assert!(rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None)));
     let (status,due):(String,i64)=conn.query_row("SELECT status,next_retry_at FROM enrichment_album_state WHERE release_id='r'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(status,"auto_applied");
-    assert!(due>epoch_secs());
-    assert_eq!(super::worker::next_pending_album(&conn,false),None);
-    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE provider='musicbrainz' AND status='pending'",[]).unwrap();
-    conn.execute("UPDATE enrichment_album_state SET next_retry_at=1 WHERE release_id='r'",[]).unwrap();
-    assert_eq!(super::worker::next_pending_album(&conn,false).as_deref(),Some("r"));
-    rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None));
+    assert_eq!(due,0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_jobs WHERE provider='musicbrainz' AND status='pending'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(apple.0.load(Ordering::SeqCst),1);
-    assert_eq!(mb.0.load(Ordering::SeqCst),2);
+    assert_eq!(mb.0.load(Ordering::SeqCst),1);
     assert_eq!(conn.query_row("SELECT status FROM enrichment_album_state WHERE release_id='r'",[],|r|r.get::<_,String>(0)).unwrap(),"auto_applied");
     assert_eq!(super::worker::next_pending_album(&conn,false),None);
     drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
@@ -6473,7 +6462,8 @@ fn continuous_review_album_visible_during_quick_and_deep_handoff_preserves_retry
     gates.set_pass(true,false);
     let apple=Arc::new(StrongAppleAlbumProvider(AtomicUsize::new(0)));
     let mb=Arc::new(DeferredThenAvailableMb(AtomicUsize::new(0)));
-    let providers:Vec<Arc<dyn MetadataProvider>>=vec![apple.clone(),mb.clone()];
+    let wiki=Arc::new(WikimediaFixtureProvider(AtomicUsize::new(0)));
+    let providers:Vec<Arc<dyn MetadataProvider>>=vec![apple.clone(),mb.clone(),wiki.clone()];
     let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None));
     let (status,proposal,vetoes):(String,String,String)=conn.query_row("SELECT status,proposal_json,vetoes_json FROM enrichment_album_state WHERE release_id='r'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
@@ -6489,6 +6479,9 @@ fn continuous_review_album_visible_during_quick_and_deep_handoff_preserves_retry
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM enrichment_job_evidence e JOIN enrichment_jobs j ON j.job_id=e.job_id WHERE j.pass='quick'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz' AND pass='deep'",[],|r|r.get::<_,i64>(0)).unwrap(),mb_due);
     assert_eq!(mb.0.load(Ordering::SeqCst),1);
+    assert_eq!(wiki.0.load(Ordering::SeqCst),1);
+    let parent_due:i64=conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get(0)).unwrap();
+    assert!(parent_due<mb_due);
     assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,String>(0)).unwrap(),"pending");
     drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
 }
@@ -6788,4 +6781,31 @@ fn raw_album_request_evidence_retained_365_days_and_pruned_by_age_or_signature()
         .query_row("SELECT COUNT(*) FROM enrichment_album_request_evidence", [], |r| r.get(0))
         .unwrap();
     assert_eq!(remaining, 4);
+}
+
+#[test]
+fn independent_research_upgrade_wakes_only_unresolved_parents_once() {
+    use super::schedule::repair_album_handoff_batch;
+    let mut conn=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+    for status in ["needs_review","auto_applied","user_locked"] {
+        conn.execute("INSERT INTO enrichment_album_state(release_id,status,raw_signature,next_retry_at) VALUES(?1,?1,'sig',9000)",[status]).unwrap();
+        for (strategy,provider,sig) in [("album_lookup","","sig"),("provider_album_lookup","musicbrainz","sig:0:standard"),("grounded_lookup","gemini","sig:0:standard:key")] {
+            conn.execute("INSERT INTO enrichment_jobs(release_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,'album_metadata','deep',?2,?3,20,'pending',9000,?4,1,1)",params![status,strategy,provider,sig]).unwrap();
+        }
+    }
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=5000 WHERE strategy='grounded_lookup' AND release_id='needs_review'",[]).unwrap();
+    let retry=|key|super::schedule::next_album_provider_retry(&conn,"needs_review","deep","sig:0:standard",key).unwrap();
+    assert_eq!(retry(None),Some(9000));
+    assert_eq!(retry(Some("sig:0:standard:key")),Some(5000));
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=9000",[]).unwrap();
+    assert!(repair_album_handoff_batch(&mut conn,1000).unwrap());
+    let count=|sql:&str|conn.query_row(sql,[],|r|r.get::<_,i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM enrichment_jobs WHERE next_attempt_at=1000 AND strategy='album_lookup' AND release_id='needs_review'"),1);
+    assert_eq!(count("SELECT count(*) FROM enrichment_jobs WHERE provider<>'' AND next_attempt_at<>9000"),0);
+    assert_eq!(count("SELECT count(*) FROM enrichment_jobs WHERE release_id='auto_applied' AND status='pending'"),0);
+    assert_eq!(count("SELECT count(*) FROM enrichment_jobs WHERE release_id='user_locked' AND status='pending' AND next_attempt_at=9000"),3);
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=9000",[]).unwrap();
+    assert!(repair_album_handoff_batch(&mut conn,2000).unwrap());
+    assert_eq!(conn.query_row("SELECT min(next_attempt_at) FROM enrichment_jobs",[],|r|r.get::<_,i64>(0)).unwrap(),9000);
 }

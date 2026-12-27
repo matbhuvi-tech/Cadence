@@ -1249,7 +1249,7 @@ pub(crate) fn next_pending_album(conn: &Connection, backlog_slot: bool) -> Optio
          FROM enrichment_album_state e
          JOIN releases r ON r.id = e.release_id
          WHERE (e.status = 'pending' OR (
-                 e.status IN ('auto_applied','needs_review') AND e.next_retry_at > 0
+                 e.status='needs_review' AND e.next_retry_at > 0
                  AND EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=e.release_id AND j.pass='quick'
                      AND j.strategy='provider_album_lookup' AND j.status='pending'
                      AND substr(j.evidence_signature,1,length(e.raw_signature)+1)=e.raw_signature||':')
@@ -1848,7 +1848,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                 compute_transient_defer_secs(attempts, *retry_delay, any_provider_succeeded)
             {
                 let now = epoch_secs();
-                let next_retry = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature).ok().flatten())
+                let next_retry = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature,None).ok().flatten())
                     .map(|due| due.max(now+1))
                     .unwrap_or_else(|| now + delay + retry_jitter(release_id, delay));
                 let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else { return false; };
@@ -1922,11 +1922,11 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     if !gate.is_idle_now(){return false;}
     let mut expensive_due=None;
-    if soundtrack_sources.is_empty() && transient_error.is_none() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
+    if soundtrack_sources.is_empty() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
         let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
         if gate.is_idle_now() && remaining > 0 {
             let due=epoch_secs()+remaining;
-            if eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some() {
+            if transient_error.is_some() || (eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some()) {
                 expensive_due=Some(due);
             } else {
                 let _ = conn.execute("UPDATE enrichment_album_state SET next_retry_at=?2 WHERE release_id=?1",params![release_id,due]);
@@ -1935,10 +1935,13 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
     let mut grounding_sources = Vec::new();
-    if let Some(config) = gemini_data_dir.filter(|_| soundtrack_sources.is_empty() && transient_error.is_none() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    let mut active_grounding = None;
+    if let Some(config) = gemini_data_dir.filter(|_| soundtrack_sources.is_empty() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
         let grounding_signature=format!("{provider_signature}:{config_signature}");
         let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
+        // A stale Gemini job must not wake an album that no longer needs research.
+        if !rejected { active_grounding=Some(grounding_signature.clone()); }
         let grounded=if rejected {Err(ProviderError::InvalidCredentials)} else {scheduled_strategy(conn,gate,release_id,"","album_metadata","gemini","grounded_lookup",&grounding_signature,&source_revision,super::grounded::lookup(&local,&config,gate)).await};
         if !gate.is_idle_now(){return false;}
         match grounded {
@@ -1983,14 +1986,13 @@ pub(super) async fn process_text_enrichment_album_inner(
             serde_json::to_string(&value).ok()
         });
 
-    // A healthy provider can safely supply independent fields now, but a
-    // temporarily unavailable sibling must not be superseded by that success.
-    let mut partial_retry = if scheduled_pass.is_some() {
+    // Only unresolved albums need another pass when a provider recovers.
+    let mut partial_retry = if scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply {
         transient_error.as_ref().map(|(reason, restriction)| {
             let attempts: i64 = conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get(0)).unwrap_or(0);
             let delay = compute_transient_defer_secs(attempts,*restriction,true).unwrap_or(60);
             let now = epoch_secs();
-            let due = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature).ok().flatten())
+            let due = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature,active_grounding.as_deref()).ok().flatten())
                 .map(|due|due.max(now+1)).unwrap_or_else(||now + delay + retry_jitter(release_id,delay));
             (attempts + 1, due, reason.clone())
         })
@@ -2232,11 +2234,6 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
 
     let status_str = match eval.outcome {
-        // An independently matcher-approved Apple result is applied now;
-        // the persisted sibling retry remains eligible for missing evidence.
-        MatchOutcome::AutoApply if eval.proposal.as_ref().is_some_and(|p| p.provider=="apple_music") => "auto_applied",
-        MatchOutcome::AutoApply if partial_retry.is_some() && gate.gates.is_quick_pass() => "pending",
-        MatchOutcome::AutoApply if partial_retry.is_some() => "needs_review",
         MatchOutcome::AutoApply => "auto_applied",
         MatchOutcome::NeedsReview => "needs_review",
         MatchOutcome::NoMatch if gate.gates.is_quick_pass() || partial_retry.is_some() => "needs_review",

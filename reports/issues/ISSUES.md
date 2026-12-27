@@ -810,3 +810,8 @@ Desktop mounts all expanded tracks, mobile search truncates results, and artwork
 - Fix provider-wide error retry deadline alignment and idle-only incremental wake of one eligible provider job/parent per provider/iteration; preserve HTTP gate admission, playback guards, explicit restrictions, unknown-dispatch fence and genuine transient backoff. No production deployment or merge.
 - Regression evidence and live verification steps in docs/designs/CONTINUOUS_AUTO_ENRICHMENT.md.
 - Automated validation: 195 headless library tests passed, 0 failed, 1 existing ignored; desktop enrichment 94 passed; fake-renderer storage-bus silence/cooldown 1 passed. Live verification pending.
+
+### Independent album research during provider outages
+- Delayed MusicBrainz or Gemini jobs could hold up unrelated album research and reopen matcher-approved results.
+- Give delayed unresolved parents one fresh deep evaluation in the existing idle migration. Keep provider deadlines, source signatures, playback guards and track jobs intact. Retire album retries on auto-apply.
+- Verify after redeployment that eligible film lookups run during a MusicBrainz cooldown and approved albums stay closed on recovery.
