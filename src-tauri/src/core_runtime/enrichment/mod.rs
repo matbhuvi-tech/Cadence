@@ -10,6 +10,7 @@ pub mod schema;
 mod schedule;
 mod qwen;
 mod wikimedia;
+mod soundtrack;
 pub mod worker;
 
 #[cfg(test)]

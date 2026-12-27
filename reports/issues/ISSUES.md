@@ -1,5 +1,9 @@
 # Issue Log
 
+## Tamil soundtrack enrichment across editions
+
+Review queue includes identified soundtracks with different track counts, dubbed editions and mixed composer/singer credits. Resolve the local recordings independently, protect user choices and flag competing versions for fingerprinting.
+
 ## GitHub #103 — Mobile Remote locked out by `ready: false` after UPnP renderer loss; Windows Recommendation Engine `audio_worker` missing `HF_HOME`
 
 - [Issue #103](https://github.com/matbhuvi-tech/Cadence/issues/103)

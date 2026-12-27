@@ -1,0 +1,1345 @@
+//! Film-level reconciliation uses only the local recordings. A provider's edition
+//! cannot donate its track sequence, identifiers, artwork or track count here.
+use super::matcher::*;
+use super::wikimedia::SoundtrackCredit;
+use std::collections::HashSet;
+
+pub(super) fn eligible(local: &LocalAlbum) -> bool {
+    !local.album_locked
+        && !local.is_compilation
+        && !local.tracks.iter().any(|t| t.is_compilation)
+        && !is_va_artist(&local.artist)
+        && !has_multi_soundtrack_cues(local)
+        && !is_placeholder_value(&local.title)
+        && (2..=128).contains(&local.tracks.len())
+        && local
+            .language_hint
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case("tamil"))
+}
+
+pub(super) fn researchable(local: &LocalAlbum, candidates: &[CandidateAlbum]) -> bool {
+    if eligible(local) {
+        return true;
+    }
+    if local.language_hint.is_some() {
+        return false;
+    }
+    let mut hint = local.clone();
+    hint.language_hint = Some("Tamil".into());
+    eligible(&hint)
+        && (local.tracks.len() >= 3
+            || candidates.iter().any(|c| {
+                c.genre.as_deref() == Some("Soundtrack")
+                    && stem(&c.album) == stem(&local.title)
+                    && !has_conflicting_language_marker(&c.album, "Tamil")
+            }))
+}
+
+pub(super) fn infer_language(local: &mut LocalAlbum, candidates: &[CandidateAlbum]) {
+    if local.language_hint.is_some() || local.is_compilation || local.album_locked {
+        return;
+    }
+    let title = film_title(&local.title);
+    let matches: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.album.len() <= 256 && phonetic_text_dist(&title, &stem(&c.album)) <= 0.10)
+        .collect();
+    if matches.iter().any(|c| {
+        c.genre
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case("Tamil"))
+            || extract_language_tokens_from_text(&c.album).contains(&"Tamil")
+    }) && matches
+        .iter()
+        .all(|c| !has_conflicting_language_marker(&c.album, "Tamil"))
+    {
+        local.language_hint = Some("Tamil".into());
+    }
+}
+
+pub(super) fn film_title(s: &str) -> String {
+    let s = s
+        .trim()
+        .trim_end_matches(" - EP")
+        .trim_end_matches(" - Single");
+    let s = s.split_once(" CD RIP").map_or(s, |(film, _)| film).trim();
+    if let Some((base, suffix)) = s.rsplit_once(" (") {
+        if strip_soundtrack_tag(&format!("({}", suffix.to_lowercase())).is_empty() {
+            return base.trim().to_string();
+        }
+    }
+    s.to_string()
+}
+
+fn stem(s: &str) -> String {
+    let s = s
+        .trim()
+        .trim_end_matches(" - EP")
+        .trim_end_matches(" - Single");
+    strip_soundtrack_tag(&s.to_lowercase()).trim().to_string()
+}
+
+fn title_key(s: &str) -> String {
+    normalize_alnum_string(s)
+}
+
+// Version markers survive folding. A short edit distance alone cannot
+// distinguish two versions of the same song.
+pub(super) fn safe_row(c: &SoundtrackCredit) -> bool {
+    !c.artist.is_empty()
+        && !is_placeholder_value(&c.artist)
+        && !c.artist.contains(['[', ']', '<', '>', '|'])
+        && !c.artist.to_lowercase().contains("unknown")
+}
+pub(super) fn ambiguous(a: &LocalAlbum, t: &LocalTrack) -> bool {
+    eligible(a)
+        && a.tracks
+            .iter()
+            .any(|v| v.track_id != t.track_id && same_song(&v.title, &t.title))
+}
+
+fn compatible(a: &str, b: &str) -> bool {
+    if a.len() > 256 || b.len() > 256 || is_placeholder_value(a) || is_placeholder_value(b) {
+        return false;
+    }
+    let (a, b) = (title_key(a), title_key(b));
+    !a.is_empty() && (a == b || (a.len().min(b.len()) >= 7 && phonetic_text_dist(&a, &b) <= 0.14))
+}
+
+fn same_song(a: &str, b: &str) -> bool {
+    let version = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| {
+                matches!(
+                    *w,
+                    "male"
+                        | "female"
+                        | "solo"
+                        | "duet"
+                        | "repeat"
+                        | "reprise"
+                        | "instrumental"
+                        | "remix"
+                        | "live"
+                        | "version"
+                        | "sad"
+                        | "happy"
+                        | "bit"
+                        | "karaoke"
+                ) || w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty()
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    version(a) == version(b)
+        && (compatible(a, b)
+            || (a.len().min(b.len()) >= 9
+                && a.len().max(b.len()) <= 256
+                && phonetic_string_dist(a, b) <= 0.20
+                && !is_placeholder_value(a)
+                && !is_placeholder_value(b)))
+}
+
+// Preserve performance qualifiers while comparing descriptive subtitles and
+// shortened first lines. These aliases are usable only inside a film table.
+pub(super) fn alias(a: &str, b: &str) -> bool {
+    if a.len() > 256 || b.len() > 256 || is_placeholder_value(a) || is_placeholder_value(b) {
+        return false;
+    }
+    let base = |s: &str| {
+        s.split('(')
+            .next()
+            .unwrap_or(s)
+            .trim()
+            .trim_matches('"')
+            .to_owned()
+    };
+    let (x, y) = (base(a), base(b));
+    let (l, r) = (title_key(&x), title_key(&y));
+    if l.is_empty() || r.is_empty() {
+        return false;
+    }
+    let (short, long) = if l.len() < r.len() {
+        (&l, &r)
+    } else {
+        (&r, &l)
+    };
+    same_song(&x, &y)
+        || (short.len() >= 7 && phonetic_fold_alnum(long).starts_with(&phonetic_fold_alnum(short)))
+        || (short.len() >= 6
+            && (long.starts_with(short)
+                || (long.is_ascii()
+                    && short.is_ascii()
+                    && phonetic_string_dist(short, &long[..short.len()]) <= 0.17)))
+}
+
+// Descriptive labels can survive different translations of a song title.
+// Only use these alongside duration in a table with several independent matches.
+fn descriptor(title: &str) -> Option<&'static str> {
+    match title
+        .rsplit_once('(')?
+        .1
+        .trim_end_matches(')')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "air" | "wind" => Some("wind"),
+        "land" | "earth" => Some("earth"),
+        "water" => Some("water"),
+        "fire" => Some("fire"),
+        "sky" => Some("sky"),
+        _ => None,
+    }
+}
+
+fn version(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| {
+            matches!(
+                *w,
+                "male"
+                    | "female"
+                    | "solo"
+                    | "duet"
+                    | "reprise"
+                    | "instrumental"
+                    | "remix"
+                    | "live"
+                    | "version"
+                    | "sad"
+                    | "happy"
+                    | "bit"
+                    | "karaoke"
+                    | "alternate"
+                    | "cover"
+                    | "mix"
+                    | "unplugged"
+                    | "acoustic"
+            ) || (!w.is_empty() && w.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn apple_roles(artist: &str, composer: &str) -> bool {
+    let key = title_key(composer);
+    !key.is_empty()
+        && artist
+            .split([',', '&'])
+            .skip_while(|s| s.trim().is_empty())
+            .next()
+            .is_some_and(|v| title_key(v) == key)
+        && artist.contains([',', '&'])
+}
+
+pub(super) fn singer_risk(album: &LocalAlbum, t: &LocalTrack, artist: &str) -> bool {
+    eligible(album)
+        && [Some(album.artist.as_str()), t.album_artist.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|c| {
+                apple_roles(artist, c)
+                    || (!is_missing_track_artist(c) && title_key(c) == title_key(artist))
+            })
+}
+
+// Context rows cannot be applied by the single-track path. Allow them
+// here only with an unambiguous one-to-one alignment and a film quorum.
+fn credit_for_song<'a>(
+    local: &LocalAlbum,
+    track: &LocalTrack,
+    rows: &'a [SoundtrackCredit],
+) -> Option<&'a SoundtrackCredit> {
+    let mut matching = rows.iter().filter(|c| same_song(&track.title, &c.title));
+    let row = matching.next()?;
+    if matching.any(|s| {
+        title_key(&s.title) != title_key(&row.title)
+            || title_key(&s.artist) != title_key(&row.artist)
+            || s.source_url != row.source_url
+    }) {
+        return None;
+    }
+    if local
+        .tracks
+        .iter()
+        .any(|other| other.track_id != track.track_id && same_song(&other.title, &row.title))
+    {
+        return None;
+    }
+    Some(row)
+}
+
+fn equivalent_credit(a: &str, b: &str) -> bool {
+    let parts = |s: &str| {
+        s.split([',', '&', ';'])
+            .map(title_key)
+            .filter(|k| !k.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let mut left = parts(a);
+    let mut right = parts(b);
+    left.sort();
+    right.sort();
+    !left.is_empty() && left == right
+}
+
+// Folder evidence deliberately synthesizes artist names. Use the actual
+// effective value when deciding whether an artist can be filled silently.
+pub(super) fn protect_existing(
+    conn: &rusqlite::Connection,
+    local: &mut LocalAlbum,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, COALESCE(NULLIF(trim(m.value_text),''),t.artist_credit,'')
+        FROM tracks t LEFT JOIN metadata_overlays m ON m.entity_type='track'
+        AND m.entity_id=t.id AND m.field_name='track_artist'
+        WHERE t.release_id=?1 AND t.is_online<>0 LIMIT 129",
+    )?;
+    let known = stmt
+        .query_map([&local.release_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?;
+    if known.len() != local.tracks.len() {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    for t in &mut local.tracks {
+        if let Some(artist) = known
+            .get(&t.track_id)
+            .filter(|v| !is_missing_track_artist(v))
+        {
+            t.artist.clone_from(artist);
+        }
+    }
+    Ok(())
+}
+
+// A film page and a dominant table can establish identity even when no
+// commercial release has the local sequence. Never consume the test oracle.
+fn film_plan(
+    a: &LocalAlbum,
+    candidates: &[CandidateAlbum],
+    rows: &[SoundtrackCredit],
+    eval: &mut MatchEvaluation,
+) -> bool {
+    if rows.is_empty()
+        || rows.len() > 256
+        || a.tracks.len() < 3
+        || rows.iter().any(|c| {
+            !c.film_evidence
+                || c.source_url != rows[0].source_url
+                || !c
+                    .source_url
+                    .starts_with("https://en.wikipedia.org/w/index.php?oldid=")
+        })
+    {
+        return false;
+    }
+    let table: Vec<_> = rows.iter().filter(|c| c.track_id.is_empty()).collect();
+    if table.len() > 64 || a.tracks.len() > 64 || candidates.len() > 32 {
+        return false;
+    }
+    let mut used = HashSet::new();
+    let mut tracks = Vec::new();
+    let mut anchors = 0;
+    let film = film_title(&a.title);
+    let same_film: Vec<_> = candidates
+        .iter()
+        .filter(|v| {
+            !v.is_va
+                && v.tracks.len() <= 128
+                && !has_conflicting_language_marker(&v.album, "Tamil")
+                && title_key(&stem(&v.album)) == title_key(&film)
+        })
+        .collect();
+    let editions: Vec<_> = same_film
+        .iter()
+        .filter(|v| {
+            v.year.map(i64::from) == rows[0].release_year
+                && v.tracks
+                    .iter()
+                    .filter(|u| {
+                        table.iter().any(|c| {
+                            same_song(
+                                &strip_self_referential_from_suffix(&u.title, &v.album),
+                                &c.title,
+                            )
+                        })
+                    })
+                    .take(3)
+                    .count()
+                    >= 3
+        })
+        .collect();
+    for t in &a.tracks {
+        if a.placeholder_title_track_ids.contains(&t.track_id) {
+            continue;
+        }
+        let nearby = |c: &SoundtrackCredit| {
+            c.seconds
+                .is_some_and(|s| (s as f64 - t.duration_secs).abs() <= 5.)
+        };
+        let supports = |c: &SoundtrackCredit| {
+            c.artist.split([',', '&']).all(|s| {
+                t.artist
+                    .split([',', '&'])
+                    .any(|u| title_key(s) == title_key(u))
+            })
+        };
+        let provider = |c: &SoundtrackCredit| {
+            editions.iter().any(|e| {
+                e.tracks.iter().any(|u| {
+                    let title = strip_self_referential_from_suffix(&u.title, &e.album);
+                    same_song(&title, &c.title)
+                        && alias(&t.title, &title)
+                        && c.artist.split([',', '&']).any(|n| {
+                            u.artist
+                                .split([',', '&'])
+                                .any(|s| title_key(n) == title_key(s))
+                        })
+                })
+            })
+        };
+        let related = |c: &SoundtrackCredit| {
+            let x = title_key(&t.title);
+            let y = title_key(&c.title);
+            alias(&t.title, &c.title)
+                || (nearby(c)
+                    && descriptor(&t.title).is_some()
+                    && descriptor(&t.title) == descriptor(&c.title))
+                || (nearby(c)
+                    && t.title.to_ascii_lowercase().ends_with(".com")
+                    && t.title.rsplit_once('-').is_some_and(|(base, _)| {
+                        let target = c
+                            .title
+                            .split('(')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_matches('"');
+                        target.len() >= 8
+                            && phonetic_string_dist(base, target) <= 0.35
+                            && c.artist
+                                .split([',', '&'])
+                                .any(|n| title_key(n) == title_key(&t.artist))
+                    }))
+                || (nearby(c)
+                    && ((x == "thememusic"
+                        && y == format!("{}theme", title_key(&film))
+                        && c.artist == "Instrumental")
+                        || (x.chars().take(5).eq(y.chars().take(5))
+                            && c.artist
+                                .split([',', '&'])
+                                .filter(|n| {
+                                    t.artist
+                                        .split([',', '&'])
+                                        .any(|s| title_key(n) == title_key(s))
+                                })
+                                .count()
+                                >= 2)
+                        || (x.len() >= 5
+                            && y.len() >= 5
+                            && phonetic_string_dist(
+                                &x,
+                                &title_key(c.title.split_whitespace().next().unwrap_or("")),
+                            ) <= 0.2)))
+                || (nearby(c)
+                    && x.len() >= 5
+                    && (y.ends_with(&x)
+                        || phonetic_string_dist(&x, &y) <= 0.32
+                        || (x.is_ascii()
+                            && y.is_ascii()
+                            && y.len() > x.len()
+                            && phonetic_string_dist(&x, &y[..x.len()]) <= 0.3)))
+        };
+        let mut matches: Vec<_> = table
+            .iter()
+            .copied()
+            .filter(|c| related(c) && version(&t.title) == version(&c.title))
+            .collect();
+        if matches.len() > 1
+            && matches
+                .iter()
+                .filter(|c| equivalent_credit(&t.artist, &c.artist))
+                .count()
+                == 1
+        {
+            matches.retain(|c| equivalent_credit(&t.artist, &c.artist));
+        }
+        let mut variant = false;
+        if version(&t.title).is_empty()
+            && table
+                .iter()
+                .any(|c| related(c) && !version(&c.title).is_empty())
+        {
+            let mut supported: Vec<_> = table
+                .iter()
+                .copied()
+                .filter(|c| {
+                    related(c)
+                        && nearby(c)
+                        && supports(c)
+                        && (version(&c.title).is_empty()
+                            || version(&c.title) == ["solo"]
+                            || version(&c.title) == ["version", "1"]
+                                && equivalent_credit(&t.artist, &c.artist))
+                })
+                .collect();
+            supported.sort_by_key(|c| std::cmp::Reverse(c.artist.split([',', '&']).count()));
+            if supported.len() == 2
+                && supported[0].artist.split([',', '&']).count()
+                    > supported[1].artist.split([',', '&']).count()
+            {
+                supported.truncate(1);
+            }
+            if !supported.is_empty() {
+                matches = supported;
+                variant = true;
+            } else if !a.tracks.iter().any(|u| {
+                u.track_id != t.track_id
+                    && alias(&u.title, &t.title)
+                    && !version(&u.title).is_empty()
+            }) {
+                continue;
+            }
+        }
+        let [c] = matches.as_slice() else { continue };
+        if !safe_row(c) {
+            continue;
+        }
+        let close = c
+            .seconds
+            .is_some_and(|s| (s as f64 - t.duration_secs).abs() <= 5.);
+        let strong = same_song(&t.title, &c.title)
+            || title_key(t.title.split('(').next().unwrap_or(""))
+                == title_key(c.title.split('(').next().unwrap_or(""));
+        let corroborated = provider(c);
+        let artist = equivalent_credit(&t.artist, &c.artist);
+        let siblings: Vec<_> = a
+            .tracks
+            .iter()
+            .filter(|u| {
+                u.track_id != t.track_id
+                    && alias(&u.title, &c.title)
+                    && version(&u.title) == version(&c.title)
+            })
+            .collect();
+        if !variant
+            && !siblings.is_empty()
+            && !(artist
+                && siblings.iter().all(|u| {
+                    equivalent_credit(&u.artist, &c.artist)
+                        && (u.duration_secs - t.duration_secs).abs() <= 3.
+                }))
+        {
+            continue;
+        }
+        if !corroborated
+            && !strong
+            && !close
+            && !artist
+            && !title_key(&c.title).starts_with(&title_key(&t.title))
+        {
+            continue;
+        }
+        if used.insert(title_key(&c.title)) && (strong || close || artist || corroborated) {
+            anchors += 1;
+        }
+        let mut p = TrackProposal {
+            local_track_id: t.track_id.clone(),
+            candidate_title: c.title.clone(),
+            candidate_artist: c.artist.clone(),
+            artist_provenance: CreditProvenance::ExplicitTrack,
+            ..Default::default()
+        };
+        let abbreviated = c.seconds.is_none()
+            && !c.artist.contains(' ')
+            && title_key(&t.artist).ends_with(&title_key(&c.artist));
+        let final_word_conflict = c.title.rsplit_once(' ').is_some_and(|(prefix, last)| {
+            let prefix = title_key(prefix);
+            let local = title_key(&t.title);
+            prefix.len() >= 8
+                && t.title.split_whitespace().count() > c.title.split_whitespace().count()
+                && local.strip_prefix(&prefix).is_some_and(|suffix| {
+                    suffix.len() >= 4
+                        && !suffix.starts_with(&title_key(last))
+                        && !suffix.contains(&title_key(last))
+                        && phonetic_string_dist(suffix, last) > 0.35
+                })
+        });
+        if !artist && !abbreviated && !t.locked_fields.contains("track_artist") {
+            p.proposed_artist = Some(c.artist.clone());
+            if !final_word_conflict
+                && (corroborated
+                    || close
+                    || (strong
+                        && (c.seconds.is_none()
+                            || c.seconds
+                                .is_some_and(|v| (v as f64 - t.duration_secs).abs() <= 10.)
+                            || (!version(&t.title).is_empty()
+                                && title_key(&t.title) == title_key(&c.title)))))
+            {
+                p.auto_apply_fields.push("track_artist".into());
+            } else {
+                p.review_fields.push("track_artist".into());
+                p.review_reason = Some("soundtrack_credit_conflict".into());
+            }
+        }
+        tracks.push(p);
+    }
+    if anchors < 3 || tracks.len() * 2 <= a.tracks.len() {
+        return false;
+    }
+    if tracks.iter().any(|t| {
+        tracks.iter().any(|u| {
+            u.local_track_id != t.local_track_id
+                && u.candidate_title == t.candidate_title
+                && (t.proposed_artist.is_some() || u.proposed_artist.is_some())
+        })
+    }) {
+        return false;
+    }
+    let mut result = AlbumProposal {
+        provider: "wikimedia".into(),
+        external_release_id: rows[0].source_url.clone(),
+        tracks,
+        ..Default::default()
+    };
+    let mut set = |field: &str| {
+        if !a.locked_release_fields.contains(field) {
+            result.auto_apply_release_fields.push(field.to_owned());
+        }
+    };
+    let title = format!("{film} (Original Motion Picture Soundtrack)");
+    if a.title != title && !film.contains(['(', '[']) {
+        result.album = Some(title);
+        set("album");
+    }
+    if !a.has_genre {
+        result.genre = Some("Tamil Film Soundtrack".into());
+        set("genre");
+    }
+    if let Some(year) = rows[0].release_year.map(|y| y as i32) {
+        if a.year != Some(year) && !a.locked_release_fields.contains("year") {
+            result.year = Some(year);
+            let conflicting = editions.is_empty()
+                && same_film
+                    .iter()
+                    .filter_map(|v| v.year)
+                    .any(|v| v.abs_diff(year) == 1 && v < year);
+            if conflicting {
+                result.review_release_fields.push("year".into());
+            } else {
+                set("year");
+            }
+        }
+    }
+    if let Some(composer) = rows[0].composer.as_ref() {
+        if !a.has_composer {
+            result.composer = Some(composer.clone());
+            set("composer");
+        }
+        if title_key(&a.artist) != title_key(composer) {
+            result.album_artist = Some(composer.clone());
+            set("album_artist");
+        }
+    }
+    let incomplete = !result.review_release_fields.is_empty()
+        || result.tracks.len() != a.tracks.len()
+        || result.tracks.iter().any(|p| !p.review_fields.is_empty())
+        || (rows[0].release_year.is_none() && a.year.is_none())
+        || (rows[0].composer.is_none() && !a.has_composer);
+    eval.outcome = if incomplete {
+        MatchOutcome::NeedsReview
+    } else {
+        MatchOutcome::AutoApply
+    };
+    eval.distance = 1. - result.tracks.len() as f64 / a.tracks.len() as f64;
+    eval.effective_distance = eval.distance;
+    eval.proposal = Some(result);
+    true
+}
+
+pub(super) fn reconcile(
+    local: &LocalAlbum,
+    candidates: &[CandidateAlbum],
+    rows: &[SoundtrackCredit],
+    eval: &mut MatchEvaluation,
+) {
+    if !researchable(local, candidates)
+        || local
+            .tracks
+            .iter()
+            .any(|t| t.title.len() > 256 || t.artist.len() > 1024)
+        || eval.vetoes.iter().any(|v| {
+            matches!(
+                v.code,
+                VetoCode::UserHistoryLocked
+                    | VetoCode::CompilationOrVaFlip
+                    | VetoCode::DestructiveOrEmptyReplacement
+            )
+        })
+    {
+        return;
+    }
+    let film = film_title(&local.title);
+    if local.tracks.len() > 128 || film.len() > 256 || candidates.len() > 128 {
+        return;
+    }
+    if film.is_empty() {
+        return;
+    }
+    if film_plan(local, candidates, rows, eval) {
+        return;
+    }
+    let editions: Vec<_> = candidates
+        .iter()
+        .filter(|c| {
+            !c.is_va
+                && !c
+                    .genre
+                    .as_ref()
+                    .is_some_and(|g| has_conflicting_language_marker(g, "Tamil"))
+                && !c.album.to_lowercase().contains("karaoke")
+                && !has_conflicting_language_marker(&c.album, "Tamil")
+                && (title_key(&stem(&c.album)) == title_key(&film)
+                    || phonetic_text_dist(&film, &stem(&c.album)) <= 0.09)
+                && c.tracks.len() <= 256
+        })
+        .collect();
+    // For works without a provider edition, require an exact title quorum
+    // and expose the credits for inspection only.
+    if editions.is_empty() && !candidates.is_empty() {
+        return;
+    }
+    let wiki_only = editions.is_empty() || local.language_hint.is_none();
+    let mut proposals = Vec::new();
+    let mut anchors = HashSet::new();
+    let mut used = HashSet::new();
+    let mut revisions = HashSet::new();
+    let mut timed = 0;
+    for t in &local.tracks {
+        if local
+            .tracks
+            .iter()
+            .any(|other| other.track_id != t.track_id && same_song(&other.title, &t.title))
+            || local.placeholder_title_track_ids.contains(&t.track_id)
+        {
+            continue;
+        }
+        let Some(c) = credit_for_song(local, t, rows) else {
+            continue;
+        };
+        if !safe_row(c)
+            || !c
+                .source_url
+                .starts_with("https://en.wikipedia.org/w/index.php?oldid=")
+        {
+            continue;
+        }
+        let mut timing = false;
+        let mut exact_timing = false;
+        let mut evidence = false;
+        let mut ambiguous = false;
+        let mut edition_times = Vec::new();
+        let mut corroborated = false;
+        for edition in &editions {
+            let mut matches = edition.tracks.iter().filter(|v| {
+                same_song(
+                    &t.title,
+                    &strip_self_referential_from_suffix(&v.title, &edition.album),
+                )
+            });
+            if let Some(v) = matches.next() {
+                if matches.next().is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                evidence = true;
+                corroborated |= title_key(&v.artist) == title_key(&c.artist)
+                    && title_key(&v.title) == title_key(&t.title);
+                if let Some(d) = v.duration_secs.filter(|d| *d > 0.0) {
+                    edition_times.push(d)
+                }
+                let close = v
+                    .duration_secs
+                    .is_some_and(|d| d > 0.0 && (d - t.duration_secs).abs() <= 3.0);
+                timing |= close;
+                exact_timing |= close
+                    && (title_key(&v.title) == title_key(&t.title)
+                        || title_key(&v.title) == title_key(&c.title));
+            }
+        }
+        if ambiguous
+            || edition_times
+                .iter()
+                .any(|s| edition_times.iter().any(|d| (s - d).abs() > 8.0))
+        {
+            continue;
+        }
+        if !used.insert(title_key(&c.title)) {
+            return;
+        }
+        if timing {
+            timed += 1;
+        }
+        if evidence || (wiki_only && title_key(&t.title) == title_key(&c.title)) {
+            anchors.insert(title_key(&t.title));
+        }
+        revisions.insert(&c.source_url);
+        let mut p = TrackProposal {
+            track_distance: if timing { 0.0 } else { 1.0 },
+            local_track_id: t.track_id.clone(),
+            candidate_title: c.title.clone(),
+            candidate_artist: c.artist.clone(),
+            artist_provenance: CreditProvenance::ExplicitTrack,
+            ..Default::default()
+        };
+        if !t.locked_fields.contains("track_artist") && !equivalent_credit(&t.artist, &c.artist) {
+            p.proposed_artist = Some(c.artist.clone());
+            // An explicit singer can also be the composer. Only replace a
+            // non-empty composer tag if it was copied across the collection.
+            let copied = c.composer.as_deref().is_some_and(|composer| {
+                title_key(composer) == title_key(&t.artist)
+                    && title_key(&local.artist) == title_key(composer)
+                    && local
+                        .tracks
+                        .iter()
+                        .all(|other| title_key(&other.artist) == title_key(composer))
+            });
+            let exact = title_key(&t.title) == title_key(&c.title);
+            if !wiki_only
+                && ((timing && exact)
+                    || exact_timing
+                    || (corroborated && local.tracks.len() >= 4 && exact))
+                && (is_missing_track_artist(&t.artist) || copied)
+            {
+                p.auto_apply_fields.push("track_artist".into());
+            } else {
+                p.review_fields.push("track_artist".into());
+                p.review_reason = Some("soundtrack_credit_conflict".into());
+            }
+        }
+        proposals.push(p);
+    }
+    if anchors.len() < 2 || revisions.len() != 1 || proposals.len() * 2 < local.tracks.len() {
+        return;
+    }
+    if proposals.len() * 2 == local.tracks.len()
+        && (proposals.len() < 2 || timed != proposals.len())
+    {
+        return;
+    }
+    if wiki_only && (anchors.len() < 3 || anchors.len() != local.tracks.len()) {
+        return;
+    }
+    let Some(source) = revisions.into_iter().next() else {
+        return;
+    };
+    let mut result = AlbumProposal {
+        provider: "wikimedia".into(),
+        external_release_id: source.clone(),
+        tracks: proposals,
+        ..Default::default()
+    };
+    if local.language_hint.is_none() {
+        if result.tracks.iter().all(|p| p.review_fields.is_empty()) {
+            return;
+        }
+        eval.outcome = MatchOutcome::NeedsReview;
+        eval.proposal = Some(result);
+        return;
+    }
+    let mut set = |field: &str, missing: bool| {
+        if !local.locked_release_fields.contains(field) {
+            if missing && !wiki_only {
+                result.auto_apply_release_fields.push(field.into())
+            } else {
+                result.review_release_fields.push(field.into())
+            }
+        }
+    };
+    if has_soundtrack_title_cue(&local.title)
+        || editions.iter().any(|c| has_soundtrack_title_cue(&c.album))
+    {
+        let title = format!("{} (Original Motion Picture Soundtrack)", film);
+        if local.title != title && !film.contains(['(', '[']) {
+            result.album = Some(title);
+            set("album", local.folder_evidence_mode || film == local.title)
+        }
+        if !local.has_genre {
+            result.genre = Some("Tamil Film Soundtrack".into());
+            set("genre", true)
+        }
+    }
+    let evidence: Vec<_> = rows
+        .iter()
+        .filter(|c| &c.source_url == source && !c.track_id.is_empty())
+        .collect();
+    let years: HashSet<_> = evidence.iter().filter_map(|c| c.release_year).collect();
+    if years.len() == 1 {
+        let year = *years.iter().next().unwrap() as i32;
+        if local.year != Some(year) {
+            result.year = Some(year);
+            set("year", local.year.is_none())
+        }
+    }
+    let composers: HashSet<_> = evidence
+        .iter()
+        .filter_map(|c| c.composer.as_ref())
+        .collect();
+    if let Some(composer) = composers.iter().next().filter(|_| composers.len() == 1) {
+        if !local.has_composer {
+            result.composer = Some((*composer).clone());
+            set("composer", true)
+        }
+        if title_key(&local.artist) != title_key(composer) {
+            result.album_artist = Some((*composer).clone());
+            set("album_artist", is_missing_track_artist(&local.artist))
+        }
+    }
+    if result.genre.is_none() && !local.has_genre && !evidence.is_empty() {
+        result.genre = Some("Tamil Film Soundtrack".into());
+        set("genre", true);
+    }
+    // Preserve the original plan when role research would erase an
+    // outstanding title correction or introduce a silent reassignment.
+    if eval.proposal.as_ref().is_some_and(|old| {
+        old.tracks.iter().any(|t| {
+            t.review_fields.iter().any(|f| f == "track_title")
+                && local
+                    .tracks
+                    .iter()
+                    .find(|u| u.track_id == t.local_track_id)
+                    .is_some_and(|u| local.placeholder_title_track_ids.contains(&u.track_id))
+        })
+    }) {
+        return;
+    }
+    let review = !result.review_release_fields.is_empty()
+        || result.tracks.iter().any(|t| !t.review_fields.is_empty());
+    // A partial match can fill independent fields. Keep the album open
+    // until the remaining local recordings are accounted for.
+    if !review
+        && result.auto_apply_release_fields.is_empty()
+        && result.tracks.iter().all(|t| t.auto_apply_fields.is_empty())
+    {
+        return;
+    }
+    let incomplete = result.tracks.len() != local.tracks.len();
+    eval.outcome = if review || incomplete {
+        MatchOutcome::NeedsReview
+    } else {
+        MatchOutcome::AutoApply
+    };
+    eval.proposal = Some(result);
+    eval.distance = 1.0 - timed as f64 / local.tracks.len() as f64;
+    eval.effective_distance = eval.distance;
+    eval.runner_up_distance = None;
+    eval.vetoes.clear();
+    if incomplete {
+        eval.vetoes.push(VetoReason {
+            code: VetoCode::AmbiguousRunnerUp,
+            message: "Some local recordings need version or singer evidence".into(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Optional read-only replay. Uses the saved deep pass candidates and film
+    // pages, with the normal album loader. No provider calls or metadata writes.
+    #[test]
+    #[ignore = "requires the private idle snapshot and soundtrack fixtures"]
+    fn film_replay() {
+        use super::super::worker::*;
+        let root = std::path::PathBuf::from(std::env::var_os("CADENCE_REPLAY").unwrap());
+        let db = rusqlite::Connection::open_with_flags(
+            root.join("active.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let manifest: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(root.join("sample.json")).unwrap()).unwrap();
+        let roots = super::super::schema::list_watched_root_paths(&db).unwrap();
+        let vocab = super::super::schema::build_catalogue_folder_vocabulary(&db).unwrap();
+        let mut n = 0;
+        for (i, entry) in manifest.iter().enumerate() {
+            let rid = entry["local"]["releaseId"].as_str().unwrap();
+            let route: String = db
+                .query_row(
+                    "SELECT enrichment_route FROM enrichment_album_state WHERE release_id=?1",
+                    [rid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut a = if route == "folder_evidence" {
+                load_local_album_from_folder_evidence(&db, rid, &roots, &vocab)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            } else {
+                load_local_album_for_matching(&db, rid).unwrap().unwrap()
+            };
+            let candidates: Vec<CandidateAlbum> =
+                serde_json::from_value(entry["choices"].clone()).unwrap();
+            let html = std::fs::read_to_string(root.join(format!("page{i}.html"))).unwrap();
+            infer_language(&mut a, &candidates);
+            let credits =
+                super::super::wikimedia::collect_credits(&a, &html, 123, &|| true).unwrap();
+            let mut m = evaluate_album_candidates(&a, &candidates);
+            let aligned = a
+                .tracks
+                .iter()
+                .filter(|t| credit_for_song(&a, t, &credits).is_some())
+                .count();
+            let observed = a
+                .tracks
+                .iter()
+                .filter(|t| {
+                    candidates
+                        .iter()
+                        .any(|c| c.tracks.iter().any(|v| same_song(&t.title, &v.title)))
+                })
+                .count();
+            let title = a.title.clone();
+            let hint = a.language_hint.clone();
+            protect_existing(&db, &mut a).unwrap();
+            let before = m.outcome;
+            if !researchable(&a, &candidates) {
+                eprintln!("SKIP {i} insufficient language or identity");
+            }
+            reconcile(&a, &candidates, &credits, &mut m);
+            eprintln!(
+                "RESULT {}",
+                serde_json::json!({"i":i,"outcome":format!("{:?}",m.outcome),"proposal":m.proposal,"locals":a.tracks})
+            );
+            if let Some(p) = m.proposal.as_ref().filter(|p| p.provider == "wikimedia") {
+                eprintln!(
+                    "FIELDS {i} auto={:?} review={:?} outcome={:?}",
+                    p.auto_apply_release_fields, p.review_release_fields, m.outcome
+                );
+                for t in &p.tracks {
+                    let tag = &a
+                        .tracks
+                        .iter()
+                        .find(|tr| tr.track_id == t.local_track_id)
+                        .unwrap()
+                        .title;
+                    let reference = entry["ts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|v| v[0] == *tag)
+                        .or_else(|| {
+                            let aliases = entry["ts"]
+                                .as_array()?
+                                .iter()
+                                .filter(|v| {
+                                    v[0].as_str().is_some_and(|title| same_song(tag, title))
+                                })
+                                .collect::<Vec<_>>();
+                            (aliases.len() == 1).then(|| aliases[0])
+                        });
+                    eprintln!(
+                        "CREDIT {i} {:?} {:?} {} | {} | {:?}",
+                        t.auto_apply_fields,
+                        t.review_fields,
+                        tag,
+                        t.candidate_artist,
+                        reference.map(|r| &r[1])
+                    );
+                }
+            }
+            let applied = m
+                .proposal
+                .as_ref()
+                .filter(|p| p.provider == "wikimedia")
+                .map(|p| {
+                    p.tracks
+                        .iter()
+                        .filter(|t| !t.auto_apply_fields.is_empty())
+                        .count()
+                });
+            eprintln!("REPLAY {i} {title:.18} {hint:?} {before:?} rows={} matched={} aligned={aligned} provider={observed} applied={applied:?}",credits.len(),credits.iter().filter(|c|!c.track_id.is_empty()).count());
+            n += a.tracks.len();
+        }
+        assert_eq!(n, 103);
+    }
+
+    #[test]
+    fn confirmed_film_resolves_credits_without_an_edition() {
+        let mut a = film();
+        let mut rows = table(&a);
+        for c in &mut rows {
+            c.track_id.clear();
+            c.film_evidence = true;
+            c.seconds = Some(a.tracks[0].duration_secs as u32);
+        }
+        a.tracks[0].artist = "Copied composer".into();
+        a.tracks[1].locked_fields.insert("track_artist".into());
+        let r = run(&a, &[], &rows);
+        assert_eq!(r.outcome, MatchOutcome::AutoApply);
+        let p = r.proposal.unwrap();
+        assert_eq!(p.tracks[0].auto_apply_fields, ["track_artist"]);
+        assert!(p.tracks[1].proposed_artist.is_none());
+        rows[0].source_url = "https://en.wikipedia.org/w/index.php?oldid=55".into();
+        assert_ne!(run(&a, &[], &rows).outcome, MatchOutcome::AutoApply);
+    }
+
+    #[test]
+    fn ambiguous_same_duration_credits_cannot_replace_a_singer() {
+        let a = film();
+        let mut rows = table(&a);
+        for c in &mut rows {
+            c.track_id.clear();
+            c.film_evidence = true;
+            c.seconds = Some(a.tracks[0].duration_secs as u32);
+        }
+        let mut other = rows[0].clone();
+        other.artist = "Different Voice".into();
+        rows.push(other);
+        assert_ne!(run(&a, &[], &rows).outcome, MatchOutcome::AutoApply);
+    }
+
+    #[test]
+    fn qualifiers_survive_alias_comparison() {
+        assert_eq!(descriptor("Title (Land)"), descriptor("Other (Earth)"));
+        assert!(alias("Nathiyae (Water)", "Nathiyae"));
+        assert_ne!(version("Song (Male)"), version("Song (Female)"));
+        assert!(equivalent_credit(
+            "Singer A & Singer B",
+            "Singer B, Singer A"
+        ));
+        assert!(!equivalent_credit("Singer A", "Singer A, Singer B"));
+    }
+
+    fn film() -> LocalAlbum {
+        LocalAlbum {
+            title: "Rhythm".into(),
+            language_hint: Some("Tamil".into()),
+            artist: "A. R. Rahman".into(),
+            tracks: ["Nathiyae", "Anbae Idhu", "Kaatrae"]
+                .iter()
+                .enumerate()
+                .map(|(i, title)| LocalTrack {
+                    track_id: i.to_string(),
+                    title: title.to_string(),
+                    artist: "Unknown Artist".into(),
+                    duration_secs: 240.0,
+                    album_artist: None,
+                    track_number: None,
+                    disc_number: None,
+                    release_year: None,
+                    mb_recording_id: None,
+                    original_album: None,
+                    is_compilation: false,
+                    locked_fields: HashSet::new(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn edition(names: &[&str]) -> CandidateAlbum {
+        CandidateAlbum {
+            provider: "apple_music".into(),
+            external_release_id: "edition".into(),
+            album: "Rhythm (Original Motion Picture Soundtrack)".into(),
+            artist: "A. R. Rahman".into(),
+            is_va: false,
+            year: Some(2024),
+            original_year: None,
+            mediums: 1,
+            composer: None,
+            genre: None,
+            artwork_url: None,
+            tracks: names
+                .iter()
+                .map(|s| CandidateTrack {
+                    title: s.to_string(),
+                    duration_secs: Some(240.),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+    fn table(a: &LocalAlbum) -> Vec<SoundtrackCredit> {
+        a.tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| SoundtrackCredit {
+                film_evidence: false,
+                seconds: None,
+                track_id: t.track_id.clone(),
+                title: t.title.clone(),
+                artist: ["Unni Menon", "Instrumental", "A. R. Rahman"][i].into(),
+                source_url: "https://en.wikipedia.org/w/index.php?oldid=42".into(),
+                release_year: Some(2000),
+                composer: Some("A. R. Rahman".into()),
+            })
+            .collect()
+    }
+    fn run(a: &LocalAlbum, ed: &[CandidateAlbum], rows: &[SoundtrackCredit]) -> MatchEvaluation {
+        let mut e = evaluate_album_candidates(a, &[]);
+        reconcile(a, ed, rows, &mut e);
+        e
+    }
+    #[test]
+    fn pooled_editions_preserve_order_and_apply_explicit_roles() {
+        let a = film();
+        let p = run(
+            &a,
+            &[
+                edition(&["Anbae Idhu", "Other"]),
+                edition(&["Kaatrae", "Nathiyae", "Extra"]),
+            ],
+            &table(&a),
+        )
+        .proposal
+        .unwrap();
+        assert_eq!(p.year, Some(2000));
+        assert_eq!(p.genre.as_deref(), Some("Tamil Film Soundtrack"));
+        assert_eq!(
+            p.album.as_deref(),
+            Some("Rhythm (Original Motion Picture Soundtrack)")
+        );
+        assert_eq!(
+            p.tracks
+                .iter()
+                .map(|t| t.proposed_artist.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            ["Unni Menon", "Instrumental", "A. R. Rahman"]
+        );
+        assert!(p
+            .tracks
+            .iter()
+            .all(|t| t.proposed_title.is_none() && t.auto_apply_fields == ["track_artist"]));
+    }
+    #[test]
+    fn unresolved_versions_do_not_steal_other_tracks() {
+        let mut a = film();
+        let mut repeat = a.tracks[0].clone();
+        repeat.track_id = "other".into();
+        a.tracks.push(repeat);
+        let mut rows = table(&film());
+        rows[0].artist = "Solo".into();
+        assert!(ambiguous(&a, &a.tracks[0]));
+        assert!(!same_song("Pulveli Pulveli", "Pulveli Pulveli (Male)"));
+        let proposal = run(
+            &a,
+            &[edition(&["Nathiyae", "Kaatrae", "Anbae Idhu"])],
+            &rows,
+        )
+        .proposal
+        .unwrap();
+        assert_eq!(proposal.tracks.len(), 2);
+        assert!(proposal
+            .tracks
+            .iter()
+            .all(|t| t.local_track_id != "0" && t.local_track_id != "other"));
+    }
+    #[test]
+    fn conflict_language_lock_and_compilation_guards() {
+        let mut a = film();
+        let mut e = edition(&["Nathiyae", "Anbae Idhu", "Kaatrae"]);
+        let mut rows = table(&a);
+        e.album = "Rhythm (Telugu)".into();
+        assert!(run(&a, &[e.clone()], &rows).proposal.is_none());
+        e.album = "Rhythm".into();
+        a.tracks[0].locked_fields.insert("track_artist".into());
+        a.tracks[1].duration_secs += 35.;
+        let p = run(&a, &[e.clone()], &rows).proposal.unwrap();
+        assert!(p.tracks[0].proposed_artist.is_none());
+        assert_eq!(p.tracks[1].review_fields, ["track_artist"]);
+        rows[0].source_url = "https://en.wikipedia.org/w/index.php?oldid=14".into();
+        assert!(run(&a, &[e.clone()], &rows).proposal.is_none());
+        a.is_compilation = true;
+        assert!(!eligible(&a));
+    }
+    #[test]
+    fn credits_handle_spelling_and_conflicts() {
+        let mut a = film();
+        let mut rows = table(&a);
+        let editions = [edition(&["Nathiyae", "Anbae Idhu", "Kaatrae"])];
+        a.tracks[0].title = "Nadhiyae".into();
+        assert!(same_song("Nadhiyae", "Nathiyae"));
+        let mut duplicate = rows[0].clone();
+        duplicate.artist = "Alternate Singer".into();
+        rows.push(duplicate);
+        assert!(credit_for_song(&a, &a.tracks[0], &rows).is_none());
+        assert!(run(&a, &editions, &rows)
+            .proposal
+            .unwrap()
+            .tracks
+            .iter()
+            .all(|t| t.local_track_id != "0"));
+    }
+    #[test]
+    fn large_duration_offsets_keep_corroborated_song_credits_but_preserve_versions() {
+        let mut a = film();
+        let mut e = edition(&["Nathiyae", "Anbae Idhu", "Kaatrae", "Extra"]);
+        let mut extra = a.tracks[0].clone();
+        extra.track_id = "new".into();
+        extra.title = "Extra".into();
+        a.tracks.push(extra);
+        let mut rows = table(&film());
+        let mut fourth = rows[0].clone();
+        fourth.title = "Extra".into();
+        fourth.track_id = "new".into();
+        rows.push(fourth);
+        for (i, t) in e.tracks.iter_mut().enumerate() {
+            t.duration_secs = Some(190.0);
+            t.artist = rows[i].artist.clone();
+        }
+        let r = run(&a, &[e.clone()], &rows).proposal.unwrap();
+        assert!(r
+            .tracks
+            .iter()
+            .all(|p| p.auto_apply_fields == ["track_artist"]));
+        e.tracks.push(e.tracks[0].clone());
+        assert!(run(&a, &[e], &rows)
+            .proposal
+            .unwrap()
+            .tracks
+            .iter()
+            .all(|t| t.local_track_id != "0"));
+    }
+    #[test]
+    fn real_artist_protection_in_folder_mode() {
+        let mut a = film();
+        a.folder_evidence_mode = true;
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE tracks(id TEXT, release_id TEXT, artist_credit TEXT, is_online INTEGER);
+        CREATE TABLE metadata_overlays(entity_type TEXT,entity_id TEXT,field_name TEXT,value_text TEXT);
+        INSERT INTO tracks VALUES('0','','Recorded singer',1),('1','','',1),('2','','',1);
+        INSERT INTO metadata_overlays VALUES('track','1','track_artist','Existing credit');").unwrap();
+        protect_existing(&db, &mut a).unwrap();
+        let p = run(
+            &a,
+            &[edition(&["Nathiyae", "Anbae Idhu", "Kaatrae"])],
+            &table(&a),
+        )
+        .proposal
+        .unwrap();
+        assert_eq!(p.tracks[0].review_fields, ["track_artist"]);
+        assert_eq!(p.tracks[1].review_fields, ["track_artist"]);
+        assert_eq!(p.tracks[2].auto_apply_fields, ["track_artist"]);
+    }
+    #[test]
+    fn wiki_only_is_inspectable_and_preserves_metadata() {
+        let a = film();
+        let p = run(&a, &[], &table(&a)).proposal.unwrap();
+        assert!(p.auto_apply_release_fields.is_empty());
+        assert!(p.tracks.iter().all(|t| t.auto_apply_fields.is_empty()));
+    }
+    #[test]
+    fn composer_credit_is_a_warning_not_a_deletion() {
+        let a = film();
+        assert!(singer_risk(&a, &a.tracks[0], "A.R. Rahman, Vaali & Mano"));
+        assert!(!singer_risk(&a, &a.tracks[0], "Mano & S. Janaki"));
+    }
+}

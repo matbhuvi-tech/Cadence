@@ -6163,7 +6163,7 @@ impl MetadataProvider for OrderedFallbackFixture {
     fn lookup_soundtrack_credits<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(self.name);
-            Ok(vec![super::wikimedia::SoundtrackCredit { track_id: String::new(), title: "Kadhal Rojave".into(),
+            Ok(vec![super::wikimedia::SoundtrackCredit { film_evidence:false, seconds:None, track_id: String::new(), title: "Kadhal Rojave".into(),
                 artist: "S. P. Balasubrahmanyam & Sujatha".into(), source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
                 release_year: None, composer: None }])
         })
@@ -6190,7 +6190,7 @@ impl MetadataProvider for WikimediaFixtureProvider {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(ProviderError::RetryLater(Duration::from_secs(60)));
             }
-            Ok(vec![super::wikimedia::SoundtrackCredit {
+            Ok(vec![super::wikimedia::SoundtrackCredit { film_evidence:false, seconds:None,
                 track_id: "t".into(), title: "Chinna Chinna Aasai".into(), artist: "Minmini".into(),
                 source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
                 release_year: Some(1992), composer: Some("A. R. Rahman".into()),
@@ -6284,12 +6284,12 @@ fn wikimedia_and_qwen_stay_review_only_when_artist_known_or_title_loose() {
         fn lookup_soundtrack_credits<'a>(&'a self, _: &'a LocalAlbum, _: &'a Notify) -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
             Box::pin(async move {
                 Ok(vec![
-                    super::wikimedia::SoundtrackCredit {
+                    super::wikimedia::SoundtrackCredit { film_evidence:false, seconds:None,
                         track_id: "known".into(), title: "Chinna Chinna Aasai".into(), artist: "Minmini".into(),
                         source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
                         release_year: None, composer: None,
                     },
-                    super::wikimedia::SoundtrackCredit {
+                    super::wikimedia::SoundtrackCredit { film_evidence:false, seconds:None,
                         track_id: String::new(), title: "Kadhal Rojave Reprise".into(), artist: "S. P. Balasubrahmanyam".into(),
                         source_url: "https://en.wikipedia.org/w/index.php?oldid=123".into(),
                         release_year: None, composer: None,

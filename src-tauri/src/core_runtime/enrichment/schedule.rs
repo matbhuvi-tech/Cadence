@@ -326,7 +326,7 @@ pub(crate) fn wake_provider_recovery(
                 AND (t.status='pending' OR (t.status='needs_review' AND t.next_retry_at>0))
                 AND a.status<>'user_locked'
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.id=j.track_id AND tr.is_online<>0))
-            OR (j.field='album_metadata' AND j.strategy='provider_album_lookup'
+            OR (j.field='album_metadata' AND j.strategy IN ('provider_album_lookup','film_soundtrack','grounded_lookup')
                 AND (a.status='pending' OR (a.status IN ('needs_review','auto_applied') AND a.next_retry_at>0) OR (j.pass='deep' AND a.status='no_match'))
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.release_id=j.release_id AND tr.is_online<>0)
                 AND ((j.pass='deep' AND ?3 AND d.job_id IS NOT NULL)

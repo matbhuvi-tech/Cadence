@@ -1475,10 +1475,11 @@ pub fn load_local_album_for_matching(
     let mut tracks = Vec::new();
     let mut placeholder_title_track_ids = HashSet::new();
     let mut max_disc = 1u32;
+    let mut languages = HashSet::new();
     let mut stmt = conn.prepare(
         "SELECT id, title, artist_credit, album_artist, track_number, disc_number,
                 duration_secs, release_year, musicbrainz_recording_id, original_album,
-                is_compilation, file_name
+                is_compilation, file_name, folder_path
          FROM tracks
          WHERE release_id = ?1 AND is_online != 0
          ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 0) ASC, title ASC, id ASC",
@@ -1497,6 +1498,7 @@ pub fn load_local_album_for_matching(
             r.get::<_, Option<String>>(9)?,
             r.get::<_, Option<i64>>(10)?.unwrap_or(0) != 0,
             r.get::<_, String>(11)?,
+            r.get::<_, Option<String>>(12)?,
         ))
     })? {
         let (
@@ -1511,8 +1513,9 @@ pub fn load_local_album_for_matching(
             mb_recording_id,
             original_album,
             is_track_comp,
-            file_name,
+            file_name, path,
         ) = row?;
+        languages.extend(super::matcher::extract_language_tokens_from_text(path.as_deref().unwrap_or_default()));
         if is_placeholder_value(&t_title) {
             placeholder_title_track_ids.insert(track_id.clone());
             let fn_ev = parse_filename_evidence(&file_name);
@@ -1524,7 +1527,7 @@ pub fn load_local_album_for_matching(
             max_disc = max_disc.max(d);
         }
         let mut locked_fields = HashSet::new();
-        for f in ["track_title", "track_artist", "year"] {
+        for f in ["track_title", "track_artist", "year", "original_album", "original_year"] {
             if is_entity_or_field_user_locked(conn, "track", &track_id, f)? {
                 locked_fields.insert(f.to_string());
             }
@@ -1580,6 +1583,7 @@ pub fn load_local_album_for_matching(
         album_locked,
         tracks,
         placeholder_title_track_ids,
+        language_hint: (languages.len()==1).then(|| languages.into_iter().next().unwrap().to_owned()),
         has_genre,
         has_composer,
         ..Default::default()
@@ -1728,7 +1732,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         .unwrap_or(None)
         .unwrap_or_else(|| "standard".into());
 
-    let (local, folder_evidence_json) = if route == "folder_evidence" {
+    let (mut local, folder_evidence_json) = if route == "folder_evidence" {
         let watched_roots = list_watched_root_paths(conn).unwrap_or_default();
         let vocab = build_catalogue_folder_vocabulary(conn).unwrap_or_default();
         match load_local_album_from_folder_evidence(conn, release_id, &watched_roots, &vocab) {
@@ -1826,6 +1830,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         return false;
     }
 
+    super::soundtrack::infer_language(&mut local, &all_candidates);
     let mut eval = evaluate_album_candidates(&local, &all_candidates);
     backfill_missing_fields_from_siblings(&local, &mut eval, &all_candidates);
 
@@ -1886,8 +1891,38 @@ pub(super) async fn process_text_enrichment_album_inner(
 
     // Retain provider evidence and leave the parent lease pending until the expensive
     // idle window, rather than terminating an eligible grounded investigation early.
+    let mut soundtrack_sources = Vec::new();
+    if !gate.is_idle_now(){return false;}
+    if gate.gates.is_deep_pass() && eval.outcome != MatchOutcome::AutoApply
+        && super::soundtrack::researchable(&local,&all_candidates) {
+        if let Some(wiki) = providers.iter().find(|p| p.supports_soundtrack_credits()) {
+            let evidence = scheduled_strategy(conn,gate,release_id,"","album_metadata",wiki.name(),
+                "film_soundtrack",&provider_signature,&source_revision,
+                wiki.lookup_soundtrack_credits(&local,gate.cancel_notify())).await;
+            if !gate.is_idle_now() {return false;}
+            match evidence {
+                Ok(rows) => {
+                    if !rows.is_empty() {
+                        let mut film=local.clone();
+                        if super::soundtrack::protect_existing(conn,&mut film).is_err() || !gate.is_idle_now(){return false}
+                        super::soundtrack::reconcile(&film,&all_candidates,&rows,&mut eval);
+                    }
+                    if let Some(proposal)=eval.proposal.as_ref().filter(|p|p.provider=="wikimedia") {
+                        soundtrack_sources.push(proposal.external_release_id.clone());
+                    }
+                }
+                Err(ProviderError::Cancelled)=>return false,
+                Err(ProviderError::RetryLater(delay)|ProviderError::CircuitOpen(delay))=>{
+                    transient_error=Some(("Soundtrack research deferred".into(),Some(delay)));
+                }
+                Err(ProviderError::Transient(msg))=>transient_error=Some((msg,None)),
+                Err(ProviderError::NotFound|ProviderError::InvalidCredentials)=>{}
+            }
+        }
+    }
+    if !gate.is_idle_now(){return false;}
     let mut expensive_due=None;
-    if deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
+    if soundtrack_sources.is_empty() && transient_error.is_none() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
         let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
         if gate.is_idle_now() && remaining > 0 {
             let due=epoch_secs()+remaining;
@@ -1900,7 +1935,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
     let mut grounding_sources = Vec::new();
-    if let Some(config) = gemini_data_dir.filter(|_| super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    if let Some(config) = gemini_data_dir.filter(|_| soundtrack_sources.is_empty() && transient_error.is_none() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
         let grounding_signature=format!("{provider_signature}:{config_signature}");
         let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
@@ -1908,7 +1943,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         if !gate.is_idle_now(){return false;}
         match grounded {
             Ok(results)=>{if let Some((grounded_eval,sources))=results.into_iter().next() {
-                if eval.outcome==MatchOutcome::NoMatch || grounded_eval.outcome==MatchOutcome::AutoApply {eval=grounded_eval;grounding_sources=sources;}
+                if eval.outcome==MatchOutcome::NoMatch || (eval.proposal.is_none() && super::soundtrack::eligible(&local)) || (grounded_eval.outcome==MatchOutcome::AutoApply && !super::soundtrack::eligible(&local)) {eval=grounded_eval;grounding_sources=sources;}
             }}
             Err(ProviderError::Cancelled)=>return false,
             Err(error)=>{
@@ -1940,7 +1975,9 @@ pub(super) async fn process_text_enrichment_album_inner(
         .as_ref()
         .and_then(|proposal| {
             let mut value = serde_json::to_value(proposal).ok()?;
-            if proposal.provider == "gemini" {
+            if proposal.provider == "wikimedia" {
+                value["groundingSources"] = json!(soundtrack_sources);
+            } else if proposal.provider == "gemini" {
                 value["groundingSources"] = json!(grounding_sources);
             }
             serde_json::to_string(&value).ok()
@@ -1988,7 +2025,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                 _ => None,
             };
             if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
-                let _ = tx.execute(
+                if tx.execute(
                     "INSERT INTO metadata_overlays
                         (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, updated_at)
                      VALUES('release', ?1, ?2, ?3, 'auto', ?4, ?5, ?6, 0, ?7, CURRENT_TIMESTAMP)
@@ -2001,7 +2038,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                         source_signature = excluded.source_signature,
                         updated_at = CURRENT_TIMESTAMP",
                     params![release_id, field, v, prop.provider, conf, eval.distance, sig],
-                );
+                ).is_err() { return false; }
                 if field == "album" {
                     wrote_release_album = true;
                 } else if field == "album_artist" {
@@ -2034,7 +2071,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                         } else {
                             (None, None)
                         };
-                    let _ = tx.execute(
+                    if tx.execute(
                         "INSERT INTO metadata_overlays
                             (entity_type, entity_id, field_name, value_text, origin, provider, confidence, distance, locked, source_signature, credit_provenance, structured_credits_json, updated_at)
                          VALUES('track', ?1, ?2, ?3, 'auto', ?4, ?5, ?6, 0, ?7, ?8, ?9, CURRENT_TIMESTAMP)
@@ -2059,7 +2096,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                             prov_opt,
                             credits_json_opt
                         ],
-                    );
+                    ).is_err() { return false; }
                     applied_any = true;
                 }
             }
@@ -3332,8 +3369,12 @@ pub async fn process_track_artist_resolution_with_acoustid(
             if !gate.is_idle_now() {
                 return false;
             }
-            let album_hint =
-                (!is_placeholder_value(&local_album.title)).then_some(local_album.title.as_str());
+            // A compilation's own identity stays intact. The source movie
+            // constrains the recording search only.
+            let album_hint = local_track.original_album.as_deref()
+                .filter(|title| !is_placeholder_value(title))
+                .filter(|_| local_track.is_compilation || local_album.is_compilation)
+                .or_else(|| (!is_placeholder_value(&local_album.title)).then_some(local_album.title.as_str()));
             let artist_hint = (!is_placeholder_value(&local_album.artist)
                 && !is_va_artist(&local_album.artist))
             .then_some(local_album.artist.as_str());
@@ -3371,8 +3412,14 @@ pub async fn process_track_artist_resolution_with_acoustid(
         &local_album, &local_track, by_id.as_ref(), &search_cands,
         strict_holdout || wiki.is_some() || qwen.is_some(),
     );
-    let fingerprint_needed = decision.outcome == TrackResolutionOutcome::NoMatch;
-    if gate.gates.is_deep_pass() && decision.outcome != TrackResolutionOutcome::ResolvedAuto
+    let ambiguous_version = super::soundtrack::ambiguous(&local_album,&local_track);
+    if ambiguous_version && decision.outcome == TrackResolutionOutcome::ResolvedAuto && decision.resolution_route != "mb_recording_id" {
+        decision.outcome = TrackResolutionOutcome::NeedsReview;
+        decision.reason_code = Some("duplicate_title_on_release".into());
+    }
+    let fingerprint_needed = decision.outcome == TrackResolutionOutcome::NoMatch
+        || (ambiguous_version && decision.outcome == TrackResolutionOutcome::NeedsReview);
+    if gate.gates.is_deep_pass() && !ambiguous_version && decision.outcome != TrackResolutionOutcome::ResolvedAuto
         && !is_placeholder_value(&local_track.title) && !is_placeholder_value(&local_album.title) {
         let mut evidence = Vec::new();
         let mut selected = None;
@@ -3438,9 +3485,11 @@ pub async fn process_track_artist_resolution_with_acoustid(
         if let Some((provider, credit)) = selected {
             let missing_artist =
                 is_defective_copied_artist(&local_track.artist, &local_album.title, None);
-            let auto_apply = missing_artist
+            let auto_apply = missing_artist && (!super::soundtrack::eligible(&local_album)
+                || (provider=="wikimedia" && super::soundtrack::safe_row(&credit)
+                    && normalize_alnum_string(&credit.title)==normalize_alnum_string(&local_track.title)))
                 && match provider {
-                    "wikimedia" => true,
+                    "wikimedia" => super::soundtrack::safe_row(&credit),
                     "qwen" => {
                         super::matcher::flexible_text_dist(&local_track.title, &credit.title) <= 0.25
                     }

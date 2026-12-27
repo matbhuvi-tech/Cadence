@@ -27,6 +27,10 @@ export function formatProviderDisplayName(provider?: string | null): string {
     case 'apple_music':
     case 'apple':
       return 'Apple Music'
+    case 'gemini':
+      return 'Gemini research'
+    case 'wikimedia':
+      return 'Wikipedia soundtrack'
     case 'musicbrainz':
       return 'MusicBrainz'
     case 'musicbrainz_recording':
@@ -197,7 +201,7 @@ export interface CachedEnrichmentTrackProposal {
 export interface CachedEnrichmentProposal {
   releaseId: string
   status: string
-  provider: 'apple' | 'musicbrainz' | 'acoustid' | 'musicbrainz_recording'
+  provider: 'apple' | 'musicbrainz' | 'acoustid' | 'musicbrainz_recording' | 'wikimedia' | 'gemini'
   albumTitle?: string
   albumArtist?: string
   composer?: string
@@ -223,6 +227,7 @@ export function extractCachedEnrichmentProposal(
   const prop = detail.proposal as Record<string, unknown>
   const rawProvider = nonEmptyText(prop.provider) ?? detail.provider ?? undefined
   const provider: CachedEnrichmentProposal['provider'] | null =
+    rawProvider === 'wikimedia' || rawProvider === 'gemini' ? rawProvider :
     rawProvider === 'apple_music'
       ? 'apple'
       : rawProvider === 'musicbrainz'
@@ -580,7 +585,7 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
 
   const badge = formatStripStatusBadge(detail)
   const matchConfidencePct =
-    detail?.distance !== null && detail?.distance !== undefined
+    detail?.provider !== 'wikimedia' && detail?.distance !== null && detail?.distance !== undefined
       ? Math.max(0, Math.min(100, Math.round((1 - detail.distance) * 100)))
       : null
 
@@ -843,6 +848,18 @@ export const AutoEnrichmentInspectorCard: React.FC<AutoEnrichmentInspectorCardPr
       </div>
       )}
 
+      {detail?.provider === 'gemini' && (
+        <p className="text-xs text-white/75">Check the suggested credits against the recording before accepting them.</p>
+      )}
+      {detail?.provider === 'wikimedia' && (
+        <div className="text-xs text-white/75">
+          Singer credits matched across soundtrack editions. Check alternate recordings before accepting disputed credits.
+          {typeof detail.proposal?.externalReleaseId === 'string' &&
+            /^https:\/\/en\.wikipedia\.org\/w\/index\.php\?oldid=\d+$/.test(detail.proposal.externalReleaseId) && (
+              <a className="ml-2 underline" href={detail.proposal.externalReleaseId} target="_blank" rel="noopener noreferrer">View soundtrack credits</a>
+            )}
+        </div>
+      )}
       {vetoes.length > 0 && (
         <div className="space-y-1" data-testid="curate-auto-enrichment-vetoes">
           {vetoes.slice(0, 1).map((veto, idx) => (

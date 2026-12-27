@@ -1994,7 +1994,9 @@ pub fn compute_enrichment_status(
     // Map each release to enrichment status & artwork covered flag
     let mut release_status: HashMap<String, String> = HashMap::new();
     {
-        let mut stmt = conn.prepare("SELECT release_id, status FROM enrichment_album_state")?;
+        let mut stmt = conn.prepare("SELECT release_id, CASE WHEN status='needs_review' AND next_retry_at>0
+            AND proposal_json IS NULL AND last_error IS NOT NULL
+            THEN 'pending' ELSE status END FROM enrichment_album_state")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (rid, st) = row?;
             release_status.insert(rid, st);
@@ -2298,7 +2300,7 @@ pub fn list_enrichment_review_items(
 ) -> Result<Vec<serde_json::Value>> {
     let mut stmt = conn.prepare(
         "WITH albums AS (
-             SELECT e.release_id, e.status,
+             SELECT e.release_id, CASE WHEN e.status='needs_review' AND e.next_retry_at>0 AND e.proposal_json IS NULL AND e.last_error IS NOT NULL THEN 'pending' ELSE e.status END AS status,
                     COALESCE(CASE WHEN json_valid(e.vetoes_json)
                          THEN json_extract(e.vetoes_json, '$[0].code') END,
                          CASE WHEN e.status IN ('failed','no_match') THEN e.status END) AS reason,
@@ -2364,7 +2366,7 @@ pub fn list_enrichment_albums(
         "SELECT r.id,
                 COALESCE(ov_alb.value_text, r.title),
                 COALESCE(ov_art.value_text, r.artist_credit),
-                COALESCE(e.status, 'pending'),
+                CASE WHEN e.status='needs_review' AND e.next_retry_at>0 AND e.proposal_json IS NULL AND e.last_error IS NOT NULL THEN 'pending' ELSE COALESCE(e.status, 'pending') END,
                 e.provider,
                 e.external_release_id,
                 e.distance,

@@ -23,6 +23,10 @@ const USER_AGENT: &str =
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundtrackCredit {
+    #[serde(default)]
+    pub film_evidence: bool,
+    #[serde(default)]
+    pub seconds: Option<u32>,
     pub track_id: String,
     pub title: String,
     pub artist: String,
@@ -35,10 +39,13 @@ pub struct SoundtrackCredit {
 
 #[derive(Default)]
 struct Tables {
+    paragraph: Option<String>,
+    prose: Vec<String>,
     depth: usize,
     suppressed: usize,
     invalid: bool,
     irregular_row: bool,
+    spans: Vec<usize>,
     cell: Option<String>,
     row: Option<Vec<String>>,
     rows: Vec<Vec<String>>,
@@ -57,11 +64,19 @@ impl TokenSink for TableSink {
             Token::TagToken(tag) => {
                 let start = tag.kind == TagKind::StartTag;
                 let name = tag.name.as_ref();
+                if name == "p" && table.depth == 0 && table.prose.len() < 48 {
+                    if start {
+                        table.paragraph = Some(String::new());
+                    } else if let Some(p) = table.paragraph.take() {
+                        table.prose.push(p);
+                    }
+                }
                 if name == "table" {
                     if start {
                         table.depth += 1;
                         if table.depth == 1 {
                             table.rows.clear();
+                            table.spans.clear();
                             table.invalid = false;
                         } else {
                             table.invalid = true;
@@ -92,10 +107,34 @@ impl TokenSink for TableSink {
                             }
                         }
                         ("td" | "th", true) => {
+                            let state = &mut *table;
+                            if let Some(row) = state.row.as_mut() {
+                                while let Some(span) =
+                                    state.spans.get_mut(row.len()).filter(|s| **s > 0)
+                                {
+                                    *span -= 1;
+                                    row.push(String::new());
+                                }
+                            }
                             for attr in &tag.attrs {
                                 if attr.value.as_ref() != "1" {
                                     if attr.name.local.as_ref() == "rowspan" {
-                                        table.invalid = true;
+                                        // Preserve column positions without inheriting a singer
+                                        // or title from a different recording.
+                                        let span = attr.value.parse::<usize>().unwrap_or(0);
+                                        if !(2..=128).contains(&span) {
+                                            table.invalid = true;
+                                        } else if let Some(row) = table.row.as_ref() {
+                                            let col = row.len();
+                                            if col >= 64 {
+                                                table.invalid = true;
+                                            } else {
+                                                if table.spans.len() <= col {
+                                                    table.spans.resize(col + 1, 0);
+                                                }
+                                                table.spans[col] = span - 1;
+                                            }
+                                        }
                                     }
                                     if attr.name.local.as_ref() == "colspan" {
                                         table.irregular_row = true;
@@ -122,6 +161,15 @@ impl TokenSink for TableSink {
                     }
                 }
             }
+            Token::CharacterTokens(text) if table.depth == 0 => {
+                if let Some(p) = table
+                    .paragraph
+                    .as_mut()
+                    .filter(|p| p.len() + text.len() < 4096)
+                {
+                    p.push_str(&text);
+                }
+            }
             Token::CharacterTokens(text) if table.depth == 1 && table.suppressed == 0 => {
                 if let Some(cell) = &mut table.cell {
                     if cell.len() + text.len() <= 1024 {
@@ -137,10 +185,7 @@ impl TokenSink for TableSink {
     }
 }
 
-fn parse_tables(
-    html: &str,
-    current: &impl Fn() -> bool,
-) -> Result<Vec<Vec<Vec<String>>>, ProviderError> {
+fn parse_tables(html: &str, current: &impl Fn() -> bool) -> Result<Tables, ProviderError> {
     let input = BufferQueue::default();
     let tokenizer = Tokenizer::new(TableSink::default(), Default::default());
     let mut start = 0;
@@ -157,7 +202,7 @@ fn parse_tables(
         start = end;
     }
     tokenizer.end();
-    Ok(tokenizer.sink.0.into_inner().tables)
+    Ok(tokenizer.sink.0.into_inner())
 }
 
 fn title_matches(a: &str, b: &str) -> bool {
@@ -208,15 +253,102 @@ fn extract_infobox_metadata(tables: &[Vec<Vec<String>>]) -> (Option<i64>, Option
     (release_year, composer)
 }
 
-fn collect_credits(
+pub(super) fn collect_credits(
     local: &LocalAlbum,
     html: &str,
     revision: u64,
     current: &impl Fn() -> bool,
 ) -> Result<Vec<SoundtrackCredit>, ProviderError> {
     let mut credits = Vec::new();
-    let tables = parse_tables(html, current)?;
-    let (release_year, composer) = extract_infobox_metadata(&tables);
+    let Tables {
+        mut tables, prose, ..
+    } = parse_tables(html, current)?;
+    let lead = prose
+        .iter()
+        .find(|p| p.len() > 70)
+        .map_or("", String::as_str);
+    let lower = lead.to_lowercase();
+    let tamil = lower.contains("tamil")
+        && lower.contains("film")
+        && !super::matcher::has_conflicting_language_marker(&lower, "Tamil");
+    // Enumerated vocal credits are ordered only when the author explicitly says so.
+    for p in &prose {
+        if let Some((_, rest)) = p.split_once("songs:") {
+            if let Some((titles, people)) =
+                rest.split_once("vocals for the songs were performed by ")
+            {
+                if let Some((names, _)) = people.split_once(", respectively") {
+                    let titles: Vec<_> = titles
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .split('"')
+                        .skip(1)
+                        .step_by(2)
+                        .collect();
+                    let names = names.replace(" and ", ", ");
+                    let singers: Vec<_> = names
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .collect();
+                    if titles.len() >= 3 && titles.len() == singers.len() {
+                        let mut rows = vec![vec!["Song".to_owned(), "Singer".to_owned()]];
+                        for (title, artist) in titles.into_iter().zip(singers) {
+                            let full = local.tracks.iter().find(|t| {
+                                super::soundtrack::alias(&t.title, title)
+                                    && !t.artist.contains([',', '&'])
+                                    && normalize_alnum_string(&t.artist)
+                                        .ends_with(&normalize_alnum_string(artist))
+                            });
+                            rows.push(vec![
+                                title.into(),
+                                full.map_or(artist, |t| &t.artist).into(),
+                            ]);
+                        }
+                        tables.push(rows);
+                    }
+                }
+            }
+        }
+    }
+    let (mut release_year, mut composer) = extract_infobox_metadata(&tables);
+    if tamil {
+        if lower.contains("soundtrack") && lower.contains("film of the same name") {
+            // Album release dates may precede the movie. Use an explicit movie year.
+            release_year = lower.split("film of the same name").next().and_then(|p| {
+                p.split_whitespace()
+                    .rev()
+                    .take(9)
+                    .find_map(|v| v.parse::<i64>().ok().filter(|n| (1920..=2035).contains(n)))
+            });
+        }
+        if composer.is_none() {
+            if let Some((_, tail)) = lead.split_once("composed by ") {
+                let name = [
+                    " for ", " in ", " with ", ",", " and ", ".[", " whose ", ". The ",
+                ]
+                .iter()
+                .filter_map(|sep| tail.split_once(sep).map(|p| p.0))
+                .min_by_key(|v| v.len())
+                .unwrap_or("")
+                .trim();
+                if (3..=64).contains(&name.len())
+                    && name.split_whitespace().count() <= 5
+                    && name
+                        .chars()
+                        .all(|c| c.is_alphabetic() || matches!(c, ' ' | '.' | '-'))
+                    && name
+                        .split_whitespace()
+                        .all(|w| w.starts_with(char::is_uppercase))
+                {
+                    composer = Some(name.into());
+                }
+            }
+        }
+    }
+    let mut best = 0;
+    let mut tie = false;
     for table in tables {
         let Some((header_idx, title_col, singer_col)) =
             table.iter().take(4).enumerate().find_map(|(idx, row)| {
@@ -231,6 +363,7 @@ fn collect_credits(
                         normalize_alnum_string(s).as_str(),
                         "singer"
                             | "singers"
+                            | "singerss"
                             | "vocals"
                             | "vocalist"
                             | "vocalists"
@@ -259,22 +392,41 @@ fn collect_credits(
             if !current() {
                 return Err(ProviderError::Cancelled);
             }
+            let seconds = table[header_idx]
+                .iter()
+                .position(|s| matches!(normalize_alnum_string(s).as_str(), "length" | "duration"))
+                .and_then(|j| {
+                    let (m, s) = row[j].split_once(':')?;
+                    let (m, s) = (m.parse::<u32>().ok()?, s.parse::<u32>().ok()?);
+                    (m < 100 && s < 60).then(|| m * 60 + s)
+                });
             let title = row[title_col].trim_matches('"').trim();
             let artist = &row[singer_col];
+            let artist = if normalize_alnum_string(artist) == "instrumental" {
+                "Instrumental"
+            } else {
+                artist.as_str()
+            };
             if title.is_empty() || is_missing_track_artist(artist) || artist.len() > 512 {
                 continue;
             }
             if title.len() <= 256 {
                 for local_track in &local.tracks {
-                    if local_track.title.len() <= 256 && (title_matches(&local_track.title,title)
-                        || (title.len().min(local_track.title.len()) >= 6 && flexible_text_dist(&local_track.title,title) <= 0.28)) {
+                    if local_track.title.len() <= 256
+                        && (super::soundtrack::alias(&local_track.title, title)
+                            || title_matches(&local_track.title, title)
+                            || (title.len().min(local_track.title.len()) >= 6
+                                && flexible_text_dist(&local_track.title, title) <= 0.28))
+                    {
                         contextual_titles.insert(normalize_alnum_string(&local_track.title));
                     }
                 }
                 contextual_rows.push(SoundtrackCredit {
+                    film_evidence: tamil,
+                    seconds,
                     track_id: String::new(),
                     title: title.into(),
-                    artist: artist.clone(),
+                    artist: artist.to_string(),
                     source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
                     release_year,
                     composer: composer.clone(),
@@ -291,9 +443,11 @@ fn collect_credits(
             let track = matches[0];
             matched_titles.insert(normalize_alnum_string(&track.title));
             matched.push(SoundtrackCredit {
+                film_evidence: tamil,
+                seconds,
                 track_id: track.track_id.clone(),
                 title: title.into(),
-                artist: artist.clone(),
+                artist: artist.to_string(),
                 source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
                 release_year,
                 composer: composer.clone(),
@@ -301,6 +455,17 @@ fn collect_credits(
         }
         // Require two distinct tracks from the local release. A same-name film
         // or alternate-language soundtrack must establish its own overlap.
+        let score = contextual_titles.len();
+        if score < 2 || score < best {
+            continue;
+        }
+        if score > best {
+            credits.clear();
+            best = score;
+            tie = false;
+        } else {
+            tie = true;
+        }
         if matched_titles.len() >= 2 {
             credits.extend(matched);
         }
@@ -313,6 +478,11 @@ fn collect_credits(
             return Ok(Vec::new());
         }
     }
+    if tie {
+        for c in &mut credits {
+            c.film_evidence = false;
+        }
+    }
     Ok(credits)
 }
 
@@ -320,6 +490,9 @@ pub fn unique_credit<'a>(
     credits: &'a [SoundtrackCredit],
     track_id: &str,
 ) -> Option<&'a SoundtrackCredit> {
+    if track_id.is_empty() {
+        return None;
+    }
     let mut matching = credits.iter().filter(|c| c.track_id == track_id);
     let first = matching.next()?;
     matching
@@ -399,7 +572,7 @@ impl WikimediaProvider {
         {
             return Ok(credits.clone());
         }
-        let album = clean_folder_album_title(&local.title).0;
+        let album = clean_folder_album_title(&super::soundtrack::film_title(&local.title)).0;
         if album.is_empty() || album.len() > 256 {
             return Ok(Vec::new());
         }
@@ -408,7 +581,9 @@ impl WikimediaProvider {
         // Search by album and language, then establish identity with track overlap.
         let query = if let Some(title) = targeted_title.filter(|title| title.len() <= 256) {
             format!("{album} {language} {title} singer soundtrack")
-        } else { format!("{album} {language} film soundtrack") };
+        } else {
+            format!("{album} {language} film soundtrack")
+        };
         let search = self
             .get(
                 vec![
@@ -431,6 +606,8 @@ impl WikimediaProvider {
                 r["title"].as_str().is_some_and(|t| {
                     let base = t.split('(').next().unwrap_or(t).trim();
                     title_matches(&album, base)
+                        && (language.is_empty()
+                            || !super::matcher::has_conflicting_language_marker(t, language))
                 })
             })
             .take(2)
@@ -493,8 +670,12 @@ impl MetadataProvider for WikimediaProvider {
     ) -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
         Box::pin(self.lookup(local, None, cancel))
     }
-    fn lookup_targeted_soundtrack_credits<'a>(&'a self, local: &'a LocalAlbum, track: &'a super::matcher::LocalTrack, cancel: &'a Notify)
-        -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
+    fn lookup_targeted_soundtrack_credits<'a>(
+        &'a self,
+        local: &'a LocalAlbum,
+        track: &'a super::matcher::LocalTrack,
+        cancel: &'a Notify,
+    ) -> BoxFuture<'a, Result<Vec<SoundtrackCredit>, ProviderError>> {
         Box::pin(self.lookup(local, Some(&track.title), cancel))
     }
 }
@@ -533,6 +714,31 @@ mod tests {
       <tr><td>2</td><td>Kadhal Rojave</td><td>Vairamuthu</td><td>S. P. Balasubrahmanyam &amp; Sujatha</td></tr>
       <tr><td colspan="4">Total length</td></tr></table>"#;
 
+    #[test]
+    fn rowspan_lyricist_preserves_position_and_blank_singers_stay_blank() {
+        let html = TABLE
+            .replace(
+                "<td>Vairamuthu</td><td><a>Minmini</a>",
+                r#"<td rowspan="2">Vairamuthu</td><td>Instrumental"#,
+            )
+            .replace("<td>Vairamuthu</td><td>S. P.", "<td>S. P.");
+        let rows = collect_credits(&album(), &html, 99, &|| true).unwrap();
+        assert_eq!(unique_credit(&rows, "1").unwrap().artist, "Instrumental");
+        assert!(unique_credit(&rows, "2")
+            .unwrap()
+            .artist
+            .starts_with("S. P."));
+        let blank = html
+            .replace("rowspan=\"2\"", "")
+            .replace("<td>Instrumental", "<td rowspan=\"2\">Instrumental")
+            .replace(
+                "<td>S. P. Balasubrahmanyam &amp; Sujatha</td>",
+                "<td>Vairamuthu</td>",
+            );
+        assert!(collect_credits(&album(), &blank, 99, &|| true)
+            .unwrap()
+            .is_empty());
+    }
     #[test]
     fn wikimedia_explicit_credits_keep_revision_and_ignore_lyricists() {
         let credits = collect_credits(&album(), TABLE, 123, &|| true).unwrap();

@@ -426,6 +426,17 @@ test('extractCachedEnrichmentProposal wires cached MusicBrainz and Apple Music R
   // Guard against stale detail bleeding into a different album
   assert.equal(extractCachedEnrichmentProposal('core_rel_other', mbDetail), null)
   assert.equal(extractCachedEnrichmentProposal('core_rel_rel_1', { ...mbDetail, proposal: null }), null)
+  for (const provider of ['wikimedia', 'gemini']) {
+    const proposal = extractCachedEnrichmentProposal('core_rel_rel_1', {
+      ...mbDetail, provider, proposal: {
+        provider,
+        tracks: [{ localTrackId: 't1', proposedArtist: 'Instrumental', reviewFields: ['track_artist'] }],
+      },
+    })
+    assert.equal(proposal?.provider, provider)
+    assert.deepEqual(proposal?.tracksById.get('t1')?.reviewFields, ['track_artist'])
+    assert.equal(proposal?.tracksById.get('t1')?.proposedArtist, 'Instrumental')
+  }
 })
 
 test('cleanEditionLabel stops appending CD RIP suffix while keeping genuine editions', () => {

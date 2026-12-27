@@ -167,7 +167,7 @@ pub struct TrackProposal {
     pub review_reason: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlbumProposal {
     pub provider: String,
@@ -386,7 +386,7 @@ fn strip_ep_single_tag(input: &str) -> String {
     s
 }
 
-fn strip_soundtrack_tag(input: &str) -> String {
+pub(super) fn strip_soundtrack_tag(input: &str) -> String {
     let mut s = input.to_string();
     for tag in [
         "(original motion picture soundtrack)",
@@ -999,7 +999,7 @@ fn compute_album_distance_pair(
     (strict, relaxed)
 }
 
-fn has_multi_soundtrack_cues(local: &LocalAlbum) -> bool {
+pub(super) fn has_multi_soundtrack_cues(local: &LocalAlbum) -> bool {
     let orig_albums: HashSet<String> = local
         .tracks
         .iter()
@@ -1546,8 +1546,8 @@ pub fn evaluate_album_candidates(
             {
                 review_reason = Some("provider_credit_release_inferred".to_string());
             }
-        } else if ct.artist_provenance == CreditProvenance::ExplicitSameAsRelease
-            && has_soundtrack_or_va_cues
+        } else if (ct.artist_provenance == CreditProvenance::ExplicitSameAsRelease
+            && has_soundtrack_or_va_cues) || (best.cand.provider == "apple_music" && super::soundtrack::singer_risk(local, lt, &ct.artist))
         {
             if (local.folder_evidence_mode || lt.artist.trim() != ct.artist.trim())
                 && !lt.locked_fields.contains("track_artist")
@@ -1793,7 +1793,7 @@ pub struct TrackResolutionDecision {
     pub qwen_credit: Option<super::wikimedia::SoundtrackCredit>,
 }
 
-fn has_soundtrack_title_cue(title: &str) -> bool {
+pub(super) fn has_soundtrack_title_cue(title: &str) -> bool {
     let lower = title.trim().to_ascii_lowercase();
     lower.contains("soundtrack")
         || lower.contains("original motion picture")
@@ -1905,7 +1905,8 @@ pub fn evaluate_recording_candidates_for_track(
 
     let mut groups: BTreeMap<String, Vec<&RecordingCandidate>> = BTreeMap::new();
     for cand in search_cands {
-        if is_missing_track_artist(&cand.artist)
+        if (cand.provider == "apple_music" && super::soundtrack::singer_risk(local_album,local_track,&cand.artist))
+            || is_missing_track_artist(&cand.artist)
             || matches!(
                 cand.artist_provenance,
                 CreditProvenance::ReleaseInferred | CreditProvenance::Missing
@@ -2505,7 +2506,7 @@ pub fn filename_title_dist(
     base
 }
 
-fn has_conflicting_language_marker(candidate_title: &str, expected_language: &str) -> bool {
+pub(super) fn has_conflicting_language_marker(candidate_title: &str, expected_language: &str) -> bool {
     let expected_lower = expected_language.trim().to_ascii_lowercase();
     let langs = extract_language_tokens_from_text(candidate_title);
     if langs.is_empty() {
