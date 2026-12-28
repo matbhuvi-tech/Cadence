@@ -8,6 +8,7 @@ pub mod matcher;
 pub mod providers;
 pub mod schema;
 mod schedule;
+mod flow;
 mod qwen;
 mod discovery;
 mod wikimedia;
@@ -67,6 +68,17 @@ pub fn handle_enrichment_request(
     };
 
     match op {
+        "enrichment.flow" => {
+            let busy = || (json!({"ok":true,"data":null}),false);
+            if !gate.provider_transport_eligible() { return busy(); }
+            let conn = db.conn.lock();
+            if !gate.provider_transport_eligible() { return busy(); }
+            match flow::snapshot(&conn, schema::epoch_secs()) {
+                Ok(data) if gate.provider_transport_eligible() => (json!({"ok":true,"data":data}),false),
+                Ok(_) => busy(),
+                Err(e) => fail("invalid_payload", e.to_string()),
+            }
+        }
         "enrichment.status" => {
             let conn = db.conn.lock();
             if let Err(e) = schema::ensure_schema(&conn) {

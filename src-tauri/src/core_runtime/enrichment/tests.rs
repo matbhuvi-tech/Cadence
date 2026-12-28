@@ -2147,6 +2147,8 @@ fn audit_and_batch_rerun_guard_transport_before_database_access() {
     let db = AppDb::new(temp_dir("audit-guard").join("test.db")).unwrap();
     let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
     gate.set_transport_active(true);
+    let (flow, _) = super::handle_enrichment_request(&db, &gate, "enrichment.flow", &json!({}), &std::collections::HashMap::new());
+    assert_eq!(flow, json!({"ok":true,"data":null}));
     for (op, request) in [("enrichment.audit", json!({})), ("enrichment.audit", json!({"includeScheduler":true})), ("enrichment.control", json!({"action":"rerun_all"}))] {
         let (response, _) = super::handle_enrichment_request(&db, &gate, op, &request, &std::collections::HashMap::new());
         assert_eq!(response["error"]["code"], "transport_busy");

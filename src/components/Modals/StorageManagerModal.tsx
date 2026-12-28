@@ -1,3 +1,4 @@
+import { EnrichmentStatusPage } from './EnrichmentStatusPage'
 import React, { useCallback, useEffect, useState } from 'react'
 import {
   Clock,
@@ -204,6 +205,8 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   const engine = useOptionalEngineController()
   const engineClient = engine?.engineClient ?? null
 
+  const [showFlow, setShowFlow] = useState(false)
+  useEffect(() => { setShowFlow(false) }, [isOpen, engineClient])
   const [engineFolders, setEngineFolders] = useState<EngineFolderRecord[]>([])
   const [scanStatus, setScanStatus] = useState<EngineScanStatus | null>(null)
   const [smbSupport, setSmbSupport] = useState<EngineSmbSupportStatus | null>(null)
@@ -288,7 +291,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   }, [isOpen, engineClient, refreshEngineStorage])
 
   useEffect(() => {
-    if (!isOpen || !engine) return
+    if (!isOpen || !engine || showFlow) return
     let refreshTimer: ReturnType<typeof setTimeout> | null = null
     const scheduleRefresh = () => {
       if (refreshTimer !== null) clearTimeout(refreshTimer)
@@ -320,9 +323,10 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
       if (refreshTimer !== null) clearTimeout(refreshTimer)
       unsub()
     }
-  }, [isOpen, engine, refreshEngineStorage, onRefreshLibrary])
+  }, [showFlow, isOpen, engine, refreshEngineStorage, onRefreshLibrary])
 
   if (!isOpen) return null
+  if (showFlow && engineClient) return <EnrichmentStatusPage client={engineClient} onBack={() => setShowFlow(false)} onClose={onClose} />
 
   const handleToggleFolderExpand = (folderId: string) => {
     setExpandedFolderIds((prev) => {
@@ -607,6 +611,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                   <Sparkles className="w-4 h-4 text-[#D0C5B1] shrink-0" />
                 )}
               </div>
+              {engineClient && <button type="button" onClick={() => setShowFlow(true)} className="self-start text-xs text-[#E6C361] hover:underline">View enrichment status →</button>}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[14px] leading-5 font-semibold text-[#E3E2E4]">

@@ -87,6 +87,13 @@ export type EngineArtworkFetchFn = (
   ifNoneMatch?: string,
 ) => Promise<EngineArtworkFetchResult>
 
+export interface EnrichmentFlow {
+  retryDue: number
+  albums: { pending: number; completed: number; review: number }
+  batch: { queued: number; running: number; ready: number }
+  jobs: Array<{ kind: 'deep' | 'quick' | 'research' | 'legacy'; provider: string; phase: 'leased' | 'due' | 'delayed' | 'evidence'; count: number }>
+}
+
 export interface EngineClient {
   readonly profile: EngineClientProfile
   getUpnpDelivery(options?: DeliveryCaptureOptions): Promise<DeliverySnapshot>
@@ -141,6 +148,7 @@ export interface EngineClient {
     status: string
     errorMessage?: string | null
   }>
+  getEnrichmentFlow?(): Promise<EnrichmentFlow | null>
   getEnrichmentStatus(): Promise<EngineEnrichmentStatus>
   getEnrichmentAudit(): Promise<EnrichmentSupportAudit>
   controlEnrichment(input: {
@@ -474,6 +482,7 @@ export function createEngineClient(
         errorMessage?: string | null
       }>('curate.job.status', { jobId }),
 
+    getEnrichmentFlow: () => call<EnrichmentFlow | null>('enrichment.flow'),
     getEnrichmentStatus: () => call<EngineEnrichmentStatus>('enrichment.status'),
 
     getEnrichmentAudit: () => call<EnrichmentSupportAudit>('enrichment.audit'),
