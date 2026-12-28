@@ -25,7 +25,7 @@ fn base(title: &str) -> String {
     while v.len() > 1
         && (matches!(
             *v.last().unwrap(),
-            "take"
+            "ir" | "take"
                 | "repeat"
                 | "new"
                 | "unplugged"
@@ -93,7 +93,13 @@ fn needs_listen(rows: &[File], id: &str, title: &str, singer: &str) -> bool {
     }
     let others: Vec<_> = rows
         .iter()
-        .filter(|x| x.id != id && x.base == f.base)
+        .filter(|x| {
+            x.id != id
+                && (x.base == f.base
+                    || (f.base.len() >= 12
+                        && x.base.len() >= 12
+                        && flexible_text_dist(&x.base, &f.base) <= 0.10))
+        })
         .collect();
     if others.is_empty() {
         return false;
@@ -159,7 +165,38 @@ fn hold(list: &mut Vec<String>, review: &mut Vec<String>, field: &str) {
         review.push(field.into());
     }
 }
+pub(super) fn mixed(artist: &str) -> bool {
+    artist
+        .split([',', '&', ';'])
+        .filter(|v| !v.trim().is_empty())
+        .count()
+        > 1
+}
+fn edition(local: &str, candidate: &str) -> bool {
+    let words = |s: &str| {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let a = words(local);
+    let b = words(candidate);
+    ["jhankar", "remix", "karaoke", "instrumental", "dubbed"]
+        .iter()
+        .any(|w| a.iter().any(|x| x == w) != b.iter().any(|x| x == w))
+        || extract_language_tokens_from_text(local)
+            .iter()
+            .any(|l| has_conflicting_language_marker(candidate, l))
+}
 pub(super) fn guard(c: &Connection, id: &str, p: &mut AlbumProposal) -> Result<bool> {
+    guard_verified(c, id, p, &Default::default())
+}
+pub(super) fn guard_verified(
+    c: &Connection,
+    id: &str,
+    p: &mut AlbumProposal,
+    verified: &std::collections::HashSet<String>,
+) -> Result<bool> {
     let rows = files(c, id)?;
     if rows.is_empty() {
         return Ok(false);
@@ -183,12 +220,66 @@ pub(super) fn guard(c: &Connection, id: &str, p: &mut AlbumProposal) -> Result<b
         ]
         .iter()
         .any(|v| v.to_lowercase().contains("tamil"));
+    if p.provider == "apple_music" {
+        let folder: String = if super::schema::column_exists(c, "tracks", "folder_name") {
+            c.query_row("SELECT coalesce(folder_name,'') FROM tracks WHERE release_id=?1 AND is_online<>0 LIMIT 1",[id],|r|r.get(0))?
+        } else {
+            String::new()
+        };
+        if p.album.as_deref().is_some_and(|v| edition(&folder, v)) {
+            p.review_release_fields
+                .append(&mut p.auto_apply_release_fields);
+            for t in &mut p.tracks {
+                t.review_fields.append(&mut t.auto_apply_fields);
+                t.review_reason = Some("edition_conflict".into());
+            }
+            return Ok(true);
+        }
+        if film {
+            for (k, bad) in [
+                (
+                    "year",
+                    p.year.is_some_and(|y| {
+                        rows.iter().filter_map(|f| f.year).any(|v| v > 0 && v != y)
+                    }),
+                ),
+                ("album_artist", p.album_artist.as_deref().is_some_and(mixed)),
+            ] {
+                if bad && p.auto_apply_release_fields.iter().any(|v| v == k) {
+                    hold(
+                        &mut p.auto_apply_release_fields,
+                        &mut p.review_release_fields,
+                        k,
+                    );
+                    blocked = true;
+                }
+            }
+        }
+    }
     let aa = p.album_artist.as_deref().unwrap_or(field("album_artist"));
     for t in &mut p.tracks {
         let artist = t.proposed_artist.as_deref().unwrap_or(&t.candidate_artist);
         let listen = needs_listen(&rows, &t.local_track_id, &t.candidate_title, artist);
+        if listen && t.auto_apply_fields.iter().any(|s| s == "track_title") {
+            hold(
+                &mut t.auto_apply_fields,
+                &mut t.review_fields,
+                "track_title",
+            );
+            blocked = true;
+        }
         let reason = if listen {
             LISTEN
+        } else if p.provider == "apple_music"
+            && mixed(artist)
+            && !verified.contains(&t.local_track_id)
+            && t.auto_apply_fields.iter().any(|v| v == "track_artist")
+            && !rows
+                .iter()
+                .any(|r| r.id == t.local_track_id && equivalent_credit(&r.artist, artist))
+            && film
+        {
+            "unverified_performer_roles"
         } else if film
             && p.provider == "apple_music"
             && [
@@ -214,13 +305,7 @@ pub(super) fn guard(c: &Connection, id: &str, p: &mut AlbumProposal) -> Result<b
             &mut t.review_fields,
             "track_artist",
         );
-        if listen && t.auto_apply_fields.iter().any(|s| s == "track_title") {
-            hold(
-                &mut t.auto_apply_fields,
-                &mut t.review_fields,
-                "track_title",
-            );
-        }
+
         t.review_reason = Some(reason.into());
         blocked = true;
     }
@@ -269,6 +354,192 @@ pub(super) fn guard(c: &Connection, id: &str, p: &mut AlbumProposal) -> Result<b
         }
     }
     Ok(blocked)
+}
+
+/// Revoke unsafe Apple overlays only when the scanned files still match.
+/// A later validated lookup can supply a replacement. Never guess a soloist.
+pub(super) fn repair(tx: &Transaction, id: &str, sig: &str) -> Result<()> {
+    use super::schema::*;
+    if !column_exists(tx, "tracks", "folder_name") {
+        return Ok(());
+    }
+    let mut q=tx.prepare("SELECT entity_type,entity_id,field_name,value_text FROM metadata_overlays
+        WHERE ((entity_type='release' AND entity_id=?1) OR (entity_type='track' AND entity_id IN (SELECT id FROM tracks WHERE release_id=?1 AND is_online<>0)))
+        AND origin='auto' AND locked=0 AND provider='apple_music' AND source_signature=?2")?;
+    let data = q
+        .query_map(params![id, sig], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>>>()?;
+    if data.is_empty()
+        || locked(tx, "release", id, "*")?
+        || compute_release_raw_signature(tx, id)?.as_deref() != Some(sig)
+    {
+        return Ok(());
+    }
+    let rows = files(tx, id)?;
+    let Some(first) = rows.first() else {
+        return Ok(());
+    };
+    let (folder,album):(String,String)=tx.query_row("SELECT coalesce(folder_name,''),coalesce(json_extract(a.proposal_json,'$.album'),'') FROM tracks t JOIN enrichment_album_state a USING(release_id) WHERE release_id=?1 AND is_online<>0 LIMIT 1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let film = has_soundtrack_title_cue(&album)
+        || first.genre.to_lowercase().contains("tamil")
+        || data
+            .iter()
+            .any(|(_, _, k, v)| k == "album" && has_soundtrack_title_cue(v));
+    let wrong_edition = data
+        .iter()
+        .any(|(_, _, k, v)| k == "album" && edition(&folder, v));
+    let mut evidence = Vec::new();
+    if film && !wrong_edition {
+        let mut stmt=tx.prepare("SELECT candidates_json FROM enrichment_jobs JOIN enrichment_job_evidence USING(job_id) WHERE release_id=?1 AND strategy='film_soundtrack' AND substr(evidence_signature,1,length(?2)+1)=?2||':' AND status='completed'")?;
+        for json in stmt.query_map(params![id, sig], |r| r.get::<_, String>(0))? {
+            if let Ok(table) =
+                serde_json::from_str::<Vec<super::wikimedia::SoundtrackCredit>>(&json?)
+            {
+                evidence.extend(table.into_iter().filter(|r| {
+                    r.film_evidence
+                        && r.source_url
+                            .starts_with("https://en.wikipedia.org/w/index.php?oldid=")
+                        && super::soundtrack::safe_row(r)
+                }));
+            }
+        }
+    }
+    let mut changed = false;
+    let mut removed = Vec::new();
+    for (kind, key, k, v) in &data {
+        if locked(tx, kind, key, k)? {
+            continue;
+        }
+        let unsafe_value = match k.as_str() {
+            "album" => wrong_edition,
+            "album_artist" => film && mixed(v) && !equivalent_credit(&first.album_artist, v),
+            "year" => film && first.year.is_some_and(|y| y > 0 && y.to_string() != *v),
+            "track_title" => needs_listen(&rows, key, v, ""),
+            "track_artist" => rows.iter().any(|f| {
+                f.id == *key
+                    && ((film
+                        && mixed(v)
+                        && !equivalent_credit(&f.artist, v)
+                        && (v.contains(',')
+                            || data.iter().any(|(_, _, field, aa)| {
+                                field == "album_artist"
+                                    && aa.split([',', '&']).any(|a| {
+                                        v.split([',', '&'])
+                                            .any(|b| equivalent_credit(a.trim(), b.trim()))
+                                    })
+                            })))
+                        || needs_listen(&rows, key, &f.name, v))
+            }),
+            _ => false,
+        };
+        if !unsafe_value {
+            continue;
+        }
+        // Replace only unambiguous roles corroborated by the same recording.
+        let mut replacement = None;
+        if k == "track_artist" && !evidence.is_empty() {
+            let (raw, secs): (String, f64) = tx.query_row(
+                "SELECT coalesce(title,''),coalesce(duration_secs,0) FROM tracks WHERE id=?1",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let title = data
+                .iter()
+                .find(|(_, i, f, _)| i == key && f == "track_title")
+                .map_or(&raw, |x| &x.3);
+            let clean = title.trim_start_matches(|ch: char| {
+                ch.is_ascii_digit() || ch.is_whitespace() || ch == '.'
+            });
+            let matching: Vec<_> = evidence
+                .iter()
+                .filter(|r| {
+                    super::soundtrack::alias(&r.title, clean) && markers(&r.title) == markers(clean)
+                })
+                .collect();
+            if let Some(r) = matching.first() {
+                if matching.iter().all(|m| {
+                    m.artist == r.artist
+                        && m.source_url == r.source_url
+                        && (m.track_id.is_empty() || m.track_id == *key)
+                }) && r.seconds.is_some_and(|n| (n as f64 - secs).abs() <= 5.)
+                    && !needs_listen(&rows, key, clean, &r.artist)
+                    && r.artist.split([',', '&']).any(|n| {
+                        v.split([',', '&'])
+                            .any(|a| super::soundtrack::name_match(n.trim(), a.trim()))
+                    })
+                {
+                    replacement = Some(r.artist.clone())
+                }
+            }
+        } else if k == "album_artist" && evidence.iter().any(|r| !r.track_id.is_empty()) {
+            if let Some(name) = evidence.first().and_then(|r| r.composer.clone()) {
+                if !mixed(&name)
+                    && !is_placeholder_value(&name)
+                    && evidence.iter().all(|r| r.composer.as_ref() == Some(&name))
+                    && v.split([',', '&'])
+                        .any(|a| equivalent_credit(a.trim(), &name))
+                {
+                    replacement = Some(name);
+                }
+            }
+        }
+        if let Some(name) = replacement {
+            tx.execute("UPDATE metadata_overlays SET value_text=?5, provider='wikimedia',structured_credits_json=NULL,credit_provenance=NULL,updated_at=CURRENT_TIMESTAMP WHERE entity_type=?1 AND entity_id=?2 AND field_name=?3 AND origin='auto' AND locked=0 AND provider='apple_music' AND source_signature=?4",params![kind,key,k,sig,name])?;
+        } else {
+            removed.push((key, k));
+            tx.execute("DELETE FROM metadata_overlays WHERE entity_type=?1 AND entity_id=?2 AND field_name=?3 AND origin='auto' AND locked=0 AND provider='apple_music' AND source_signature=?4",params![kind,key,k,sig])?;
+            if kind == "track" {
+                tx.execute("UPDATE enrichment_track_state SET status='needs_review',reason_code=?2,updated_at=CURRENT_TIMESTAMP WHERE track_id=?1 AND status!='user_locked'",params![key,if k=="track_title"{LISTEN}else{"unverified_performer_roles"}])?;
+            }
+        }
+        changed = true;
+    }
+    if changed {
+        tx.execute("UPDATE enrichment_album_state SET status='needs_review',next_retry_at=0,last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE release_id=?1 AND raw_signature=?2",params![id,sig])?;
+        let old: Option<String> = tx.query_row(
+            "SELECT proposal_json FROM enrichment_album_state WHERE release_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if let Some(mut doc) = old.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        {
+            if let Ok(mut p) = serde_json::from_value::<AlbumProposal>(doc.clone()) {
+                guard(tx, id, &mut p)?;
+                for (key, k) in removed {
+                    if key == id {
+                        hold(
+                            &mut p.auto_apply_release_fields,
+                            &mut p.review_release_fields,
+                            k,
+                        );
+                    } else if let Some(t) = p.tracks.iter_mut().find(|t| t.local_track_id == *key) {
+                        hold(&mut t.auto_apply_fields, &mut t.review_fields, k);
+                        if t.review_reason.is_none() {
+                            t.review_reason = Some("unverified_performer_roles".into());
+                        }
+                    }
+                }
+                doc["tracks"] = serde_json::json!(p.tracks);
+                doc["reviewReleaseFields"] = serde_json::json!(p.review_release_fields);
+                doc["autoApplyReleaseFields"] = serde_json::json!(p.auto_apply_release_fields);
+                doc["reconciled"] = false.into();
+                tx.execute(
+                    "UPDATE enrichment_album_state SET proposal_json=?2 WHERE release_id=?1",
+                    params![id, doc.to_string()],
+                )?;
+            }
+        }
+        reconcile_release_effective_credits(tx, id)?;
+        mark_curate_queue_projection_stale(tx, id)?;
+    }
+    Ok(())
 }
 
 pub(super) fn recheck(tx: &Transaction, id: &str, sig: &str) -> Result<()> {
@@ -390,5 +661,72 @@ fn recheck_reopens_composer_only_apple_credit_once() -> Result<()> {
     recheck(&tx, "r", &sig)?;
     let ok:bool=tx.query_row("SELECT status='needs_review' AND json_extract(proposal_json,'$.reconciled')=0 AND json_extract(proposal_json,'$.tracks[0].reviewFields[0]')='track_artist' FROM enrichment_album_state WHERE release_id='r'",[],|r|r.get(0))?;
     assert!(ok);
+    Ok(())
+}
+
+#[test]
+fn film_edition_and_partial_guards() {
+    assert!(edition("Rangeela (Tamil) CD RIP", "Rangeela (Jhankar)"));
+    assert!(edition("Rangeela (Tamil)", "Rangeela (Hindi)"));
+    assert!(!edition(
+        "Film CD RIP",
+        "Film (Original Motion Picture Soundtrack)"
+    ));
+    assert!(mixed("K, Madhan Karky & Chinmayi"));
+    assert!(!mixed("Chinmayi"));
+    assert!(
+        flexible_text_dist(
+            &base("Enai Thalata Varuvala"),
+            &base("Ennai Thalata Varuvala IR")
+        ) <= 0.10
+    );
+}
+
+#[test]
+fn repair_only_current_unlocked_apple_fields() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    super::schema::ensure_schema(&db)?;
+    db.execute_batch("CREATE TABLE releases(id TEXT PRIMARY KEY,title,artist_credit,release_year);
+ CREATE TABLE tracks(id TEXT PRIMARY KEY,title,file_name,artist_credit,genre,album_artist,release_year,composer,release_id,is_online,track_number,disc_number,duration_secs,folder_name);
+ INSERT INTO releases VALUES('r','Film','Composer',2014);
+ INSERT INTO tracks VALUES('t','Song','Song.wav','Unknown','Tamil','Composer',2014,'Composer','r',1,1,1,220.0,'Film');")?;
+    let sig = super::schema::compute_release_raw_signature(&db, "r")?.unwrap();
+    let mut p = AlbumProposal {
+        provider: "apple_music".into(),
+        album: Some("Film (Original Motion Picture Soundtrack)".into()),
+        year: Some(2013),
+        auto_apply_release_fields: vec!["year".into()],
+        tracks: vec![TrackProposal {
+            local_track_id: "t".into(),
+            candidate_title: "Song".into(),
+            candidate_artist: "Composer, Writer & Singer".into(),
+            auto_apply_fields: vec!["track_artist".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    db.execute("INSERT INTO enrichment_album_state(release_id,status,raw_signature,proposal_json) VALUES('r','needs_review',?1,?2)",params![sig,serde_json::to_string(&p).unwrap()])?;
+    assert!(guard(&db, "r", &mut p)?);
+    assert!(p.auto_apply_release_fields.is_empty() && p.tracks[0].auto_apply_fields.is_empty());
+    let tx = db.transaction()?;
+    tx.execute("INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked,source_signature) VALUES
+    ('release','r','year','2013','auto','apple_music',0,?1),
+    ('track','t','track_artist','Composer, Writer & Singer','auto','apple_music',1,?1),
+    ('release','r','album_artist','Composer & Writer','auto','apple_music',0,'older')",[&sig])?;
+    repair(&tx, "r", &sig)?;
+    repair(&tx, "r", &sig)?;
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM metadata_overlays", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        tx.query_row(
+            "SELECT count(*) FROM metadata_overlays WHERE field_name='year'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
     Ok(())
 }

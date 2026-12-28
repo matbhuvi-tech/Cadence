@@ -1897,6 +1897,16 @@ pub(super) async fn process_text_enrichment_album_inner(
     // Retain provider evidence and leave the parent lease pending until the expensive
     // idle window, rather than terminating an eligible grounded investigation early.
     let mut soundtrack_sources = Vec::new();
+    let mut discovery=None;
+    let mut alignment_audit=None;
+    // Check risky Apple fields before deciding whether to spend an idle research slot.
+    if let Some(p)=eval.proposal.as_mut().filter(|p|p.provider=="apple_music") {
+        match super::listening::guard(conn,release_id,p) {
+            Ok(true)=>eval.outcome=MatchOutcome::NeedsReview,
+            Ok(false)=>{},
+            Err(_)=>return false,
+        }
+    }
     let mut verified_singers=std::collections::HashSet::new();
     if !gate.is_idle_now(){return false;}
     if !identity_conflict && gate.gates.is_deep_pass() && eval.outcome != MatchOutcome::AutoApply
@@ -1911,6 +1921,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             match evidence {
                 Ok(rows) => {
                     if !rows.is_empty() {
+                        discovery=rows[0].discovery.clone();
                         let mut film=matching.clone();
                         if super::soundtrack::protect_existing(conn,&mut film).is_err() || !gate.is_idle_now(){return false}
                         super::soundtrack::reconcile(&film,&all_candidates,&rows,&mut eval);
@@ -1925,7 +1936,9 @@ pub(super) async fn process_text_enrichment_album_inner(
                                     transient_error=Some(("Qwen album review deferred".into(),Some(*delay)));
                                 }
                                 if let Ok(picks)=picks {
+                                    alignment_audit=Some(json!({"indices":picks,"validated":0}));
                                     if let Some((aligned,selected))=super::soundtrack::aligned(&film,&all_candidates,&rows,&picks) {
+                                        alignment_audit=Some(json!({"indices":picks,"validated":selected.len()}));
                                         super::soundtrack::reconcile(&aligned,&all_candidates,&rows,&mut eval);
                                         verified_singers=super::soundtrack::supplement(&film,&all_candidates,&selected,&mut eval);
                                         if !verified_singers.is_empty(){soundtrack_sources.push(rows[0].source_url.clone());}
@@ -2010,7 +2023,7 @@ pub(super) async fn process_text_enrichment_album_inner(
 
     if !gate.is_idle_now() {return false;}
     if let Some(p)=eval.proposal.as_mut() {
-        match super::listening::guard(conn,release_id,p) {
+        match super::listening::guard_verified(conn,release_id,p,&verified_singers) {
             Ok(true)=>eval.outcome=MatchOutcome::NeedsReview,
             Ok(false)=>{},
             Err(_)=>return false,
@@ -2022,6 +2035,12 @@ pub(super) async fn process_text_enrichment_album_inner(
         .as_ref()
         .and_then(|proposal| {
             let mut value = serde_json::to_value(proposal).ok()?;
+            if proposal.provider=="wikimedia" || !verified_singers.is_empty(){value["filmDiscovery"]=json!(discovery);}
+            if let Some(audit)=&alignment_audit {
+                value["qwenAlignment"]=audit.clone();
+                value["qwenAlignment"]["supplemented"]=json!(verified_singers);
+                value["qwenAlignment"]["autoApplied"]=json!(eval.outcome==MatchOutcome::AutoApply);
+            }
             if proposal.provider == "wikimedia" || !verified_singers.is_empty() {
                 value["groundingSources"] = json!(soundtrack_sources);
             } else if proposal.provider == "gemini" {
@@ -3694,7 +3713,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
 
     if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
     if decision.outcome==TrackResolutionOutcome::ResolvedAuto && decision.provider.as_deref()==Some("apple_music")
-        && decision.proposed_artist.as_deref().is_some_and(|v|super::soundtrack::singer_risk(&local_album,&local_track,v)){
+        && decision.proposed_artist.as_deref().is_some_and(|v|super::soundtrack::singer_risk(&local_album,&local_track,v) || (super::listening::mixed(v) && local_album.language_hint.as_deref().is_some_and(|l|l.eq_ignore_ascii_case("Tamil")) && !super::soundtrack::equivalent_credit(v,&local_track.artist))){
         decision.outcome=TrackResolutionOutcome::NeedsReview;
         decision.reason_code=Some("soundtrack_composer_as_track_artist_suspect".into());
     }

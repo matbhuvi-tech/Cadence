@@ -365,7 +365,7 @@ pub(super) fn embedded_title(t: &LocalTrack, c: &SoundtrackCredit) -> Option<Str
     )
 }
 
-fn name_match(a: &str, b: &str) -> bool {
+pub(super) fn name_match(a: &str, b: &str) -> bool {
     let (x, y) = (title_key(a), title_key(b));
     x == y
         || (a.split_whitespace().count() == 1
@@ -859,7 +859,7 @@ pub(super) fn alignment_input(
         .enumerate()
         .map(|(i, r)| serde_json::json!({"index":i,"title":r.title,"artist":r.artist}))
         .collect();
-    if table.len() < 2 {
+    if table.is_empty() {
         return None;
     }
     let apple: Vec<_> = candidates
@@ -927,6 +927,7 @@ pub(super) fn aligned(
             || !candidates.iter().any(|c| {
                 c.provider == "apple_music"
                     && !c.is_va
+                    && !has_conflicting_language_marker(&c.album,"Tamil")
                     && title_key(&stem(&c.album)) == title_key(&super::discovery::base(&a.title))
                     && c.tracks
                         .iter()
@@ -988,7 +989,7 @@ pub(super) fn supplement(
         let Some(t) = a.tracks.iter().find(|t| t.track_id == row.track_id) else {
             continue;
         };
-        if !is_missing_track_artist(&t.artist)
+        if (!is_missing_track_artist(&t.artist) && !equivalent_credit(&t.artist,&row.artist))
             || t.locked_fields.contains("track_artist")
             || ambiguous(a, t)
         {
@@ -1628,6 +1629,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, t)| SoundtrackCredit {
+                discovery:None,
                 film_evidence: false,
                 seconds: None,
                 track_id: t.track_id.clone(),

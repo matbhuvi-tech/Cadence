@@ -68,17 +68,17 @@ impl MetadataProvider for QwenProvider {
             Ok(serde_json::from_value(reply["indices"].clone()).unwrap_or_default())
         })
     }
-    fn film_spellings<'a>(&'a self, album: &'a LocalAlbum, cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<String>,ProviderError>> {
+    fn film_spellings<'a>(&'a self, album: &'a LocalAlbum, cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<(String,bool)>,ProviderError>> {
         Box::pin(async move {
             // Legacy reviewers only return an index, which cannot become a spelling.
             let title=super::discovery::base(&album.title);
-            let payload=json!({"mode":"film_spellings","album":title,"year":album.year,
+            let payload=json!({"mode":"film_spellings","releaseId":album.release_id,"album":title,"year":album.year,
                 "albumTracks":album.tracks.iter().take(5).map(|t|t.title.chars().take(80).collect::<String>()).collect::<Vec<_>>(),
                 "rows":[{"index":0,"title":title,"artist":""}]});
             let reply=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&payload,cancel).await?;
             Ok(reply["spellings"].as_array().into_iter().flatten().take(2).filter_map(|v|v.as_str())
                 .filter(|s|s.len()<=96 && s.chars().all(|c| c.is_alphanumeric() || " -'.".contains(c))
-                    && super::discovery::plausible(&title,s)).map(str::to_owned).collect())
+                    && super::discovery::plausible(&title,s)).map(|s|(s.to_owned(),reply["searchMatches"].as_array().is_some_and(|a|a.iter().any(|v|v==s)))).collect())
         })
     }
     fn supports_model_credit_review(&self) -> bool { true }
@@ -107,5 +107,5 @@ pub fn recording_evidence(album: &LocalAlbum, track: &LocalTrack, candidate: &Re
             format!("https://musicbrainz.org/recording/{}", candidate.recording_id),
         _ => return None,
     };
-    Some(SoundtrackCredit { film_evidence:false, seconds:None, track_id: track.track_id.clone(), title: candidate.title.clone(), artist: candidate.artist.clone(), source_url, release_year: None, composer: None })
+    Some(SoundtrackCredit { discovery:None, film_evidence:false, seconds:None, track_id: track.track_id.clone(), title: candidate.title.clone(), artist: candidate.artist.clone(), source_url, release_year: None, composer: None })
 }

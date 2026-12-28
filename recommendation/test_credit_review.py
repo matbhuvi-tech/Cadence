@@ -89,3 +89,9 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
             hints = dict(body, mode="film_spellings", album="Kaadal Mannan")
             response = await client.post(path, json=hints, headers=headers)
             self.assertEqual(await response.json(), {"spellings": ["Kaadhal Mannan"]})
+
+class SearchAttributionTests(unittest.TestCase):
+    def test_only_observed_titles_are_attributed(self):
+        from credit_review import FilmHints, search_query
+        self.assertEqual(FilmHints(["Ratchagan", "Other"], ["RATCHAGAN"]).search_matches, ["Ratchagan"])
+        self.assertEqual(search_query("Film !"), "Film Tamil film soundtrack site:en.wikipedia.org")

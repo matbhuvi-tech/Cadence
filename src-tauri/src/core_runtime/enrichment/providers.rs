@@ -174,7 +174,7 @@ pub trait MetadataProvider: Send + Sync {
     fn align_album<'a>(&'a self, _body: Value, _cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<Option<usize>>,ProviderError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn film_spellings<'a>(&'a self, _local: &'a LocalAlbum, _cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<String>,ProviderError>> {
+    fn film_spellings<'a>(&'a self, _local: &'a LocalAlbum, _cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<(String,bool)>,ProviderError>> {
         Box::pin(async {Ok(Vec::new())})
     }
     fn lookup_film<'a>(&'a self, local: &'a LocalAlbum, _candidates: &'a [CandidateAlbum], _model: Option<&'a dyn MetadataProvider>, cancel: &'a Notify)

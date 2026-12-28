@@ -23,6 +23,8 @@ const USER_AGENT: &str =
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundtrackCredit {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub discovery: Option<String>,
     #[serde(default)]
     pub film_evidence: bool,
     #[serde(default)]
@@ -453,6 +455,7 @@ pub(super) fn collect_credits(
                     }
                 }
                 contextual_rows.push(SoundtrackCredit {
+                    discovery:None,
                     film_evidence: tamil,
                     seconds,
                     track_id: String::new(),
@@ -474,6 +477,7 @@ pub(super) fn collect_credits(
             let track = matches[0];
             matched_titles.insert(normalize_alnum_string(&track.title));
             matched.push(SoundtrackCredit {
+                discovery:None,
                 film_evidence: tamil,
                 seconds,
                 track_id: track.track_id.clone(),
@@ -627,6 +631,7 @@ impl WikimediaProvider {
             vec![format!("{album} {language} film soundtrack")]
         };
         let mut seen = HashSet::new();
+        let mut assisted=std::collections::HashMap::new();
         let mut searched = HashSet::new();
         let mut credits = Vec::new();
         let mut model = model;
@@ -639,6 +644,7 @@ impl WikimediaProvider {
             if !searched.insert(query.clone()) {
                 continue;
             }
+            let via=assisted.get(&query).copied().unwrap_or("wikimedia");
             let search = self
                 .get(
                     vec![
@@ -704,10 +710,11 @@ impl WikimediaProvider {
                 let html = parsed["parse"]["text"].as_str().ok_or_else(|| {
                     ProviderError::Transient("Wikimedia response missing HTML".into())
                 })?;
-                let rows = collect_credits(local, html, revision, &|| {
+                let mut rows = collect_credits(local, html, revision, &|| {
                     self.gates.provider_work_current()
                 })?;
                 if film_lookup {
+                    for row in &mut rows {row.discovery=Some(via.into());}
                     // Never combine language variants or revisions. Require source-backed
                     // film evidence and let reconciliation enforce the stronger majority rule.
                     if !rows.is_empty() && rows.iter().all(|r| r.film_evidence) {
@@ -741,9 +748,13 @@ impl WikimediaProvider {
                 if let Some(qwen) = model.take() {
                     match qwen.film_spellings(local, cancel).await {
                         Ok(names) => {
-                            for name in names.into_iter().rev().take(2) {
+                            for (name,found) in names.into_iter().rev().take(2) {
                                 if !album.eq_ignore_ascii_case(&name) {
-                                    queries.insert(0, format!("{name} Tamil film soundtrack"));
+                                    let q=format!("{name} Tamil film soundtrack");
+                                    if !queries.contains(&q) && !searched.contains(&q) {
+                                        assisted.insert(q.clone(), if found {"searxng_qwen"} else {"qwen"});
+                                        queries.insert(0,q);
+                                    }
                                 }
                             }
                         }

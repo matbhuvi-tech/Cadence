@@ -231,6 +231,8 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                         if body.get("mode") == "film_spellings":
                             if not isinstance(selected, list):
                                 return reply(502, error="Invalid film search hints")
+                            if getattr(selected, "search_matches", None):
+                                return reply(spellings=selected, searchMatches=selected.search_matches)
                             return reply(spellings=selected)
                         if selected is not None and (type(selected) is not int or not 0 <= selected < len(rows)):
                             return reply(502, error="Invalid model evidence index")
