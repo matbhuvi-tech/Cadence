@@ -1,5 +1,9 @@
 # Issue Log
 
+## #104 SearXNG status after upgrades
+
+The Windows launcher dropped add-on settings on bootstrap. Preserve unknown keys and detect the Cadence Docker container independently of health. Verify restart, stopped container and explicit disablement.
+
 ## Curate soundtrack research and Gemini accountability
 
 The 91 completed grounded album jobs retained no usable Gemini candidates. Prioritize cached Qwen evidence matching, preserve independently corroborated singers and retain bounded rejection and usage evidence. Verify the review queue separately from provider job counts.

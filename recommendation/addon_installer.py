@@ -305,6 +305,52 @@ def _hf_repo_cached(cache_root: Path, repo_id: str) -> bool:
     return False
 
 
+def managed_search_state():
+    """Inspect the Cadence container without starting Docker or the service."""
+    docker = shutil.which("docker")
+    if not docker:
+        return "Unavailable"
+    try:
+        result = subprocess.run(
+            [docker, "--context", "desktop-linux", "inspect", "--type", "container", "cadence-searxng"],
+            capture_output=True, timeout=3, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            return "Not Installed" if b"no such" in result.stderr.lower() else "Unavailable"
+        info = json.loads(result.stdout)[0]
+        ports = info["HostConfig"]["PortBindings"] or {}
+        if ((info["Config"].get("Labels") or {}).get("cadence.search") != "1"
+                or ports.get("8080/tcp") != [{"HostIp": "127.0.0.1", "HostPort": "18787"}]):
+            return "Conflict"
+        return "Running" if info["State"]["Running"] else "Stopped"
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
+        return "Unavailable"
+
+
+def search_status(data_dir, cfg):
+    if cfg.get("searxng") is False:
+        return "Disabled"
+    if "searxng" not in cfg and not (data_dir / "searxng" / "settings.yml").is_file():
+        return "Not Installed"
+    state = managed_search_state()
+    if state == "Running":
+        return "Installed" if search_ready() else "Unavailable"
+    return state
+
+
+def restore_search(data_dir, path, cfg):
+    # Only recover prior Cadence installs. A missing flag alone is not consent.
+    if (cfg and "searxng" not in cfg and (data_dir / "searxng" / "settings.yml").is_file()
+            and managed_search_state() in ("Running", "Stopped")):
+        latest = read_json_dict(path)
+        if latest and "searxng" not in latest:
+            latest["searxng"] = True
+            try:
+                atomic_write_json(path, latest)
+            except OSError:
+                return
+            cfg["searxng"] = True
+
+
 def check_installed_packs(data_dir: Path) -> dict[str, bool]:
     """Fast installation status check for optional AI packs (used by NSIS setup)."""
     data_path = Path(data_dir)
@@ -329,7 +375,7 @@ def check_installed_packs(data_dir: Path) -> dict[str, bool]:
     return {
         "whisper_cuda": whisper_ok,
         "ollama_qwen": ollama_ok,
-        "searxng": bool(cfg.get("searxng")) and search_ready(),
+        "searxng": search_status(data_path, cfg) in ("Installed", "Stopped"),
         "acoustic_gpu": acoustic_ok,
         "essentia_wsl": essentia_ok,
     }
@@ -432,6 +478,9 @@ class AddonManager:
 
     def pack_statuses(self, refresh_hw: bool = False) -> list[dict]:
         cfg = read_json_dict(self.config_path)
+        search = search_status(self.data_dir, cfg)
+        if search == "Installed" and "searxng" not in cfg:
+            search = "Disabled"
         hw = self.hardware(refresh=refresh_hw)
         ollama_models = hw["ollama"]["models"]
         llm_model = cfg.get("llm_model") or OLLAMA_DEFAULT_MODEL
@@ -482,9 +531,10 @@ class AddonManager:
                 "title": "SearXNG soundtrack search",
                 "description": "Find Wikipedia film titles for Qwen. Sends album search terms to external search engines when local discovery fails.",
                 "size_hint": "Docker image",
-                "installed": bool(cfg.get("searxng")) and search_ready(),
+                "installed": search in ("Installed", "Stopped"),
+                "search_state": search,
                 "enabled": bool(cfg.get("searxng")),
-                "can_install": True,
+                "can_install": search != "Conflict",
                 "requirements": "Docker Desktop running Linux containers and Qwen enabled",
             },
             {

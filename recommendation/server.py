@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from addon_installer import RESTART_EXIT_CODE, read_json_dict
+from addon_installer import RESTART_EXIT_CODE, read_json_dict, restore_search
 from audio_stage import AudioChunkConflict, AudioQuotaExceeded, AudioStageStore, MAX_AUDIO_CHUNK
 from engine import ROOT, validate
 from gpu_coord import GpuCoordinator
@@ -715,6 +715,8 @@ def main():
     data_dir = args.data_dir.resolve() if args.data_dir else ROOT
     config_path = args.config.resolve() if args.config else (data_dir / "config.json" if args.data_dir else None)
     cfg = read_json_dict(config_path) if config_path else {}
+    if config_path:
+        restore_search(data_dir, config_path, cfg)
 
     if cfg.get("deployment_mode", "separate_host") != "separate_host":
         parser.error("Co-located recommendation hosting is not supported: playback isolation is not yet available")

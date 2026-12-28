@@ -12,6 +12,33 @@ from setup_ui import create_setup_app
 
 
 class AddonInstallerTests(unittest.TestCase):
+    def test_search_recovery_and_status(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "config.json"
+            cfg = {"other": 123}
+            addon_installer.atomic_write_json(path, cfg)
+            self.assertEqual(addon_installer.search_status(root, cfg), "Not Installed")
+            (root / "searxng").mkdir()
+            (root / "searxng/settings.yml").touch()
+            with patch.object(addon_installer, "managed_search_state", return_value="Conflict"):
+                addon_installer.restore_search(root, path, cfg)
+                self.assertNotIn("searxng", cfg)
+            with patch.object(addon_installer, "managed_search_state", return_value="Stopped"):
+                addon_installer.restore_search(root, path, cfg)
+                self.assertEqual(addon_installer.read_json_dict(path), {"other": 123, "searxng": True})
+                self.assertEqual(addon_installer.search_status(root, cfg), "Stopped")
+            with patch.object(addon_installer, "managed_search_state", return_value="Running"), patch.object(
+                    addon_installer, "search_ready", side_effect=[False, True]):
+                self.assertEqual(addon_installer.search_status(root, cfg), "Unavailable")
+                self.assertEqual(addon_installer.search_status(root, cfg), "Installed")
+                cfg["searxng"] = False
+                addon_installer.atomic_write_json(path, cfg)
+                addon_installer.restore_search(root, path, cfg)
+                self.assertEqual(addon_installer.search_status(root, cfg), "Disabled")
+                self.assertFalse(addon_installer.read_json_dict(path)["searxng"])
+
     def test_pack_statuses_reports_core_bundled(self):
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp)

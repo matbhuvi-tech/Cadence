@@ -201,8 +201,14 @@ function render(data) {
     if (j.state === 'running') anyRunning = true;
     let badgeClass = p.installed ? 'ok' : (j.state === 'failed' ? 'err' : 'warn');
     let badgeLabel = p.installed ? 'Installed' : (j.state === 'running' ? 'Installing…' : (j.state === 'action_required' ? 'Action Needed' : (j.state === 'failed' ? 'Failed' : 'Not Installed')));
+    const actions = {Stopped: 'Start', Disabled: 'Enable', Unavailable: 'Retry / Verify'};
+    if (p.search_state && j.state === 'running') { badgeLabel = 'Checking…'; badgeClass = 'warn'; }
+    if (p.search_state && !['running','failed','action_required'].includes(j.state)) {
+      badgeLabel = escapeHtml(p.search_state);
+      badgeClass = p.search_state === 'Installed' ? 'ok' : 'warn';
+    }
     const btnHtml = p.can_install
-      ? `<button class="btn ${p.installed ? '' : 'btn-primary'}" onclick="installPack('${p.id}')" ${j.state === 'running' ? 'disabled' : ''}>${j.state === 'running' ? 'Installing…' : (p.installed ? 'Reinstall / Verify' : 'Install')}</button>`
+      ? `<button class="btn ${p.installed ? '' : 'btn-primary'}" onclick="installPack('${p.id}')" ${j.state === 'running' ? 'disabled' : ''}>${j.state === 'running' ? 'Installing…' : (actions[p.search_state] || (p.installed ? 'Reinstall / Verify' : 'Install'))}</button>`
       : '';
     const logHtml = (j.logs && j.logs.length) ? `<pre>${escapeHtml(j.logs.join('\\n'))}</pre>` : '';
     return `<div class="pack">

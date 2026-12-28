@@ -80,6 +80,9 @@ struct RecConfig {
     audio_stage_quota_mib: u64,
     #[serde(default)]
     require_query_key: bool,
+    // The Python add-on manager owns these preferences, including searxng.
+    #[serde(flatten)]
+    addons: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 fn default_device() -> String {
@@ -211,6 +214,7 @@ fn bootstrap_data_dir(
             audio_worker_enabled: false,
             audio_stage_quota_mib: default_quota_mib(),
             require_query_key: false,
+            addons: Default::default(),
         }
     };
 
@@ -1514,6 +1518,19 @@ mod tests {
         let stored_hash = fs::read_to_string(dir.join("ingest.key")).expect("ingest.key");
         assert_eq!(stored_hash.trim(), sha256_hex(&cfg.ingest_token));
 
+        let path = dir.join("config.json");
+        for enabled in [true, false] {
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            doc["searxng"] = enabled.into();
+            doc["future_pack"] = serde_json::json!({"level": 2});
+            fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+            bootstrap_data_dir(&dir, None, None).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["searxng"], enabled);
+            assert_eq!(saved["future_pack"], doc["future_pack"]);
+        }
         // Second bootstrap preserves existing token and cert
         let cfg2 = bootstrap_data_dir(&dir, None, None).expect("second bootstrap ok");
         assert_eq!(cfg2.ingest_token, cfg.ingest_token);
