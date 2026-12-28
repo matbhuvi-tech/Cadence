@@ -205,6 +205,7 @@ pub struct GateRegistry {
     dirty: AtomicBool,
     journal: Mutex<Option<ProviderJournal>>,
     active_job: Mutex<Option<super::schedule::ProviderAlbumLease>>,
+    first_dispatch: AtomicBool,
     quick_pass: AtomicBool,
     deep_pass: AtomicBool,
     last_deep_call: Mutex<Option<Instant>>,
@@ -317,6 +318,7 @@ impl GateRegistry {
             dirty: AtomicBool::new(false),
             journal: Mutex::new(None),
             active_job: Mutex::new(None),
+            first_dispatch: AtomicBool::new(false),
             quick_pass: AtomicBool::new(false),
             deep_pass: AtomicBool::new(false),
             last_deep_call: Mutex::new(None),
@@ -351,6 +353,17 @@ impl GateRegistry {
                 in_flight: false,
                 breaker: Breaker::new(),
             });
+        // Capacity one per provider. Never let a second caller disturb a probe.
+        if entry.in_flight {
+            return Err(entry.min_interval.max(Duration::from_secs(1)));
+        }
+        // Return the first request to its durable channel rather than sleeping
+        // on an occupied provider. Do not interrupt multi-request searches mid-page.
+        if self.first_dispatch.load(Ordering::Acquire) {
+            if let Some(wait)=entry.last_call.map(|t|(t+entry.min_interval).saturating_duration_since(now)).filter(|w|!w.is_zero()) {
+                return Err(Duration::from_secs(wait.as_secs()+1));
+            }
+        }
         let (mut allowed, mut gen) = entry.breaker.allow(now);
         let mut recovery_wait = Duration::ZERO;
         // A successful half-open probe leaves a short pacing interval, not
@@ -391,7 +404,7 @@ impl GateRegistry {
             .last_call
             .map(|last| (last + entry.min_interval).saturating_duration_since(now))
             .unwrap_or(Duration::ZERO).max(recovery_wait);
-        if self.deep_pass.load(Ordering::Acquire) {
+        if self.deep_pass.load(Ordering::Acquire) && !self.first_dispatch.load(Ordering::Acquire) {
             let mut last = self.last_deep_call.lock();
             if let Some(previous) = *last {
                 pace_wait = pace_wait
@@ -399,6 +412,7 @@ impl GateRegistry {
             }
             *last = Some(now + pace_wait);
         }
+        self.first_dispatch.store(false,Ordering::Release);
         entry.last_call = Some(now + pace_wait);
         Ok((pace_wait, gen))
     }
@@ -425,6 +439,7 @@ impl GateRegistry {
     /// The 24h recovery quarantine is conservative, not a guessed Retry-After.
     pub(crate) fn set_active_provider_job(&self, job: Option<super::schedule::ProviderAlbumLease>) {
         *self.active_job.lock() = job;
+        self.first_dispatch.store(job.is_some(),Ordering::Release);
     }
 
     /// Checkpoint individual successful album HTTP operations on the same

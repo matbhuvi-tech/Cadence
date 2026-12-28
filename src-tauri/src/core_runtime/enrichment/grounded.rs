@@ -30,7 +30,7 @@ struct Track {
     singers: Option<String>,
 }
 
-pub(super) struct Config { key:String, model:String }
+pub(super) struct Config { key:String, pub(super) model:String }
 impl Config {
     pub(super) fn signature(&self)->String { use sha2::{Digest,Sha256}; format!("{}:{:x}",self.model,Sha256::digest(self.key.trim().as_bytes())) }
 }
@@ -220,17 +220,22 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
     }
     if super::soundtrack::eligible(local) && super::matcher::normalize_alnum_string(&super::discovery::base(&local.title)) != super::matcher::normalize_alnum_string(&super::discovery::base(&release.album))
         && super::matcher::flexible_text_dist(&super::discovery::base(&local.title),&super::discovery::base(&release.album))>0.14 {return None}
+    let trusted_times:Vec<_>=response.get("verifiedTimings").and_then(Value::as_array)
+        .map(|v|v.iter().map(Value::as_f64).collect()).unwrap_or_default();
     let mut singer_rows = std::collections::HashMap::new();
+    let mut times=Vec::new();
     let candidate_tracks: Vec<_> = release
         .tracks
         .into_iter()
-        .filter(|track| {
+        .enumerate()
+        .filter(|(_,track)| {
             informative(&track.title)
                 && track.title.chars().count() <= MAX_TEXT
                 && track.duration.is_none_or(|d|(15.0..=3600.0).contains(&d))
         })
         .enumerate()
-        .map(|(index, track)| {
+        .map(|(index, (original,track))| {
+            times.push(trusted_times.get(original).copied().flatten());
             if let Some(credit) = track.singers.filter(|v| informative(v) && v.len()<=256
                 && !v.contains(['<','>','[',']','|','\n']) && !v.contains("://")) {
                 singer_rows.insert(index,credit);
@@ -249,21 +254,35 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
     let mut corroborated = local.clone();
     corroborated.tracks.truncate(MAX_TRACKS);
     *reason="insufficient_track_corroboration";
-    let (pairs, _, _) = super::matcher::assign_tracks_with_mode(
+    let (assigned, _, _) = super::matcher::assign_tracks_with_mode(
         &corroborated.tracks,
         &candidate_tracks,
         false,
         true,
     );
+    let mut pairs:Vec<_>=assigned.into_iter().map(|(i,j,_)|(i,j)).collect();
+    // Untimed credits provide no release or recording duration evidence. Pair
+    // these directly by unique local title, independent of edition and sequence.
+    let untimed = candidate_tracks.iter().all(|t| t.duration_secs.is_none());
+    if untimed {
+        pairs.clear();
+        for (i,t) in corroborated.tracks.iter().enumerate() {
+            let key=super::matcher::normalize_alnum_string(&t.title);
+            if let Some(j)=candidate_tracks.iter().position(|c|super::matcher::normalize_alnum_string(&c.title)==key) {
+                pairs.push((i,j));
+            }
+        }
+    }
     let mut local_tracks = Vec::new();
     let mut tracks = Vec::new();
     let mut suggestions = Vec::new();
-    for (local_index, candidate_index, _) in pairs {
+    for (local_index, candidate_index) in pairs {
         let source = &corroborated.tracks[local_index];
         let candidate = &candidate_tracks[candidate_index];
         if informative(&source.title)
             && super::matcher::flexible_text_dist(&source.title, &candidate.title) <= 0.18
             && source.duration_secs > 0.0
+            && times[candidate_index].is_none_or(|d|(source.duration_secs-d).abs()<=10.0)
             && candidate.duration_secs.is_none_or(|d|(source.duration_secs-d).abs()<=10.0)
         {
             if !sources.is_empty() && super::soundtrack::eligible(local)
@@ -291,8 +310,10 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
         }
     }
     if local_tracks.len() < 2 || local_tracks.len() * 2 <= corroborated.tracks.len() {
-        if !suggestions.is_empty() && super::matcher::normalize_alnum_string(&super::discovery::base(&local.title))==
-            super::matcher::normalize_alnum_string(&super::discovery::base(&release.album)) {
+        let local_name=super::discovery::base(&local.title);
+        let found_name=super::discovery::base(&release.album);
+        if !suggestions.is_empty() && (super::matcher::normalize_alnum_string(&local_name)==super::matcher::normalize_alnum_string(&found_name)
+            || (untimed && suggestions.len()>=2 && super::matcher::flexible_text_dist(&local_name,&found_name)<=0.14)) {
             return Some((MatchEvaluation{outcome:MatchOutcome::NeedsReview,distance:1.,effective_distance:1.,
                 runner_up_distance:None,vetoes:vec![],proposal:Some(super::matcher::AlbumProposal{
                 provider:"gemini".into(),external_release_id:sources[0].clone(),tracks:suggestions,..Default::default()})},sources));

@@ -979,6 +979,12 @@ fn run_worker_loop(
             if !gate.is_idle_now() { continue; }
             if !providers.is_empty() && batch_check.is_none_or(|last|last.elapsed()>=Duration::from_secs(30)) {
                 batch_check=Some(Instant::now());
+                let model=data_dir.as_deref().and_then(super::grounded::config).map(|c|c.model).unwrap_or_default();
+                match super::lifecycle::advance(&mut conn,epoch_secs(),&model,||gate.is_idle_now()){
+                    Ok(n)=>did_work |= n>0,
+                    Err(e)=>eprintln!("Enrichment channel migration deferred: {e}"),
+                }
+                if !gate.is_idle_now(){continue}
                 if let Some(dir)=data_dir.as_deref() {
                     if rt.block_on(super::grounded::batch::tick(&conn,&gate,dir)).is_err(){
                         eprintln!("Cadence: Gemini batch queue unavailable");
@@ -986,17 +992,10 @@ fn run_worker_loop(
                     if !gate.is_idle_now(){continue}
                 }
             }
-            // Periodic miss reconsideration is bounded and only runs in ordinary deep idle.
+            // Age alone cannot reopen a completed investigation.
             if gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS && miss_check_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) && gate.is_idle_now() {
-                let configured = acoustid_client.is_some() && resolve_acoustid_api_key(&conn, data_dir.as_deref()).is_some_and(|key| super::schema::acoustid_credential_rejected(&conn, &key).ok()==Some(false));
-                if let Ok(count) = super::schema::reconsider_track_misses(&mut conn, epoch_secs(), configured) {
-                    if !gate.is_idle_now() { continue; }
-                    if let Ok(albums) = super::schedule::reconsider_album_misses(&mut conn,epoch_secs()) {
-                        if !gate.is_idle_now(){continue;}
-                        if let Ok(retired)=super::schedule::reap_orphan_provider_jobs(&mut conn,epoch_secs()) {
-                            if count == 0 && albums == 0 && retired == 0 { miss_check_at = Some(Instant::now()); } else { did_work = true; }
-                        }
-                    }
+                if let Ok(retired)=super::schedule::reap_orphan_provider_jobs(&mut conn,epoch_secs()) {
+                    if retired==0 {miss_check_at=Some(Instant::now())} else {did_work=true;}
                 }
             }
             if !gate.is_idle_now() { continue; }
@@ -1278,8 +1277,8 @@ pub(crate) fn next_pending_album(conn: &Connection, backlog_slot: bool) -> Optio
            AND EXISTS(SELECT 1 FROM tracks t WHERE t.release_id = e.release_id AND t.is_online != 0)
          ORDER BY
            CASE WHEN ?2 THEN e.updated_at END ASC,
-           CASE WHEN NOT ?2 THEN e.attempt_count END ASC,
-           CASE WHEN NOT ?2 THEN e.updated_at END DESC,
+           CASE WHEN NOT ?2 THEN e.attempt_count>0 END ASC,
+           CASE WHEN NOT ?2 THEN e.updated_at END ASC,
            e.release_id ASC
          LIMIT 1",
         params![now,backlog_slot],
@@ -1805,6 +1804,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
         let result = if let Some(pass)=scheduled_pass {
             match super::schedule::claim_provider_album(conn,release_id,provider.name(),pass,&provider_signature,epoch_secs()) {
+                Ok(super::schedule::ProviderAlbumAdmission::Blocked) => continue,
                 Ok(super::schedule::ProviderAlbumAdmission::Cached(candidates)) => Ok(candidates),
                 Ok(super::schedule::ProviderAlbumAdmission::Deferred(seconds)) => Err(ProviderError::CircuitOpen(Duration::from_secs(seconds as u64))),
                 Ok(super::schedule::ProviderAlbumAdmission::Ready(lease)) => {
@@ -2004,7 +2004,11 @@ pub(super) async fn process_text_enrichment_album_inner(
         && !eval.vetoes.iter().any(|v|matches!(v.code,super::matcher::VetoCode::CompilationOrVaFlip | super::matcher::VetoCode::UserHistoryLocked));
     let mut grounding_sources = Vec::new();
     let mut batch_pending=false;
-    if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict && gate.gemini_ready(research_deferred) && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    let mut batch_finished=false;
+    let mut batch_failed=false;
+    let mut cycle_model=String::new();
+    if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict && gate.gemini_ready(research_deferred && deep_job.is_none()) && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+        cycle_model=config.model.clone();
         let config_signature=config.signature();
         let grounded=super::grounded::batch::lookup(conn,&local,&config,gate,&gaps,&film_rows,&source_revision,&provider_signature);
         if !gate.is_idle_now(){return false;}
@@ -2013,7 +2017,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                 batch_pending=true;
                 transient_error=Some(("Awaiting Gemini batch".into(),Some(delay)));
             }
-            Ok(results)=>{if let Some((grounded_eval,sources))=results.into_iter().next() {
+            Ok(results)=>{batch_finished=true; if let Some((grounded_eval,sources))=results.into_iter().next() {
                 if film_research && eval.proposal.is_some() && !sources.is_empty() {
                     // Do not displace the local album, Wikipedia singers or version holds.
                     if let (Some(base),Some(extra))=(eval.proposal.as_mut(),grounded_eval.proposal){
@@ -2042,6 +2046,9 @@ pub(super) async fn process_text_enrichment_album_inner(
                 } else if eval.outcome==MatchOutcome::NoMatch || (eval.proposal.is_none() && super::soundtrack::eligible(&local)) || (grounded_eval.outcome==MatchOutcome::AutoApply && !super::soundtrack::eligible(&local)) {eval=grounded_eval;grounding_sources=sources;}
             }}
             Err(ProviderError::Cancelled)=>return false,
+            Err(ProviderError::Transient(_))=>{
+                batch_failed=true;
+            }
             Err(error)=>{
                 if error==ProviderError::InvalidCredentials && conn.execute("INSERT INTO enrichment_credential_rejection(provider,credential_digest) VALUES('gemini',?1) ON CONFLICT(provider) DO UPDATE SET credential_digest=excluded.credential_digest",[&config_signature]).is_err(){return false;}
                 let restriction=match error {ProviderError::RetryLater(d)|ProviderError::CircuitOpen(d)=>Some(d),ProviderError::InvalidCredentials=>Some(Duration::from_secs(3600)),_=>None};
@@ -2096,7 +2103,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         });
 
     // Only unresolved albums need another pass when a provider recovers.
-    let partial_retry = if scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply {
+    let partial_retry = if !batch_finished && !batch_failed && scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply {
         transient_error.as_ref().map(|(reason, restriction)| {
             let attempts: i64 = conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get(0)).unwrap_or(0);
             let delay = compute_transient_defer_secs(attempts,*restriction,true).unwrap_or(60);
@@ -2339,10 +2346,13 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
 
+    let blocked=deep_job.is_some() && !batch_finished && partial_retry.is_none() &&
+        (batch_failed || tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_jobs WHERE release_id=? AND field='album_metadata' AND evidence_signature=? AND status='blocked')",params![release_id,provider_signature],|r|r.get::<_,bool>(0)).unwrap_or(true));
     let status_str = match eval.outcome {
         MatchOutcome::AutoApply => "auto_applied",
+        _ if blocked => "failed",
         MatchOutcome::NeedsReview => "needs_review",
-        MatchOutcome::NoMatch if gate.gates.is_quick_pass() || partial_retry.is_some() => "needs_review",
+        MatchOutcome::NoMatch if batch_finished || gate.gates.is_quick_pass() || partial_retry.is_some() => "needs_review",
         MatchOutcome::NoMatch => "no_match",
     };
 
@@ -2390,6 +2400,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         if mark_curate_queue_projection_stale(&tx, release_id).is_err(){return false;}
     }
 
+    if blocked && status_str=="failed" && tx.execute("UPDATE enrichment_album_state SET last_error='Research blocked. Check providers and re-enrich.' WHERE release_id=?",[release_id]).is_err(){return false;}
     if let Some((attempts, due, reason)) = partial_retry {
         if tx.execute("UPDATE enrichment_album_state SET attempt_count=?2,next_retry_at=?3,last_error=?4 WHERE release_id=?1",params![release_id,attempts,due,reason]).is_err() { return false; }
         if let Some(job)=deep_job {
@@ -2397,6 +2408,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             if !matches!(tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?2,deferrals=deferrals+1 WHERE job_id=?1 AND status='completed'",params![job.id,due]),Ok(1)) { return false; }
         }
     } else if let Some(pass)=scheduled_pass {
+        if deep_job.is_some() && super::lifecycle::finish(&tx,release_id,&sig,&cycle_model,can_use_grounding && !identity_conflict,epoch_secs()).is_err(){return false;}
         if super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
         // Quick may finish while a deep handoff is pending.
         if pass=="quick" && status_str=="auto_applied" && super::schedule::consume_provider_album_evidence(&tx,release_id,"deep",&provider_signature,epoch_secs()).is_err() {return false;}
@@ -3306,6 +3318,7 @@ where T:serde::Serialize+serde::de::DeserializeOwned, F:std::future::Future<Outp
     if !gate.gates.is_deep_pass(){return future.await;}
     if !gate.is_idle_now(){return Err(ProviderError::Cancelled);}
     match super::schedule::claim_provider_search(conn,release_id,track_id,field,strategy,provider,"deep",signature,epoch_secs()) {
+        Ok(super::schedule::ProviderAlbumAdmission::Blocked)=>Err(ProviderError::NotFound),
         Ok(super::schedule::ProviderAlbumAdmission::Cached(cached))=>Ok(cached),
         Ok(super::schedule::ProviderAlbumAdmission::Deferred(seconds))=>Err(ProviderError::CircuitOpen(Duration::from_secs(seconds as u64))),
         Ok(super::schedule::ProviderAlbumAdmission::Ready(lease))=>{
@@ -3914,6 +3927,9 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 prop_json.as_deref(),
                 None,
             );
+        }
+        TrackResolutionOutcome::NoMatch if tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_jobs WHERE track_id=? AND status='blocked' AND evidence_signature=?)", params![track_id,track_provider_signature], |r| r.get::<_,bool>(0)).unwrap_or(false) => {
+            upsert_track_state(&tx,track_id,release_id,"failed",&decision.resolution_route,Some("provider_blocked"),None,None,None,None,Some("Research blocked. Check providers and re-enrich."));
         }
         TrackResolutionOutcome::NoMatch => {
             let err_str = transient_error.as_ref().map(|(m, _)| m.as_str());

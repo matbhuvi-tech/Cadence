@@ -88,6 +88,7 @@ fn checked(response: &Value, payload: &Value) -> Option<(Value, Vec<String>)> {
         .collect::<String>();
     let mut release: Value = serde_json::from_str(&text).ok()?;
     let mut sources = Vec::new();
+    let mut times = Vec::new();
     release["tracks"].as_array_mut()?.retain_mut(|t| {
         let Some(i) = t["sourceIndex"].as_u64() else {
             return false;
@@ -106,19 +107,19 @@ fn checked(response: &Value, payload: &Value) -> Option<(Value, Vec<String>)> {
             || !row["artist"].is_string()
             || t["singers"] != row["artist"]
             || super::super::matcher::flexible_text_dist(title, orig) > 0.18
-            || rows
-                .iter()
-                .filter(|r| {
-                    r["title"].as_str().is_some_and(|v| {
-                        super::super::matcher::flexible_text_dist(title, v) <= 0.18
-                    })
-                })
-                .count()
-                != 1
+            // Repeated extraction of the same table row is one fact. Keep
+            // differing performers, editions, times and spellings ambiguous.
+            || rows.iter().any(|r| {
+                r["title"].as_str().is_some_and(|v| super::super::matcher::flexible_text_dist(title,v)<=0.18)
+                    && ["title","artist","seconds","sourceUrl"].iter().any(|k|r[*k]!=row[*k])
+            })
         {
             return false;
         }
+        // Discard generated timings. The indexed source may veto a version
+        // mismatch but never manufacture release-level duration evidence.
         t["duration"] = Value::Null;
+        times.push(row["seconds"].clone());
         if !sources.iter().any(|v| v == url) {
             sources.push(url.to_owned())
         }
@@ -128,7 +129,7 @@ fn checked(response: &Value, payload: &Value) -> Option<(Value, Vec<String>)> {
         return None;
     }
     Some((
-        json!({"candidates":[{"content":{"parts":[{"text":release.to_string()}]}}]}),
+        json!({"verifiedTimings":times,"candidates":[{"content":{"parts":[{"text":release.to_string()}]}}]}),
         sources,
     ))
 }
@@ -157,22 +158,48 @@ pub(crate) fn lookup(
     );
     let id = &local.release_id;
     let pending = || ProviderError::CircuitOpen(Duration::from_secs(600));
-    let row=db.query_row("SELECT state,response,submitted FROM enrichment_batches WHERE release_id=? AND signature=?",params![id,sig],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<i64>>(2)?))).optional().map_err(|_|ProviderError::Cancelled)?;
-    let Some((state, raw, submitted)) = row else {
+    // Local providers may recover while a paid request is outstanding. Always
+    // verify the reply against the original evidence, never a newly ordered table.
+    let prefix = format!("{provider_sig}:{account}:batch1:{mode}:");
+    let row = db
+        .query_row(
+            "SELECT state,response,submitted,signature,payload FROM enrichment_batches
+        WHERE release_id=?1 AND account=?2 AND raw=?3 AND revision=?4 AND instr(signature,?5)=1
+        AND state<>'stale' ORDER BY (signature=?6) DESC,id DESC LIMIT 1",
+            params![id, account, revision.0, revision.1, prefix, sig],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| ProviderError::Cancelled)?;
+    let Some((state, raw, submitted, sig, stored)) = row else {
         let tx = db
             .unchecked_transaction()
             .map_err(|_| ProviderError::Cancelled)?;
         tx.execute("UPDATE enrichment_batches SET state='stale' WHERE release_id=? AND state='queued' AND signature<>?",params![id,sig]).map_err(|_|ProviderError::Cancelled)?;
+        tx.execute(
+            "DELETE FROM enrichment_batches WHERE release_id=? AND signature=? AND state='stale'",
+            params![id, sig],
+        )
+        .map_err(|_| ProviderError::Cancelled)?;
         tx.execute("INSERT OR IGNORE INTO enrichment_batches(release_id,signature,account,raw,revision,payload,created) VALUES(?,?,?,?,?,?,?)",params![id,sig,account,revision.0,revision.1,payload.to_string(),epoch_secs()]).map_err(|_|ProviderError::Cancelled)?;
         tx.commit().map_err(|_| ProviderError::Cancelled)?;
         return Err(pending());
     };
-    if state == "failed" || state == "stale" {
-        return Ok(vec![]);
+    if state == "failed" {
+        return Err(ProviderError::Transient("Gemini batch failed".into()));
     }
     let Some(raw) = raw else {
         return Err(pending());
     };
+    let payload: Value = serde_json::from_str(&stored).map_err(|_| ProviderError::Cancelled)?;
     let response: Value = serde_json::from_str(&raw).unwrap_or_default();
     let mut reason = if payload.get("tools").is_some() {
         "missing_search_sources"
@@ -339,7 +366,9 @@ pub(crate) async fn tick(
         return Ok(());
     };
     if !wait.is_zero() {
-        tokio::time::sleep(wait).await
+        gate.gates
+            .record_at("gemini", generation, GateOutcome::Cancelled, Instant::now());
+        return Ok(());
     }
     if !gate.is_idle_now() || !gate.gates.begin_dispatch("gemini") {
         gate.gates
@@ -498,6 +527,23 @@ mod tests {
         assert!(!verify("A.R. Rahman", "Kadhal Rojave", 0));
     }
     #[test]
+    fn repeated_source_rows_must_agree() {
+        let album = sample();
+        let check = |second: SoundtrackCredit| {
+            let req = request(&album, &[], &[credit(), second], "auto").unwrap();
+            let text=json!({"tracks":[{"title":"Kadhal Rojave","singers":"S. P. Balasubrahmanyam","sourceIndex":0}]}).to_string();
+            checked(
+                &json!({"candidates":[{"content":{"parts":[{"text":text}]}}]}),
+                &req,
+            )
+            .is_some()
+        };
+        assert!(check(credit()));
+        let mut conflict = credit();
+        conflict.artist = "Another singer".into();
+        assert!(!check(conflict));
+    }
+    #[test]
     fn partial_completion_is_keyed_and_idempotent() {
         let db = Connection::open_in_memory().unwrap();
         schema(&db).unwrap();
@@ -559,6 +605,25 @@ mod tests {
         }
         assert_eq!(
             db.query_row("SELECT count(*) FROM enrichment_gemini_audit", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        // New local evidence cannot trigger a second charge for this revision.
+        assert!(lookup(
+            &db,
+            &sample(),
+            &cfg,
+            &gate,
+            &[],
+            &[],
+            &("raw".into(), 0),
+            "raw:0:standard"
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM enrichment_batches", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
             1

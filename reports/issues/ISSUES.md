@@ -854,3 +854,7 @@ Album research previously waited for the deep and expensive idle windows. Queue 
 ## #109 — Gemini Batch API and optional local research
 
 The 49 Flash-Lite requests lacked search sources. Submit background research through Gemini 3.8 Flash Batch, use checked local soundtrack evidence when available, and support search without Qwen or a Windows host. Verify queue state and accuracy separately from provider completion after deployment.
+
+## #110 — Enrichment queue starvation and terminal investigations
+
+Legacy Gemini jobs repeatedly woke the same albums while others inherited unrelated MusicBrainz deadlines. Migrate eligible work, preserve paid responses, distinguish blocked providers, and verify unique untimed singer evidence using the saved 49-case replay.

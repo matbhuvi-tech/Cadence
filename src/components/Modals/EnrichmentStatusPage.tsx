@@ -67,6 +67,8 @@ export function QueueMap({ flow }: { flow: EnrichmentFlow }) {
     {edge('M510 662 V676 H632 V732',632,701,albums.review,'albums')}
     {box(298,734,'Completed',190,'green')}
     {box(632,734,'Manual review',190,'amber')}
+    {flow.blocked!==undefined&&<text x={975} y={620} fill="#e2bc81" fontSize={12}>{flow.blocked.toLocaleString()} blocked provider jobs</text>}
+    {batch.failed!==undefined&&<text x={975} y={644} fill="#e2bc81" fontSize={12}>{batch.failed.toLocaleString()} failed batch requests</text>}
     <text x={975} y={594} fill="#d6bf90" fontSize={12}>{legacy.toLocaleString()} legacy Gemini jobs</text>
   </svg>
 }
@@ -115,7 +117,7 @@ export function EnrichmentStatusPage({client,onBack,onClose}:{client:EngineClien
       </header>
       <div tabIndex={0} className="overflow-auto p-4">
         {snapshot&&<><QueueMap flow={snapshot.flow}/>
-          <p className="mt-3 border-t border-white/10 pt-3 text-xs leading-5 text-[#B7BEC6]">Counts show the current SQLite records at each step. One album can have multiple jobs. Due means the job timer has elapsed. Provider limits and parent album timers can still block it. Open requests are due or leased. Results are saved evidence awaiting processing. Legacy Gemini jobs are separate from Batch. Completed and review totals reflect current online albums.</p></>}
+          <p className="mt-3 border-t border-white/10 pt-3 text-xs leading-5 text-[#B7BEC6]">Counts show the current SQLite records at each step. One album can have multiple jobs. Due means the job timer has elapsed. Provider limits and parent album timers can still block it. Open requests are due or leased. Results are saved evidence awaiting processing. Legacy Gemini jobs are separate from Batch. Manual review excludes albums still waiting for deep research or retries. Blocked jobs and failed batch requests are technical failures.</p></>}
       </div>
     </section>
   </div>

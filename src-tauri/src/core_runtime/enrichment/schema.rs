@@ -343,6 +343,25 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             provider TEXT PRIMARY KEY,
             credential_digest TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS enrichment_cycles(
+            release_id TEXT PRIMARY KEY, raw TEXT NOT NULL, algorithm INTEGER NOT NULL,
+            model TEXT NOT NULL, researched INTEGER NOT NULL, finished INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_failures(
+            job_id INTEGER PRIMARY KEY REFERENCES enrichment_jobs(job_id) ON DELETE CASCADE,
+            failures INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TRIGGER IF NOT EXISTS enrichment_explicit_requeue
+        AFTER UPDATE OF status ON enrichment_album_state
+        WHEN NEW.status='pending' AND OLD.status IN ('needs_review','auto_applied','no_match','failed')
+        BEGIN
+          DELETE FROM enrichment_cycles WHERE release_id=NEW.release_id;
+          UPDATE enrichment_batches SET state='stale' WHERE release_id=NEW.release_id AND state='failed' AND remote IS NOT NULL;
+          DELETE FROM enrichment_failures WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=NEW.release_id AND status='blocked');
+          UPDATE enrichment_jobs SET status='superseded',last_error=NULL,lease_expiry=0
+            WHERE release_id=NEW.release_id AND status='blocked';
+          DELETE FROM enrichment_jobs WHERE release_id=NEW.release_id AND strategy='album_lookup' AND status IN ('completed','superseded');
+        END;
         CREATE TABLE IF NOT EXISTS enrichment_album_miss_recheck (
             job_id INTEGER PRIMARY KEY,
             checked_at INTEGER NOT NULL

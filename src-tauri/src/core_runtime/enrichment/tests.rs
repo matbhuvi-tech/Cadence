@@ -5808,6 +5808,7 @@ fn continuous_seven_virtual_days_of_provider_retry() {
             }
             Deferred(seconds) => assert!(now+seconds>=last_due),
             Cached(_) => panic!("temporary error became factual miss"),
+            super::schedule::ProviderAlbumAdmission::Blocked => panic!("rate limit exhausted retry budget"),
         }
         assert!(matches!(claim_provider_album(&mut conn,"r","apple_music","deep","s",now).unwrap(),Cached(_)));
     }

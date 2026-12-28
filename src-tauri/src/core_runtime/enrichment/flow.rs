@@ -29,15 +29,20 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         data["jobs"] = json!(jobs);
     }
+    data["blocked"] = json!(tx.query_row(
+        "SELECT count(*) FROM enrichment_jobs WHERE status='blocked'",
+        [],
+        |r| r.get::<_, i64>(0)
+    )?);
     data["retryDue"] = json!(tx.query_row("SELECT count(*) FROM enrichment_jobs WHERE provider<>'' AND status='pending' AND next_attempt_at<=?1 AND (deferrals>0 OR last_error IS NOT NULL)",[now],|r|r.get::<_,i64>(0))?);
     data["albums"]=tx.query_row("SELECT count(*) FILTER(WHERE status='pending' AND next_retry_at<=?1),
         count(*) FILTER(WHERE status='auto_applied'),
-        count(*) FILTER(WHERE status='needs_review' AND NOT(next_retry_at>0 AND proposal_json IS NULL AND last_error IS NOT NULL))
+        count(*) FILTER(WHERE status='needs_review' AND next_retry_at=0 AND NOT EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=a.release_id AND j.strategy='album_lookup' AND j.status IN ('pending','leased')))
         FROM enrichment_album_state a WHERE EXISTS(SELECT 1 FROM tracks t WHERE t.release_id=a.release_id AND t.is_online<>0)",
         [now],|r|Ok(json!({"pending":r.get::<_,i64>(0)?,"completed":r.get::<_,i64>(1)?,"review":r.get::<_,i64>(2)?})))?;
     data["batch"]=tx.query_row("SELECT count(*) FILTER(WHERE state='queued'),
-        count(*) FILTER(WHERE state IN ('sending','running')),count(*) FILTER(WHERE state='ready')
-        FROM enrichment_batches",[],|r|Ok(json!({"queued":r.get::<_,i64>(0)?,"running":r.get::<_,i64>(1)?,"ready":r.get::<_,i64>(2)?})))?;
+        count(*) FILTER(WHERE state IN ('sending','running')),count(*) FILTER(WHERE state='ready'), count(*) FILTER(WHERE state='failed')
+        FROM enrichment_batches",[],|r|Ok(json!({"queued":r.get::<_,i64>(0)?,"running":r.get::<_,i64>(1)?,"ready":r.get::<_,i64>(2)?,"failed":r.get::<_,i64>(3)?})))?;
     tx.commit()?;
     Ok(data)
 }
@@ -53,6 +58,7 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     INSERT INTO enrichment_jobs VALUES(1,'album_lookup','','deep','pending',0,50),
     (2,'grounded_lookup','gemini','deep','pending',0,200),(3,'film_soundtrack','wikimedia','deep','completed',0,0),
     (4,'film_soundtrack','wikimedia','deep','consumed',0,0);
+    ALTER TABLE enrichment_jobs ADD COLUMN release_id TEXT;
     ALTER TABLE enrichment_jobs ADD COLUMN deferrals INTEGER DEFAULT 0;
     ALTER TABLE enrichment_jobs ADD COLUMN last_error TEXT;
     INSERT INTO enrichment_job_evidence VALUES(3),(4);
@@ -61,11 +67,14 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     INSERT INTO enrichment_batches VALUES('queued'),('ready'),('running'),('stale');").unwrap();
     let result = snapshot(&db, 100).unwrap();
     assert_eq!(result["jobs"].as_array().unwrap().len(), 3);
-    assert_eq!(result["retryDue"],json!(0));
+    assert_eq!(result["retryDue"], json!(0));
     assert_eq!(result["jobs"][1]["phase"], "delayed");
     assert_eq!(
         result["albums"],
         json!({"pending":0,"completed":0,"review":1})
     );
-    assert_eq!(result["batch"], json!({"queued":1,"running":1,"ready":1}));
+    assert_eq!(
+        result["batch"],
+        json!({"queued":1,"running":1,"ready":1,"failed":0})
+    );
 }

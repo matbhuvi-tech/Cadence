@@ -88,9 +88,10 @@ export type EngineArtworkFetchFn = (
 ) => Promise<EngineArtworkFetchResult>
 
 export interface EnrichmentFlow {
+  blocked?: number
   retryDue: number
   albums: { pending: number; completed: number; review: number }
-  batch: { queued: number; running: number; ready: number }
+  batch: { queued: number; running: number; ready: number; failed?: number }
   jobs: Array<{ kind: 'deep' | 'quick' | 'research' | 'legacy'; provider: string; phase: 'leased' | 'due' | 'delayed' | 'evidence'; count: number }>
 }
 

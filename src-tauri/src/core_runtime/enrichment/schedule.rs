@@ -31,7 +31,7 @@ pub(crate) fn enqueue_deep_album(
 pub(crate) fn claim_deep_album(conn: &mut Connection, now: i64) -> Result<Option<DeepAlbumJob>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?1 WHERE strategy='album_lookup' AND status IN ('pending','leased') AND NOT EXISTS(SELECT 1 FROM enrichment_album_state a WHERE a.release_id=enrichment_jobs.release_id AND a.raw_signature=enrichment_jobs.evidence_signature AND (a.status IN ('pending','needs_review','no_match')))",[now])?;
-    let row = tx.query_row("SELECT job_id,release_id FROM enrichment_jobs WHERE pass='deep' AND strategy='album_lookup' AND next_attempt_at<=?1 AND (status='pending' OR (status='leased' AND lease_expiry<=?1)) ORDER BY priority,updated_at,job_id LIMIT 1",[now],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
+    let row = tx.query_row("SELECT job_id,release_id FROM enrichment_jobs WHERE pass='deep' AND strategy='album_lookup' AND next_attempt_at<=?1 AND (status='pending' OR (status='leased' AND lease_expiry<=?1)) ORDER BY updated_at,job_id LIMIT 1",[now],|r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?;
     let job = if let Some((id, release_id)) = row {
         let lease = now + LEASE_SECS;
         tx.execute("UPDATE enrichment_jobs SET status='leased',lease_expiry=?2,updated_at=?3 WHERE job_id=?1",params![id,lease,now])?;
@@ -114,6 +114,7 @@ pub(crate) enum ProviderAlbumAdmission<T = super::matcher::CandidateAlbum> {
     Ready(ProviderAlbumLease),
     Cached(Vec<T>),
     Deferred(i64),
+    Blocked,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProviderAlbumLease {
@@ -367,7 +368,11 @@ pub(crate) fn wake_provider_recovery(
             AND d.strategy='album_lookup' AND d.evidence_signature=a.raw_signature
             AND d.status='pending'
         WHERE j.provider=?1 AND j.status='pending'
+          AND j.strategy<>'grounded_lookup'
+          AND NOT EXISTS(SELECT 1 FROM enrichment_jobs w WHERE w.provider=j.provider AND w.last_error='recovered' AND w.status='pending' AND w.next_attempt_at=?2)
           AND j.last_error IN ('circuit_open','rate_limited')
+          AND (j.next_attempt_at>?2 OR CASE WHEN j.field='track_artist' THEN t.next_retry_at
+                 WHEN j.pass='deep' THEN d.next_attempt_at ELSE a.next_retry_at END >?2)
           AND p.deadline<=?2
           AND NOT EXISTS(SELECT 1 FROM enrichment_provider_dispatch_fence f
                          WHERE f.provider=j.provider AND f.unknown_until>?2)
@@ -400,7 +405,7 @@ pub(crate) fn wake_provider_recovery(
     if !idle() {return Ok(false);}
     let Some((id,release,track,pass,child_due,parent_due,parent))=pick(&tx)? else {return Ok(false);};
     if child_due<=now && parent_due<=now {return Ok(false);}
-    tx.execute("UPDATE enrichment_jobs SET next_attempt_at=MIN(next_attempt_at,?2) WHERE job_id=?1 AND status='pending'",params![id,now])?;
+    tx.execute("UPDATE enrichment_jobs SET next_attempt_at=MIN(next_attempt_at,?2),last_error='recovered' WHERE job_id=?1 AND status='pending'",params![id,now])?;
     if !track.is_empty() {
         tx.execute("UPDATE enrichment_track_state SET next_retry_at=MIN(next_retry_at,?2) WHERE track_id=?1",params![track,now])?;
     } else {
@@ -450,6 +455,9 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
     tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0 WHERE release_id=?1 AND provider=?2 AND pass=?3 AND strategy=?5 AND track_id=?6 AND field=?7 AND (evidence_signature<>?4 OR strategy_version<>?8) AND status IN ('pending','leased','completed')",params![release_id,provider,pass,signature,strategy,track_id,field,version])?;
     tx.execute("INSERT OR IGNORE INTO enrichment_jobs(release_id,track_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,?6,?7,?2,?8,?3,10,'pending',?4,?5,?9,?4)",params![release_id,pass,provider,now,signature,track_id,field,strategy,version])?;
     let (id,status,due,lease,updated):(i64,String,i64,i64,i64)=tx.query_row("SELECT job_id,status,next_attempt_at,lease_expiry,updated_at FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND provider=?3 AND strategy=?5 AND track_id=?6 AND field=?7 AND evidence_signature=?4 AND strategy_version=?8",params![release_id,pass,provider,signature,strategy,track_id,field,version],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    if status == "blocked" {
+        return Ok(ProviderAlbumAdmission::Blocked);
+    }
     if status == "completed" && updated.saturating_add(30 * 86400) > now {
         let cached: Option<String> = tx
             .query_row(
@@ -507,6 +515,18 @@ pub(crate) fn finish_provider_album<T: serde::Serialize>(
     let Some((deferrals,provider)) = current else {
         return Ok(false);
     };
+    if matches!(result, Err(ProviderError::Transient(_) | ProviderError::InvalidCredentials)) {
+        let failures:i64=tx.query_row("INSERT INTO enrichment_failures(job_id,failures) VALUES(?1,1)
+            ON CONFLICT(job_id) DO UPDATE SET failures=failures+1 RETURNING failures",[lease.id],|r|r.get(0))?;
+        if failures>=4 || matches!(result,Err(ProviderError::InvalidCredentials)){
+            let reason=if failures>=4 {"retry_exhausted"}else{"invalid_credentials"};
+            tx.execute("UPDATE enrichment_jobs SET status='blocked',lease_expiry=0,next_attempt_at=0,last_error=?2,updated_at=?3 WHERE job_id=?1",params![lease.id,reason,now])?;
+            tx.commit()?;
+            return Ok(true)
+        }
+    } else if matches!(result,Ok(_) | Err(ProviderError::NotFound)){
+        tx.execute("DELETE FROM enrichment_failures WHERE job_id=?",[lease.id])?;
+    }
     match result {
         Ok(candidates) => {
             let payload = serde_json::to_string(candidates)
@@ -525,6 +545,7 @@ pub(crate) fn finish_provider_album<T: serde::Serialize>(
         Err(error) => {
             let (kind, restriction) = match error {
                 ProviderError::RetryLater(d) => ("rate_limited", Some(*d)),
+                ProviderError::CircuitOpen(d) if d.as_secs()<=11 => ("pacing",Some(*d)),
                 ProviderError::CircuitOpen(d) => ("circuit_open", Some(*d)),
                 ProviderError::Transient(_) => ("transient", None),
                 ProviderError::InvalidCredentials => ("invalid_credentials", None),
