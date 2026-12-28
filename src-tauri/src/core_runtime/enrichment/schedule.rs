@@ -235,7 +235,7 @@ pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Res
 
 pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: impl Fn()->bool) -> Result<bool> {
     if !idle(){return Ok(false);}
-    const KEY: &str = "album_credit_repair_v6";
+    const KEY: &str = "album_credit_repair_v7";
     let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key) VALUES(?1)",[KEY])?;
     let (cursor,done):(String,Option<String>)=tx.query_row("SELECT cursor_track_id,completed_at FROM enrichment_migration_checkpoints WHERE migration_key=?1",[KEY],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -251,6 +251,7 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
             super::discovery::repair_roles(&tx,release,sig)?;
             super::listening::repair(&tx,release,sig)?;
             super::listening::recheck(&tx,release,sig)?;
+            if super::listening::audited_fields(&tx,release,sig)? {super::schema::reconcile_release_effective_credits(&tx,release)?;}
             let review:bool=tx.query_row("SELECT status='needs_review' AND proposal_json IS NOT NULL AND (vetoes_json='[]' OR (json_array_length(vetoes_json)=1 AND json_extract(vetoes_json,'$[0].code')='TRACK_COUNT_MISMATCH')) FROM enrichment_album_state WHERE release_id=?1",[release],|r|r.get(0))?;
             if review && super::schema::compute_release_raw_signature(&tx,release)?.as_ref()==Some(sig){
                 if super::reconciliation::finish(&tx,release,sig)? {continue}

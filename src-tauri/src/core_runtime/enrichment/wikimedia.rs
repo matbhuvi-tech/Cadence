@@ -387,7 +387,7 @@ pub(super) fn collect_credits(
                     .position(|s| {
                         matches!(
                             normalize_alnum_string(s).as_str(),
-                            "title" | "tracktitle" | "song" | "songs" | "songtitle"
+                            "songname" | "trackname" | "songtitles" | "title" | "tracktitle" | "song" | "songs" | "songtitle"
                         )
                     })
                     .or_else(|| {
@@ -407,7 +407,7 @@ pub(super) fn collect_credits(
                             | "performers"
                             | "artist"
                             | "artists"
-                            | "singersvocals"
+                            | "playbacksinger" | "playbacksingers" | "singername" | "singersvocals"
                     )
                 })?;
                 Some((idx, title, singer))
@@ -416,6 +416,16 @@ pub(super) fn collect_credits(
             continue;
         };
         let columns = table[header_idx].len();
+        let mut table_composer=composer.clone();
+        if let Some(col)=table[header_idx].iter().position(|h|matches!(normalize_alnum_string(h).as_str(),"music"|"composer"|"composers"|"musicby")){
+            let mut names=Vec::new();
+            let mut complete=true;
+            for row in table.iter().skip(header_idx+1).filter(|r|r.len()==columns && !r[singer_col].trim().is_empty()){
+                let Some(n)=super::discovery::song_composer(&row[col]) else {complete=false;break};
+                if !names.iter().any(|v:&String|v.eq_ignore_ascii_case(&n)){names.push(n)}
+            }
+            if complete && (2..=4).contains(&names.len()){table_composer=Some(names.join(", "));}
+        }
         let mut matched_titles = HashSet::new();
         let mut matched = Vec::new();
         let mut contextual_titles = HashSet::new();
@@ -430,7 +440,7 @@ pub(super) fn collect_credits(
             }
             let seconds = table[header_idx]
                 .iter()
-                .position(|s| matches!(normalize_alnum_string(s).as_str(), "length" | "duration"))
+                .position(|s| matches!(normalize_alnum_string(s).as_str(), "length" | "duration" | "time" | "lengthmmss"))
                 .and_then(|j| {
                     let (m, s) = row[j].split_once(':')?;
                     let (m, s) = (m.parse::<u32>().ok()?, s.parse::<u32>().ok()?);
@@ -448,6 +458,7 @@ pub(super) fn collect_credits(
                     if local_track.title.len() <= 256
                         && (super::soundtrack::alias(&local_track.title, title)
                             || title_matches(&local_track.title, title)
+                            || (seconds.is_some_and(|d| (d as f64-local_track.duration_secs).abs()<=3.) && local_track.title.len()>=7 && title.to_lowercase().starts_with(&local_track.title.to_lowercase()))
                             || (title.len().min(local_track.title.len()) >= 6
                                 && flexible_text_dist(&local_track.title, title) <= 0.28))
                     {
@@ -463,7 +474,7 @@ pub(super) fn collect_credits(
                     artist: artist.to_string(),
                     source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
                     release_year,
-                    composer: composer.clone(),
+                    composer: table_composer.clone(),
                 });
             }
             let matches: Vec<_> = local
@@ -485,7 +496,7 @@ pub(super) fn collect_credits(
                 artist: artist.to_string(),
                 source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
                 release_year,
-                composer: composer.clone(),
+                composer: table_composer.clone(),
             });
         }
         // Require two distinct tracks from the local release. A same-name film
@@ -717,6 +728,7 @@ impl WikimediaProvider {
                     for row in &mut rows {row.discovery=Some(via.into());}
                     // Never combine language variants or revisions. Require source-backed
                     // film evidence and let reconciliation enforce the stronger majority rule.
+                    if rows.is_empty() { eprintln!("[film] revision={revision} no unique soundtrack table with two matching tracks"); } else if rows.iter().any(|r| !r.film_evidence) { eprintln!("[film] revision={revision} missing Tamil film evidence"); }
                     if !rows.is_empty() && rows.iter().all(|r| r.film_evidence) {
                         credits = rows;
                         break;
@@ -741,7 +753,7 @@ impl WikimediaProvider {
             if !credits.is_empty() || !film_lookup {
                 break;
             }
-            if searched.len() >= 3 && searched.len() < 5 && seen.len() < 5 && fallback.is_empty() {
+            if searched.len() >= 2 && searched.len() < 5 && seen.len() < 5 && fallback.is_empty() {
                 if !self.gates.provider_work_current() {
                     return Err(ProviderError::Cancelled);
                 }
@@ -903,6 +915,13 @@ mod tests {
         assert!(collect_credits(&album(), &blank, 99, &|| true)
             .unwrap()
             .is_empty());
+    }
+    #[test]
+    fn playback_headers_and_multiple_music_credits(){
+        let html=TABLE.replace("Singer(s)","Playback singers").replace("Lyrics","Music").replacen("Vairamuthu","First Composer",1).replace("Vairamuthu","Second Composer");
+        let rows=collect_credits(&album(),&html,99,&||true).unwrap();
+        assert_eq!(rows[0].composer.as_deref(),Some("First Composer, Second Composer"));
+        assert_eq!(rows[0].artist,"Minmini");
     }
     #[test]
     fn wikimedia_explicit_credits_keep_revision_and_ignore_lyricists() {

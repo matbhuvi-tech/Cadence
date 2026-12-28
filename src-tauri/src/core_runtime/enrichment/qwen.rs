@@ -72,7 +72,7 @@ impl MetadataProvider for QwenProvider {
         Box::pin(async move {
             // Legacy reviewers only return an index, which cannot become a spelling.
             let title=super::discovery::base(&album.title);
-            let payload=json!({"mode":"film_spellings","releaseId":album.release_id,"album":title,"year":album.year,
+            let payload=json!({"mode":"film_spellings","releaseId":album.release_id,"album":title,"year":album.year,"composer":album.artist,
                 "albumTracks":album.tracks.iter().take(5).map(|t|t.title.chars().take(80).collect::<String>()).collect::<Vec<_>>(),
                 "rows":[{"index":0,"title":title,"artist":""}]});
             let reply=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&payload,cancel).await?;

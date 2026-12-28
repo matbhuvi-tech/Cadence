@@ -529,7 +529,7 @@ class AddonManager:
             {
                 "id": "searxng",
                 "title": "SearXNG soundtrack search",
-                "description": "Find Wikipedia film titles for Qwen. Sends album search terms to external search engines when local discovery fails.",
+                "description": "Find Wikipedia film titles for Qwen. Sends album, song title and composer search terms to external search engines when local discovery fails.",
                 "size_hint": "Docker image",
                 "installed": search in ("Installed", "Stopped"),
                 "search_state": search,

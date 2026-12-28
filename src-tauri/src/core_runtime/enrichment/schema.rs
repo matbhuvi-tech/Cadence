@@ -351,6 +351,19 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             unknown_until INTEGER NOT NULL,
             dispatched INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS enrichment_album_transitions(
+            id INTEGER PRIMARY KEY,release_id TEXT NOT NULL,previous_status TEXT,status TEXT,
+            provider TEXT,reason TEXT,changed_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TRIGGER IF NOT EXISTS enrichment_transition_v7 AFTER UPDATE OF status ON enrichment_album_state
+        WHEN OLD.status<>NEW.status BEGIN
+            INSERT INTO enrichment_album_transitions(release_id,previous_status,status,provider,reason)
+            VALUES(NEW.release_id,OLD.status,NEW.status,NEW.provider,
+              CASE WHEN NEW.status='auto_applied' AND json_valid(NEW.proposal_json) AND json_extract(NEW.proposal_json,'$.reconciled')=1 THEN 'reconciled'
+               ELSE COALESCE(NEW.last_error,NULLIF(NEW.vetoes_json,'[]'),
+                  CASE WHEN json_valid(NEW.proposal_json) THEN (SELECT group_concat(DISTINCT json_extract(value,'$.reviewReason')) FROM json_each(NEW.proposal_json,'$.tracks')) END,
+                  'status_change') END);
+            DELETE FROM enrichment_album_transitions WHERE id<=last_insert_rowid()-10000;
+        END;
         CREATE TABLE IF NOT EXISTS enrichment_gemini_audit (
             id INTEGER PRIMARY KEY, release_id TEXT NOT NULL, dispatched_at INTEGER NOT NULL,
             model TEXT NOT NULL, result TEXT NOT NULL, usage_json TEXT, searches INTEGER,

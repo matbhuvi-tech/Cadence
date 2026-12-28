@@ -92,6 +92,9 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
 
 class SearchAttributionTests(unittest.TestCase):
     def test_only_observed_titles_are_attributed(self):
-        from credit_review import FilmHints, search_query
+        from credit_review import FilmHints, search_query, track_query
+        self.assertEqual(track_query({"albumTracks":["Track 12","Kothu Parotta","Orey Kannil"],
+                                      "composer":"Vidyasagar"}), "Kothu Parotta Orey Kannil Vidyasagar")
+        self.assertEqual(track_query({"albumTracks":["C:/private/file","Unknown"]}), "")
         self.assertEqual(FilmHints(["Ratchagan", "Other"], ["RATCHAGAN"]).search_matches, ["Ratchagan"])
         self.assertEqual(search_query("Film !"), "Film Tamil film soundtrack site:en.wikipedia.org")

@@ -13,10 +13,37 @@ fn same(a: &str, b: &str) -> bool {
 fn album_same(a: &str, b: &str, live: bool) -> bool {
     same(a, b) || live && b.strip_suffix(" (Live)").is_some_and(|s| same(a, s))
 }
+fn existing_roles(artist: &str, candidate: &str, composer: &str) -> bool {
+    if is_missing_track_artist(artist)
+        || is_missing_track_artist(composer)
+        || composer.contains([',', '&'])
+    {
+        return false;
+    }
+    let same = super::soundtrack::equivalent_credit;
+    let mut parts = candidate
+        .split([',', '&', ';'])
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    if parts.iter().filter(|n| same(n, composer)).count() != 1
+        || artist.split([',', '&', ';']).any(|n| same(n, composer))
+    {
+        return false;
+    }
+    parts.retain(|n| !same(n, composer));
+    same(artist, &parts.join(","))
+}
 fn compatible(t: &TrackProposal, title: &str, artist: &str, wiki: bool, verified: bool) -> bool {
     if t.review_reason.is_some()
         && !(verified
-            && t.review_reason.as_deref() == Some("soundtrack_composer_as_track_artist_suspect"))
+            && matches!(
+                t.review_reason.as_deref(),
+                Some(
+                    "soundtrack_composer_as_track_artist_suspect"
+                        | "unverified_performer_roles"
+                        | "soundtrack_credit_conflict"
+                )
+            ))
     {
         return false;
     }
@@ -45,6 +72,10 @@ fn compatible(t: &TrackProposal, title: &str, artist: &str, wiki: bool, verified
         .all(|f| match f.as_str() {
             "track_artist" => {
                 verified
+                    || super::soundtrack::equivalent_credit(
+                        artist,
+                        t.proposed_artist.as_deref().unwrap_or(&t.candidate_artist),
+                    )
                     || same(
                         artist,
                         t.proposed_artist.as_deref().unwrap_or(&t.candidate_artist),
@@ -107,10 +138,14 @@ pub(super) fn finish(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
         || super::soundtrack::eligible(&a)
         || has_soundtrack_title_cue(album)
         || p.album.as_deref().is_some_and(has_soundtrack_title_cue);
+    let composer = get("composer").unwrap_or("");
+    let aa = get("album_artist").unwrap_or(&a.artist);
+    let confirmed =
+        super::soundtrack::equivalent_credit(aa, composer) && !is_missing_track_artist(aa);
     if film
-        && (!wiki
-            || p.year.is_none() && a.year.is_none()
-            || p.composer.is_none() && !a.has_composer)
+        && ((!wiki && !(confirmed && p.provider == "apple_music" && veto == "[]"))
+            || p.year.is_none() && a.year.is_none() && get("year").is_none()
+            || p.composer.is_none() && !a.has_composer && composer.is_empty())
     {
         return Ok(false);
     }
@@ -136,6 +171,7 @@ pub(super) fn finish(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
                 .album
                 .as_deref()
                 .is_some_and(|v| album_same(album, v, live)),
+            "album_artist" if wiki && confirmed && p.album_artist.is_none() => true,
             "album_artist" => p
                 .album_artist
                 .as_deref()
@@ -176,13 +212,20 @@ pub(super) fn finish(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
             return Ok(false);
         }
         if let Some(tp) = p.tracks.iter_mut().find(|u| u.local_track_id == t.track_id) {
-            if !compatible(tp, &title, &artist, wiki, verified) {
+            let preserved = !wiki && film && confirmed && existing_roles(&artist,&tp.candidate_artist,composer);
+            if !compatible(tp, &title, &artist, wiki, verified || preserved) {
                 return Ok(false);
             }
+            if preserved {tp.proposed_artist=None;tp.auto_apply_fields.retain(|f| f!="track_artist");}
             tp.review_fields.clear();
             tp.review_reason = None;
             matched += 1;
-        } else if !verified || !wiki {
+        } else if !wiki || !verified && !(p.tracks.len()*2>a.tracks.len()
+            && !super::soundtrack::ambiguous(&a,t) && !a.placeholder_title_track_ids.contains(&t.track_id)
+            && !super::soundtrack::equivalent_credit(&artist,aa)
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE id=?1 AND title=?2 AND artist_credit=?3 AND length(trim(?3))>=3 AND NOT EXISTS (SELECT 1 FROM enrichment_track_state WHERE track_id=?1 AND reason_code IN ('duplicate_title_on_release','unverified_performer_roles')))",params![t.track_id,title,artist],|r|r.get::<_,bool>(0))?
+            && !is_va_artist(&artist) && !composer.is_empty() && !artist.split([',','&']).any(|n|super::soundtrack::equivalent_credit(n,composer))
+            && !super::soundtrack::equivalent_credit(&artist,composer)) {
             return Ok(false);
         }
     }
@@ -195,4 +238,34 @@ pub(super) fn finish(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
     doc["reconciled"] = serde_json::json!(true);
     super::schema::mark_curate_queue_projection_stale(tx, id)?;
     Ok(tx.execute("UPDATE enrichment_album_state SET status='auto_applied',vetoes_json='[]',proposal_json=?2,next_retry_at=0,last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE release_id=?1 AND status='needs_review' AND vetoes_json=?3",params![id,doc.to_string(),veto])?==1)
+}
+
+#[test]
+fn preserve_existing_duet_only_with_exact_roles() {
+    assert!(existing_roles(
+        "Singer One & Singer Two",
+        "Composer, Singer Two, Singer One",
+        "Composer"
+    ));
+    assert!(!existing_roles(
+        "Singer One",
+        "Composer, Singer Two, Singer One",
+        "Composer"
+    ));
+    assert!(!existing_roles(
+        "Composer",
+        "Composer, Singer Two",
+        "Composer"
+    ));
+}
+
+#[test]
+fn transition_audit_retains_prior_state_and_reason() -> Result<()> {
+    let c = rusqlite::Connection::open_in_memory()?;
+    super::schema::ensure_schema(&c)?;
+    c.execute_batch(r#"INSERT INTO enrichment_album_state(release_id,status) VALUES('one','auto_applied');
+ UPDATE enrichment_album_state SET status='needs_review',proposal_json='{"tracks":[{"reviewReason":"duplicate_title_on_release"}]}';
+ UPDATE enrichment_album_state SET status='needs_review';"#)?;
+    assert_eq!(c.query_row("SELECT count(*) FROM enrichment_album_transitions WHERE previous_status='auto_applied' AND reason='duplicate_title_on_release'",[],|r|r.get::<_,i64>(0))?,1);
+    Ok(())
 }

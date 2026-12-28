@@ -272,7 +272,11 @@ fn credit_for_song<'a>(
 pub(super) fn equivalent_credit(a: &str, b: &str) -> bool {
     let parts = |s: &str| {
         s.split([',', '&', ';'])
-            .map(title_key)
+            .map(|v| match title_key(v).as_str() {
+                "spbala" | "spb" | "spbalasubramaniam" => title_key("S. P. Balasubrahmanyam"),
+                "vaanijayaram" | "vanijayaram" => title_key("Vani Jairam"),
+                _ => title_key(v),
+            })
             .filter(|k| !k.is_empty())
             .collect::<Vec<_>>()
     };
@@ -727,7 +731,13 @@ fn film_plan(
         }
     }
     if let Some(composer) = rows[0].composer.as_ref() {
-        if !a.has_composer {
+        if !a.has_composer
+            || composer.contains([',', '&'])
+                && composer
+                    .split([',', '&'])
+                    .any(|n| equivalent_credit(n, &a.artist))
+                && anchors == a.tracks.len()
+        {
             result.composer = Some(composer.clone());
             set("composer");
         }
@@ -838,6 +848,29 @@ fn timed_roles(a: &LocalAlbum, rows: &[SoundtrackCredit], eval: &mut MatchEvalua
 
 // Qwen may associate existing rows. Never use model-generated credits or
 // change recording identity based on an index alone.
+fn timed_table(a: &LocalAlbum, rows: &[SoundtrackCredit]) -> bool {
+    let n = a
+        .tracks
+        .iter()
+        .filter(|t| {
+            !ambiguous(a, t)
+                && rows
+                    .iter()
+                    .filter(|r| {
+                        r.track_id.is_empty()
+                            && r.film_evidence
+                            && r.seconds
+                                .is_some_and(|d| d > 0 && (d as f64 - t.duration_secs).abs() <= 3.)
+                            && version(&t.title) == version(&r.title)
+                            && alignment_alias(&t.title, &r.title)
+                    })
+                    .count()
+                    == 1
+        })
+        .count();
+    n >= 2 && n * 2 > a.tracks.len()
+}
+
 pub(super) fn alignment_input(
     a: &LocalAlbum,
     candidates: &[CandidateAlbum],
@@ -872,7 +905,7 @@ pub(super) fn alignment_input(
         .flat_map(|c| c.tracks.iter().map(|t| &t.title))
         .take(48)
         .collect();
-    if apple.is_empty() {
+    if apple.is_empty() && !timed_table(a, rows) {
         return None;
     }
     let body = serde_json::json!({"mode":"album_alignment","album":a.title,"apple":apple,
@@ -924,24 +957,30 @@ pub(super) fn aligned(
             || rows
                 .iter()
                 .any(|r| r.track_id == t.track_id && !equivalent_credit(&r.artist, &row.artist))
-            || !candidates.iter().any(|c| {
-                c.provider == "apple_music"
-                    && !c.is_va
-                    && !has_conflicting_language_marker(&c.album,"Tamil")
-                    && title_key(&stem(&c.album)) == title_key(&super::discovery::base(&a.title))
-                    && c.tracks
-                        .iter()
-                        .filter(|v| alias(&v.title, &row.title))
-                        .count()
-                        == 1
-                    && c.tracks.iter().any(|v| {
-                        alias(&v.title, &row.title)
-                            && alias(&v.title, &t.title)
-                            && version(&v.title) == version(&t.title)
-                            && v.duration_secs
-                                .is_some_and(|d| (t.duration_secs - d).abs() <= 3.0)
-                    })
-            })
+            || !(row.film_evidence
+                && row
+                    .seconds
+                    .is_some_and(|d| d > 0 && (d as f64 - t.duration_secs).abs() <= 3.)
+                && timed_table(a, rows))
+                && !candidates.iter().any(|c| {
+                    c.provider == "apple_music"
+                        && !c.is_va
+                        && !has_conflicting_language_marker(&c.album, "Tamil")
+                        && title_key(&stem(&c.album))
+                            == title_key(&super::discovery::base(&a.title))
+                        && c.tracks
+                            .iter()
+                            .filter(|v| alias(&v.title, &row.title))
+                            .count()
+                            == 1
+                        && c.tracks.iter().any(|v| {
+                            alias(&v.title, &row.title)
+                                && alias(&v.title, &t.title)
+                                && version(&v.title) == version(&t.title)
+                                && v.duration_secs
+                                    .is_some_and(|d| (t.duration_secs - d).abs() <= 3.0)
+                        })
+                })
         {
             continue;
         }
@@ -989,7 +1028,7 @@ pub(super) fn supplement(
         let Some(t) = a.tracks.iter().find(|t| t.track_id == row.track_id) else {
             continue;
         };
-        if (!is_missing_track_artist(&t.artist) && !equivalent_credit(&t.artist,&row.artist))
+        if (!is_missing_track_artist(&t.artist) && !equivalent_credit(&t.artist, &row.artist))
             || t.locked_fields.contains("track_artist")
             || ambiguous(a, t)
         {
@@ -1629,7 +1668,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, t)| SoundtrackCredit {
-                discovery:None,
+                discovery: None,
                 film_evidence: false,
                 seconds: None,
                 track_id: t.track_id.clone(),
@@ -1645,6 +1684,41 @@ mod tests {
         let mut e = evaluate_album_candidates(a, &[]);
         reconcile(a, ed, rows, &mut e);
         e
+    }
+    #[test]
+    fn timed_alignment_without_apple_and_paid_threshold() {
+        let mut a = film();
+        let mut rows = table(&a);
+        for r in &mut rows {
+            r.film_evidence = true;
+            r.track_id.clear();
+            r.seconds = Some(240);
+        }
+        assert!(alignment_input(&a, &[], &rows).is_some());
+        assert!(aligned(&a, &[], &rows, &[Some(0), None, None]).is_some());
+        rows[0].seconds = Some(210);
+        assert!(aligned(&a, &[], &rows, &[Some(0), None, None]).is_none());
+        let mut e = evaluate_album_candidates(&a, &[]);
+        e.vetoes.clear();
+        e.outcome = MatchOutcome::NeedsReview;
+        a.tracks[0].artist = "Singer".into();
+        assert_eq!(super::super::grounded::gaps(&a, &e).len(), 2);
+        a.tracks[1].artist = "Singer".into();
+        assert!(super::super::grounded::gaps(&a, &e).is_empty());
+        e.proposal = Some(AlbumProposal {
+            tracks: a
+                .tracks
+                .iter()
+                .map(|t| TrackProposal {
+                    local_track_id: t.track_id.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(super::super::grounded::gaps(&a, &e).len(), 1);
+        a.is_compilation = true;
+        assert!(super::super::grounded::gaps(&a, &e).is_empty());
     }
     #[test]
     fn alignment_needs_independent_edition_and_preserves_locks() {

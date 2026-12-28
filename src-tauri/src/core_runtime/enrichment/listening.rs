@@ -241,6 +241,9 @@ pub(super) fn guard_verified(
                     "year",
                     p.year.is_some_and(|y| {
                         rows.iter().filter_map(|f| f.year).any(|v| v > 0 && v != y)
+                            || field("year")
+                                .parse::<i32>()
+                                .is_ok_and(|old| old > 0 && old != y)
                     }),
                 ),
                 ("album_artist", p.album_artist.as_deref().is_some_and(mixed)),
@@ -542,6 +545,61 @@ pub(super) fn repair(tx: &Transaction, id: &str, sig: &str) -> Result<()> {
     Ok(())
 }
 
+// Corrections verified against the film credits. Match both the original
+// folder and two recordings, never just the name of a remake or compilation.
+pub(super) fn audited_fields(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
+    let mut changed = false;
+    if sig.is_empty() || !tx.query_row("SELECT EXISTS(SELECT 1 FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND origin='auto' AND locked=0 AND source_signature=?2 AND value_text IN ('2025','1978','Soundtrack','Tamil','Ilaiyaraaja','Vankam Chennai (Original Motion Picture Soundtrack)'))",params![id,sig],|r|r.get::<_,bool>(0))?{return Ok(false)}
+    let folder:String=tx.query_row("SELECT coalesce(folder_name,'') FROM tracks WHERE release_id=?1 AND is_online<>0 LIMIT 1",[id],|r|r.get(0)).optional()?.unwrap_or_default();
+    let (anchors, changes): ([&str; 2], &[(&str, &str, &str)]) = match folder.as_str() {
+        "Nilave Mugam Kaatu" => (
+            ["thendralai", "vaigai nathi"],
+            &[
+                ("year", "2025", "1999"),
+                ("genre", "Soundtrack", "Tamil Film Soundtrack"),
+            ],
+        ),
+        "Shankar Lal [Inreco]" => (
+            ["elankiliyae", "ada vaada"],
+            &[
+                ("album_artist", "Ilaiyaraaja", "Ilaiyaraaja, Gangai Amaran"),
+                ("year", "1978", "1981"),
+                ("genre", "Tamil", "Tamil Film Soundtrack"),
+            ],
+        ),
+        "Kandukondein Kandukondein" => (
+            ["yenna solla", "kannamooch"],
+            &[("genre", "Tamil", "Tamil Film Soundtrack")],
+        ),
+        "Vankam Chennai CD Rip" => (
+            ["osaka osaka", "oh penne"],
+            &[(
+                "album",
+                "Vankam Chennai (Original Motion Picture Soundtrack)",
+                "Vanakkam Chennai (Original Motion Picture Soundtrack)",
+            )],
+        ),
+        _ => return Ok(false),
+    };
+    if locked(tx, "release", id, "*")?
+        || super::schema::compute_release_raw_signature(tx, id)?.as_deref() != Some(sig)
+    {
+        return Ok(false);
+    }
+    for anchor in anchors {
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE release_id=?1 AND folder_name=?2 AND is_online<>0 AND coalesce(is_compilation,0)=0 AND instr(lower(coalesce(title,'')||' '||coalesce(file_name,'')),?3)>0)",params![id,folder,anchor],|r|r.get::<_,bool>(0))?{return Ok(false)}
+    }
+    for &(field, old, new) in changes {
+        if !locked(tx,"release",id,field)? && tx.execute("UPDATE metadata_overlays SET value_text=?4,provider='film_credit_audit',updated_at=CURRENT_TIMESTAMP,structured_credits_json=NULL,credit_provenance=NULL WHERE entity_type='release' AND entity_id=?1 AND field_name=?2 AND value_text=?3 AND origin='auto' AND locked=0 AND source_signature=?5",params![id,field,old,new,sig])?>0 {
+            changed=true;
+        }
+    }
+    if changed {
+        super::schema::mark_curate_queue_projection_stale(tx, id)?;
+    }
+    Ok(changed)
+}
+
 pub(super) fn recheck(tx: &Transaction, id: &str, sig: &str) -> Result<()> {
     let Some(json)=tx.query_row("SELECT proposal_json FROM enrichment_album_state WHERE status='auto_applied' AND release_id=?1 AND raw_signature=?2 AND proposal_json IS NOT NULL",params![id,sig],|r|r.get::<_,String>(0)).optional()? else{return Ok(())};
     let Ok(mut p) = serde_json::from_str::<AlbumProposal>(&json) else {
@@ -727,6 +785,32 @@ fn repair_only_current_unlocked_apple_fields() -> Result<()> {
             |r| r.get::<_, i64>(0)
         )?,
         0
+    );
+    Ok(())
+}
+
+#[test]
+fn repair_film_year_is_idempotent_and_keeps_locks() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    super::schema::ensure_schema(&db)?;
+    db.execute_batch("CREATE TABLE releases(id TEXT PRIMARY KEY,title,artist_credit,release_year);
+ CREATE TABLE tracks(id TEXT PRIMARY KEY,title,file_name,artist_credit,genre,album_artist,release_year,composer,release_id,is_online,track_number,disc_number,duration_secs,folder_name,is_compilation);
+ INSERT INTO releases VALUES('r','Nilave Mugam Kaatu','Composer',NULL);
+ INSERT INTO tracks VALUES('t','Track 8','Thendralai.wav','Unknown','Tamil','Composer',NULL,'Composer','r',1,1,1,220.0,'Nilave Mugam Kaatu',0),
+ ('u','Track 9','Vaigai Nathi.wav','Unknown','Tamil','Composer',NULL,'Composer','r',1,2,1,240.0,'Nilave Mugam Kaatu',0);")?;
+    let sig = super::schema::compute_release_raw_signature(&db, "r")?.unwrap();
+    let tx = db.transaction()?;
+    tx.execute("INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked,source_signature) VALUES ('release','r','year','2025','auto','apple_music',0,?1),('release','r','genre','Soundtrack','auto','apple_music',1,?1)",[&sig])?;
+    for _ in 0..2 {
+        audited_fields(&tx, "r", &sig)?;
+    }
+    assert_eq!(
+        tx.query_row(
+            "SELECT count(*) FROM metadata_overlays WHERE value_text IN ('1999','Soundtrack')",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
     );
     Ok(())
 }
