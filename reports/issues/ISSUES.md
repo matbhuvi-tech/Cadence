@@ -858,3 +858,7 @@ The 49 Flash-Lite requests lacked search sources. Submit background research thr
 ## #110 — Enrichment queue starvation and terminal investigations
 
 Legacy Gemini jobs repeatedly woke the same albums while others inherited unrelated MusicBrainz deadlines. Migrate eligible work, preserve paid responses, distinguish blocked providers, and verify unique untimed singer evidence using the saved 49-case replay.
+
+## #111 — Optional provider waits and enrichment flow counts
+
+MusicBrainz delays kept independent album proposals open. Reconsider pending parents once, preserve provider limits through handoff, and distinguish saved evidence, live album evaluation and outstanding provider requests. Verify cycle completion and Batch activity after deployment.

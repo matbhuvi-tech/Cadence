@@ -6502,6 +6502,14 @@ fn continuous_review_album_visible_during_quick_and_deep_handoff_preserves_retry
     let parent_due:i64=conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get(0)).unwrap();
     assert!(parent_due<mb_due);
     assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,String>(0)).unwrap(),"pending");
+    // Wikipedia recovers while MusicBrainz remains closed to new requests.
+    conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE strategy IN ('album_lookup','film_soundtrack')",[]).unwrap();
+    let next=super::schedule::claim_deep_album(&mut conn,epoch_secs()).unwrap().unwrap();
+    rt.block_on(super::worker::process_text_enrichment_album_inner(&mut conn,"r",&providers,&gate,None,Some(&next)));
+    assert_eq!(mb.0.load(Ordering::SeqCst),1);
+    assert_eq!(wiki.0.load(Ordering::SeqCst),2);
+    assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,String>(0)).unwrap(),"completed");
+    assert_eq!(conn.query_row("SELECT count(*) FROM enrichment_cycles WHERE release_id='r'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
 }
 #[test]

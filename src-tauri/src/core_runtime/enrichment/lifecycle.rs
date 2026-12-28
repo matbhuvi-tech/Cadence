@@ -28,6 +28,24 @@ pub(super) fn advance(
         return Ok(0);
     }
     let tx = db.transaction()?;
+    // One-time reconsideration of parents parked behind optional lookups.
+    // Preserve child deadlines, existing leases, FIFO order and paid requests.
+    let mut reconsidered = 0;
+    if tx.execute(
+        "INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key,completed_at)
+        VALUES('independent_album_research_v1',CURRENT_TIMESTAMP)",
+        [],
+    )? == 1
+    {
+        reconsidered=tx.execute("UPDATE enrichment_jobs AS d SET next_attempt_at=?1
+          WHERE d.strategy='album_lookup' AND d.status='pending' AND d.next_attempt_at>?1
+          AND EXISTS(SELECT 1 FROM enrichment_album_state a WHERE a.release_id=d.release_id
+            AND a.raw_signature=d.evidence_signature AND a.status IN ('pending','needs_review','no_match'))
+          AND EXISTS(SELECT 1 FROM enrichment_jobs m WHERE m.release_id=d.release_id AND m.pass='deep'
+            AND m.strategy='provider_album_lookup' AND m.provider='musicbrainz' AND m.status='pending')
+          AND NOT EXISTS(SELECT 1 FROM enrichment_batches b WHERE b.release_id=d.release_id
+            AND b.state IN ('queued','running','sending'))",[now])?;
+    }
     let rows = {
         let mut q=tx.prepare("SELECT j.job_id,j.release_id,a.raw_signature FROM enrichment_jobs j
           LEFT JOIN enrichment_album_state a ON a.release_id=j.release_id AND a.status IN ('pending','needs_review','no_match')
@@ -70,7 +88,7 @@ pub(super) fn advance(
         return Ok(0);
     }
     tx.commit()?;
-    Ok(rows.len() + reopened)
+    Ok(rows.len() + reopened + reconsidered)
 }
 
 #[test]
@@ -127,5 +145,27 @@ fn provider_failures_park_without_blocking_siblings() -> Result<()> {
         claim_provider_album(&mut db, "r", "musicbrainz", "deep", "raw", 10000)?,
         Ready(_)
     ));
+    Ok(())
+}
+
+#[test]
+fn optional_recovery_preserves_provider_deadline() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    super::schema::ensure_schema(&db)?;
+    db.execute_batch("INSERT INTO enrichment_album_state(release_id,status,raw_signature) VALUES('r','needs_review','raw');
+        INSERT INTO enrichment_jobs(release_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at)
+        VALUES('r','album_metadata','deep','album_lookup','',10,'pending',999,'raw',1,0),
+        ('r','album_metadata','deep','provider_album_lookup','musicbrainz',10,'pending',999,'raw:0:auto',1,0);")?;
+    assert_eq!(advance(&mut db, 10, "", || true)?, 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        999
+    );
+    assert!(super::schedule::claim_deep_album(&mut db, 10)?.is_some());
+    assert_eq!(advance(&mut db, 11, "", || true)?, 0);
     Ok(())
 }

@@ -88,6 +88,9 @@ export type EngineArtworkFetchFn = (
 ) => Promise<EngineArtworkFetchResult>
 
 export interface EnrichmentFlow {
+  evaluation?: { active: number; due: number; batch: number; musicbrainzOnly: number; other: number }
+  evidenceAlbums?: number
+  waits?: Array<{ provider: string; albums: number; reason: string; due: number; next: number | null }>
   blocked?: number
   retryDue: number
   albums: { pending: number; completed: number; review: number }

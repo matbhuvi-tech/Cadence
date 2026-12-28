@@ -27,7 +27,7 @@ export function QueueMap({ flow }: { flow: EnrichmentFlow }) {
       <rect x={x-w/2} y={y-11} width={w} height={22} rx={7} fill="#181e24" stroke={n?'#475562':'#303942'}/>
       <text x={x} y={y+4} fontSize={12} fill={n?'#f3f5f7':'#9ca9b5'}>{caption}</text></g>
   }
-  return <svg viewBox="0 0 1080 780" className="w-full min-w-[930px]" textAnchor="middle" role="group" aria-label="Enrichment queue sizes">
+  return <><svg viewBox="0 0 1080 780" className="w-full min-w-[930px]" textAnchor="middle" role="group" aria-label="Enrichment queue sizes">
     <defs><marker id="flow-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0 L6 3 L0 6" stroke="#9eacb9" fill="none"/></marker></defs>
     {box(465,4,'SQLite durable work queue',246)}
     {edge('M465 42 V86',465,63,albums.pending+due+batch.queued,'entries')}
@@ -52,16 +52,20 @@ export function QueueMap({ flow }: { flow: EnrichmentFlow }) {
       return <g key={id}>
         {edge('M465 342 V360 H'+x+' V422',x,390,id==='gemini'?batch.running:count,id==='gemini'?'in batch':'open')}
         {box(x,424,name,143)}
-        {edge('M'+x+' 462 V514 H'+(405+i*24)+' V536',x,488,id==='gemini'?batch.ready:ready,'results')}
+        {edge('M'+x+' 462 V514 H'+(405+i*24)+' V536',x,488,ready+(id==='gemini'?batch.ready:0),'saved')}
       </g>
     })}
     {box(465,538,'Evidence store',188)}
+    <g textAnchor="start" fontSize={13} fill="#b5c4d2">
+      <text x={578} y={553}>{evidence.toLocaleString()} saved results</text>
+      {flow.evidenceAlbums!==undefined&&<text x={578} y={573}>{flow.evidenceAlbums.toLocaleString()} distinct albums</text>}
+    </g>
     <g fontSize={13} fill="#b5c4d2" textAnchor="start">
       <text x={18} y={566} fill="#e6c361" fontWeight={600}>Deep album jobs</text>
       <text x={18} y={590}>{due.toLocaleString()} due · {sum(j=>j.kind==='deep' && j.phase==='leased').toLocaleString()} leased</text>
       <text x={18} y={612}>{sum(j=>j.kind==='deep' && j.phase==='delayed').toLocaleString()} waiting for their retry time</text>
     </g>
-    {edge('M465 576 V622',465,598,evidence,'results')}
+    {edge('M465 576 V622',465,598,flow.evaluation?.due ?? due,'due for evaluation')}
     {box(465,624,'Final reconciliation',210)}
     {edge('M420 662 V676 H298 V732',298,701,albums.completed,'auto-applied')}
     {edge('M510 662 V676 H632 V732',632,701,albums.review,'albums')}
@@ -71,6 +75,30 @@ export function QueueMap({ flow }: { flow: EnrichmentFlow }) {
     {batch.failed!==undefined&&<text x={975} y={644} fill="#e2bc81" fontSize={12}>{batch.failed.toLocaleString()} failed batch requests</text>}
     <text x={975} y={594} fill="#d6bf90" fontSize={12}>{legacy.toLocaleString()} legacy Gemini jobs</text>
   </svg>
+  {flow.evaluation && <section className="mt-4 border-t border-white/10 pt-4">
+    <h2 className="font-semibold">Deep research by album</h2>
+    <dl className="mt-3 grid grid-cols-5 gap-3 text-sm text-[#B7BEC6]">
+      {Object.entries({'Evaluating':flow.evaluation.active,'Due for evaluation':flow.evaluation.due,
+        'Waiting for Batch':flow.evaluation.batch,'Only MusicBrainz pending':flow.evaluation.musicbrainzOnly,
+        'Other delays':flow.evaluation.other}).map(([label,value])=><div key={label}>
+          <dt>{label}</dt><dd className="text-lg font-semibold text-white">{value.toLocaleString()}</dd>
+        </div>)}
+    </dl>
+  </section>}
+  {flow.waits && <section className="mt-4 border-t border-white/10 pt-4">
+    <h2 className="font-semibold">Outstanding provider requests</h2>
+    <p className="my-2 text-xs text-[#B7BEC6]">Each row counts distinct albums, including track requests. Albums can appear under several providers. An optional lookup can remain open while an album is evaluated.</p>
+    {flow.waits.length===0 ? <p>No pending provider requests.</p> :
+    <table className="w-full text-left text-sm">
+      <thead className="text-[#d6bf90]"><tr>{['Provider','Albums','Due now','Reason','Next scheduled retry'].map(label=><th key={label} className="py-2 pr-4">{label}</th>)}</tr></thead>
+      <tbody>{flow.waits.map(w=><tr key={w.provider} className="border-t border-white/10">
+        <th scope="row" className="py-2 pr-4">{providers.find(([id])=>id===w.provider)?.[1] ?? w.provider}</th>
+        <td>{w.albums.toLocaleString()}</td><td>{w.due.toLocaleString()}</td>
+        <td className="pr-4">{w.reason.split(',').join(', ')}</td>
+        <td>{w.next===null?'—':new Date(w.next*1000).toLocaleString()}</td>
+      </tr>)}</tbody>
+    </table>}
+  </section>}</>
 }
 
 export function EnrichmentStatusPage({client,onBack,onClose}:{client:EngineClient;onBack:()=>void;onClose:()=>void}){
@@ -117,7 +145,7 @@ export function EnrichmentStatusPage({client,onBack,onClose}:{client:EngineClien
       </header>
       <div tabIndex={0} className="overflow-auto p-4">
         {snapshot&&<><QueueMap flow={snapshot.flow}/>
-          <p className="mt-3 border-t border-white/10 pt-3 text-xs leading-5 text-[#B7BEC6]">Counts show the current SQLite records at each step. One album can have multiple jobs. Due means the job timer has elapsed. Provider limits and parent album timers can still block it. Open requests are due or leased. Results are saved evidence awaiting processing. Legacy Gemini jobs are separate from Batch. Manual review excludes albums still waiting for deep research or retries. Blocked jobs and failed batch requests are technical failures.</p></>}
+          <p className="mt-3 border-t border-white/10 pt-3 text-xs leading-5 text-[#B7BEC6]">Counts show the current SQLite records at each step. One album can have multiple jobs. Due means the job timer has elapsed. Provider limits and parent album timers can still block it. Open requests are due or leased. Saved results include legacy Gemini evidence and ready Batch replies. Final reconciliation runs inside each deep evaluation. Due albums may still need research. Manual review excludes albums still waiting for deep research or retries. Blocked jobs and failed batch requests are technical failures.</p></>}
       </div>
     </section>
   </div>

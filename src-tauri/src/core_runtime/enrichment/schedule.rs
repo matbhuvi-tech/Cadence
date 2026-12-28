@@ -341,7 +341,7 @@ pub(crate) fn reap_orphan_provider_jobs(conn:&mut Connection,now:i64)->Result<us
     Ok(ids.len()+removed)
 }
 
-/// Wake at most one provider-deferred investigation per provider and idle
+/// Wake one investigation per call, up to eight circuit recoveries per idle
 /// iteration. Provider-wide restrictions are not independent job failures.
 /// A persisted deadline and the caller's live gate must both permit recovery;
 /// normal parent selection, leases, evidence validation and HTTP admission
@@ -369,7 +369,7 @@ pub(crate) fn wake_provider_recovery(
             AND d.status='pending'
         WHERE j.provider=?1 AND j.status='pending'
           AND j.strategy<>'grounded_lookup'
-          AND NOT EXISTS(SELECT 1 FROM enrichment_jobs w WHERE w.provider=j.provider AND w.last_error='recovered' AND w.status='pending' AND w.next_attempt_at=?2)
+          AND (SELECT count(*) FROM enrichment_jobs w WHERE w.provider=?1 AND w.last_error='recovered' AND w.status='pending' AND w.next_attempt_at=?2)<CASE WHEN j.last_error='circuit_open' THEN 8 ELSE 1 END
           AND j.last_error IN ('circuit_open','rate_limited')
           AND (j.next_attempt_at>?2 OR CASE WHEN j.field='track_artist' THEN t.next_retry_at
                  WHEN j.pass='deep' THEN d.next_attempt_at ELSE a.next_retry_at END >?2)
@@ -384,7 +384,7 @@ pub(crate) fn wake_provider_recovery(
                 AND a.status<>'user_locked'
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.id=j.track_id AND tr.is_online<>0))
             OR (j.field='album_metadata' AND j.strategy IN ('provider_album_lookup','album_alignment','film_soundtrack','grounded_lookup')
-                AND (a.status='pending' OR (a.status='needs_review' AND a.next_retry_at>0) OR (j.pass='deep' AND a.status='no_match'))
+                AND (a.status='pending' OR (a.status='needs_review' AND (a.next_retry_at>0 OR d.job_id IS NOT NULL)) OR (j.pass='deep' AND a.status='no_match'))
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.release_id=j.release_id AND tr.is_online<>0)
                 AND ((j.pass='deep' AND ?3 AND d.job_id IS NOT NULL)
                      OR (j.pass='quick' AND NOT EXISTS(

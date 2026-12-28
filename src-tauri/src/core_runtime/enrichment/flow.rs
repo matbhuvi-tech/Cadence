@@ -43,6 +43,59 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
     data["batch"]=tx.query_row("SELECT count(*) FILTER(WHERE state='queued'),
         count(*) FILTER(WHERE state IN ('sending','running')),count(*) FILTER(WHERE state='ready'), count(*) FILTER(WHERE state='failed')
         FROM enrichment_batches",[],|r|Ok(json!({"queued":r.get::<_,i64>(0)?,"running":r.get::<_,i64>(1)?,"ready":r.get::<_,i64>(2)?,"failed":r.get::<_,i64>(3)?})))?;
+    // One bucket per deep album. A due timer only authorizes evaluation.
+    data["evaluation"]=tx.query_row("WITH parents AS (
+        SELECT release_id, max(status='leased' AND lease_expiry>?1) active,
+          max((status='leased' AND lease_expiry<=?1) OR (status='pending' AND next_attempt_at<=?1)) due
+        FROM enrichment_jobs WHERE strategy='album_lookup' AND status IN ('pending','leased') GROUP BY release_id
+      ), buckets AS (
+        SELECT CASE WHEN active THEN 1 WHEN due THEN 2
+          WHEN EXISTS(SELECT 1 FROM enrichment_batches b WHERE b.release_id=p.release_id AND state IN ('queued','sending','running')) THEN 3
+          WHEN EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=p.release_id AND j.strategy='provider_album_lookup' AND j.provider='musicbrainz' AND j.status='pending')
+            AND NOT EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=p.release_id AND j.strategy IN ('provider_album_lookup','film_soundtrack','album_alignment') AND j.provider<>'musicbrainz' AND j.status IN ('pending','leased')) THEN 4
+          ELSE 5 END bucket FROM parents p)
+      SELECT count(*) FILTER(WHERE bucket=1),count(*) FILTER(WHERE bucket=2),count(*) FILTER(WHERE bucket=3),
+        count(*) FILTER(WHERE bucket=4),count(*) FILTER(WHERE bucket=5) FROM buckets",[now],|r|Ok(json!({
+          "active":r.get::<_,i64>(0)?,"due":r.get::<_,i64>(1)?,"batch":r.get::<_,i64>(2)?,
+          "musicbrainzOnly":r.get::<_,i64>(3)?,"other":r.get::<_,i64>(4)?
+      })))?;
+    data["evidenceAlbums"] = json!(tx.query_row(
+        "SELECT count(*) FROM (
+        SELECT release_id FROM enrichment_jobs j WHERE status='completed'
+          AND EXISTS(SELECT 1 FROM enrichment_job_evidence e WHERE e.job_id=j.job_id)
+        UNION SELECT release_id FROM enrichment_batches WHERE state='ready')",
+        [],
+        |r| r.get::<_, i64>(0)
+    )?);
+    {
+        // A single album can have several track requests and multiple reasons.
+        // Only expose known reason codes, never arbitrary provider messages.
+        let mut stmt=tx.prepare("WITH waits AS (
+          SELECT provider,release_id,
+            CASE WHEN status='blocked' THEN 'Blocked'
+                 WHEN last_error='circuit_open' THEN 'Circuit delay'
+                 WHEN last_error='rate_limited' THEN 'Rate limit'
+                 WHEN last_error='recovered' THEN 'Recovered'
+                 WHEN last_error IS NULL THEN 'Scheduled' ELSE 'Retry' END reason,
+            CASE WHEN status='pending' THEN next_attempt_at END due
+          FROM enrichment_jobs WHERE provider<>'' AND status IN ('pending','blocked')
+            AND strategy<>'grounded_lookup'
+          UNION ALL SELECT 'gemini', release_id, CASE WHEN state='queued' THEN 'Batch queued'
+            ELSE 'Batch submitted' END, NULL FROM enrichment_batches WHERE state IN ('queued','sending','running'))
+          SELECT provider,count(DISTINCT release_id),group_concat(DISTINCT reason),
+            count(DISTINCT CASE WHEN due<=?1 THEN release_id END),min(CASE WHEN due>?1 THEN due END)
+          FROM waits GROUP BY provider ORDER BY 2 DESC,1")?;
+        let waits = stmt
+            .query_map([now], |r| {
+                Ok(json!({
+                    "provider":r.get::<_,String>(0)?,"albums":r.get::<_,i64>(1)?,
+                    "reason":r.get::<_,String>(2)?,"due":r.get::<_,i64>(3)?,
+                    "next":r.get::<_,Option<i64>>(4)?
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        data["waits"] = json!(waits);
+    }
     tx.commit()?;
     Ok(data)
 }
@@ -54,7 +107,7 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     CREATE TABLE enrichment_job_evidence(job_id);
     CREATE TABLE tracks(release_id,is_online);
     CREATE TABLE enrichment_album_state(release_id,status,next_retry_at,proposal_json,last_error);
-    CREATE TABLE enrichment_batches(state);
+    CREATE TABLE enrichment_batches(state,release_id);
     INSERT INTO enrichment_jobs VALUES(1,'album_lookup','','deep','pending',0,50),
     (2,'grounded_lookup','gemini','deep','pending',0,200),(3,'film_soundtrack','wikimedia','deep','completed',0,0),
     (4,'film_soundtrack','wikimedia','deep','consumed',0,0);
@@ -64,9 +117,17 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     INSERT INTO enrichment_job_evidence VALUES(3),(4);
     INSERT INTO tracks VALUES(1,1),(1,1),(2,0);
     INSERT INTO enrichment_album_state VALUES(1,'needs_review',0,NULL,NULL),(2,'auto_applied',0,NULL,NULL);
-    INSERT INTO enrichment_batches VALUES('queued'),('ready'),('running'),('stale');").unwrap();
+    UPDATE enrichment_jobs SET release_id='r';
+    INSERT INTO enrichment_jobs(job_id,strategy,provider,pass,status,next_attempt_at,release_id,last_error)
+    VALUES(5,'recording_search','musicbrainz','deep','pending',201,'r','circuit_open'),
+          (6,'recording_search','musicbrainz','deep','pending',202,'r','rate_limited');
+    INSERT INTO enrichment_batches VALUES('queued','r'),('ready','r'),('running','r'),('stale','r');").unwrap();
     let result = snapshot(&db, 100).unwrap();
-    assert_eq!(result["jobs"].as_array().unwrap().len(), 3);
+    assert_eq!(result["jobs"].as_array().unwrap().len(), 4);
+    assert_eq!(result["evaluation"]["due"], 1);
+    assert_eq!(result["evidenceAlbums"], 1);
+    assert_eq!(result["waits"][1]["albums"], 1);
+    assert_eq!(result["waits"][1]["next"], 201);
     assert_eq!(result["retryDue"], json!(0));
     assert_eq!(result["jobs"][1]["phase"], "delayed");
     assert_eq!(

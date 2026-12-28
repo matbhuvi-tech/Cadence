@@ -1010,9 +1010,13 @@ fn run_worker_loop(
                     name => providers.iter().any(|p|p.name()==name),
                 };
                 if state.circuit == "open" || !configured { continue; }
-                if let Ok(woken)=super::schedule::wake_provider_recovery(
-                    &mut conn,&state.provider,epoch_secs(),true,||gate.is_idle_now(),
-                ) { did_work |= woken; }
+                let now=epoch_secs();
+                for _ in 0..8 {
+                    if !matches!(super::schedule::wake_provider_recovery(
+                        &mut conn,&state.provider,now,true,||gate.is_idle_now(),
+                    ),Ok(true)) {break;}
+                    did_work=true;
+                }
             }
             if !gate.is_idle_now() { continue; }
             // Step B: Text Metadata Enrichment (1 album per step)
@@ -1796,6 +1800,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     let mut all_candidates: Vec<CandidateAlbum> = Vec::new();
     let mut transient_error: Option<(String, Option<Duration>)> = None;
+    let mut mb_retry = None;
     let mut any_provider_succeeded = false;
 
     for provider in providers.iter().filter(|p| p.supports_album_lookup()) {
@@ -1824,6 +1829,18 @@ pub(super) async fn process_text_enrichment_album_inner(
             let Ok(seed)=super::schedule::deferred_album_seed(conn,release_id,provider.name(),&provider_signature) else {return false;};
             any_provider_succeeded |= !seed.is_empty();
             all_candidates.extend(seed);
+        }
+        // Keep optional lookup failures separate so they cannot hide a required retry.
+        if scheduled_pass.is_some() && provider.name()=="musicbrainz" {
+            match &result {
+                Err(ProviderError::RetryLater(d) | ProviderError::CircuitOpen(d)) => {
+                    mb_retry=Some(("MusicBrainz deferred".to_string(),Some(*d)));
+                    continue;
+                }
+                Err(ProviderError::Transient(msg)) => {mb_retry=Some((msg.clone(),None));continue;}
+                Err(ProviderError::InvalidCredentials) => {mb_retry=Some(("invalid provider credentials".into(),None));continue;}
+                _=>{}
+            }
         }
         match result {
             Ok(cands) => {
@@ -1856,6 +1873,15 @@ pub(super) async fn process_text_enrichment_album_inner(
         conflict
     } else {false};
     if identity_conflict {super::discovery::hold_identity(&mut eval);}
+    // A quick miss can still have an independent research route. Deep misses
+    // retain their retry until another source supplies a proposal or Batch finishes.
+    let handoff = gate.gates.is_quick_pass() && !identity_conflict &&
+        (super::soundtrack::researchable(&local,&all_candidates) ||
+         (gemini_data_dir.is_some() && super::grounded::should_lookup(&local,eval.outcome)));
+    // Preserve the quick child for deep admission so its rate limit survives handoff.
+    if deep_job.is_none() && (eval.proposal.is_some() || !handoff) {
+        transient_error=transient_error.or_else(||mb_retry.take());
+    }
 
     if eval.outcome != MatchOutcome::AutoApply && deep_job.is_none()
         && !(scheduled_pass.is_some() && eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some()) {
@@ -2007,7 +2033,8 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut batch_finished=false;
     let mut batch_failed=false;
     let mut cycle_model=String::new();
-    if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict && gate.gemini_ready(research_deferred && deep_job.is_none()) && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    let eligible_for_batch=can_use_grounding && !identity_conflict && super::grounded::should_lookup(&local,eval.outcome);
+    if let Some(config) = gemini_data_dir.filter(|_| eligible_for_batch && gate.gemini_ready(research_deferred && deep_job.is_none())).and_then(super::grounded::config) {
         cycle_model=config.model.clone();
         let config_signature=config.signature();
         let grounded=super::grounded::batch::lookup(conn,&local,&config,gate,&gaps,&film_rows,&source_revision,&provider_signature);
@@ -2103,6 +2130,9 @@ pub(super) async fn process_text_enrichment_album_inner(
         });
 
     // Only unresolved albums need another pass when a provider recovers.
+    if deep_job.is_none() || eval.proposal.is_none() {
+        transient_error=transient_error.or(mb_retry);
+    }
     let partial_retry = if !batch_finished && !batch_failed && scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply {
         transient_error.as_ref().map(|(reason, restriction)| {
             let attempts: i64 = conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get(0)).unwrap_or(0);
@@ -2408,7 +2438,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             if !matches!(tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?2,deferrals=deferrals+1 WHERE job_id=?1 AND status='completed'",params![job.id,due]),Ok(1)) { return false; }
         }
     } else if let Some(pass)=scheduled_pass {
-        if deep_job.is_some() && super::lifecycle::finish(&tx,release_id,&sig,&cycle_model,can_use_grounding && !identity_conflict,epoch_secs()).is_err(){return false;}
+        if deep_job.is_some() && super::lifecycle::finish(&tx,release_id,&sig,&cycle_model,eligible_for_batch,epoch_secs()).is_err(){return false;}
         if super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
         // Quick may finish while a deep handoff is pending.
         if pass=="quick" && status_str=="auto_applied" && super::schedule::consume_provider_album_evidence(&tx,release_id,"deep",&provider_signature,epoch_secs()).is_err() {return false;}
