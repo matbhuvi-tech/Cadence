@@ -992,7 +992,12 @@ fn run_worker_loop(
             let recovery_deep_eligible = gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS;
             for state in gate.gates.snapshot() {
                 if !gate.is_idle_now() { break; }
-                if state.circuit == "open" || !providers.iter().any(|p| p.name()==state.provider) { continue; }
+                let configured = match state.provider.as_str() {
+                    "gemini" => gate.continuous_idle_ms() >= super::schedule::EXPENSIVE_IDLE_MS && data_dir.is_some(),
+                    "acoustid" => acoustid_client.is_some(),
+                    name => providers.iter().any(|p|p.name()==name),
+                };
+                if state.circuit == "open" || !configured { continue; }
                 if let Ok(woken)=super::schedule::wake_provider_recovery(
                     &mut conn,&state.provider,epoch_secs(),recovery_deep_eligible,||gate.is_idle_now(),
                 ) { did_work |= woken; }
@@ -2500,14 +2505,15 @@ pub(crate) fn compute_transient_defer_secs(
     retry_delay: Option<Duration>,
     _any_provider_succeeded: bool,
 ) -> Option<i64> {
-    const BACKOFF: [i64; 7] = [60, 300, 900, 3600, 14400, 43200, 86400];
-    let delay = BACKOFF[deferrals.clamp(0, 6) as usize];
+    const BACKOFF: [i64; 4] = [60, 300, 900, 1800];
+    let delay = BACKOFF[deferrals.clamp(0, 3) as usize];
     let restriction = retry_delay.map(|d| d.as_secs().min(i64::MAX as u64 / 2) as i64).unwrap_or(0);
     Some(delay.max(restriction))
 }
 
 fn retry_jitter(entity_id: &str, delay: i64) -> i64 {
-    let max_jitter = (delay / 10).clamp(1, 60) as u64;
+    if delay >= 1800 {return 0;}
+    let max_jitter = (delay / 10).clamp(1, 60).min(1800-delay) as u64;
     (entity_id.bytes().fold(0u64, |a,b|a.wrapping_mul(31).wrapping_add(b as u64)) % max_jitter) as i64
 }
 

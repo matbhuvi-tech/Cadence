@@ -739,6 +739,8 @@ export interface ProviderGateSnapshot {
   provider: string
   circuit: string
   consecutiveFailures: number
+  cooldownReason?: string | null
+  retryAt?: number | null
   retryAfterSecs: number | null
 }
 

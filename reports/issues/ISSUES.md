@@ -842,3 +842,7 @@ Idle matching reopened albums with valid singers and missed partial film tables.
 ## #106 — Incomplete playback credits and Gemini duration echoes
 
 V7 closed partial soundtrack proposals over weak or duplicate singer tags. V8 validates omitted tracks, repairs five credits across four films and holds the two Naakka Mukka versions for listening. Require search evidence and independently attributed singer agreement before automatic web fills. Verify the idle checkpoint and provider audit after deployment.
+
+## #107 — Day-long provider lockouts after engine restarts
+
+V8 recorded interrupted external requests as five failures with a 24-hour deadline. Separate interruptions from provider limits, persist reasons, wake eligible Gemini jobs, and cap transient delays. Replay the four audited provider recoveries with MusicBrainz preserved. Verify live after redeploy.

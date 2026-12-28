@@ -381,6 +381,13 @@ pub(crate) async fn generate_with_admission<F:Fn(), G:Fn()->Fut, Fut:std::future
                     state.last_successful = Some(data["modelVersion"].as_str().unwrap_or(model).to_string());
                     return Ok((data, state.last_successful.clone().unwrap_or_else(|| model.to_string()), pacing_delay, attempts - 1));
                 }
+                if matches!(last_status,400|403) {
+                    let data=response.json::<Value>().await.unwrap_or(Value::Null);
+                    if data["error"]["details"].as_array().is_some_and(|items|items.iter().any(|v|v["reason"]=="API_KEY_INVALID")) {
+                        return Err("Gemini request failed (401): invalid credential".into());
+                    }
+                    break;
+                }
                 if !matches!(last_status, 429 | 503 | 404) { break; }
                 let data = response.json::<Value>().await.unwrap_or(Value::Null);
                 record_block(&mut quota(), model, last_status, grounded, &headers, &data);
@@ -396,9 +403,17 @@ pub(crate) async fn generate_with_admission<F:Fn(), G:Fn()->Fut, Fut:std::future
         if retry_at > now && (project_until > now || state.models.values().any(|block| {
             block.blocked_until > now && !matches!(block.reason, "unavailable" | "overloaded")
         })) { last_status = 429; }
+        // One dispatch per enrichment lease. Let the next lease try an eligible
+        // alternative, keeping shared project and search quotas authoritative.
+        let reason = if attempt_budget==1 && attempts>0 && retry_at<=now && matches!(last_status,429|503|404) {
+            " model_fallback"
+        } else if state.project.iter().chain(state.grounding.iter()).chain(state.models.values())
+            .any(|b| b.reason=="daily_quota" && b.blocked_until==retry_at && retry_at>now) {
+            " daily_quota"
+        } else {""};
         let retry = chrono::DateTime::from_timestamp_millis(retry_at).filter(|_| retry_at > now)
             .map(|time| format!("; try again after {}", time.to_rfc3339())).unwrap_or_default();
-        Err(format!("Gemini request failed ({last_status}){retry}"))
+        Err(format!("Gemini request failed ({last_status}){reason}{retry}"))
     }).await.map_err(|_| "Gemini request failed (504): timed out".to_string())?
 }
 

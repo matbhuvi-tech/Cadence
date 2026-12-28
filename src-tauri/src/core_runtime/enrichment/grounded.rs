@@ -176,6 +176,7 @@ pub(super) async fn lookup(local:&LocalAlbum, config:&Config, gate:&EnrichmentId
     if let Some(at)=started.into_inner().unwrap() {
         *audit=Some(Audit{at,model:config.model.clone(),result:"request_failed",response:Value::Null});
     }
+    let mut restriction="rate_limited";
     let mapped=match result {
         Ok((response,model,_,_))=>{
             let mut reason="invalid_response";
@@ -194,17 +195,28 @@ pub(super) async fn lookup(local:&LocalAlbum, config:&Config, gate:&EnrichmentId
         Err(error)=>{
             if let Some(err)=admission_error.lock().unwrap().take(){Err(err)}
             else if !gate.is_idle_now() || error=="enrichment cancelled" {Err(ProviderError::Cancelled)}
+            else if error.contains("invalid JSON") {
+                if let Some(a)=audit {a.result="invalid_json_or_schema";}
+                Ok(Vec::new())
+            }
+            else if error.contains("model_fallback") {
+                restriction="model_fallback";
+                Err(ProviderError::RetryLater(Duration::from_secs(2)))
+            }
             else if error.contains("(429)") || error.contains("(503)") {
+                if error.contains("daily_quota") {restriction="daily_quota";}
+                else if error.contains("(503)") {restriction="service_unavailable";}
+                if let Some(a)=audit {a.result=restriction;}
                 let delay=error.split("try again after ").nth(1).and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|at|Duration::from_secs((at.timestamp()-super::schema::epoch_secs()).max(1) as u64)).unwrap_or(Duration::from_secs(60));
                 Err(ProviderError::RetryLater(delay))
-            } else if error.contains("(401)") {Err(ProviderError::InvalidCredentials)}
+            } else if error.contains("(401)") {if let Some(a)=audit {a.result="invalid_credentials";} Err(ProviderError::InvalidCredentials)}
             else {Err(ProviderError::Transient("grounded lookup unavailable".into()))}
         }
     };
     if let Some(gen)=generation.lock().unwrap().take() {
         let outcome=match &mapped {
             Ok(_)=>GateOutcome::Success,
-            Err(ProviderError::RetryLater(delay))=>GateOutcome::RetryLater(*delay),
+            Err(ProviderError::RetryLater(delay))=>GateOutcome::Restricted(*delay,restriction),
             Err(ProviderError::InvalidCredentials)=>GateOutcome::Cancelled,
             Err(ProviderError::Cancelled)|Err(ProviderError::CircuitOpen(_))=>GateOutcome::Cancelled,
             _=>GateOutcome::TransientError,

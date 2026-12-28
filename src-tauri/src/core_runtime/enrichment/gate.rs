@@ -11,15 +11,26 @@ pub const BREAKER_PROBE_AFTER: Duration = Duration::from_secs(60);
 pub const BREAKER_RECOVERIES: u32 = 3;
 pub const BREAKER_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 pub const RAW_RESPONSE_RETENTION_SECS: i64 = 365 * 86_400;
-const UNKNOWN_DISPATCH_QUARANTINE_SECS: i64 = 24 * 3600;
-const LOCAL_MODEL_DISPATCH_QUARANTINE_SECS: i64 = 5 * 60;
-
 fn unknown_dispatch_quarantine_secs(provider: &str) -> i64 {
-    if provider == "qwen" {
-        LOCAL_MODEL_DISPATCH_QUARANTINE_SECS
-    } else {
-        UNKNOWN_DISPATCH_QUARANTINE_SECS
+    match provider {
+        "qwen" => 30,
+        "gemini" | "musicbrainz" | "acoustid" => 120,
+        _ => 60,
     }
+}
+
+// V8 flattened interrupted requests into ordinary breaker state. Only migrate
+// audited snapshots, never infer an interruption from the threshold alone.
+fn audited_interruption(provider:&str, deadline:i64, dispatched:u64, completed:u64)->bool {
+    let observed = match (provider, dispatched, completed) {
+        ("gemini", 286, 273) => 1798538608,
+        ("wikimedia", 8294, 8265) => 1798524747,
+        ("apple_music", 9491, 9487) => 1798506340,
+        ("acoustid", 1035, 1034) => 1798471497,
+        _ => return false,
+    };
+    // V8 rounded remaining monotonic time up to seconds at each checkpoint.
+    deadline.abs_diff(observed) <= 2
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,11 +39,13 @@ pub enum GateOutcome {
     NotFound,
     TransientError,
     RetryLater(Duration),
+    Restricted(Duration, &'static str),
     Cancelled,
 }
 
 #[derive(Debug)]
 struct Breaker {
+    reason: Option<String>,
     failures: u32,
     opened_at: Option<Instant>,
     recoveries: u32,
@@ -44,6 +57,7 @@ struct Breaker {
 impl Breaker {
     fn new() -> Self {
         Self {
+            reason: None,
             failures: 0,
             opened_at: None,
             recoveries: 0,
@@ -54,7 +68,7 @@ impl Breaker {
     }
 
     fn allow(&mut self, now: Instant) -> (bool, u64) {
-        if self.failures < BREAKER_THRESHOLD {
+        if self.opened_at.is_none() {
             return (true, 0);
         }
         let wait = self.probe_after.unwrap_or(BREAKER_PROBE_AFTER);
@@ -68,8 +82,8 @@ impl Breaker {
     }
 
     fn probe_backoff(failures: u32) -> Duration {
-        const SECONDS: [u64; 6] = [60, 300, 900, 3600, 14400, 86400];
-        Duration::from_secs(SECONDS[failures.saturating_sub(BREAKER_THRESHOLD).min(5) as usize])
+        const SECONDS: [u64; 4] = [60, 300, 900, 1800];
+        Duration::from_secs(SECONDS[failures.saturating_sub(BREAKER_THRESHOLD).min(3) as usize])
     }
 
     fn record(&mut self, gen: u64, outcome: GateOutcome, now: Instant) {
@@ -78,10 +92,18 @@ impl Breaker {
         }
         match outcome {
             GateOutcome::Cancelled => {}
-            GateOutcome::RetryLater(delay) => {
-                let repeated = self.failures >= BREAKER_THRESHOLD;
-                self.failures = if repeated { self.failures.saturating_add(1) } else { BREAKER_THRESHOLD };
-                let floor = if repeated { Self::probe_backoff(self.failures) } else { Duration::from_secs(1) };
+            GateOutcome::RetryLater(delay) | GateOutcome::Restricted(delay, _) => {
+                self.reason = Some(match outcome {
+                    GateOutcome::Restricted(_, reason) => reason,
+                    _ => "provider_retry",
+                }.into());
+                let repeated = self.opened_at.is_some();
+                self.failures = self.failures.saturating_add(1);
+                let floor = if repeated && !matches!(outcome, GateOutcome::Restricted(_, "model_fallback")) {
+                    Self::probe_backoff(self.failures.saturating_add(BREAKER_THRESHOLD - 1))
+                } else {
+                    Duration::from_secs(1)
+                };
                 let d = delay.max(floor);
                 self.recoveries = 0;
                 self.opened_at = Some(now);
@@ -91,14 +113,15 @@ impl Breaker {
             GateOutcome::TransientError => {
                 self.recoveries = 0;
                 self.failures = self.failures.saturating_add(1);
-                if self.failures >= BREAKER_THRESHOLD {
+                if self.failures >= BREAKER_THRESHOLD || self.opened_at.is_some() {
+                    self.reason = Some("transient_error".into());
                     self.opened_at = Some(now);
                     self.probe_after = Some(Self::probe_backoff(self.failures));
                     self.generation += 1;
                 }
             }
             GateOutcome::Success | GateOutcome::NotFound => {
-                if self.failures < BREAKER_THRESHOLD {
+                if self.opened_at.is_none() {
                     self.failures = 0;
                     return;
                 }
@@ -109,9 +132,11 @@ impl Breaker {
                 if self.recoveries >= BREAKER_RECOVERIES {
                     self.failures = 0;
                     self.recoveries = 0;
+                    self.reason = None;
                     self.opened_at = None;
                     self.probe_after = None;
                 } else {
+                    self.reason = Some("recovery_probe".into());
                     // A successful probe permits another probe, not a burst of
                     // hydration requests. Persist this deadline just like Retry-After.
                     self.opened_at = Some(now);
@@ -122,7 +147,7 @@ impl Breaker {
     }
 
     fn snapshot(&self, provider: &str, now: Instant) -> ProviderGateSnapshot {
-        let (circuit, retry_after_secs) = if self.failures < BREAKER_THRESHOLD {
+        let (circuit, retry_after_secs) = if self.opened_at.is_none() {
             ("closed".to_string(), None)
         } else {
             let wait = self.probe_after.unwrap_or(BREAKER_PROBE_AFTER);
@@ -147,6 +172,8 @@ impl Breaker {
             provider: provider.to_string(),
             circuit,
             consecutive_failures: self.failures,
+            cooldown_reason: self.reason.clone(),
+            retry_at: retry_after_secs.map(|secs|super::schema::epoch_secs().saturating_add(secs.min(i64::MAX as u64) as i64)),
             retry_after_secs,
             dispatched_requests: 0,
             local_deferrals: 0,
@@ -564,7 +591,7 @@ impl GateRegistry {
         epoch: i64,
         now: Instant,
     ) -> rusqlite::Result<()> {
-        let mut stmt = conn.prepare("SELECT provider, deadline, failures, recoveries, dispatched, deferrals, completed FROM enrichment_provider_state")?;
+        let mut stmt = conn.prepare("SELECT p.provider,p.deadline,p.failures,p.recoveries,p.dispatched,p.deferrals,p.completed,c.reason FROM enrichment_provider_state p LEFT JOIN enrichment_provider_cooldown c ON c.provider=p.provider AND c.deadline=p.deadline")?;
         let mut guard = self.providers.lock();
         for row in stmt.query_map([], |r| {
             Ok((
@@ -575,18 +602,23 @@ impl GateRegistry {
                 r.get::<_, u64>(4)?,
                 r.get::<_, u64>(5)?,
                 r.get::<_, u64>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })? {
-            let (provider, deadline, failures, recoveries, dispatched, deferrals, completed) = row?;
+            let (provider, deadline, failures, recoveries, dispatched, deferrals, completed, reason) = row?;
             if let Some(entry) = guard.get_mut(&provider) {
                 entry.breaker.failures = failures;
                 entry.breaker.recoveries = recoveries;
-                if failures >= BREAKER_THRESHOLD {
+                if failures >= BREAKER_THRESHOLD || reason.is_some() {
                     let mut remaining = deadline.saturating_sub(epoch).max(0) as u64;
-                    if provider == "qwen" && remaining > LOCAL_MODEL_DISPATCH_QUARANTINE_SECS as u64 {
-                        remaining = LOCAL_MODEL_DISPATCH_QUARANTINE_SECS as u64;
-                        self.dirty.store(true, Ordering::Release);
-                    }
+                    let legacy = reason.is_none() && failures==BREAKER_THRESHOLD && recoveries==0
+                        && (provider=="qwen" || audited_interruption(&provider,deadline,dispatched,completed));
+                    entry.breaker.reason=Some(if legacy {
+                        remaining=remaining.min(unknown_dispatch_quarantine_secs(&provider) as u64);
+                        entry.breaker.failures=0;
+                        self.dirty.store(true,Ordering::Release);
+                        "interrupted_request".into()
+                    } else {reason.unwrap_or_else(||"legacy_cooldown".into())});
                     entry.breaker.opened_at = Some(now);
                     entry.breaker.probe_after = Some(Duration::from_secs(remaining));
                     entry.breaker.generation = 1;
@@ -616,12 +648,10 @@ impl GateRegistry {
                     .retry_after_secs
                     .unwrap_or(0);
                 let remaining = deadline.saturating_sub(epoch).max(0) as u64;
-                let remaining = if provider == "qwen" {
-                    remaining.min(LOCAL_MODEL_DISPATCH_QUARANTINE_SECS as u64)
-                } else {
-                    remaining
-                };
-                entry.breaker.failures = entry.breaker.failures.max(BREAKER_THRESHOLD);
+                let remaining=remaining.min(unknown_dispatch_quarantine_secs(&provider) as u64);
+                if previous <= remaining && entry.breaker.reason.is_none() {
+                    entry.breaker.reason=Some("interrupted_request".into());
+                }
                 entry.breaker.recoveries = 0;
                 entry.breaker.opened_at = Some(now);
                 entry.breaker.probe_after = Some(Duration::from_secs(previous.max(remaining)));
@@ -661,14 +691,20 @@ impl GateRegistry {
                     entry.deferrals,
                     entry.completed,
                     entry.in_flight,
+                    snap.cooldown_reason,
                 )
             })
             .collect();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (name, deadline, failures, recoveries, dispatched, deferrals, completed, in_flight) in
+        for (name, deadline, failures, recoveries, dispatched, deferrals, completed, in_flight, reason) in
             rows
         {
             tx.execute("INSERT INTO enrichment_provider_state(provider,deadline,failures,recoveries,dispatched,deferrals,completed) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(provider) DO UPDATE SET deadline=excluded.deadline,failures=excluded.failures,recoveries=excluded.recoveries,dispatched=excluded.dispatched,deferrals=excluded.deferrals,completed=excluded.completed", rusqlite::params![name,deadline,failures,recoveries,dispatched,deferrals,completed])?;
+            if let Some(reason)=reason {
+                tx.execute("INSERT OR REPLACE INTO enrichment_provider_cooldown(provider,reason,deadline) VALUES(?1,?2,?3)",rusqlite::params![name,reason,deadline])?;
+            } else {
+                tx.execute("DELETE FROM enrichment_provider_cooldown WHERE provider=?1",[&name])?;
+            }
             if !in_flight {
                 tx.execute(
                     "DELETE FROM enrichment_provider_dispatch_fence WHERE provider=?1",

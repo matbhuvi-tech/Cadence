@@ -77,6 +77,10 @@ pub struct ProviderGateSnapshot {
     pub provider: String,
     pub circuit: String,
     pub consecutive_failures: u32,
+    #[serde(default)]
+    pub cooldown_reason: Option<String>,
+    #[serde(default)]
+    pub retry_at: Option<i64>,
     pub retry_after_secs: Option<u64>,
     #[serde(default)]
     pub dispatched_requests: u64,
@@ -368,6 +372,9 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             id INTEGER PRIMARY KEY, release_id TEXT NOT NULL, dispatched_at INTEGER NOT NULL,
             model TEXT NOT NULL, result TEXT NOT NULL, usage_json TEXT, searches INTEGER,
             estimated_token_usd REAL, response_json TEXT
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_provider_cooldown (
+            provider TEXT PRIMARY KEY, reason TEXT NOT NULL, deadline INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS enrichment_provider_state (
             provider TEXT PRIMARY KEY,

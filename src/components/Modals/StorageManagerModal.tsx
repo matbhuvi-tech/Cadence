@@ -640,6 +640,33 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
                     </div>
                   )}
                 </div>
+                {enrichmentStatus?.providerGates?.some(gate => gate.circuit !== 'closed') && (
+                  <details className="text-[12px] leading-5 text-[#D0C5B1]">
+                    <summary className="cursor-pointer">Provider retries</summary>
+                    {enrichmentStatus.providerGates.filter(gate => gate.circuit !== 'closed').map(gate => {
+                      const reasons: Record<string, string> = {
+                        interrupted_request: 'Interrupted request',
+                        rate_limited: 'Rate limit',
+                        daily_quota: 'Daily quota reached',
+                        model_fallback: 'Trying another model',
+                        service_unavailable: 'Service unavailable',
+                        provider_retry: 'Provider retry delay',
+                        transient_error: 'Temporary failure',
+                        recovery_probe: 'Checking recovery',
+                        legacy_cooldown: 'Previous cooldown',
+                      }
+                      const retry = gate.circuit === 'half_open' ? 'Ready to check when idle'
+                        : gate.retryAt ? 'Retry after ' + new Date(gate.retryAt * 1000).toLocaleString()
+                        : 'Retry in ' + (gate.retryAfterSecs ?? 0) + 's'
+                      return (
+                        <div key={gate.provider} className="mt-1">
+                          <strong>{gate.provider}</strong> · {reasons[gate.cooldownReason ?? ''] ?? 'Cooldown'}
+                          <div>{retry}</div>
+                        </div>
+                      )
+                    })}
+                  </details>
+                )}
                 {enrichmentStatus?.currentAlbumTitle && (
                   <div
                     className="text-[11px] leading-[14px] text-[#D0C5B1] truncate"

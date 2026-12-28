@@ -381,7 +381,8 @@ fn handle_common_http_status(
         || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
     {
         let delay = parse_retry_after(resp.headers()).unwrap_or(Duration::from_secs(60));
-        gates.record_at(provider, gen, GateOutcome::RetryLater(delay), Instant::now());
+        let reason = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {"service_unavailable"} else {"rate_limited"};
+        gates.record_at(provider, gen, GateOutcome::Restricted(delay,reason), Instant::now());
         return Some(ProviderError::RetryLater(delay));
     }
     None
@@ -573,7 +574,8 @@ pub(super) async fn gated_get_bytes(
         || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
     {
         let delay = parse_retry_after(resp.headers()).unwrap_or(Duration::from_secs(60));
-        gates.record_at(provider, gen, GateOutcome::RetryLater(delay), Instant::now());
+        let reason = if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {"service_unavailable"} else {"rate_limited"};
+        gates.record_at(provider, gen, GateOutcome::Restricted(delay,reason), Instant::now());
         return Err(ProviderError::RetryLater(delay));
     }
     if !status.is_success() {

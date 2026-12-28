@@ -2095,11 +2095,11 @@ fn polish_strips_dash_copy_suffix_prefers_canonical_artist_and_suppresses_pollut
 #[test]
 fn transient_defer_never_exhausts_and_honors_provider_deadline() {
     use super::worker::compute_transient_defer_secs;
-    for (attempt, delay) in [60, 300, 900, 3600, 14400, 43200, 86400].into_iter().enumerate() {
+    for (attempt, delay) in [60, 300, 900, 1800, 1800, 1800, 1800].into_iter().enumerate() {
         assert_eq!(compute_transient_defer_secs(attempt as i64, None, false), Some(delay));
         assert_eq!(compute_transient_defer_secs(attempt as i64, None, true), Some(delay));
     }
-    assert_eq!(compute_transient_defer_secs(100, None, false), Some(86400));
+    assert_eq!(compute_transient_defer_secs(100, None, false), Some(1800));
     assert_eq!(compute_transient_defer_secs(0, Some(Duration::from_secs(21600)), true), Some(21600));
 }
 
@@ -5565,7 +5565,7 @@ fn continuous_dispatch_fence_survives_unclean_restart_and_preserves_other_provid
     let reg = Arc::new(GateRegistry::new());
     let idle = Arc::new(EnrichmentIdleGate::new(reg.clone()));
     reg.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
-    assert!(reg.try_acquire_at("musicbrainz", Instant::now()).unwrap_err() >= Duration::from_secs(23*3600));
+    assert!((118..=120).contains(&reg.try_acquire_at("musicbrainz", Instant::now()).unwrap_err().as_secs()));
     let (_, gen) = reg.try_acquire_at("apple_music", Instant::now()).unwrap();
     assert!(reg.begin_dispatch("apple_music"));
     reg.record_at("apple_music", gen, GateOutcome::RetryLater(Duration::from_secs(21600)), Instant::now());
@@ -5610,8 +5610,8 @@ fn qwen_dispatch_fence_uses_short_local_recovery_window() {
     let idle = Arc::new(EnrichmentIdleGate::new(reg.clone()));
     reg.attach_journal(rusqlite::Connection::open(&path).unwrap(), &idle).unwrap();
     let qwen_wait = reg.try_acquire_at("qwen", Instant::now()).unwrap_err();
-    assert!(qwen_wait >= Duration::from_secs(290) && qwen_wait <= Duration::from_secs(300));
-    assert!(reg.try_acquire_at("musicbrainz", Instant::now()).unwrap_err() >= Duration::from_secs(23 * 3600));
+    assert!(qwen_wait >= Duration::from_secs(28) && qwen_wait <= Duration::from_secs(30));
+    assert!((118..=120).contains(&reg.try_acquire_at("musicbrainz", Instant::now()).unwrap_err().as_secs()));
 
     // Also clamp a legacy 24h qwen fence already persisted in SQLite.
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -5624,7 +5624,7 @@ fn qwen_dispatch_fence_uses_short_local_recovery_window() {
     let restored_idle = Arc::new(EnrichmentIdleGate::new(restored.clone()));
     restored.attach_journal(rusqlite::Connection::open(&path).unwrap(), &restored_idle).unwrap();
     let clamped_wait = restored.try_acquire_at("qwen", Instant::now()).unwrap_err();
-    assert!(clamped_wait >= Duration::from_secs(290) && clamped_wait <= Duration::from_secs(300));
+    assert!(clamped_wait >= Duration::from_secs(28) && clamped_wait <= Duration::from_secs(30));
 
     // Also clamp a legacy 24h qwen cooldown already moved into enrichment_provider_state.
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -5638,10 +5638,10 @@ fn qwen_dispatch_fence_uses_short_local_recovery_window() {
     let state_idle = Arc::new(EnrichmentIdleGate::new(state_restored.clone()));
     state_restored.attach_journal(rusqlite::Connection::open(&path).unwrap(), &state_idle).unwrap();
     let state_wait = state_restored.try_acquire_at("qwen", Instant::now()).unwrap_err();
-    assert!(state_wait >= Duration::from_secs(290) && state_wait <= Duration::from_secs(300));
+    assert!(state_wait >= Duration::from_secs(28) && state_wait <= Duration::from_secs(30));
     let persisted_deadline: i64 = rusqlite::Connection::open(&path).unwrap()
         .query_row("SELECT deadline FROM enrichment_provider_state WHERE provider='qwen'", [], |r| r.get(0)).unwrap();
-    assert!(persisted_deadline <= epoch_secs().saturating_add(305));
+    assert!(persisted_deadline <= epoch_secs().saturating_add(35));
 }
 
 #[test]
@@ -6573,7 +6573,7 @@ fn continuous_rate_limit_uses_provider_deadline_not_legacy_deferral_count() {
     assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get::<_,i64>(0)).unwrap(),now+120);
     let Ready(retry)=claim_provider_album(&mut conn,"r","musicbrainz","quick","sig",now+120).unwrap() else {panic!()};
     assert!(finish_provider_album(&mut conn,retry,now+120,&Err::<Vec<CandidateAlbum>,_>(ProviderError::Transient("genuine failure".into()))).unwrap());
-    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get::<_,i64>(0)).unwrap(),now+120+86400);
+    assert_eq!(conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE job_id=?1",[lease.id],|r|r.get::<_,i64>(0)).unwrap(),now+120+1800);
 }
 
 #[test]
@@ -6834,4 +6834,58 @@ fn final_album_check_matches_effective_values_and_requires_every_track() {
     tx.execute("UPDATE metadata_overlays SET value_text='Kind of Blue'",[]).unwrap();
     assert!(super::reconciliation::finish(&tx,"r","sig").unwrap());
     assert!(!super::reconciliation::finish(&tx,"r","sig").unwrap());
+}
+
+#[test]
+fn audited_restart_recovery_preserves_rate_limits_and_survives_second_boot() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&db).unwrap();
+    db.execute_batch("INSERT INTO enrichment_provider_state VALUES
+        ('wikimedia',1798524747,5,0,8294,716,8265),
+        ('acoustid',1798471497,5,0,1035,76,1034),
+        ('gemini',1798538608,5,0,286,1030,273),
+        ('apple_music',1798506340,5,0,9491,682,9487),
+        ('musicbrainz',1798486196,14,0,28,8546,13),
+        ('deezer',1798538608,5,0,286,1030,273);").unwrap();
+    let epoch = 1798454000;
+    let start = Instant::now();
+    let gates = GateRegistry::new();
+    gates.restore(&db,epoch,start).unwrap();
+    gates.checkpoint(&mut db,epoch,start).unwrap();
+    let again = GateRegistry::new();
+    again.restore(&db,epoch+20,start).unwrap();
+    for (provider,secs) in [("gemini",120),("wikimedia",60),("apple_music",60),("acoustid",120)] {
+        let gate = again.snapshot().into_iter().find(|g|g.provider==provider).unwrap();
+        assert_eq!(gate.cooldown_reason.as_deref(),Some("interrupted_request"));
+        assert_eq!(gate.consecutive_failures,0);
+        assert_eq!(again.try_acquire_at(provider,start).unwrap_err(),Duration::from_secs(secs-20));
+        let due = start + Duration::from_secs(secs-20);
+        let (_,generation)=again.try_acquire_at(provider,due).unwrap();
+        assert!(generation>0);
+        assert!(again.try_acquire_at(provider,due).is_err());
+    }
+    for (provider,deadline) in [("musicbrainz",1798486196),("deezer",1798538608)] {
+        assert_eq!(again.try_acquire_at(provider,start).unwrap_err().as_secs() as i64,deadline-epoch-20);
+    }
+}
+
+#[test]
+fn repeated_transient_failures_cap_but_explicit_retry_survives_a_fence() {
+    let mut db=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&db).unwrap();
+    let gates=GateRegistry::new();
+    let mut now=Instant::now();
+    for _ in 0..15 {
+        let (_,generation)=gates.try_acquire_at("gemini",now).unwrap();
+        gates.record_at("gemini",generation,GateOutcome::TransientError,now);
+        now+=Duration::from_secs(1800);
+    }
+    let (_,generation)=gates.try_acquire_at("gemini",now).unwrap();
+    gates.record_at("gemini",generation,GateOutcome::Restricted(Duration::from_secs(7200),"daily_quota"),now);
+    gates.checkpoint(&mut db,1000,now).unwrap();
+    db.execute("INSERT INTO enrichment_provider_dispatch_fence VALUES('gemini',87400,16)",[]).unwrap();
+    let restored=GateRegistry::new();
+    restored.restore(&db,1000,now).unwrap();
+    assert_eq!(restored.try_acquire_at("gemini",now).unwrap_err(),Duration::from_secs(7200));
+    assert_eq!(restored.snapshot().into_iter().find(|g|g.provider=="gemini").unwrap().cooldown_reason.as_deref(),Some("daily_quota"));
 }
