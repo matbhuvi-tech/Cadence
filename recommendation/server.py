@@ -226,6 +226,8 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                                 return reply(499, error="Credit review cancelled")
                             await asyncio.wait({task}, timeout=0.25)
                         selected = task.result()
+                        if body.get("mode") == "album_alignment":
+                            return reply(indices=selected)
                         if body.get("mode") == "film_spellings":
                             if not isinstance(selected, list):
                                 return reply(502, error="Invalid film search hints")
@@ -788,7 +790,7 @@ def main():
             quota_bytes=quota_mib * 1024 * 1024,
         )
     llm_parser = make_ollama_parser(llm_model, llm_url) if llm_model else None
-    credit_reviewer = make_credit_reviewer(llm_model, llm_url) if llm_model else None
+    credit_reviewer = make_credit_reviewer(llm_model, llm_url, bool(cfg.get("searxng"))) if llm_model else None
     index_path = args.audio_index or (data_dir / "audio_index.sqlite3")
     default_collection = (data_dir / "collection") if args.data_dir else (ROOT / "tamil_collection")
     ready_path = args.ready_manifest or (default_collection / "ready.json")

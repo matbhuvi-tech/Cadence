@@ -172,6 +172,7 @@ class AddonInstallerTests(unittest.TestCase):
                     {
                         "whisper_cuda": True,
                         "ollama_qwen": True,
+                        "searxng": False,
                         "acoustic_gpu": False,
                         "essentia_wsl": False,
                     },

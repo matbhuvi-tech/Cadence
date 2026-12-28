@@ -10,6 +10,25 @@ from server import application
 
 
 class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_album_alignment_accepts_abstention_and_rejects_invalid_rows(self):
+        answers = [[0, None], [1, 0], [0], [False, None]]
+
+        async def chat(request):
+            schema = (await request.json())["format"]["properties"]
+            self.assertEqual(schema["song1"]["enum"], [None])
+            self.assertEqual(schema["song0"]["enum"], [0, None])
+            return web.json_response({"message": {"content": json.dumps(dict(zip(["song0","song1"],answers.pop(0))))}})
+
+        app = web.Application()
+        app.router.add_post("/api/chat", chat)
+        async with TestServer(app) as server:
+            review = make_credit_reviewer("qwen2.5:7b", str(server.make_url("/")))
+            body = {"mode": "album_alignment", "albumTracks": ["A", "B"], "rows": [{"index":0,"title":"A","artist":"Singer"}]}
+            self.assertEqual(await review(body), [0, None])
+            for _ in range(3):
+                with self.assertRaises(ValueError):
+                    await review(body)
+
     async def test_film_search_hints_are_bounded(self):
         results = [["Ratchagan"], ["https://example.org"], ["a", "b", "c"]]
 

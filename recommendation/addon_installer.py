@@ -48,7 +48,15 @@ ACOUSTIC_GPU_PACKAGES = [
     "scipy>=1.14.0",
 ]
 
-PACK_ORDER = ("core", "whisper_cuda", "ollama_qwen", "acoustic_gpu", "essentia_wsl")
+def search_ready():
+    try:
+        with urlopen("http://127.0.0.1:18787/healthz", timeout=1) as response:
+            return response.read(64).strip() == b"OK"
+    except OSError:
+        return False
+
+
+PACK_ORDER = ("core", "whisper_cuda", "ollama_qwen", "searxng", "acoustic_gpu", "essentia_wsl")
 RESTART_EXIT_CODE = 42
 MAX_LOG_LINES = 200
 
@@ -321,6 +329,7 @@ def check_installed_packs(data_dir: Path) -> dict[str, bool]:
     return {
         "whisper_cuda": whisper_ok,
         "ollama_qwen": ollama_ok,
+        "searxng": bool(cfg.get("searxng")) and search_ready(),
         "acoustic_gpu": acoustic_ok,
         "essentia_wsl": essentia_ok,
     }
@@ -469,6 +478,16 @@ class AddonManager:
                 "requirements": "Ollama running locally on 127.0.0.1:11434",
             },
             {
+                "id": "searxng",
+                "title": "SearXNG soundtrack search",
+                "description": "Find Wikipedia film titles for Qwen. Sends album search terms to external search engines when local discovery fails.",
+                "size_hint": "Docker image",
+                "installed": bool(cfg.get("searxng")) and search_ready(),
+                "enabled": bool(cfg.get("searxng")),
+                "can_install": True,
+                "requirements": "Docker Desktop running Linux containers and Qwen enabled",
+            },
+            {
                 "id": "acoustic_gpu",
                 "title": "Acoustic Similarity Worker (MERT + CLAP)",
                 "description": "Installs PyTorch CUDA and caches MERT-v1-95M & LAION CLAP Music models for automatic More-Like-This indexing.",
@@ -549,6 +568,8 @@ class AddonManager:
                 self._install_whisper_cuda(job)
             elif pack_id == "ollama_qwen":
                 self._install_ollama_qwen(job)
+            elif pack_id == "searxng":
+                self._install_search(job)
             elif pack_id == "acoustic_gpu":
                 self._install_acoustic_gpu(job)
             elif pack_id == "essentia_wsl":
@@ -561,6 +582,40 @@ class AddonManager:
             job.state = "failed"
             job.error = str(exc)
             job.append(f"ERROR: {exc}")
+
+    def _install_search(self, job):
+        import secrets
+        docker = shutil.which("docker")
+        if not docker:
+            raise RuntimeError("Install and start Docker Desktop with Linux containers, then retry SearXNG.")
+        name = "cadence-searxng"
+        cmd = [docker, "--context", "desktop-linux"]
+        self._run_subprocess(job, cmd + ["version"])
+        settings = self.data_dir / "searxng" / "settings.yml"
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        if not settings.exists():
+            settings.write_text("use_default_settings: true\nserver:\n  secret_key: " +
+                                secrets.token_hex(32) + "\n  limiter: false\nsearch:\n  formats: [html, json]\n",
+                                encoding="utf-8")
+        exists = subprocess.run(cmd + ["inspect", "--type", "container", name],
+                                capture_output=True, timeout=15)
+        if exists.returncode == 0:
+            info = json.loads(exists.stdout)[0]
+            if (info["Config"].get("Labels") or {}).get("cadence.search") != "1":
+                raise RuntimeError("Container name already in use")
+            self._run_subprocess(job, cmd + ["start", name])
+        else:
+            self._run_subprocess(job, cmd + [
+                "run", "-d", "--name", name, "--label", "cadence.search=1",
+                "--restart", "unless-stopped", "--cpus", "1", "--memory", "768m",
+                "-p", "127.0.0.1:18787:8080", "-v", f"{settings.resolve()}:/etc/searxng/settings.yml:ro",
+                "docker.io/searxng/searxng@sha256:65fbc80818551d6709ec3e231a4c33fa10fa51102be750fae1cffa0f5d29103b"])
+        for _ in range(45):
+            if search_ready():
+                self._update_config({"searxng": True})
+                return
+            time.sleep(1)
+        raise RuntimeError("Check Docker Desktop and cadence-searxng logs, then retry.")
 
     def _install_whisper_cuda(self, job: PackJobState) -> None:
         if _module_installed("faster_whisper") and _module_installed("ctranslate2"):
@@ -810,12 +865,12 @@ def main() -> int:
         "--install",
         nargs="+",
         metavar="PACK",
-        help="One or more packs to install (whisper_cuda, ollama_qwen, acoustic_gpu, essentia_wsl)",
+        help="One or more packs to install (whisper_cuda, ollama_qwen, searxng, acoustic_gpu, essentia_wsl)",
     )
     args = parser.parse_args()
     if args.check_installed:
         statuses = check_installed_packs(args.data_dir)
-        for pack_id in ("whisper_cuda", "ollama_qwen", "acoustic_gpu", "essentia_wsl"):
+        for pack_id in ("whisper_cuda", "ollama_qwen", "searxng", "acoustic_gpu", "essentia_wsl"):
             print(f"{pack_id}={'1' if statuses.get(pack_id) else '0'}", flush=True)
         return 0
     if not args.install:

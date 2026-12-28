@@ -87,3 +87,23 @@ Cadence is a Windows desktop music player and catalog curation engine. It combin
 - Windows Unified Suite NSIS installer (`src-tauri/target/release/bundle/nsis/Cadence_<ver>_x64-setup.exe`, wrapping Desktop + Local Playback Engine + optional Recommendation Engine): `npm run build:windows` rebuilds component installers and then the suite, with a SHA-256 manifest beside it. A desktop-only build does **not** update this suite. To wrap components already built, use `.\deploy\windows-suite\build-windows-suite.ps1 -RequireInstaller`; this rejects installers older than their binaries.
 - TrueNAS Playback Engine local install bundle (`cadence-core-src.tar`, gitignored): `tar -cf cadence-core-src.tar deploy/truenas-dragonfish/install-local.sh deploy/playback-engine/Dockerfile src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/build.rs src-tauri/src` — copy to TrueNAS (`scp cadence-core-src.tar <user>@<truenas-ip>:~/`) and install with `tar -xf ~/cadence-core-src.tar deploy/truenas-dragonfish/install-local.sh && bash deploy/truenas-dragonfish/install-local.sh ~/cadence-core-src.tar`
 - Documentation website (GitHub Pages preview / static build): `npm --prefix website run dev` / `npm --prefix website run build`
+
+## Curate soundtrack research
+
+Install the Windows Recommendation Engine first. Select SearXNG soundtrack search in NSIS (or /SEARXNG) or in Setup & AI Models. Like Ollama, this pack needs internet access at install time. Start Docker Desktop with Linux containers and the desktop-linux context before installing. Ensure Ollama + Qwen is enabled. Restart the Recommendation Engine after add-on installation.
+
+The optional cadence-searxng container binds 127.0.0.1:18787 and restarts with Docker unless stopped. The installer checks /healthz. To disable external discovery, set searxng to false in the Recommendation Engine config and restart it. The container can then be stopped separately with docker stop cadence-searxng. Search sends sanitized film title terms to public search providers. The Recommendation Engine passes Wikipedia page names to Qwen as spelling hints. Playback still fetches and validates the actual film table. No external search results are trusted as credits.
+
+Deploy the headless engine next. The album_research_v5 checkpoint runs during idle enrichment. Qwen album_alignment jobs use cached Apple and Wikimedia evidence. A model-selected row must survive recording, version, lock and credit checks. Listening holds take priority. Keep the engine idle for at least 30 minutes for expensive research.
+
+For idle-only diagnostics, query enrichment_gemini_audit in the active Playback Engine database. dispatched_at is Unix seconds. result records response evaluation before application. Only the latest 500 responses retain text, with large responses truncated. Treat these records as private. Cancellation during playback transitions or process interruption can prevent recording a dispatch. Do not infer billing or album closures from job counts.
+
+```sql
+SELECT model, result, count(*) AS attempts, sum(searches) AS reported_queries,
+       sum(estimated_token_usd) AS token_estimate
+FROM enrichment_gemini_audit
+WHERE dispatched_at >= unixepoch() - 28800
+GROUP BY model, result;
+```
+
+The standard gemini-3.5-flash-lite estimate uses USD 0.30 per million input tokens, 0.03 cached and 2.50 output including thoughts. Unknown models or missing usage yield NULL. Search queries are counted separately because shared project allowances and billing adjustments are unknown. Check https://aistudio.google.com/docs/pricing when changing models.

@@ -351,6 +351,11 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             unknown_until INTEGER NOT NULL,
             dispatched INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS enrichment_gemini_audit (
+            id INTEGER PRIMARY KEY, release_id TEXT NOT NULL, dispatched_at INTEGER NOT NULL,
+            model TEXT NOT NULL, result TEXT NOT NULL, usage_json TEXT, searches INTEGER,
+            estimated_token_usd REAL, response_json TEXT
+        );
         CREATE TABLE IF NOT EXISTS enrichment_provider_state (
             provider TEXT PRIMARY KEY,
             deadline INTEGER NOT NULL,

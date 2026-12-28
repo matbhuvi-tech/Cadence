@@ -62,6 +62,12 @@ impl QwenProvider {
 impl MetadataProvider for QwenProvider {
     fn name(&self) -> &'static str { "qwen" }
     fn supports_album_lookup(&self) -> bool { false }
+    fn align_album<'a>(&'a self, body: serde_json::Value, cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<Option<usize>>,ProviderError>> {
+        Box::pin(async move {
+            let reply=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&body,cancel).await?;
+            Ok(serde_json::from_value(reply["indices"].clone()).unwrap_or_default())
+        })
+    }
     fn film_spellings<'a>(&'a self, album: &'a LocalAlbum, cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<String>,ProviderError>> {
         Box::pin(async move {
             // Legacy reviewers only return an index, which cannot become a spelling.

@@ -151,7 +151,7 @@ pub(crate) fn next_album_provider_retry(
     signature: &str,
     grounding_signature: Option<&str>,
 ) -> Result<Option<i64>> {
-    conn.query_row("SELECT MIN(next_attempt_at) FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND ((strategy IN ('provider_album_lookup','film_soundtrack') AND evidence_signature=?3) OR (strategy='grounded_lookup' AND evidence_signature=?4)) AND status='pending'", params![release_id,pass,signature,grounding_signature], |r|r.get(0))
+    conn.query_row("SELECT MIN(next_attempt_at) FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND ((strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3) OR (strategy='grounded_lookup' AND evidence_signature=?4)) AND status='pending'", params![release_id,pass,signature,grounding_signature], |r|r.get(0))
 }
 
 /// Upgrade pending tracks from the old scheduler in bounded idle-only batches.
@@ -235,7 +235,7 @@ pub(crate) fn repair_album_handoff_batch(conn: &mut Connection, now: i64) -> Res
 
 pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: impl Fn()->bool) -> Result<bool> {
     if !idle(){return Ok(false);}
-    const KEY: &str = "album_listening_review_v4";
+    const KEY: &str = "album_research_v5";
     let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute("INSERT OR IGNORE INTO enrichment_migration_checkpoints(migration_key) VALUES(?1)",[KEY])?;
     let (cursor,done):(String,Option<String>)=tx.query_row("SELECT cursor_track_id,completed_at FROM enrichment_migration_checkpoints WHERE migration_key=?1",[KEY],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -256,6 +256,11 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
                 enqueue_deep_album(&tx,release,sig,now.saturating_sub(900))?;
                 tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?3 WHERE release_id=?1 AND evidence_signature=?2 AND pass='deep' AND strategy='album_lookup' AND status='completed'",params![release,sig,now])?;
             }
+            // Rediscover empty film lookups once with optional local search hints.
+            tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?2 WHERE release_id=?1
+                AND strategy='film_soundtrack' AND status='completed' AND pass='deep'
+                AND EXISTS(SELECT 1 FROM enrichment_album_state WHERE release_id=?1 AND status IN ('pending','needs_review','no_match'))
+                AND job_id IN (SELECT job_id FROM enrichment_job_evidence WHERE candidates_json='[]')",params![release,now])?;
             // Retry previously empty Wikimedia jobs once. Preserve child backoff
             // and never revive closed or locked album decisions.
             tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?3
@@ -263,7 +268,7 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
                 AND strategy='album_lookup' AND status IN ('pending','completed')
                 AND EXISTS(SELECT 1 FROM enrichment_album_state WHERE release_id=?1 AND status IN ('pending','needs_review','no_match'))
                 AND EXISTS(SELECT 1 FROM enrichment_jobs f WHERE f.release_id=?1 AND f.strategy='film_soundtrack'
-                    AND f.strategy_version IN (1,2) AND f.status IN ('completed','consumed')
+                    AND ((f.strategy_version IN (1,2) AND f.status IN ('completed','consumed')) OR (f.strategy_version=3 AND f.status IN ('pending','completed')))
                     AND substr(f.evidence_signature,1,length(?2)+1)=?2||':')",params![release,sig,now])?;
         }
         // Retire legacy Apple retries. Leave track-level research untouched.
@@ -370,7 +375,7 @@ pub(crate) fn wake_provider_recovery(
                 AND (t.status='pending' OR (t.status='needs_review' AND t.next_retry_at>0))
                 AND a.status<>'user_locked'
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.id=j.track_id AND tr.is_online<>0))
-            OR (j.field='album_metadata' AND j.strategy IN ('provider_album_lookup','film_soundtrack','grounded_lookup')
+            OR (j.field='album_metadata' AND j.strategy IN ('provider_album_lookup','album_alignment','film_soundtrack','grounded_lookup')
                 AND (a.status='pending' OR (a.status='needs_review' AND a.next_retry_at>0) OR (j.pass='deep' AND a.status='no_match'))
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.release_id=j.release_id AND tr.is_online<>0)
                 AND ((j.pass='deep' AND ?3 AND d.job_id IS NOT NULL)
@@ -547,9 +552,9 @@ pub(crate) fn consume_provider_album_evidence(
     signature: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute("UPDATE enrichment_jobs SET status='consumed',updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','film_soundtrack') AND evidence_signature=?3 OR strategy='grounded_lookup') AND status='completed'",params![release_id,pass,signature,now])?;
-    tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','film_soundtrack') AND evidence_signature=?3 OR strategy='grounded_lookup') AND status IN ('pending','leased')",params![release_id,pass,signature,now])?;
-    tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND strategy IN ('provider_album_lookup','film_soundtrack','grounded_lookup') AND status IN ('consumed','superseded'))",params![release_id,pass])?;
+    tx.execute("UPDATE enrichment_jobs SET status='consumed',updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3 OR strategy='grounded_lookup') AND status='completed'",params![release_id,pass,signature,now])?;
+    tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3 OR strategy='grounded_lookup') AND status IN ('pending','leased')",params![release_id,pass,signature,now])?;
+    tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND strategy IN ('provider_album_lookup','album_alignment','film_soundtrack','grounded_lookup') AND status IN ('consumed','superseded'))",params![release_id,pass])?;
     Ok(())
 }
 

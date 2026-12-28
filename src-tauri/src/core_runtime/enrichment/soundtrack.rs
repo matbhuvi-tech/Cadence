@@ -836,6 +836,199 @@ fn timed_roles(a: &LocalAlbum, rows: &[SoundtrackCredit], eval: &mut MatchEvalua
     true
 }
 
+// Qwen may associate existing rows. Never use model-generated credits or
+// change recording identity based on an index alone.
+pub(super) fn alignment_input(
+    a: &LocalAlbum,
+    candidates: &[CandidateAlbum],
+    rows: &[SoundtrackCredit],
+) -> Option<serde_json::Value> {
+    if !eligible(a)
+        || a.tracks.len() > 24
+        || rows.is_empty()
+        || rows.len() > 64
+        || rows
+            .iter()
+            .any(|r| !r.film_evidence || r.source_url != rows[0].source_url || !safe_row(r))
+    {
+        return None;
+    }
+    let table: Vec<_> = rows
+        .iter()
+        .filter(|r| r.track_id.is_empty())
+        .enumerate()
+        .map(|(i, r)| serde_json::json!({"index":i,"title":r.title,"artist":r.artist}))
+        .collect();
+    if table.len() < 2 {
+        return None;
+    }
+    let apple: Vec<_> = candidates
+        .iter()
+        .filter(|c| {
+            c.provider == "apple_music"
+                && !c.is_va
+                && title_key(&stem(&c.album)) == title_key(&super::discovery::base(&a.title))
+        })
+        .flat_map(|c| c.tracks.iter().map(|t| &t.title))
+        .take(48)
+        .collect();
+    if apple.is_empty() {
+        return None;
+    }
+    let body = serde_json::json!({"mode":"album_alignment","album":a.title,"apple":apple,
+        "albumTracks":a.tracks.iter().map(|t|&t.title).collect::<Vec<_>>(),"rows":table});
+    (body.to_string().len() < 60000).then_some(body)
+}
+
+fn alignment_alias(a: &str, b: &str) -> bool {
+    alias(a, b) || (a.len() >= 7 && b.len() >= 7 && phonetic_text_dist(a, b) <= 0.22)
+}
+
+pub(super) fn aligned(
+    a: &LocalAlbum,
+    candidates: &[CandidateAlbum],
+    rows: &[SoundtrackCredit],
+    indices: &[Option<usize>],
+) -> Option<(LocalAlbum, Vec<SoundtrackCredit>)> {
+    if indices.len() != a.tracks.len() {
+        return None;
+    }
+    let table: Vec<_> = rows.iter().filter(|r| r.track_id.is_empty()).collect();
+    let mut out = a.clone();
+    let mut selected = Vec::new();
+    for ((t, dest), pick) in a.tracks.iter().zip(&mut out.tracks).zip(indices) {
+        let Some(i) = pick else { continue };
+        let row = *table.get(*i)?;
+        if indices.iter().filter(|v| *v == pick).count() != 1
+            || ambiguous(a, t)
+            || a.placeholder_title_track_ids.contains(&t.track_id)
+            || !safe_row(row)
+            || !row
+                .source_url
+                .starts_with("https://en.wikipedia.org/w/index.php?oldid=")
+            || row
+                .seconds
+                .is_some_and(|d| (d as f64 - t.duration_secs).abs() > 10.)
+            || version(&t.title) != version(&row.title)
+            || !alignment_alias(&t.title, &row.title)
+            || table
+                .iter()
+                .filter(|r| alignment_alias(&t.title, &r.title))
+                .count()
+                != 1
+            || a.tracks
+                .iter()
+                .filter(|other| alignment_alias(&other.title, &row.title))
+                .count()
+                != 1
+            || rows
+                .iter()
+                .any(|r| r.track_id == t.track_id && !equivalent_credit(&r.artist, &row.artist))
+            || !candidates.iter().any(|c| {
+                c.provider == "apple_music"
+                    && !c.is_va
+                    && title_key(&stem(&c.album)) == title_key(&super::discovery::base(&a.title))
+                    && c.tracks
+                        .iter()
+                        .filter(|v| alias(&v.title, &row.title))
+                        .count()
+                        == 1
+                    && c.tracks.iter().any(|v| {
+                        alias(&v.title, &row.title)
+                            && alias(&v.title, &t.title)
+                            && version(&v.title) == version(&t.title)
+                            && v.duration_secs
+                                .is_some_and(|d| (t.duration_secs - d).abs() <= 3.0)
+                    })
+            })
+        {
+            continue;
+        }
+        dest.title = row.title.clone();
+        let mut verified = row.clone();
+        verified.track_id = t.track_id.clone();
+        selected.push(verified);
+    }
+    (!selected.is_empty()).then_some((out, selected))
+}
+
+// Keep the album decision intact. Only fill an absent singer when the
+// named film, recording time and explicit performers agree across sources.
+pub(super) fn supplement(
+    a: &LocalAlbum,
+    candidates: &[CandidateAlbum],
+    selected: &[SoundtrackCredit],
+    eval: &mut MatchEvaluation,
+) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    if eval
+        .vetoes
+        .iter()
+        .any(|v| v.code != VetoCode::TrackCountMismatch)
+    {
+        return ids;
+    }
+    let Some(p) = eval
+        .proposal
+        .as_mut()
+        .filter(|p| p.provider == "apple_music")
+    else {
+        return ids;
+    };
+    let Some(edition) = candidates.iter().find(|c| {
+        c.provider == "apple_music"
+            && c.external_release_id == p.external_release_id
+            && !c.is_va
+            && title_key(&stem(&c.album)) == title_key(&super::discovery::base(&a.title))
+            && !has_conflicting_language_marker(&c.album, "Tamil")
+    }) else {
+        return ids;
+    };
+    for row in selected {
+        let Some(t) = a.tracks.iter().find(|t| t.track_id == row.track_id) else {
+            continue;
+        };
+        if !is_missing_track_artist(&t.artist)
+            || t.locked_fields.contains("track_artist")
+            || ambiguous(a, t)
+        {
+            continue;
+        }
+        let Some(tr) = p.tracks.iter_mut().find(|tr| {
+            tr.local_track_id == row.track_id
+                && alias(&tr.candidate_title, &row.title)
+                && version(&tr.candidate_title) == version(&t.title)
+        }) else {
+            continue;
+        };
+        if !edition.tracks.iter().any(|v| {
+            v.title == tr.candidate_title
+                && v.duration_secs
+                    .is_some_and(|d| (d - t.duration_secs).abs() <= 3.)
+                && row
+                    .artist
+                    .split([',', '&'])
+                    .all(|n| v.artist.split([',', '&']).any(|s| name_match(n, s)))
+        }) {
+            continue;
+        }
+        tr.proposed_artist = Some(row.artist.clone());
+        tr.candidate_artist = row.artist.clone();
+        tr.artist_provenance = CreditProvenance::ExplicitTrack;
+        tr.structured_credits.clear();
+        tr.inferred_release_artist = None;
+        tr.review_fields.retain(|f| f != "track_artist");
+        if tr.review_fields.is_empty() {
+            tr.review_reason = None
+        }
+        if !tr.auto_apply_fields.iter().any(|f| f == "track_artist") {
+            tr.auto_apply_fields.push("track_artist".into());
+        }
+        ids.insert(row.track_id.clone());
+    }
+    ids
+}
+
 pub(super) fn reconcile(
     local: &LocalAlbum,
     candidates: &[CandidateAlbum],
@@ -1451,6 +1644,43 @@ mod tests {
         reconcile(a, ed, rows, &mut e);
         e
     }
+    #[test]
+    fn alignment_needs_independent_edition_and_preserves_locks() {
+        let mut a = film();
+        let mut ed = edition(&["Nathiyae", "Anbae Idhu", "Kaatrae"]);
+        ed.tracks[0].artist = "A. R. Rahman & Unni Menon".into();
+        let mut rows = table(&a);
+        for row in &mut rows {
+            row.track_id.clear();
+            row.film_evidence = true;
+        }
+        let candidates = [ed];
+        assert!(alignment_input(&a, &candidates, &rows).is_some());
+        assert!(aligned(&a, &candidates, &rows, &[Some(1), Some(0), None]).is_none());
+        assert!(aligned(&a, &candidates, &rows, &[Some(0), Some(0), None]).is_none());
+        let (_, selected) = aligned(&a, &candidates, &rows, &[Some(0), None, None]).unwrap();
+        let mut ev = evaluate_album_candidates(&a, &candidates);
+        ev.vetoes.clear();
+        ev.proposal = Some(AlbumProposal {
+            provider: "apple_music".into(),
+            external_release_id: "edition".into(),
+            tracks: vec![TrackProposal {
+                local_track_id: "0".into(),
+                candidate_title: "Nathiyae".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        a.tracks[0].locked_fields.insert("track_artist".into());
+        assert!(supplement(&a, &candidates, &selected, &mut ev).is_empty());
+        a.tracks[0].locked_fields.clear();
+        assert!(supplement(&a, &candidates, &selected, &mut ev).contains("0"));
+        assert_eq!(
+            ev.proposal.unwrap().tracks[0].proposed_artist.as_deref(),
+            Some("Unni Menon")
+        );
+    }
+
     #[test]
     fn pooled_editions_preserve_order_and_apply_explicit_roles() {
         let a = film();

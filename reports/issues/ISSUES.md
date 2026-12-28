@@ -1,5 +1,9 @@
 # Issue Log
 
+## Curate soundtrack research and Gemini accountability
+
+The 91 completed grounded album jobs retained no usable Gemini candidates. Prioritize cached Qwen evidence matching, preserve independently corroborated singers and retain bounded rejection and usage evidence. Verify the review queue separately from provider job counts.
+
 ## Tamil soundtrack enrichment across editions
 
 Review queue includes identified soundtracks with different track counts, dubbed editions and mixed composer/singer credits. Resolve the local recordings independently, protect user choices and flag competing versions for fingerprinting.

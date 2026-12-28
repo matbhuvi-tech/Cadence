@@ -1897,6 +1897,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     // Retain provider evidence and leave the parent lease pending until the expensive
     // idle window, rather than terminating an eligible grounded investigation early.
     let mut soundtrack_sources = Vec::new();
+    let mut verified_singers=std::collections::HashSet::new();
     if !gate.is_idle_now(){return false;}
     if !identity_conflict && gate.gates.is_deep_pass() && eval.outcome != MatchOutcome::AutoApply
         && super::soundtrack::researchable(&local,&all_candidates) {
@@ -1913,6 +1914,25 @@ pub(super) async fn process_text_enrichment_album_inner(
                         let mut film=matching.clone();
                         if super::soundtrack::protect_existing(conn,&mut film).is_err() || !gate.is_idle_now(){return false}
                         super::soundtrack::reconcile(&film,&all_candidates,&rows,&mut eval);
+                        if eval.outcome!=MatchOutcome::AutoApply && eval.proposal.as_ref().is_none_or(|p|p.provider!="wikimedia") {
+                            if let (Some(model),Some(body))=(providers.iter().find(|p|p.supports_model_credit_review()),
+                                super::soundtrack::alignment_input(&film,&all_candidates,&rows)) {
+                                let picks=scheduled_strategy(conn,gate,release_id,"","album_metadata","qwen","album_alignment",
+                                    &provider_signature,&source_revision,model.align_album(body,gate.cancel_notify())).await;
+                                if !gate.is_idle_now(){return false}
+                                if let Err(ProviderError::Cancelled)=&picks {return false}
+                                if let Err(ProviderError::CircuitOpen(delay)|ProviderError::RetryLater(delay))=&picks {
+                                    transient_error=Some(("Qwen album review deferred".into(),Some(*delay)));
+                                }
+                                if let Ok(picks)=picks {
+                                    if let Some((aligned,selected))=super::soundtrack::aligned(&film,&all_candidates,&rows,&picks) {
+                                        super::soundtrack::reconcile(&aligned,&all_candidates,&rows,&mut eval);
+                                        verified_singers=super::soundtrack::supplement(&film,&all_candidates,&selected,&mut eval);
+                                        if !verified_singers.is_empty(){soundtrack_sources.push(rows[0].source_url.clone());}
+                                    }
+                                }
+                            }
+                        }
                     }
                     if let Some(proposal)=eval.proposal.as_ref().filter(|p|p.provider=="wikimedia") {
                         soundtrack_sources.push(proposal.external_release_id.clone());
@@ -1929,7 +1949,12 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     if !gate.is_idle_now(){return false;}
     let mut expensive_due=None;
-    if !identity_conflict && soundtrack_sources.is_empty() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
+    // A soundtrack with an existing proposal cannot consume a grounded replacement.
+    let can_use_grounding=(eval.proposal.is_none() || !super::soundtrack::eligible(&local))
+        && !local.tracks.iter().any(|t|t.is_compilation)
+        && !super::matcher::has_multi_soundtrack_cues(&local)
+        && !eval.vetoes.iter().any(|v|matches!(v.code,super::matcher::VetoCode::CompilationOrVaFlip | super::matcher::VetoCode::UserHistoryLocked));
+    if can_use_grounding && !identity_conflict && soundtrack_sources.is_empty() && deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
         let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
         if gate.is_idle_now() && remaining > 0 {
             let due=epoch_secs()+remaining;
@@ -1943,14 +1968,18 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     let mut grounding_sources = Vec::new();
     let mut active_grounding = None;
-    if let Some(config) = gemini_data_dir.filter(|_| !identity_conflict && soundtrack_sources.is_empty() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict && soundtrack_sources.is_empty() && !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
         let grounding_signature=format!("{provider_signature}:{config_signature}");
         let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
         // A stale Gemini job must not wake an album that no longer needs research.
         if !rejected { active_grounding=Some(grounding_signature.clone()); }
-        let grounded=if rejected {Err(ProviderError::InvalidCredentials)} else {scheduled_strategy(conn,gate,release_id,"","album_metadata","gemini","grounded_lookup",&grounding_signature,&source_revision,super::grounded::lookup(&local,&config,gate)).await};
+        let mut audit=None;
+        let grounded=if rejected {Err(ProviderError::InvalidCredentials)} else {scheduled_strategy(conn,gate,release_id,"","album_metadata","gemini","grounded_lookup",&grounding_signature,&source_revision,super::grounded::lookup(&local,&config,gate,&mut audit)).await};
         if !gate.is_idle_now(){return false;}
+        if let Some(record)=audit {
+            if record.save(conn,release_id).is_err(){return false}
+        }
         match grounded {
             Ok(results)=>{if let Some((grounded_eval,sources))=results.into_iter().next() {
                 if eval.outcome==MatchOutcome::NoMatch || (eval.proposal.is_none() && super::soundtrack::eligible(&local)) || (grounded_eval.outcome==MatchOutcome::AutoApply && !super::soundtrack::eligible(&local)) {eval=grounded_eval;grounding_sources=sources;}
@@ -1993,7 +2022,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         .as_ref()
         .and_then(|proposal| {
             let mut value = serde_json::to_value(proposal).ok()?;
-            if proposal.provider == "wikimedia" {
+            if proposal.provider == "wikimedia" || !verified_singers.is_empty() {
                 value["groundingSources"] = json!(soundtrack_sources);
             } else if proposal.provider == "gemini" {
                 value["groundingSources"] = json!(grounding_sources);
@@ -2106,7 +2135,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                             tr.local_track_id,
                             field,
                             v,
-                            prop.provider,
+                            if field=="track_artist" && verified_singers.contains(&tr.local_track_id) {"wikimedia"}else{prop.provider.as_str()},
                             conf,
                             tr.track_distance,
                             sig,

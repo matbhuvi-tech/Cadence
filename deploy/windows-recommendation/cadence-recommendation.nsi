@@ -108,6 +108,9 @@ SectionGroup /e "AI Capabilities (Guided Download)" SecGroupAI
   Section /o "Natural Language (Ollama + Qwen 7B, ~4.7 GB)" SecOllama
   SectionEnd
 
+  Section /o "SearXNG soundtrack search (requires Docker Desktop)" SecSearch
+  SectionEnd
+
   Section /o "Acoustic Similarity (MERT + CLAP, ~3.8 GB)" SecAcoustic
   SectionEnd
 
@@ -136,6 +139,13 @@ Section "-Finalize" SecFinalize
     ${EndIf}
   ${EndIf}
 
+  ${If} ${SectionIsSelected} ${SecSearch}
+    nsExec::ExecToLog '"$INSTDIR\runtime\python.exe" -u "$INSTDIR\app\addon_installer.py" --data-dir "$LOCALAPPDATA\CadenceRecommendation" --install searxng'
+    Pop $0
+    ${If} $0 != 0
+      DetailPrint "SearXNG unavailable. Start Docker Desktop and retry in Setup & AI Models."
+    ${EndIf}
+  ${EndIf}
   ${If} ${SectionIsSelected} ${SecOllama}
     DetailPrint "Installing Natural Language Understanding (Ollama + Qwen 7B)..."
     nsExec::ExecToLog '"$INSTDIR\runtime\python.exe" -u "$INSTDIR\app\addon_installer.py" --data-dir "$LOCALAPPDATA\CadenceRecommendation" --install ollama_qwen'
@@ -226,6 +236,10 @@ Function .onInit
         ${If} $R4 != ""
           SectionSetText ${SecOllama} "Natural Language (Ollama + Qwen 7B) [Installed]"
         ${EndIf}
+        ${StrStr} $R4 $R3 "searxng=1"
+        ${If} $R4 != ""
+          SectionSetText ${SecSearch} "SearXNG soundtrack search [Installed]"
+        ${EndIf}
         ${StrStr} $R4 $R3 "acoustic_gpu=1"
         ${If} $R4 != ""
           SectionSetText ${SecAcoustic} "Acoustic Similarity (MERT + CLAP) [Installed]"
@@ -264,6 +278,11 @@ Function .onInit
   ${EndUnless}
 
   ClearErrors
+  ${GetOptions} $R0 "/SEARXNG" $R1
+  ${IfNot} ${Errors}
+    !insertmacro SelectSection ${SecSearch}
+  ${EndIf}
+  ClearErrors
   ${GetOptions} $R0 "/OLLAMA" $R1
   ${Unless} ${Errors}
     !insertmacro SelectSection ${SecOllama}
@@ -290,6 +309,7 @@ FunctionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecEngine} "Installs the Cadence Recommendation Engine with bundled Python runtime, local Setup UI (http://127.0.0.1:8444/), and system tray launcher."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecGroupAI} "Optional AI capability packs downloaded and configured during Windows Setup. You can also install or manage them later via http://127.0.0.1:8444/ (used on Windows, Linux, and macOS)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecWhisper} "Installs faster-whisper + CUDA 12 wheels and reuses an existing HuggingFace Whisper large-v3 snapshot if present (~4.5 GB download otherwise)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecSearch} "Installs a loopback-only Docker container. Sends album searches to external search engines for Wikipedia discovery."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecOllama} "Detects local Ollama (or launches the official Ollama Windows installer) and pulls qwen2.5:7b (~4.7 GB) for natural Tamil/English queries."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAcoustic} "Installs PyTorch CUDA and caches MERT-v1-95M & LAION CLAP Music models (~3.8 GB) for automatic More-Like-This indexing."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecEssentia} "Sets up ~/.cadence-essentia inside WSL2 Ubuntu-24.04 with SHA-256-verified voice.pb (~1.2 GB). Requires WSL2 with Ubuntu-24.04."
