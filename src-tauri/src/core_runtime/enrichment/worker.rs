@@ -1979,6 +1979,14 @@ pub(super) async fn process_text_enrichment_album_inner(
 
     let is_dup_cluster = is_release_in_corrupted_duplicate_cluster(conn, release_id);
 
+    if !gate.is_idle_now() {return false;}
+    if let Some(p)=eval.proposal.as_mut() {
+        match super::listening::guard(conn,release_id,p) {
+            Ok(true)=>eval.outcome=MatchOutcome::NeedsReview,
+            Ok(false)=>{},
+            Err(_)=>return false,
+        }
+    }
     let vetoes_json = serde_json::to_string(&eval.vetoes).unwrap_or_else(|_| "[]".into());
     let proposal_json = eval
         .proposal
@@ -3660,6 +3668,14 @@ pub async fn process_track_artist_resolution_with_acoustid(
         && decision.proposed_artist.as_deref().is_some_and(|v|super::soundtrack::singer_risk(&local_album,&local_track,v)){
         decision.outcome=TrackResolutionOutcome::NeedsReview;
         decision.reason_code=Some("soundtrack_composer_as_track_artist_suspect".into());
+    }
+    if decision.outcome==TrackResolutionOutcome::ResolvedAuto {
+        if let Some(artist)=decision.proposed_artist.as_deref() {
+            if super::listening::track_hold(&tx,release_id,track_id,&local_track.title,artist).unwrap_or(true) {
+                decision.outcome=TrackResolutionOutcome::NeedsReview;
+                decision.reason_code=Some("duplicate_title_on_release".into());
+            }
+        }
     }
     let mut applied_overlay = false;
     match decision.outcome {

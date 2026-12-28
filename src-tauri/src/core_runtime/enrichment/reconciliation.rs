@@ -77,7 +77,8 @@ pub(super) fn finish(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
     let Some(a) = super::worker::load_local_album_for_matching(tx, id)? else {
         return Ok(false);
     };
-    if a.album_locked
+    if super::listening::guard(tx, id, &mut p)?
+        || a.album_locked
         || !a.locked_release_fields.is_empty()
         || a.is_compilation
         || is_va_artist(&a.artist)

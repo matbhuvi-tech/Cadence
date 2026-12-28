@@ -90,6 +90,10 @@ pub(super) fn song_composer(raw: &str) -> Option<String> {
 
 pub(super) fn singer(raw: &str) -> Option<&str> {
     let s = raw.trim();
+    let s = match s.to_ascii_lowercase().find(" (credited as ") {
+        Some(i) if i > 0 && s.ends_with(')') && !s[i..].contains([',','&',';']) => s[..i].trim(),
+        _ => s,
+    };
     if s.trim_end_matches(':').eq_ignore_ascii_case("instrumental") {
         return Some("Instrumental");
     }
@@ -284,6 +288,7 @@ mod tests {
         );
         assert!(song_composer("Ilaiyaraaja Gangai Amaran").is_none());
         assert!(song_composer("Score: Somebody").is_none());
+        assert_eq!(singer("Neha Bhasin (credited as \"Viva Girls\")"), Some("Neha Bhasin"));
         assert_eq!(singer("Instrumental"), Some("Instrumental"));
         assert!(singer("Vijay, Instrumental:, Anirudh Ravichander").is_none());
         assert_eq!(roman_variant("Ratchakan").as_deref(), Some("Ratchagan"));
