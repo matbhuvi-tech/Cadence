@@ -10,6 +10,11 @@ from server import application
 
 
 class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
+    def test_rank_pages(self):
+        from credit_review import rank_pages
+        self.assertEqual(rank_pages(["Other", "Film"], ["FILM", "Another"]), ["Film", "Other", "Another"])
+        self.assertEqual(len(rank_pages(list("abcdef"), list("ghijk"))), 5)
+
     async def test_album_alignment_accepts_abstention_and_rejects_invalid_rows(self):
         answers = [[0, None], [1, 0], [0], [False, None]]
 

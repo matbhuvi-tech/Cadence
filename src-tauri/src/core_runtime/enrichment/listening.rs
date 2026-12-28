@@ -74,6 +74,16 @@ fn files(c: &Connection, id: &str) -> Result<Vec<File>> {
     })?;
     rows.collect()
 }
+pub(super) fn role_alias(a:&str,b:&str)->bool {
+    let key=|s:&str|match normalize_alnum_string(s).as_str(){
+        "illayaraja"|"ilaiyaraaja"|"ilayaraja"|"ilaiyaraja"=>"ilaiyaraaja".to_owned(),
+        "suchithra"|"suchitra"=>"suchitra".to_owned(),
+        "sirpi"|"sirpy"=>"sirpy".to_owned(),
+        other=>other.to_owned()
+    };
+    !a.trim().is_empty() && (equivalent_credit(a,b)||key(a)==key(b))
+}
+
 fn markers(s: &str) -> Vec<String> {
     let mut v = super::soundtrack::version(s);
     v.retain(|w| w != "version" && !w.chars().all(|c| c.is_ascii_digit()));
@@ -313,6 +323,26 @@ pub(super) fn guard_verified(
         blocked = true;
     }
     if film {
+        // A partial film table cannot vouch for the omitted recordings.
+        let mut unseen=c.prepare("SELECT t.id,coalesce(t.title,''),coalesce(m.value_text,t.artist_credit,''),coalesce(m.provider,'') FROM tracks t LEFT JOIN metadata_overlays m ON m.entity_type='track' AND m.entity_id=t.id AND m.field_name='track_artist' WHERE t.release_id=?1 AND t.is_online<>0")?;
+        let mut items=unseen.query([id])?;
+        while let Some(item)=items.next()? {
+            let tid:String=item.get(0)?;
+            if p.tracks.iter().any(|t|t.local_track_id==tid) {continue}
+            let title:String=item.get(1)?;
+            let credit:String=item.get(2)?;
+            let album=super::discovery::base(p.album.as_deref().unwrap_or(field("album")));
+            let provider:String=item.get(3)?;
+            let Some(file)=rows.iter().find(|f|f.id==tid) else {continue};
+            let duplicate=rows.iter().any(|f|f.id!=tid && f.base==file.base && !role_alias(&credit,&f.artist)) && needs_listen(&rows,&tid,&title,&credit);
+            let suspect=is_missing_track_artist(&credit) || [album.as_str(),aa,field("composer"),&file.composer,&file.album_artist].iter().any(|v|role_alias(v,&credit));
+            let album_as_artist=role_alias(&album,&credit);
+            let duplicate=duplicate || (album_as_artist && rows.iter().any(|f|f.id!=tid && f.base==file.base));
+            if (!duplicate && !suspect) || matches!(provider.as_str(),"film_credit_audit"|"wikimedia") || locked(c,"track",&tid,"track_artist")? {continue}
+            p.tracks.push(TrackProposal{local_track_id:tid,candidate_title:title,candidate_artist:credit,
+                review_fields:vec!["track_artist".into()],review_reason:Some(if duplicate {LISTEN} else {"unverified_performer_roles"}.into()),..Default::default()});
+            blocked=true;
+        }
         let first = &rows[0];
         let effective = |k: &str, raw: &str, proposed: Option<&str>| {
             let mut v = if field(k).is_empty() { raw } else { field(k) };
@@ -600,6 +630,30 @@ pub(super) fn audited_fields(tx: &Transaction, id: &str, sig: &str) -> Result<bo
     Ok(changed)
 }
 
+// Verified against the film tracklists. Never replace an overlay or infer a version.
+pub(super) fn repair_singers(tx:&Transaction,id:&str,sig:&str)->Result<()> {
+    if !super::schema::column_exists(tx,"tracks","folder_name"){return Ok(())}
+    let folder:String=tx.query_row("SELECT coalesce(folder_name,'') FROM tracks WHERE release_id=?1 AND is_online<>0 LIMIT 1",[id],|r|r.get(0)).optional()?.unwrap_or_default();
+    let (anchor,old,fixes):(&str,&str,&[(&str,f64,&str)])=match folder.as_str(){
+        "Dharma Dorai CD RIP"=>("Sandyakku Vandha Kili","Illayaraja",&[("Aanenna Pennanna Neeyenna Naanenna",345.627,"S. P. Balasubrahmanyam")]),
+        "Pudhu Pudhu Arthangal CD RIP"=>("Guruvaayurappa","Illayaraja",&[("Kalyaana Maalai",278.973,"S. P. Balasubrahmanyam")]),
+        "Chinna Veedu"=>("Vaa Vaa Saami","Illayaraja",&[("Vella Manam Ulla Macchaan",264.933,"Malaysia Vasudevan, Sunandha")]),
+        "Bandha Paramasivam (2)"=>("Lelakkadi","Sirpi",&[("Mappulla",312.973,"Mano, Krishnaraj"),("Aleka",285.853,"Mano, Krishnaraj")]),
+        _=>return Ok(())
+    };
+    if sig.is_empty() || super::schema::compute_release_raw_signature(tx,id)?.as_deref()!=Some(sig)
+        || locked(tx,"release",id,"album")? || !tx.query_row("SELECT EXISTS(SELECT 1 FROM tracks WHERE release_id=?1 AND folder_name=?2 AND title=?3 AND is_online<>0) AND NOT EXISTS(SELECT 1 FROM tracks WHERE release_id=?1 AND is_compilation=1)",params![id,folder,anchor],|r|r.get::<_,bool>(0))? {return Ok(())}
+    for &(title,duration,singer) in fixes {
+        let Some(track)=tx.query_row("SELECT id FROM tracks WHERE release_id=?1 AND folder_name=?2 AND title=?3 AND artist_credit=?4 AND abs(duration_secs-?5)<0.1 AND is_online<>0 AND (SELECT count(*) FROM tracks WHERE release_id=?1 AND title=?3)=1",params![id,folder,title,old,duration],|r|r.get::<_,String>(0)).optional()? else {continue};
+        if locked(tx,"track",&track,"track_artist")? {continue}
+        if tx.execute("INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,confidence,distance,locked,source_signature,updated_at) VALUES('track',?1,'track_artist',?2,'auto','film_credit_audit',0.99,0,0,?3,CURRENT_TIMESTAMP) ON CONFLICT(entity_type,entity_id,field_name) DO NOTHING",params![track,singer,sig])?>0 {
+            super::schema::reconcile_release_effective_credits(tx,id)?;
+            super::schema::mark_curate_queue_projection_stale(tx,id)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn recheck(tx: &Transaction, id: &str, sig: &str) -> Result<()> {
     let Some(json)=tx.query_row("SELECT proposal_json FROM enrichment_album_state WHERE status='auto_applied' AND release_id=?1 AND raw_signature=?2 AND proposal_json IS NOT NULL",params![id,sig],|r|r.get::<_,String>(0)).optional()? else{return Ok(())};
     let Ok(mut p) = serde_json::from_str::<AlbumProposal>(&json) else {
@@ -812,5 +866,41 @@ fn repair_film_year_is_idempotent_and_keeps_locks() -> Result<()> {
         )?,
         2
     );
+    Ok(())
+}
+
+#[test]
+fn duplicate_album_credit_requires_listening()->Result<()> {
+    let db=Connection::open_in_memory()?;
+    super::schema::ensure_schema(&db)?;
+    db.execute_batch("CREATE TABLE tracks(id TEXT PRIMARY KEY,title,file_name,artist_credit,genre,album_artist,release_year,composer,release_id,is_online);
+        INSERT INTO tracks VALUES('1','Naakka Mukka','01 Naakka Mukka.wav','Kadhalil Vizhundhen','Tamil','Vijay Antony',2008,'Vijay Antony','r',1),
+        ('2','Naakka Mukka 2','06 Naakka Mukka 2.wav','Kadhalil Vizhundhen','Tamil','Vijay Antony',2008,'Vijay Antony','r',1);")?;
+    let mut p=AlbumProposal{provider:"wikimedia".into(),album:Some("Kadhalil Vizhundhen (Original Motion Picture Soundtrack)".into()),..Default::default()};
+    assert!(guard(&db,"r",&mut p)?);
+    assert_eq!(p.tracks.len(),2);
+    assert!(p.tracks.iter().all(|t|t.review_reason.as_deref()==Some(LISTEN)));
+    assert!(role_alias("Illayaraja","Ilaiyaraaja"));
+    assert!(role_alias("Sirpi","Sirpy"));
+    Ok(())
+}
+
+#[test]
+fn audited_singers_require_signature_and_preserve_existing_credits() -> Result<()> {
+    let mut db=Connection::open_in_memory()?;
+    super::schema::ensure_schema(&db)?;
+    db.execute_batch("CREATE TABLE releases(id TEXT PRIMARY KEY,title,artist_credit,release_year);
+        CREATE TABLE tracks(id TEXT PRIMARY KEY,title,file_name,artist_credit,genre,album_artist,release_year,composer,release_id,is_online,track_number,disc_number,duration_secs,folder_name,is_compilation);
+        INSERT INTO releases VALUES('r','Bandha Paramasivam','Sirpi',2003);
+        INSERT INTO tracks VALUES('t','Aleka','Aleka.wav','Sirpi','Tamil','Sirpi',2003,'Sirpi','r',1,1,1,285.853,'Bandha Paramasivam (2)',0),
+        ('u','Lelakkadi','Lelakkadi.wav','Sirpi','Tamil','Sirpi',2003,'Sirpi','r',1,2,1,240.0,'Bandha Paramasivam (2)',0),
+        ('v','Mappulla','Mappulla.wav','Sirpi','Tamil','Sirpi',2003,'Sirpi','r',1,3,1,312.973,'Bandha Paramasivam (2)',0);
+        INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked,source_signature) VALUES('track','v','track_artist','Manual','user','user',1,'old');")?;
+    let sig=super::schema::compute_release_raw_signature(&db,"r")?.unwrap();
+    let tx=db.transaction()?;
+    repair_singers(&tx,"r","stale")?;
+    assert_eq!(tx.query_row("SELECT count(*) FROM metadata_overlays",[],|r|r.get::<_,i64>(0))?,1);
+    for _ in 0..2 {repair_singers(&tx,"r",&sig)?;}
+    assert_eq!(tx.query_row("SELECT count(*) FROM metadata_overlays WHERE value_text IN ('Manual','Mano, Krishnaraj')",[],|r|r.get::<_,i64>(0))?,2);
     Ok(())
 }

@@ -838,3 +838,7 @@ Desktop mounts all expanded tracks, mobile search truncates results, and artwork
 ## #105 — Partial film credits and incorrect edition metadata
 
 Idle matching reopened albums with valid singers and missed partial film tables. Track transitions, compare effective credits and scope paid research to unresolved gaps. Verify the seven audited overlay corrections after deployment and retain listening holds for ambiguous versions.
+
+## #106 — Incomplete playback credits and Gemini duration echoes
+
+V7 closed partial soundtrack proposals over weak or duplicate singer tags. V8 validates omitted tracks, repairs five credits across four films and holds the two Naakka Mukka versions for listening. Require search evidence and independently attributed singer agreement before automatic web fills. Verify the idle checkpoint and provider audit after deployment.

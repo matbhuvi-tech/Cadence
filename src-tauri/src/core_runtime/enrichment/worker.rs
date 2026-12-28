@@ -1969,6 +1969,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut effective=local.clone();
     let film_research=super::soundtrack::eligible(&local);
     if film_research && gate.gates.is_deep_pass() && super::soundtrack::protect_existing(conn,&mut effective).is_err(){return false;}
+    let mut web_verified=std::collections::HashSet::new();
     let gaps=super::grounded::gaps(&effective,&eval);
     let can_use_grounding=(if film_research {gate.gates.is_deep_pass() && !gaps.is_empty()} else {soundtrack_sources.is_empty()})
         && !local.tracks.iter().any(|t|t.is_compilation)
@@ -1990,7 +1991,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut active_grounding = None;
     if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict &&  !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
-        let grounding_signature=format!("{provider_signature}:{config_signature}");
+        let grounding_signature=format!("{provider_signature}:{config_signature}:web8");
         let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
         // A stale Gemini job must not wake an album that no longer needs research.
         if !rejected { active_grounding=Some(grounding_signature.clone()); }
@@ -2008,6 +2009,17 @@ pub(super) async fn process_text_enrichment_album_inner(
                         for suggestion in extra.tracks.into_iter().filter(|t|gaps.contains(&t.local_track_id) && t.proposed_artist.is_some()){
                             if let Some(t)=base.tracks.iter_mut().find(|t|t.local_track_id==suggestion.local_track_id){
                                 if t.auto_apply_fields.iter().any(|f|f=="track_artist") || t.review_reason.as_deref().is_some_and(|r|!matches!(r,"unverified_performer_roles"|"soundtrack_composer_as_track_artist_suspect")) {continue}
+                                if super::grounded::corroborated(&effective,&base.provider,t,&suggestion)
+                                    && conn.query_row("SELECT coalesce(m.value_text,t.artist_credit,'') FROM tracks t LEFT JOIN metadata_overlays m ON m.entity_type='track' AND m.entity_id=t.id AND m.field_name='track_artist' WHERE t.id=?1 AND t.release_id=?2",params![t.local_track_id,release_id],|r|r.get::<_,String>(0))
+                                        .is_ok_and(|v|super::matcher::is_missing_track_artist(&v) || super::listening::role_alias(&super::discovery::base(&effective.title),&v)) {
+                                    t.proposed_artist=suggestion.proposed_artist;
+                                    t.review_fields.retain(|f|f!="track_artist");
+                                    t.auto_apply_fields.push("track_artist".into());
+                                    t.review_reason=None;
+                                    web_verified.insert(t.local_track_id.clone());
+                                    grounding_sources=sources.clone();
+                                    continue
+                                }
                                 t.proposed_artist=suggestion.proposed_artist;
                                 t.review_reason=suggestion.review_reason;
                                 if !t.review_fields.iter().any(|f|f=="track_artist"){t.review_fields.push("track_artist".into())}
@@ -2066,7 +2078,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             } else if proposal.provider == "gemini" {
                 value["groundingSources"] = json!(grounding_sources);
             }
-            if !grounding_sources.is_empty(){value["geminiSources"]=json!(grounding_sources);}
+            if !grounding_sources.is_empty(){value["geminiSources"]=json!(grounding_sources);value["webCorroborated"]=json!(web_verified);}
             if !gaps.is_empty(){value["researchGaps"]=json!(gaps);}
             serde_json::to_string(&value).ok()
         });
@@ -2176,7 +2188,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                             tr.local_track_id,
                             field,
                             v,
-                            if field=="track_artist" && verified_singers.contains(&tr.local_track_id) {"wikimedia"}else{prop.provider.as_str()},
+                            if field=="track_artist" && web_verified.contains(&tr.local_track_id) {"gemini_corrob"}else if field=="track_artist" && verified_singers.contains(&tr.local_track_id) {"wikimedia"}else{prop.provider.as_str()},
                             conf,
                             tr.track_distance,
                             sig,
