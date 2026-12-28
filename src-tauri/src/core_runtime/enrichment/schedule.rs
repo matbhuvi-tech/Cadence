@@ -24,7 +24,7 @@ pub(crate) fn enqueue_deep_album(
     signature: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute("INSERT OR IGNORE INTO enrichment_jobs(release_id,field,pass,strategy,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,'album_metadata','deep','album_lookup',20,'pending',?2,?3,1,?4)",params![release_id,now+900,signature,now])?;
+    tx.execute("INSERT OR IGNORE INTO enrichment_jobs(release_id,field,pass,strategy,priority,status,next_attempt_at,evidence_signature,strategy_version,updated_at) VALUES(?1,'album_metadata','deep','album_lookup',20,'pending',?2,?3,1,?4)",params![release_id,now,signature,now])?;
     Ok(())
 }
 
@@ -256,7 +256,7 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
             let review:bool=tx.query_row("SELECT status='needs_review' AND proposal_json IS NOT NULL AND (vetoes_json='[]' OR (json_array_length(vetoes_json)=1 AND json_extract(vetoes_json,'$[0].code')='TRACK_COUNT_MISMATCH')) FROM enrichment_album_state WHERE release_id=?1",[release],|r|r.get(0))?;
             if review && super::schema::compute_release_raw_signature(&tx,release)?.as_ref()==Some(sig){
                 if super::reconciliation::finish(&tx,release,sig)? {continue}
-                enqueue_deep_album(&tx,release,sig,now.saturating_sub(900))?;
+                enqueue_deep_album(&tx,release,sig,now)?;
                 tx.execute("UPDATE enrichment_jobs SET status='pending',next_attempt_at=?3 WHERE release_id=?1 AND evidence_signature=?2 AND pass='deep' AND strategy='album_lookup' AND status='completed'",params![release,sig,now])?;
             }
             // Rediscover empty film lookups once with optional local search hints.
@@ -292,7 +292,7 @@ pub(crate) fn repair_album_handoff_idle(conn: &mut Connection, now: i64, idle: i
                 AND substr(child.evidence_signature,1,length(?2)+1)=?2||':')",params![release,sig,now])?;
         let blocked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_jobs WHERE release_id=?1 AND pass='quick' AND strategy='provider_album_lookup' AND status='pending' AND substr(evidence_signature,1,length(?2)+1)=?2||':')",params![release,sig],|r|r.get(0))?;
         if blocked && !sig.is_empty() && tx.query_row("SELECT status='pending' FROM enrichment_album_state WHERE release_id=?1",[release],|r|r.get::<_,bool>(0))? {
-            enqueue_deep_album(&tx,release,sig,now.saturating_sub(900))?;
+            enqueue_deep_album(&tx,release,sig,now)?;
         }
     }
     if let Some((last,_))=rows.last() {

@@ -5465,8 +5465,8 @@ fn continuous_deep_album_job_lease_atomic_ack_and_restart() {
     super::schedule::enqueue_deep_album(&tx,"r","evidence",1000).unwrap();
     super::schedule::enqueue_deep_album(&tx,"r","evidence",1001).unwrap();
     tx.commit().unwrap();
-    assert!(super::schedule::claim_deep_album(&mut conn,1899).unwrap().is_none());
-    let job=super::schedule::claim_deep_album(&mut conn,1900).unwrap().unwrap();
+    assert!(super::schedule::claim_deep_album(&mut conn,999).unwrap().is_none());
+    let job=super::schedule::claim_deep_album(&mut conn,1000).unwrap().unwrap();
     assert!(super::schedule::claim_deep_album(&mut conn,1901).unwrap().is_none());
     let recovered=super::schedule::claim_deep_album(&mut conn,3700).unwrap().unwrap();
     assert_eq!(job.id,recovered.id);
@@ -5880,6 +5880,22 @@ fn continuous_upgrade_retires_apple_noop_and_repairs_stalled_track() {
 }
 
 #[test]
+fn gemini_follows_local_research_without_extended_idle() {
+    let gates = Arc::new(GateRegistry::new());
+    let gate = EnrichmentIdleGate::new(gates.clone());
+    gate.set_test_idle_elapsed(super::worker::COOLDOWN_MS + 1);
+    gates.set_pass(true, false);
+    assert!(!gate.gemini_ready(false));
+    gate.start_deep_pass(false);
+    assert!(!gate.gemini_ready(true));
+    assert!(gate.gemini_ready(false));
+    gate.set_transport_active(true);
+    assert!(!gate.gemini_ready(false));
+    gate.set_transport_active(false);
+    assert!(!gate.gemini_ready(false)); // post-playback cooldown
+}
+
+#[test]
 fn continuous_deep_album_can_claim_while_quick_parent_is_deferred() {
     let mut conn=rusqlite::Connection::open_in_memory().unwrap();
     ensure_schema(&conn).unwrap();
@@ -5887,8 +5903,8 @@ fn continuous_deep_album_can_claim_while_quick_parent_is_deferred() {
     let tx=conn.transaction().unwrap();
     super::schedule::enqueue_deep_album(&tx,"r","sig",1000).unwrap();
     tx.commit().unwrap();
-    assert!(super::schedule::claim_deep_album(&mut conn,1899).unwrap().is_none());
-    assert!(super::schedule::claim_deep_album(&mut conn,1900).unwrap().is_some());
+    assert!(super::schedule::claim_deep_album(&mut conn,999).unwrap().is_none());
+    assert!(super::schedule::claim_deep_album(&mut conn,1000).unwrap().is_some());
 }
 
 #[test]

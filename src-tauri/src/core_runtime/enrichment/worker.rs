@@ -394,6 +394,10 @@ impl EnrichmentIdleGate {
             && (!self.production_enrichment_gate.load(Ordering::Acquire) || self.is_transport_state_confirmed())
     }
 
+    pub(super) fn gemini_ready(&self, research_deferred: bool) -> bool {
+        self.is_idle_now() && !self.gates.is_quick_pass() && !research_deferred
+    }
+
     pub fn is_idle_now(&self) -> bool {
         !self.shutdown.load(Ordering::Acquire)
             && self.enabled.load(Ordering::Acquire)
@@ -989,17 +993,16 @@ fn run_worker_loop(
             // Provider recovery is independent of legacy per-entity deadlines.
             // Only the existing idle worker may wake a bounded investigation;
             // actual HTTP admission still uses the live shared provider gate.
-            let recovery_deep_eligible = gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS;
             for state in gate.gates.snapshot() {
                 if !gate.is_idle_now() { break; }
                 let configured = match state.provider.as_str() {
-                    "gemini" => gate.continuous_idle_ms() >= super::schedule::EXPENSIVE_IDLE_MS && data_dir.is_some(),
+                    "gemini" => data_dir.is_some(),
                     "acoustid" => acoustid_client.is_some(),
                     name => providers.iter().any(|p|p.name()==name),
                 };
                 if state.circuit == "open" || !configured { continue; }
                 if let Ok(woken)=super::schedule::wake_provider_recovery(
-                    &mut conn,&state.provider,epoch_secs(),recovery_deep_eligible,||gate.is_idle_now(),
+                    &mut conn,&state.provider,epoch_secs(),true,||gate.is_idle_now(),
                 ) { did_work |= woken; }
             }
             if !gate.is_idle_now() { continue; }
@@ -1040,12 +1043,12 @@ fn run_worker_loop(
                     did_work |= !complete;
                 }
             }
-            if deep_eligible && !providers.is_empty() && gate.is_idle_now() {
+            if !providers.is_empty() && gate.is_idle_now() {
                 if let Ok(Some(job)) = super::schedule::claim_deep_album(&mut conn, epoch_secs()) {
                     did_work = true;
                     gate.start_deep_pass(!super::schedule::reserved_backlog_slot(deep_slots));
                     deep_slots=deep_slots.wrapping_add(1);
-                    let changed = rt.block_on(process_text_enrichment_album_inner(&mut conn, &job.release_id, &providers, &gate, if gate.continuous_idle_ms() >= super::schedule::EXPENSIVE_IDLE_MS { data_dir.as_deref() } else { None }, Some(&job)));
+                    let changed = rt.block_on(process_text_enrichment_album_inner(&mut conn, &job.release_id, &providers, &gate, data_dir.as_deref(), Some(&job)));
                     gate.gates.set_pass(false, false);
                     gate.set_current_album(None);
                     if gate.is_idle_now() {
@@ -1899,8 +1902,8 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
 
-    // Retain provider evidence and leave the parent lease pending until the expensive
-    // idle window, rather than terminating an eligible grounded investigation early.
+    // Complete local discovery before spending a grounded request.
+    let mut research_deferred = false;
     let mut soundtrack_sources = Vec::new();
     let mut discovery=None;
     let mut alignment_audit=None;
@@ -1938,7 +1941,12 @@ pub(super) async fn process_text_enrichment_album_inner(
                                 if !gate.is_idle_now(){return false}
                                 if let Err(ProviderError::Cancelled)=&picks {return false}
                                 if let Err(ProviderError::CircuitOpen(delay)|ProviderError::RetryLater(delay))=&picks {
+                                    research_deferred=true;
                                     transient_error=Some(("Qwen album review deferred".into(),Some(*delay)));
+                                }
+                                if let Err(ProviderError::Transient(msg))=&picks {
+                                    research_deferred=true;
+                                    transient_error=Some((msg.clone(),None));
                                 }
                                 if let Ok(picks)=picks {
                                     alignment_audit=Some(json!({"indices":picks,"validated":0}));
@@ -1961,15 +1969,18 @@ pub(super) async fn process_text_enrichment_album_inner(
                 }
                 Err(ProviderError::Cancelled)=>return false,
                 Err(ProviderError::RetryLater(delay)|ProviderError::CircuitOpen(delay))=>{
+                    research_deferred=true;
                     transient_error=Some(("Soundtrack research deferred".into(),Some(delay)));
                 }
-                Err(ProviderError::Transient(msg))=>transient_error=Some((msg,None)),
+                Err(ProviderError::Transient(msg))=>{
+                    research_deferred=true;
+                    transient_error=Some((msg,None));
+                }
                 Err(ProviderError::NotFound|ProviderError::InvalidCredentials)=>{}
             }
         }
     }
     if !gate.is_idle_now(){return false;}
-    let mut expensive_due=None;
     // A soundtrack with an existing proposal cannot consume a grounded replacement.
     let mut effective=local.clone();
     let film_research=super::soundtrack::eligible(&local);
@@ -1980,21 +1991,9 @@ pub(super) async fn process_text_enrichment_album_inner(
         && !local.tracks.iter().any(|t|t.is_compilation)
         && !super::matcher::has_multi_soundtrack_cues(&local)
         && !eval.vetoes.iter().any(|v|matches!(v.code,super::matcher::VetoCode::CompilationOrVaFlip | super::matcher::VetoCode::UserHistoryLocked));
-    if can_use_grounding && !identity_conflict &&  deep_job.is_some() && gemini_data_dir.is_none() && super::grounded::should_lookup(&local, eval.outcome) {
-        let remaining = super::schedule::EXPENSIVE_IDLE_MS.saturating_sub(gate.continuous_idle_ms()).div_ceil(1000) as i64;
-        if gate.is_idle_now() && remaining > 0 {
-            let due=epoch_secs()+remaining;
-            if transient_error.is_some() || (eval.outcome==MatchOutcome::NeedsReview && eval.proposal.is_some()) {
-                expensive_due=Some(due);
-            } else {
-                let _ = conn.execute("UPDATE enrichment_album_state SET next_retry_at=?2 WHERE release_id=?1",params![release_id,due]);
-                return false;
-            }
-        }
-    }
     let mut grounding_sources = Vec::new();
     let mut active_grounding = None;
-    if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict &&  !gate.gates.is_quick_pass() && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
+    if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict && gate.gemini_ready(research_deferred) && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
         let grounding_signature=format!("{provider_signature}:{config_signature}:web8");
         let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
@@ -2089,7 +2088,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         });
 
     // Only unresolved albums need another pass when a provider recovers.
-    let mut partial_retry = if scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply {
+    let partial_retry = if scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply {
         transient_error.as_ref().map(|(reason, restriction)| {
             let attempts: i64 = conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get(0)).unwrap_or(0);
             let delay = compute_transient_defer_secs(attempts,*restriction,true).unwrap_or(60);
@@ -2099,10 +2098,6 @@ pub(super) async fn process_text_enrichment_album_inner(
             (attempts + 1, due, reason.clone())
         })
     } else { None };
-    if let Some(due)=expensive_due {
-        if let Some((_,retry,_))=partial_retry.as_mut(){*retry=(*retry).min(due);}
-        else {partial_retry=Some((0,due,"Waiting for expensive idle".into()));}
-    }
     let mut applied_any = false;
     let mut wrote_release_album = false;
     let mut wrote_release_artist = false;
@@ -2394,7 +2389,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     } else if let Some(pass)=scheduled_pass {
         if super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
-        // Quick may finish while a deep handoff waits for expensive idle.
+        // Quick may finish while a deep handoff is pending.
         if pass=="quick" && status_str=="auto_applied" && super::schedule::consume_provider_album_evidence(&tx,release_id,"deep",&provider_signature,epoch_secs()).is_err() {return false;}
         // Retain raw provider JSON responses in enrichment_album_request_evidence
         // for 365 days (pruned by age, release deletion, or raw_signature change).

@@ -846,3 +846,7 @@ V7 closed partial soundtrack proposals over weak or duplicate singer tags. V8 va
 ## #107 — Day-long provider lockouts after engine restarts
 
 V8 recorded interrupted external requests as five failures with a 24-hour deadline. Separate interruptions from provider limits, persist reasons, wake eligible Gemini jobs, and cap transient delays. Replay the four audited provider recoveries with MusicBrainz preserved. Verify live after redeploy.
+
+## #108 — Idle Gemini fallback
+
+Album research previously waited for the deep and expensive idle windows. Queue unresolved albums immediately and permit grounded lookup after local research during normal idle. Verify Gemini audit dispatch times after redeployment and preserve playback cooldown and provider retries.
