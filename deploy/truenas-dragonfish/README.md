@@ -91,12 +91,26 @@ Grounded Gemini fallback is optional. Provide the Gemini key in a file named
 dataset (normally `/var/lib/cadence/gemini-api-key` inside the container).
 Restrict it to the engine's account with mode `0600`. Alternatively, set
 `CADENCE_GEMINI_API_KEY_FILE` to a readable secret file in the container.
-Set `CADENCE_GEMINI_MODEL` to override the default
-`gemini-3.5-flash-lite`. The fallback prefers Google Search after ordinary
-metadata providers fail to identify a release and retains grounding sources
-in the enrichment proposal. When Search is unavailable, ordinary Gemini
-inference can supply a review-only proposal checked against local track titles
-and durations.
+Background enrichment defaults to `gemini-3.8-flash` using the Batch API.
+Remove a previous `CADENCE_GEMINI_MODEL` override to use this default. The
+model must support inline batch requests and Google Search for web research.
+Interactive requests retain their existing configuration.
+
+Set `CADENCE_GEMINI_SEARCH` to `auto` (default), `always` or `never`.
+Auto uses relevant Wikipedia soundtrack rows when available and enables Google
+Search when no usable table is available. Always uses the Search tool for every
+eligible batch request. Never skips unsupported cases. Search can incur separate
+charges. Qwen and SearXNG are optional. With neither installed, the Playback
+Engine can still research albums using just the Gemini key and external
+metadata enabled.
+
+During idle time Cadence submits up to 50 requests when 25 are queued or
+the oldest has waited 15 minutes. Polling is due every 10 minutes while idle.
+Check `SELECT state,count(*) FROM enrichment_batches GROUP BY state` on an
+idle engine. Interrupted submissions are looked up by display name. After
+48 hours unresolved submissions are marked failed to avoid duplicate charges.
+Individual failures stay available for review. Batch requests and replies are
+stored locally in the engine database. Protect backups as library metadata.
 
 ### 2. Build and run the container
 

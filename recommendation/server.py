@@ -794,7 +794,7 @@ def main():
             quota_bytes=quota_mib * 1024 * 1024,
         )
     llm_parser = make_ollama_parser(llm_model, llm_url) if llm_model else None
-    credit_reviewer = make_credit_reviewer(llm_model, llm_url, bool(cfg.get("searxng"))) if llm_model else None
+    credit_reviewer = make_credit_reviewer(llm_model, llm_url, bool(cfg.get("searxng")))
     index_path = args.audio_index or (data_dir / "audio_index.sqlite3")
     default_collection = (data_dir / "collection") if args.data_dir else (ROOT / "tamil_collection")
     ready_path = args.ready_manifest or (default_collection / "ready.json")

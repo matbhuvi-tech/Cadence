@@ -84,7 +84,7 @@ async def search_titles(title):
 
 
 def make_credit_reviewer(model, base_url, search=False):
-    url = validate_loopback_url(base_url) + "/api/chat"
+    url = validate_loopback_url(base_url) + "/api/chat" if model else None
 
     async def review(body):
         payload = {
@@ -97,6 +97,8 @@ def make_credit_reviewer(model, base_url, search=False):
         }
         spellings = body.get("mode") == "film_spellings"
         album_review = body.get("mode") == "album_alignment"
+        if not model and not spellings:
+            return [] if album_review else None
         if album_review:
             tracks = body.get("albumTracks")
             if not isinstance(tracks, list) or not 1 <= len(tracks) <= 24:
@@ -143,6 +145,8 @@ def make_credit_reviewer(model, base_url, search=False):
                       "query": search_query(term), "trackContext": bool(context), "pages": pages}), flush=True)
                 if hints:
                     payload["messages"][1]["content"] = json.dumps(dict(body, wikipediaHints=hints, songSearchHints=[p for p in extra if p in pages]))
+            if not model:
+                return FilmHints(pages[:2], pages)
             payload["messages"][0]["content"] = (
                 "Prioritize films found in both songSearchHints and wikipediaHints when tracks and composer agree. Suggest up to two alternative Roman spellings of this same Tamil film title "
                 "for a Wikipedia search. Use song names only as context. Never suggest another "

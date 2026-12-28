@@ -850,3 +850,7 @@ V8 recorded interrupted external requests as five failures with a 24-hour deadli
 ## #108 — Idle Gemini fallback
 
 Album research previously waited for the deep and expensive idle windows. Queue unresolved albums immediately and permit grounded lookup after local research during normal idle. Verify Gemini audit dispatch times after redeployment and preserve playback cooldown and provider retries.
+
+## #109 — Gemini Batch API and optional local research
+
+The 49 Flash-Lite requests lacked search sources. Submit background research through Gemini 3.8 Flash Batch, use checked local soundtrack evidence when available, and support search without Qwen or a Windows host. Verify queue state and accuracy separately from provider completion after deployment.

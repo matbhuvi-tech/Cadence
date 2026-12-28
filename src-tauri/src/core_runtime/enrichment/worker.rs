@@ -708,6 +708,7 @@ fn run_worker_loop(
     let mut wikimedia_priority_repaired = false;
     let mut album_handoff_repaired = false;
     let mut recovery_check_at = Instant::now();
+    let mut batch_check = None::<Instant>;
     let mut miss_check_at: Option<Instant> = None;
     let mut quick_slots = 0u64;
     let mut deep_slots = 0u64;
@@ -976,6 +977,15 @@ fn run_worker_loop(
                 }
             }
             if !gate.is_idle_now() { continue; }
+            if !providers.is_empty() && batch_check.is_none_or(|last|last.elapsed()>=Duration::from_secs(30)) {
+                batch_check=Some(Instant::now());
+                if let Some(dir)=data_dir.as_deref() {
+                    if rt.block_on(super::grounded::batch::tick(&conn,&gate,dir)).is_err(){
+                        eprintln!("Cadence: Gemini batch queue unavailable");
+                    }
+                    if !gate.is_idle_now(){continue}
+                }
+            }
             // Periodic miss reconsideration is bounded and only runs in ordinary deep idle.
             if gate.continuous_idle_ms() >= super::schedule::DEEP_IDLE_MS && miss_check_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(3600)) && gate.is_idle_now() {
                 let configured = acoustid_client.is_some() && resolve_acoustid_api_key(&conn, data_dir.as_deref()).is_some_and(|key| super::schema::acoustid_credential_rejected(&conn, &key).ok()==Some(false));
@@ -1903,6 +1913,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
 
     // Complete local discovery before spending a grounded request.
+    let mut film_rows=Vec::new();
     let mut research_deferred = false;
     let mut soundtrack_sources = Vec::new();
     let mut discovery=None;
@@ -1929,6 +1940,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             match evidence {
                 Ok(rows) => {
                     if !rows.is_empty() {
+                        film_rows=rows.clone();
                         discovery=rows[0].discovery.clone();
                         let mut film=matching.clone();
                         if super::soundtrack::protect_existing(conn,&mut film).is_err() || !gate.is_idle_now(){return false}
@@ -1941,11 +1953,10 @@ pub(super) async fn process_text_enrichment_album_inner(
                                 if !gate.is_idle_now(){return false}
                                 if let Err(ProviderError::Cancelled)=&picks {return false}
                                 if let Err(ProviderError::CircuitOpen(delay)|ProviderError::RetryLater(delay))=&picks {
-                                    research_deferred=true;
+                                    // Unavailable optional Qwen must not prevent cloud fallback.
                                     transient_error=Some(("Qwen album review deferred".into(),Some(*delay)));
                                 }
                                 if let Err(ProviderError::Transient(msg))=&picks {
-                                    research_deferred=true;
                                     transient_error=Some((msg.clone(),None));
                                 }
                                 if let Ok(picks)=picks {
@@ -1992,20 +2003,16 @@ pub(super) async fn process_text_enrichment_album_inner(
         && !super::matcher::has_multi_soundtrack_cues(&local)
         && !eval.vetoes.iter().any(|v|matches!(v.code,super::matcher::VetoCode::CompilationOrVaFlip | super::matcher::VetoCode::UserHistoryLocked));
     let mut grounding_sources = Vec::new();
-    let mut active_grounding = None;
+    let mut batch_pending=false;
     if let Some(config) = gemini_data_dir.filter(|_| can_use_grounding && !identity_conflict && gate.gemini_ready(research_deferred) && super::grounded::should_lookup(&local,eval.outcome)).and_then(super::grounded::config) {
         let config_signature=config.signature();
-        let grounding_signature=format!("{provider_signature}:{config_signature}:web8");
-        let rejected:bool=match conn.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_credential_rejection WHERE provider='gemini' AND credential_digest=?1)",[&config_signature],|r|r.get(0)){Ok(value)=>value,Err(_)=>return false};
-        // A stale Gemini job must not wake an album that no longer needs research.
-        if !rejected { active_grounding=Some(grounding_signature.clone()); }
-        let mut audit=None;
-        let grounded=if rejected {Err(ProviderError::InvalidCredentials)} else {scheduled_strategy(conn,gate,release_id,"","album_metadata","gemini","grounded_lookup",&grounding_signature,&source_revision,super::grounded::lookup(&local,&config,gate,&mut audit,&gaps)).await};
+        let grounded=super::grounded::batch::lookup(conn,&local,&config,gate,&gaps,&film_rows,&source_revision,&provider_signature);
         if !gate.is_idle_now(){return false;}
-        if let Some(record)=audit {
-            if record.save(conn,release_id).is_err(){return false}
-        }
         match grounded {
+            Err(ProviderError::CircuitOpen(delay))=>{
+                batch_pending=true;
+                transient_error=Some(("Awaiting Gemini batch".into(),Some(delay)));
+            }
             Ok(results)=>{if let Some((grounded_eval,sources))=results.into_iter().next() {
                 if film_research && eval.proposal.is_some() && !sources.is_empty() {
                     // Do not displace the local album, Wikipedia singers or version holds.
@@ -2013,7 +2020,8 @@ pub(super) async fn process_text_enrichment_album_inner(
                         for suggestion in extra.tracks.into_iter().filter(|t|gaps.contains(&t.local_track_id) && t.proposed_artist.is_some()){
                             if let Some(t)=base.tracks.iter_mut().find(|t|t.local_track_id==suggestion.local_track_id){
                                 if t.auto_apply_fields.iter().any(|f|f=="track_artist") || t.review_reason.as_deref().is_some_and(|r|!matches!(r,"unverified_performer_roles"|"soundtrack_composer_as_track_artist_suspect")) {continue}
-                                if super::grounded::corroborated(&effective,&base.provider,t,&suggestion)
+                                if !(base.provider=="wikimedia" && sources.contains(&base.external_release_id))
+                                    && super::grounded::corroborated(&effective,&base.provider,t,&suggestion)
                                     && conn.query_row("SELECT coalesce(m.value_text,t.artist_credit,'') FROM tracks t LEFT JOIN metadata_overlays m ON m.entity_type='track' AND m.entity_id=t.id AND m.field_name='track_artist' WHERE t.id=?1 AND t.release_id=?2",params![t.local_track_id,release_id],|r|r.get::<_,String>(0))
                                         .is_ok_and(|v|super::matcher::is_missing_track_artist(&v) || super::listening::role_alias(&super::discovery::base(&effective.title),&v)) {
                                     t.proposed_artist=suggestion.proposed_artist;
@@ -2093,8 +2101,9 @@ pub(super) async fn process_text_enrichment_album_inner(
             let attempts: i64 = conn.query_row("SELECT attempt_count FROM enrichment_album_state WHERE release_id=?1",[release_id],|r|r.get(0)).unwrap_or(0);
             let delay = compute_transient_defer_secs(attempts,*restriction,true).unwrap_or(60);
             let now = epoch_secs();
-            let due = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature,active_grounding.as_deref()).ok().flatten())
+            let due = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature,None).ok().flatten())
                 .map(|due|due.max(now+1)).unwrap_or_else(||now + delay + retry_jitter(release_id,delay));
+            let due=if batch_pending {due.min(now+600)} else {due};
             (attempts + 1, due, reason.clone())
         })
     } else { None };

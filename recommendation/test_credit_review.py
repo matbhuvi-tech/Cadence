@@ -10,6 +10,18 @@ from server import application
 
 
 class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_only_and_no_local_capabilities(self):
+        from unittest.mock import AsyncMock, patch
+        body = {"mode": "film_spellings", "album": "Roja"}
+        with patch("credit_review.search_titles", new=AsyncMock(return_value=["Roja"])) as search:
+            disabled = make_credit_reviewer(None, None, False)
+            self.assertEqual(await disabled(body), [])
+            search.assert_not_awaited()
+            reviewer = make_credit_reviewer(None, None, True)
+            self.assertEqual(await reviewer(body), ["Roja"])
+            self.assertEqual(await reviewer({"mode": "album_alignment"}), [])
+            self.assertIsNone(await reviewer({}))
+
     def test_rank_pages(self):
         from credit_review import rank_pages
         self.assertEqual(rank_pages(["Other", "Film"], ["FILM", "Another"]), ["Film", "Other", "Another"])
