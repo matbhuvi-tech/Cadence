@@ -872,3 +872,7 @@ Active resolves soundtrack evidence through Apple, Wikipedia and optional discov
 The status page separates scheduled work and provider hits from saved field changes. Counts start at schema installation. The Playback Engine stores anonymous minute totals in the same transaction as metadata overlays, then folds expired minutes into lifetime totals. The 1h, 8h and 24h windows are minute-granular. Moved on counts review fields at observed decision boundaries. It is not a distinct album count. Search assists can produce evidence without saving fields.
 
 Version 2 reconsiders eligible unresolved cycles in idle batches while retaining paid replies and user locks. Confirmed Tamil films standardise genre. Optional lyricist overlays and separate artwork jobs do not hold completion. Verify an ambiguous singer in Curate, use Show all to inspect the full album, and check the idle dashboard after deployment.
+
+## #113 — TrueNAS installer line endings
+
+Windows checkout introduced CRLF and Bash rejected pipefail. Pin LF for Dragonfish shell scripts and validate the packaged installer with Bash on TrueNAS.
