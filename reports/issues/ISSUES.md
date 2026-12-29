@@ -876,3 +876,7 @@ Version 2 reconsiders eligible unresolved cycles in idle batches while retaining
 ## #113 — TrueNAS installer line endings
 
 Windows checkout introduced CRLF and Bash rejected pipefail. Pin LF for Dragonfish shell scripts and validate the packaged installer with Bash on TrueNAS.
+
+## #114 — Reconcile enrichment field outcomes
+
+Count received fields, transfers by destination and terminal decisions for each recorded attempt. Keep value attribution separate from the decision step. Verify the field view after upgrading the Playback Engine and desktop. Expand a provider to check the breakdown. Previous aggregate counters cannot establish field routes.

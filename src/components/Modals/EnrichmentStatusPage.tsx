@@ -70,8 +70,63 @@ const columns = [
 const labels:Record<string,string>={...Object.fromEntries([...active,...deep].map(([id,name])=>[id,name])),
   tamil_genre:'Tamil genre rule',local_hygiene:'Local cleanup',folder_evidence:'Folder evidence',
   handoff:'To Deep Research',review:'To manual review'}
-const sum=(counts:Record<string,number>={})=>columns.reduce((n,[k])=>n+(counts[k]??0),0)
 const count=(n:number)=>n?n.toLocaleString():'—'
+
+const outcomes:Record<string,string>={
+  received:'Received',applied:'Applied',same:'Already correct',via:'Moved on',pending:'Pending',
+  review:'Manual review',handoff:'Deep Research',blocked:'Blocked',unmatched:'No match',
+  accepted:'Accepted without write',skipped:'Write skipped',superseded:'Proposal dropped',
+}
+const fieldNames:Record<string,string>=Object.fromEntries(columns)
+
+function accounting(values:Record<string,number>){
+  const totals:Record<string,number>={}
+  const details:Record<string,Record<string,number>>={}
+  for(const [key,n] of Object.entries(values)){
+    if(!n||!key.includes(':'))continue
+    const parts=key.split(':')
+    const field=parts.pop()!
+    const type=parts[0]
+    const title=type==='via'?'To '+(labels[parts[1]]??parts[1]):outcomes[type]??type
+    totals[type]=(totals[type]??0)+n
+    const group=details[field]??={}
+    group[title]=(group[title]??0)+n
+  }
+  const difference=Object.values(details).reduce((n,group)=>n+Math.abs(Object.entries(group)
+    .reduce((balance,[key,v])=>balance+(key==='Received'?v:-v),0)),0)
+  return {totals,details,difference}
+}
+
+function Routing({ids,rows,quick}:{ids:string[];rows:FieldCounts;quick:boolean}){
+  const steps=ids.map(id=>({id,...accounting(rows[id]??{})}))
+  const keys=Object.keys(outcomes).filter(k=>['received','applied','same','via','pending',quick?'handoff':'review'].includes(k)||steps.some(s=>s.totals[k]))
+  const gap=steps.reduce((n,s)=>n+s.difference,0)
+  return <>
+    <div className="my-2 flex justify-between text-sm">
+      <span>Field outcomes · Expand a step for destinations and field counts</span>
+      {gap?<strong role="alert" className="text-amber-300">{gap} unmatched counts</strong>:
+        steps.some(s=>s.totals.received)?<span className="text-emerald-300">All fields accounted for</span>:<span>No activity in this window</span>}
+    </div>
+    <div className="overflow-x-auto"><table className="w-full text-right text-sm tabular-nums">
+      <thead className="bg-black/20 text-[#d6cdbd]"><tr><th className="min-w-52 px-3 text-left">Step</th>
+        {keys.map(key=><th className="px-3 py-2" key={key}>{outcomes[key]}</th>)}</tr></thead>
+      <tbody>{steps.map(({id,totals,details,difference})=>{
+        const title=!quick&&id==='apple_music'?'Apple Music fallback':labels[id]??id
+        return <tr className="border-t border-white/5 align-top" key={id}>
+          <th className="px-3 py-1 text-left font-medium">
+            {Object.keys(details).length?<details><summary className="cursor-pointer">{title}</summary>
+              <dl className="max-w-sm py-1 text-xs">{Object.entries(details).map(([field,group])=>
+                <div className="mb-2" key={field}><dt className="text-amber-200">{fieldNames[field]??field}</dt>
+                  <dd className="text-zinc-300">{Object.entries(group).map(([k,v])=>k+' '+v.toLocaleString()).join(' · ')}</dd></div>)}</dl>
+            </details>:title}
+            {!!difference&&<span className="text-amber-300">Check counts</span>}
+          </th>
+          {keys.map(k=><td key={k} className={'px-3 py-1 '+(!totals[k]?'text-zinc-500':k==='applied'?'text-emerald-300':'')}>{count(totals[k])}</td>)}
+        </tr>
+      })}</tbody>
+    </table></div>
+  </>
+}
 
 function FieldTable({flow,channel,rows,onReview}:{flow:EnrichmentFlow;channel:'quick'|'deep';rows:FieldCounts;onReview?:()=>void}){
   const quick=channel==='quick'
@@ -79,7 +134,10 @@ function FieldTable({flow,channel,rows,onReview}:{flow:EnrichmentFlow;channel:'q
   const ids=[...new Set([...(quick?active:deep).map(r=>r[0]).filter(id=>!['applied','review','handoff','tracks','discovery'].includes(id)), 'tamil_genre',...Object.keys(rows)])].filter(id=>id!==dest)
   const busy=Object.entries(flow.steps?.[channel]??{}).filter(([,v])=>v.busy).map(([k])=>labels[k]??k)
   const due=quick?flow.albums.pending:flow.evaluation?.due
-  const total=ids.reduce((n,k)=>n+sum(rows[k]),0)
+  const routes=flow.fields?.routes
+  const tableColumns=[...columns,...[...new Set(Object.values(rows).flatMap(v=>Object.keys(v)))].filter(k=>!k.includes(':')&&k!=='moved'&&!fieldNames[k]).map(k=>[k,k.replaceAll('_',' ')])]
+  const applied=(v:Record<string,number>={})=>tableColumns.reduce((n,[k])=>n+(v[k]??0),0)
+  const total=ids.reduce((n,k)=>n+applied(rows[k]),0)
   return <section className="mb-2 rounded-lg border border-[#423e36] bg-[#1b1c1e] px-4 py-2">
     <header className="mb-1 flex flex-wrap items-center gap-4">
       <h2 className="font-semibold">{quick?'Active Channel':'Deep Research'}</h2>
@@ -88,23 +146,26 @@ function FieldTable({flow,channel,rows,onReview}:{flow:EnrichmentFlow;channel:'q
     {!quick&&flow.breakdown&&<details className="ml-auto text-sm"><summary className="cursor-pointer text-[#e6c361]">View queue breakdown</summary>
       <div className="flex flex-wrap gap-5 py-2">{Object.entries(flow.breakdown).map(([k,n])=><span key={k}>{k} <strong>{n}</strong></span>)}</div>Each due album appears once.</details>}
     </header>
+    {routes&&<Routing ids={ids} rows={rows} quick={quick}/>}
+    <details open={!routes}><summary className="my-2 cursor-pointer text-sm text-[#e6c361]">Applied changes by evidence source and transfers by field</summary>
     <div className="overflow-x-auto"><table className="w-full min-w-[975px] table-fixed text-right text-sm tabular-nums">
       <thead className="bg-black/20 text-xs text-[#d6cdbd]"><tr>
         <th rowSpan={2} className="w-[19%] px-3 text-left">Step</th><th colSpan={5} className="border-x border-white/10 py-2 text-center">Album fields</th>
-        <th colSpan={3} className="text-center">Track fields</th><th rowSpan={2} className="px-3">Applied</th><th rowSpan={2} className="px-3">Moved on</th>
-      </tr><tr>{columns.map(([k,l])=><th key={k} className="px-2 pb-2">{l}</th>)}</tr></thead>
+        <th colSpan={tableColumns.length-5} className="text-center">Track and other fields</th><th rowSpan={2} className="px-3">Applied</th>{!routes&&<th rowSpan={2} className="px-3">Moved on</th>}
+      </tr><tr>{tableColumns.map(([k,l])=><th key={k} className="px-2 pb-2">{l}</th>)}</tr></thead>
       <tbody>{[...ids,dest].map(k=>{
         const transfer=k===dest
         const values=rows[k]??{}
         return <tr key={k} className={transfer?'border-t border-amber-300/30 text-amber-200':'border-t border-white/5'}>
           <th className="px-3 py-1 text-left font-medium">{!quick&&k==='apple_music'?'Apple Music fallback':labels[k]??k}</th>
-          {columns.map(([key])=><td key={key} className={'px-2 '+(!values[key]?'text-zinc-500':transfer?'':'bg-emerald-400/5 text-emerald-200')}>{count(values[key])}</td>)}
-          <td className="px-3 font-semibold text-emerald-300">{transfer?'—':count(sum(values))}</td>
-          <td className="px-3">{transfer?sum(values):count(values.moved??0)}</td>
+          {tableColumns.map(([key])=><td key={key} className={'px-2 '+(!values[key]?'text-zinc-500':transfer?'':'bg-emerald-400/5 text-emerald-200')}>{count(values[key])}</td>)}
+          <td className="px-3 font-semibold text-emerald-300">{transfer?'—':count(applied(values))}</td>
+          {!routes&&<td className="px-3">{transfer?applied(values):count(values.moved??0)}</td>}
         </tr>
       })}</tbody></table></div>
+    </details>
     <footer className="mt-1 flex flex-wrap justify-between gap-3 text-sm text-[#d6cdbd]">
-      <span>{total} changes applied · {sum(rows[dest])} fields {quick?'sent to Deep Research':'sent to review'}</span>
+      <span>{total} changes applied · {applied(rows[dest])} fields {quick?'sent to Deep Research':'sent to review'}</span>
       {!quick&&onReview&&<button className="text-[#e6c361]" onClick={onReview}>Review unresolved fields →</button>}
     </footer>
   </section>
@@ -133,7 +194,7 @@ export function QueueMap({flow,onReview}:{flow:EnrichmentFlow;onReview?:()=>void
       {current==='Auto-applied by field'&&<div className="ml-auto flex gap-4">{(['1h','8h','24h','all'] as const).map(w=><button key={w} aria-pressed={range===w} className={button(range===w)} onClick={()=>setRange(w)}>{w==='all'?'Since tracking began':w}</button>)}</div>}
     </nav>}
     {current==='Live requests'?<Live flow={flow}/>:current==='Provider results'?<Results flow={flow}/>:<>
-      <p className="mb-2 text-sm text-zinc-300">Applied counts saved changes. Moved on counts unresolved fields at each handoff. A dash means none recorded. Tracking began {new Date((flow.fields?.since??0)*1000).toLocaleString()}.</p>
+      <p className="mb-2 text-sm text-zinc-300">{flow.fields?.routes?'Counts cover recorded field attempts. Each retry counts again. Pending means deferred at that attempt. See Live requests for the current queue. Moved on shows transfers within the channel. Applied shows the deciding step. The field table credits the source.':'Applied counts saved changes. Moved on counts unresolved fields at each handoff.'} A dash means none recorded. Tracking began {new Date((flow.fields?.since??0)*1000).toLocaleString()}.</p>
       {(['quick','deep'] as const).map(ch=><FieldTable key={ch} flow={flow} rows={flow.fields?.[range]?.[ch]??{}} channel={ch} onReview={onReview}/>)}
       <p className="text-xs text-zinc-400">* Lyricist and artwork are optional. Artwork is tracked separately. Gemini researches the soundtrack together. Confirmed Tamil films use Tamil Film Soundtrack.</p>
     </>}

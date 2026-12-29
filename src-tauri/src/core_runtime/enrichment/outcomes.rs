@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 pub(super) fn schema(c: &Connection) -> Result<()> {
     c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS enrichment_field_counts(
+        "CREATE TABLE IF NOT EXISTS enrichment_field_routes(
  at INTEGER, channel TEXT, step TEXT, field TEXT, n INTEGER NOT NULL,
  PRIMARY KEY(at,channel,step,field)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS enrichment_field_start(id INTEGER PRIMARY KEY, started INTEGER);
- INSERT OR IGNORE INTO enrichment_field_start VALUES(1,unixepoch());",
+ INSERT OR IGNORE INTO enrichment_field_start VALUES(2,unixepoch());",
     )
 }
 type Values = BTreeMap<(String, String, String), (String, String)>;
@@ -24,42 +24,89 @@ pub(super) fn read(c: &Connection, id: &str, track: Option<&str>) -> Result<Valu
     })?;
     rows.collect()
 }
+
+// Entity identifiers exist only for this transaction. Empty item denotes the release.
+type Field = (String, String);
+type Counts = BTreeMap<(String, String), i64>;
 #[derive(Default)]
 pub(super) struct Transfers {
-    moves: BTreeMap<String, i64>,
+    paths: BTreeMap<Field, Vec<String>>,
     pub cached: HashSet<String>,
     pub aligned: HashSet<String>,
-    pub track_review: bool,
+    pub pending_tracks: HashSet<String>,
+    pub track_result: Option<&'static str>,
+}
+fn proposed(p: &AlbumProposal) -> BTreeMap<Field, bool> {
+    let mut result = BTreeMap::new();
+    let mut add = |item: &str, review: &[String], auto: &[String]| {
+        for f in review.iter().chain(auto) {
+            result.insert((item.to_owned(), f.clone()), auto.contains(f));
+        }
+    };
+    add("", &p.review_release_fields, &p.auto_apply_release_fields);
+    for t in &p.tracks {
+        add(&t.local_track_id, &t.review_fields, &t.auto_apply_fields);
+    }
+    result
 }
 impl Transfers {
-    pub fn clear_handoffs(&mut self) {
-        self.moves.clear();
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
     }
-    pub fn advance(&mut self, step: &str, p: Option<&AlbumProposal>) {
+    pub fn finish_track(&self, c: &Connection, id: &str, result: &str) -> Result<()> {
+        let mut counts = Counts::new();
+        let fallback = ["tracks".to_string()];
+        let path = self
+            .paths
+            .get(&(id.into(), "track_artist".into()))
+            .map(Vec::as_slice)
+            .unwrap_or(&fallback);
+        tally(&mut counts, path, "track_artist", result);
+        if c.is_autocommit() {
+            let tx = c.unchecked_transaction()?;
+            persist(&tx, "deep", super::schema::epoch_secs(), counts)?;
+            return tx.commit();
+        }
+        persist(c, "deep", super::schema::epoch_secs(), counts)
+    }
+    pub fn visit(&mut self, item: &str, field: &str, step: &str) {
+        let step = if self.cached.contains(step) {
+            "reuse"
+        } else {
+            step
+        };
+        let path = self.paths.entry((item.into(), field.into())).or_default();
+        if path.last().is_none_or(|x| x != step) {
+            path.push(step.into());
+        }
+    }
+    pub fn advance(&mut self, next: &str, p: Option<&AlbumProposal>) {
         let Some(p) = p else { return };
-        let n = p
-            .review_release_fields
-            .iter()
-            .filter(|f| !p.auto_apply_release_fields.contains(f))
-            .count()
-            + p.tracks
-                .iter()
-                .map(|t| {
-                    t.review_fields
-                        .iter()
-                        .filter(|f| !t.auto_apply_fields.contains(f))
-                        .count()
-                })
-                .sum::<usize>();
-        if n > 0 {
-            self.moves.insert(
-                if self.cached.contains(step) {
-                    "reuse".into()
-                } else {
-                    step.to_owned()
-                },
-                n as i64,
-            );
+        for (key, auto) in proposed(p) {
+            let (item, f) = &key;
+            if !self.paths.contains_key(&key) {
+                self.visit(item, f, &p.provider);
+            }
+            if !auto {
+                self.visit(item, f, next);
+            }
+        }
+    }
+}
+fn tally(counts: &mut Counts, path: &[String], field: &str, outcome: &str) {
+    for (i, step) in path.iter().enumerate() {
+        let mut bump = |name: String| *counts.entry((step.clone(), name)).or_default() += 1;
+        bump(format!("received:{field}"));
+        if let Some(next) = path.get(i + 1) {
+            bump("moved".into());
+            bump(format!("via:{next}:{field}"));
+        } else if outcome == "applied" {
+            bump(format!("applied:{field}"));
+        } else {
+            bump(format!("{outcome}:{field}"));
+            if matches!(outcome, "handoff" | "review") {
+                *counts.entry((outcome.into(), field.into())).or_default() += 1;
+            }
         }
     }
 }
@@ -70,22 +117,24 @@ pub(super) fn record(
     channel: &str,
     before: Values,
     proposal: Option<&AlbumProposal>,
-    moves: Transfers,
+    mut moves: Transfers,
 ) -> Result<()> {
     let now = super::schema::epoch_secs();
     // Fold older minutes into a lifetime bucket without retaining item identifiers.
     let expired: Option<i64> = c.query_row(
-        "SELECT min(at) FROM enrichment_field_counts WHERE at>0 AND at<?1",
+        "SELECT min(at) FROM enrichment_field_routes WHERE at>0 AND at<?1",
         [now - 86400],
         |r| r.get(0),
     )?;
     if let Some(at) = expired {
-        c.execute("INSERT INTO enrichment_field_counts SELECT 0,channel,step,field,n FROM enrichment_field_counts WHERE at=?1 ON CONFLICT DO UPDATE SET n=n+excluded.n",[at])?;
-        c.execute("DELETE FROM enrichment_field_counts WHERE at=?1", [at])?;
+        c.execute("INSERT INTO enrichment_field_routes SELECT 0,channel,step,field,n FROM enrichment_field_routes WHERE at=?1 ON CONFLICT DO UPDATE SET n=n+excluded.n",[at])?;
+        c.execute("DELETE FROM enrichment_field_routes WHERE at=?1", [at])?;
     }
-    let mut counts = BTreeMap::new();
-    for (key, (value, provider)) in read(c, id, track)? {
-        if value.is_empty() || before.get(&key).is_some_and(|old| old.0 == value) {
+    let mut counts = Counts::new();
+    let mut saved = BTreeMap::new();
+    let after = read(c, id, track)?;
+    for (key, (value, provider)) in &after {
+        if value.is_empty() || before.get(key).is_some_and(|old| &old.0 == value) {
             continue;
         }
         let step =
@@ -96,7 +145,7 @@ pub(super) fn record(
                 } else {
                     "qwen"
                 }
-            } else if moves.cached.contains(&provider) {
+            } else if moves.cached.contains(provider) {
                 "reuse"
             } else {
                 match provider.as_str() {
@@ -105,49 +154,116 @@ pub(super) fn record(
                     p => p,
                 }
             };
-        *counts.entry((step.to_string(), key.2)).or_insert(0i64) += 1;
+
+        let item = if key.0 == "release" {
+            String::new()
+        } else {
+            key.1.clone()
+        };
+        saved.insert((item, key.2.clone()), step.to_owned());
     }
-    // A provider call alone is never evidence that a field moved on.
+    for item in std::mem::take(&mut moves.pending_tracks) {
+        moves.visit(&item, "track_artist", "tracks");
+    }
+    let final_fields = proposal.map(proposed).unwrap_or_default();
     if let Some(p) = proposal {
-        let dest:String=c.query_row("SELECT CASE WHEN status='needs_review' AND next_retry_at=0 THEN CASE WHEN ?2='quick' THEN 'handoff' ELSE 'review' END ELSE '' END FROM enrichment_album_state WHERE release_id=?1",params![id,channel],|r|r.get(0))?;
-        if !dest.is_empty() {
-            let mut fields = std::collections::BTreeSet::new();
-            for f in &p.review_release_fields {
-                if !p.auto_apply_release_fields.contains(f) {
-                    fields.insert((id, f));
-                }
-            }
-            for t in &p.tracks {
-                for f in &t.review_fields {
-                    if !t.auto_apply_fields.contains(f) {
-                        fields.insert((t.local_track_id.as_str(), f));
-                    }
-                }
-            }
-            for (_, f) in fields {
-                *counts.entry((dest.clone(), f.clone())).or_default() += 1;
+        for key in final_fields.keys() {
+            if !moves.paths.contains_key(key) {
+                moves.visit(&key.0, &key.1, &p.provider);
             }
         }
     }
-    if moves.track_review {
-        counts.insert(("review".into(), "track_artist".into()), 1);
+    let mut disposition = "skipped";
+    if track.is_none() && !moves.paths.is_empty() {
+        let (status, retry): (String, i64) = c.query_row(
+            "SELECT status,next_retry_at FROM enrichment_album_state WHERE release_id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        disposition = match status.as_str() {
+            _ if retry > 0 => "pending",
+            "needs_review" if channel == "quick" => "handoff",
+            "needs_review" => "review",
+            "failed" => "blocked",
+            "auto_applied" => "accepted",
+            _ => "unmatched",
+        };
     }
-    for (step, n) in moves.moves {
-        counts.insert((step, "moved".to_string()), n);
+    for (k, source) in &saved {
+        let path = moves.paths.entry(k.clone()).or_default();
+        // An earlier source may supply the value confirmed by a later step.
+        *counts.entry((source.clone(), k.1.clone())).or_default() += 1;
+        if !path.contains(source) {
+            path.push(source.clone());
+        }
     }
+    for (key, path) in moves.paths {
+        let (item, f) = &key;
+        let outcome = if saved.contains_key(&key) {
+            "applied"
+        } else if track.is_none() && path.last().is_some_and(|s| s == "tracks") {
+            "pending"
+        } else if let Some(result) = moves.track_result {
+            result
+        } else if !final_fields.contains_key(&key) && matches!(disposition, "pending" | "blocked") {
+            disposition
+        } else if !final_fields.contains_key(&key) {
+            "superseded"
+        } else if final_fields[&key] {
+            let p = proposal.unwrap();
+            let candidate = if item.is_empty() {
+                match f.as_str() {
+                    "album" => p.album.clone(),
+                    "album_artist" => p.album_artist.clone(),
+                    "year" => p.year.map(|y| y.to_string()),
+                    "genre" => p.genre.clone(),
+                    "composer" => p.composer.clone(),
+                    _ => None,
+                }
+            } else {
+                p.tracks
+                    .iter()
+                    .find(|t| &t.local_track_id == item)
+                    .and_then(|t| match f.as_str() {
+                        "track_title" => t.proposed_title.clone(),
+                        "track_artist" => t.proposed_artist.clone(),
+                        "lyricist" => t.lyricist.clone(),
+                        _ => None,
+                    })
+            };
+            let entity = if item.is_empty() {
+                ("release".into(), id.to_owned(), f.clone())
+            } else {
+                ("track".into(), item.clone(), f.clone())
+            };
+            if candidate
+                .is_some_and(|v| !v.is_empty() && after.get(&entity).is_some_and(|a| a.0 == v))
+            {
+                "same"
+            } else {
+                "skipped"
+            }
+        } else {
+            disposition
+        };
+        tally(&mut counts, &path, f, outcome);
+    }
+    persist(c, channel, now, counts)
+}
+fn persist(c: &Connection, channel: &str, now: i64, counts: Counts) -> Result<()> {
     for ((step, field), n) in counts {
-        c.execute("INSERT INTO enrichment_field_counts VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n",params![now-now%60,channel,step,field,n])?;
+        c.execute("INSERT INTO enrichment_field_routes VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET n=n+excluded.n",params![now-now%60,channel,step,field,n])?;
     }
     Ok(())
 }
 pub(super) fn summary(c: &Connection, now: i64) -> Result<Value> {
     let start: i64 = c.query_row(
-        "SELECT started FROM enrichment_field_start WHERE id=1",
+        "SELECT started FROM enrichment_field_start WHERE id=2",
         [],
         |r| r.get(0),
     )?;
-    let mut out = json!({"since":start});
-    let mut q=c.prepare("SELECT channel,step,field,sum(n),sum(n*(at>=?1)),sum(n*(at>=?2)),sum(n*(at>=?3)) FROM enrichment_field_counts GROUP BY 1,2,3")?;
+    let mut out = json!({"since":start,"routes":true});
+    let mut q=c.prepare("SELECT channel,step,field,sum(n),sum(n*(at>=?1)),sum(n*(at>=?2)),sum(n*(at>=?3)) FROM enrichment_field_routes GROUP BY 1,2,3")?;
     let mut rows = q.query(params![now - 3600, now - 28800, now - 86400])?;
     while let Some(r) = rows.next()? {
         let (ch, s, f): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
@@ -328,7 +444,7 @@ mod tests {
             1
         );
         tx.execute(
-            "INSERT INTO enrichment_field_counts VALUES(1,'deep','gemini','year',3)",
+            "INSERT INTO enrichment_field_routes VALUES(1,'deep','gemini','year',3)",
             [],
         )?;
         record(
@@ -344,6 +460,92 @@ mod tests {
         assert_eq!(summary(&tx, now)?["24h"]["deep"]["gemini"]["year"], 0);
         tx.rollback()?;
         assert!(summary(&db, now)?["all"].is_null());
+        Ok(())
+    }
+    #[test]
+    fn every_received_field_has_one_exit() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        schema(&db)?;
+        let mut counts = Counts::new();
+        for i in 0..108 {
+            let mut path = vec!["apple_music".into(), "wikimedia".into()];
+            let outcome = match i {
+                0..=2 => "applied",
+                3..=4 => {
+                    path.push("qwen".into());
+                    "review"
+                }
+                5 => "same",
+                6 => "superseded",
+                _ => "pending",
+            };
+            tally(&mut counts, &path, "track_artist", outcome);
+        }
+        persist(&db, "deep", 120, counts)?;
+        let data = summary(&db, 130)?;
+        let rows = &data["1h"]["deep"];
+        assert_eq!(rows["apple_music"]["via:wikimedia:track_artist"], 108);
+        let w = &rows["wikimedia"];
+        assert_eq!(w["received:track_artist"], 108);
+        assert_eq!(w["applied:track_artist"], 3);
+        assert_eq!(w["via:qwen:track_artist"], 2);
+        assert_eq!(w["pending:track_artist"], 101);
+        assert_eq!(rows["review"]["track_artist"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_retry_tracks_distinct_fields_once_per_attempt() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        schema(&db)?;
+        let mut m = Transfers::default();
+        m.cached.insert("wikimedia".into());
+        m.visit("t", "track_artist", "wikimedia");
+        m.visit("t", "track_artist", "wikimedia");
+        m.visit("t", "track_artist", "qwen");
+        m.finish_track(&db, "t", "pending")?;
+        m.finish_track(&db, "t", "review")?;
+        let data = summary(&db, super::super::schema::epoch_secs())?;
+        let rows = &data["all"]["deep"];
+        assert_eq!(rows["reuse"]["received:track_artist"], 2);
+        assert_eq!(rows["qwen"]["pending:track_artist"], 1);
+        assert_eq!(rows["qwen"]["review:track_artist"], 1);
+        Ok(())
+    }
+    #[test]
+    fn decision_and_value_source_stay_separate() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        schema(&db)?;
+        db.execute_batch(
+            "CREATE TABLE tracks(id,release_id);
+        CREATE TABLE metadata_overlays(entity_type,entity_id,field_name,value_text,provider,origin);
+        CREATE TABLE enrichment_album_state(release_id,status,next_retry_at);
+        INSERT INTO enrichment_album_state VALUES('r','needs_review',0);
+        INSERT INTO metadata_overlays VALUES('release','r','year','1997','apple_music','auto'),
+        ('release','r','album','Film','apple_music','auto');",
+        )?;
+        let mut p = AlbumProposal {
+            provider: "apple_music".into(),
+            album: Some("Film".into()),
+            review_release_fields: vec!["year".into(), "composer".into()],
+            auto_apply_release_fields: vec!["album".into()],
+            ..Default::default()
+        };
+        let mut m = Transfers::default();
+        m.advance("wikimedia", Some(&p));
+        p.review_release_fields.remove(0);
+        p.auto_apply_release_fields.push("year".into());
+        let mut before = read(&db, "r", None)?;
+        before.retain(|k, _| k.2 == "album");
+        record(&db, "r", None, "deep", before, Some(&p), m)?;
+        let data = summary(&db, super::super::schema::epoch_secs())?;
+        let rows = &data["all"]["deep"];
+        assert_eq!(rows["apple_music"]["same:album"], 1);
+        assert_eq!(rows["apple_music"]["year"], 1);
+        assert_eq!(rows["apple_music"]["moved"], 2);
+        assert_eq!(rows["wikimedia"]["applied:year"], 1);
+        assert_eq!(rows["wikimedia"]["review:composer"], 1);
+        assert!(rows["wikimedia"]["moved"].is_null());
         Ok(())
     }
 }

@@ -1975,9 +1975,10 @@ pub(super) async fn process_text_enrichment_album_inner(
                 "film_soundtrack",&provider_signature,&source_revision,
                 wiki.lookup_film(&matching,&all_candidates,providers.iter().find(|p|p.supports_model_credit_review()).map(|p|p.as_ref()),gate.cancel_notify())).await;
             if !gate.is_idle_now() {return false;}
+            moves.advance("wikimedia",eval.proposal.as_ref());
             match evidence {
                 Ok(rows) => {
-                    if let Some(p)=eval.proposal.as_ref(){moves.advance(&p.provider,Some(p));}
+
                     if !rows.is_empty() {
                         film_rows=rows.clone();
                         discovery=rows[0].discovery.clone();
@@ -1989,6 +1990,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                                 super::soundtrack::alignment_input(&film,&all_candidates,&rows)) {
                                 let picks=scheduled_strategy(conn,gate,Some(&mut moves),release_id,"","album_metadata","qwen","album_alignment",
                                     &provider_signature,&source_revision,model.align_album(body,gate.cancel_notify())).await;
+                                moves.advance("qwen",eval.proposal.as_ref());
                                 if !gate.is_idle_now(){return false}
                                 if let Err(ProviderError::Cancelled)=&picks {return false}
                                 if let Err(ProviderError::CircuitOpen(delay)|ProviderError::RetryLater(delay))=&picks {
@@ -1999,7 +2001,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                                     transient_error=Some((msg.clone(),None));
                                 }
                                 if let Ok(picks)=picks {
-                                    moves.advance("wikimedia",eval.proposal.as_ref());
+
                                     alignment_audit=Some(json!({"indices":picks,"validated":0}));
                                     if let Some((aligned,selected))=super::soundtrack::aligned(&film,&all_candidates,&rows,&picks) {
                                         alignment_audit=Some(json!({"indices":picks,"validated":selected.len()}));
@@ -2073,13 +2075,15 @@ pub(super) async fn process_text_enrichment_album_inner(
         let config_signature=config.signature();
         let grounded=super::grounded::batch::lookup(conn,&local,&config,gate,&gaps,&film_rows,&source_revision,&provider_signature);
         if !gate.is_idle_now(){return false;}
+        moves.advance("gemini",eval.proposal.as_ref());
+        for item in &gaps {moves.visit(item,"track_artist","gemini");}
         match grounded {
             Err(ProviderError::CircuitOpen(delay))=>{
                 batch_pending=true;
                 transient_error=Some(("Awaiting Gemini batch".into(),Some(delay)));
             }
             Ok(results)=>{
-                moves.advance(if alignment_audit.is_some(){"qwen"}else if !film_rows.is_empty(){"wikimedia"}else{"reuse"},eval.proposal.as_ref());
+
                 batch_finished=true; if let Some((grounded_eval,sources))=results.into_iter().next() {
                 if film_research && eval.proposal.is_some() && !sources.is_empty() {
                     // Do not displace the local album, Wikipedia singers or version holds.
@@ -2477,7 +2481,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
 
     if blocked && status_str=="failed" && tx.execute("UPDATE enrichment_album_state SET last_error='Research blocked. Check providers and re-enrich.' WHERE release_id=?",[release_id]).is_err(){return false;}
-    if partial_retry.is_some(){moves.clear_handoffs();}
+
     if let Some((attempts, due, reason)) = partial_retry {
         if tx.execute("UPDATE enrichment_album_state SET attempt_count=?2,next_retry_at=?3,last_error=?4 WHERE release_id=?1",params![release_id,attempts,due,reason]).is_err() { return false; }
         if let Some(job)=deep_job {
@@ -2498,7 +2502,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     if gate.gates.is_quick_pass() && status_str == "needs_review" {
         if super::schedule::enqueue_deep_album(&tx, release_id, &sig, epoch_secs()).is_err() { return false; }
     }
-    sync_release_track_states_after_album(&tx, release_id, &local, &eval, prov_opt);
+    sync_release_track_states_after_album(&tx, release_id, &local, &eval, prov_opt, &mut moves);
 
     if is_dup_cluster {
         // Demote polluted local artwork so artwork worker fetches authentic artwork instead of keeping a shared corrupted cover
@@ -2669,6 +2673,7 @@ fn sync_release_track_states_after_album(
     local: &LocalAlbum,
     eval: &super::matcher::MatchEvaluation,
     prov_opt: Option<&str>,
+    moves: &mut super::outcomes::Transfers,
 ) {
     let rows: Vec<(String, String)> = {
         let Ok(mut stmt) = tx.prepare(
@@ -2749,6 +2754,7 @@ fn sync_release_track_states_after_album(
                 );
             }
         } else if tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_track_state WHERE track_id=?1 AND status='needs_review' AND next_retry_at>0 AND resolution_route<>'album_pair')",[&tid],|r|r.get::<_,bool>(0)).unwrap_or(false) {
+            moves.pending_tracks.insert(tid.clone());
             // An independent track review remains visible until its own
             // corroboration completes (or album matching actually applies).
             continue;
@@ -2773,6 +2779,7 @@ fn sync_release_track_states_after_album(
                 None,
             );
         } else {
+            moves.pending_tracks.insert(tid.clone());
             upsert_track_state(
                 tx,
                 &tid,
@@ -3056,6 +3063,7 @@ fn evaluate_acoustid_candidates(
 }
 
 async fn resolve_track_via_acoustid(
+    moves:&mut super::outcomes::Transfers,
     conn: &mut Connection,
     track_id: &str,
     release_id: &str,
@@ -3293,6 +3301,7 @@ async fn resolve_track_via_acoustid(
             let hydration_signature = format!("{fingerprint_signature}:{}",rec.recording_id);
             // Three stable slots per track; each recording has its own evidence signature.
             let strategy = format!("fingerprint_hydrate_{hydrated_attempts}");
+            moves.visit(track_id,"track_artist",provider.name());
             match scheduled_recording_search(conn,gate,release_id,track_id,provider.name(),&strategy,&hydration_signature,revision,async { provider.lookup_recording_by_id(&rec.recording_id,gate.cancel_notify()).await.map(|recording|recording.into_iter().collect()) }).await.map(|candidates|candidates.into_iter().next())
             {
                 Ok(Some(hydrated)) => {
@@ -3528,7 +3537,13 @@ pub async fn process_track_artist_resolution_with_acoustid(
     }
 
     let Ok(source_revision) = enrichment_evidence_revision(conn, release_id) else { return false; };
+    let mut track_moves=super::outcomes::Transfers::default();
     let track_provider_signature=format!("{}:{}:{}:{}",source_revision.0,source_revision.1,route,local_track.mb_recording_id.as_deref().unwrap_or(""));
+    let account_retry=|db:&Connection,m:&super::outcomes::Transfers|{
+        if gate.is_idle_now() && enrichment_evidence_revision(db,release_id).ok().as_ref()==Some(&source_revision){
+            let _=m.finish_track(db,track_id,"pending");
+        }
+    };
     let mut by_id: Option<RecordingCandidate> = None;
     let mut search_cands: Vec<RecordingCandidate> = Vec::new();
     let mut transient_error: Option<(String, Option<Duration>)> = None;
@@ -3549,6 +3564,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                track_moves.visit(track_id,"track_artist",provider.name());
                 match scheduled_recording_search(conn,gate,release_id,track_id,provider.name(),"recording_by_id",&track_provider_signature,&source_revision,async { provider.lookup_recording_by_id(mbid,gate.cancel_notify()).await.map(|recording| recording.into_iter().collect()) }).await.map(|candidates|candidates.into_iter().next())
                 {
                     Ok(Some(rec)) => {
@@ -3590,6 +3606,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
             let artist_hint = (!is_placeholder_value(&local_album.artist)
                 && !is_va_artist(&local_album.artist))
             .then_some(local_album.artist.as_str());
+            track_moves.visit(track_id,"track_artist",provider.name());
             match scheduled_recording_search(conn,gate,release_id,track_id,provider.name(),"recording_search",&track_provider_signature,&source_revision,async {provider.search_recordings_by_evidence(&local_track.title,album_hint,artist_hint,local_track.duration_secs,gate.cancel_notify()).await}).await
             {
                 Ok(cands) => {
@@ -3637,9 +3654,12 @@ pub async fn process_track_artist_resolution_with_acoustid(
         let mut selected = None;
         let has_film=film_saved.is_some();
         if let Some(rows)=film_saved {
+            track_moves.visit(track_id,"track_artist","reuse");
+            track_moves.cached.insert("wikimedia".into());
             selected=super::wikimedia::unique_credit(&rows,track_id).cloned().map(|c|("wikimedia",c));
             evidence=rows;
         } else if let Some(provider) = wiki.filter(|_| !local_album.is_compilation && local_album.tracks.len() >= 2) {
+            track_moves.visit(track_id,"track_artist",provider.name());
             let result = scheduled_recording_search(conn, gate, release_id, track_id, provider.name(),
                 "soundtrack_credits", &track_provider_signature, &source_revision,
                 async { provider.lookup_soundtrack_credits(&local_album, gate.cancel_notify()).await }).await;
@@ -3663,6 +3683,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                     .filter_map(|candidate| super::qwen::recording_evidence(&local_album, &local_track, candidate)));
                 if !evidence.iter().any(|row| super::qwen::usable_evidence(&local_track, row)) {
                     if let Some(source) = wiki.filter(|_| !has_film && !local_album.is_compilation && local_album.tracks.len() >= 2) {
+                        track_moves.visit(track_id,"track_artist",source.name());
                         let result = scheduled_recording_search(conn, gate, release_id, track_id, source.name(),
                             "soundtrack_targeted_credits", &track_provider_signature, &source_revision,
                             async { source.lookup_targeted_soundtrack_credits(&local_album, &local_track, gate.cancel_notify()).await }).await;
@@ -3682,6 +3703,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 if selected.is_none() && evidence.iter().any(|row| super::qwen::usable_evidence(&local_track, row)) {
                     use sha2::{Digest, Sha256};
                     let signature = format!("{}:{:x}", track_provider_signature, Sha256::digest(serde_json::to_vec(&evidence).unwrap_or_default()));
+                    track_moves.visit(track_id,"track_artist",provider.name());
                     let result = scheduled_recording_search(conn, gate, release_id, track_id, provider.name(),
                         "qwen_credit_review", &signature, &source_revision,
                         async { provider.review_track_credits(&local_album, &local_track, &evidence, gate.cancel_notify()).await }).await;
@@ -3752,7 +3774,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
     // Unscheduled callers retain their prior behavior; the deep worker owns retries.
     if decision.outcome != TrackResolutionOutcome::ResolvedAuto && !gate.gates.is_deep_pass() {
         if let Some((ref err_msg, retry_delay)) = transient_error {
-            if defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded) { return false; }
+            if defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded) { account_retry(conn,&track_moves);return false; }
         }
     }
 
@@ -3774,9 +3796,11 @@ pub async fn process_track_artist_resolution_with_acoustid(
             let now=epoch_secs();
             let due=super::schedule::next_track_provider_retry(conn,track_id,&track_provider_signature).ok().flatten().map(|d| d.max(now+1).min(now+remaining)).unwrap_or(now+remaining);
             let _ = conn.execute("UPDATE enrichment_track_state SET next_retry_at=?2 WHERE track_id=?1",params![track_id,due]);
-            return false;
+            account_retry(conn,&track_moves);return false;
         }
+        track_moves.visit(track_id,"track_artist","acoustid");
         match resolve_track_via_acoustid(
+            &mut track_moves,
             conn,
             track_id,
             release_id,
@@ -3795,6 +3819,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 return false;
             }
             AcoustIdFallbackOutcome::Deferred => {
+                account_retry(conn,&track_moves);
                 if decision.wikimedia_credit.is_some() || decision.qwen_credit.is_some() {
                     publish_track_review_retry(conn, gate, track_id, release_id, &track_provider_signature,
                         &source_revision, &decision, "Waiting for fingerprint evidence", None);
@@ -3823,7 +3848,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 if decision.wikimedia_credit.is_none() && decision.qwen_credit.is_none() {
                     if let Some((ref err_msg, retry_delay)) = transient_error {
                         defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded);
-                        return false;
+                        account_retry(conn,&track_moves);return false;
                     }
                     if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
                         if !gate.is_idle_now() || enrichment_evidence_revision(&tx, release_id).ok().as_ref() != Some(&source_revision) { return false; }
@@ -3841,6 +3866,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
                             last_error.as_deref(),
                         );
                         if gate.gates.is_deep_pass() && super::schedule::consume_track_provider_evidence(&tx, track_id, &track_provider_signature, epoch_secs()).is_err() { return false; }
+                        if !gate.is_idle_now() || track_moves.finish_track(&tx,track_id,if status=="failed"{"blocked"}else{"unmatched"}).is_err(){return false;}
                         let _ = tx.commit();
                     }
                     return false;
@@ -3854,7 +3880,7 @@ pub async fn process_track_artist_resolution_with_acoustid(
             if decision.outcome==TrackResolutionOutcome::NeedsReview {
                 if !publish_track_review_retry(conn,gate,track_id,release_id,&track_provider_signature,&source_revision,&decision,err_msg,retry_delay){return false;}
             }
-            if defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded) { return false; }
+            if defer_track_transient(conn, track_id, &track_provider_signature, err_msg, retry_delay, any_provider_succeeded) { account_retry(conn,&track_moves);return false; }
         }
     }
     let sig = compute_release_raw_signature(conn, release_id)
@@ -4058,8 +4084,13 @@ pub async fn process_track_artist_resolution_with_acoustid(
         return false;
     }
     if gate.gates.is_deep_pass() && super::schedule::consume_track_provider_evidence(&tx,track_id,&track_provider_signature,epoch_secs()).is_err(){return false;}
-    let mut track_moves=super::outcomes::Transfers::default();
-    if decision.outcome==TrackResolutionOutcome::NeedsReview{track_moves.track_review=true;}
+    track_moves.track_result=Some(match decision.outcome{
+        TrackResolutionOutcome::NeedsReview=>"review",
+        TrackResolutionOutcome::ResolvedAuto=>"accepted",
+        TrackResolutionOutcome::NoMatch if tx.query_row("SELECT status='failed' FROM enrichment_track_state WHERE track_id=?",[track_id],|r|r.get::<_,bool>(0)).unwrap_or(false)=>"blocked",
+        TrackResolutionOutcome::NoMatch=>"unmatched",
+    });
+    if track_moves.is_empty(){track_moves.visit(track_id,"track_artist",decision.provider.as_deref().unwrap_or("tracks"));}
     if !gate.is_idle_now() || super::outcomes::record(&tx,release_id,Some(track_id),"deep",prior_fields,None,track_moves).is_err(){return false;}
     let _=tx.execute("INSERT OR REPLACE INTO enrichment_steps VALUES('deep','tracks',?,?,?,?)",
         params![release_id,track_id,if applied_overlay {"passed"} else {"empty"},epoch_secs()]);
@@ -4201,7 +4232,7 @@ mod tests {
         };
 
         let tx = conn.transaction().unwrap();
-        sync_release_track_states_after_album(&tx, "rel-1", &local, &eval, Some("apple_music"));
+        sync_release_track_states_after_album(&tx, "rel-1", &local, &eval, Some("apple_music"), &mut Default::default());
         tx.commit().unwrap();
 
         let known_row: Option<String> = conn

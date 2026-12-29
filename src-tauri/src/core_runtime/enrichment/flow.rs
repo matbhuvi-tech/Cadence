@@ -138,7 +138,7 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
         }
     }
     data["steps"] = steps;
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='enrichment_field_counts')",[],|r|r.get::<_,bool>(0))? { data["fields"]=super::outcomes::summary(&tx,now)?; }
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='enrichment_field_routes')",[],|r|r.get::<_,bool>(0))? { data["fields"]=super::outcomes::summary(&tx,now)?; }
     tx.commit()?;
     Ok(data)
 }
