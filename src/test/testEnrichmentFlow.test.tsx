@@ -58,15 +58,21 @@ test('field view separates handoffs and saved changes and switches windows local
 
 test('field routing exposes destinations and detects discrepancies per field',async()=>{
   const flow={fields:{since:100,routes:true,'24h':{deep:{
-    apple_music:{'received:track_artist':108,'via:wikimedia:track_artist':108,moved:108},
+    apple_music:{'received:track_artist':108,'via:wikimedia:track_artist':103,'via:qwen:track_artist':5,moved:108},
     wikimedia:{'received:track_artist':108,track_artist:3,'applied:track_artist':3,'pending:track_artist':103,'via:qwen:track_artist':2,moved:2},
     qwen:{'received:track_artist':2,'review:track_artist':2},review:{track_artist:2}
   }},'1h':{deep:{gemini:{'received:composer':1,'applied:year':1,year:1}}}},steps:{},albums:{pending:0},jobs:[]}
   const page=render(<EnrichmentStatusPage client={{getEnrichmentFlow:async()=>flow} as unknown as EngineClient} onBack={vi.fn()} onClose={vi.fn()}/>)
   try{
     expect(await page.findByText('All fields accounted for')).toBeTruthy()
-    fireEvent.click(page.getByText('Apple Music fallback',{selector:'summary'}))
-    expect(page.getByText(/To Wikipedia 108/)).toBeTruthy()
+    fireEvent.click(page.getByRole('button',{name:'Apple Music fallback'}))
+    const row=page.getByText('→ Wikipedia 103').closest('tr')!
+    expect(row.querySelector('th')?.textContent).toBe('Singers')
+    expect(row.cells[1].textContent).toBe('108')
+    expect(row.cells[4].textContent).toContain('→ Qwen 5')
+    expect(row.cells[4].textContent).toContain('→ Wikipedia 103')
+    fireEvent.click(page.getByRole('button',{name:'Apple Music fallback'}))
+    expect(page.queryByText('→ Wikipedia 103')).toBeNull()
     fireEvent.click(page.getByText('1h'))
     expect(page.getByRole('alert').textContent).toContain('2 unmatched counts')
   }finally{page.unmount()}

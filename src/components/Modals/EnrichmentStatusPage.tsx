@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import type { EngineClient, EnrichmentFlow, EnrichmentStep, FieldWindow, FieldCounts } from '../../services/engineClient'
 
 type Row = [string, string, string]
@@ -79,52 +79,87 @@ const outcomes:Record<string,string>={
 }
 const fieldNames:Record<string,string>=Object.fromEntries(columns)
 
-function accounting(values:Record<string,number>){
-  const totals:Record<string,number>={}
-  const details:Record<string,Record<string,number>>={}
+type Metrics=Record<string,number>
+type FieldDetail={counts:Metrics; destinations:Metrics}
+
+function accounting(values:Metrics){
+  const totals:Metrics={}
+  const details:Record<string,FieldDetail>={}
   for(const [key,n] of Object.entries(values)){
     if(!n||!key.includes(':'))continue
     const parts=key.split(':')
     const field=parts.pop()!
-    const type=parts[0]
-    const title=type==='via'?'To '+(labels[parts[1]]??parts[1]):outcomes[type]??type
+    const [type,destination]=parts
     totals[type]=(totals[type]??0)+n
-    const group=details[field]??={}
-    group[title]=(group[title]??0)+n
+    const {counts,destinations}=details[field]??={counts:{},destinations:{}}
+    counts[type]=(counts[type]??0)+n
+    if(type==='via')destinations[destination]=(destinations[destination]??0)+n
   }
-  const difference=Object.values(details).reduce((n,group)=>n+Math.abs(Object.entries(group)
-    .reduce((balance,[key,v])=>balance+(key==='Received'?v:-v),0)),0)
+  const difference=Object.values(details).reduce((n,{counts})=>n+Math.abs(Object.entries(counts)
+    .reduce((balance,[key,v])=>balance+(key==='received'?v:-v),0)),0)
   return {totals,details,difference}
 }
 
-function Routing({ids,rows,quick}:{ids:string[];rows:FieldCounts;quick:boolean}){
+const tones:Record<string,string>={
+  applied:'text-emerald-300',same:'text-emerald-300',review:'text-amber-300',
+  handoff:'text-amber-300',blocked:'text-red-300',superseded:'text-zinc-400',
+}
+
+function OutcomeCells({keys,counts,destinations}:{keys:string[];counts:Metrics;destinations?:Metrics}){
+  return <>{keys.map(key=><td key={key} className={'px-3 py-1.5 '+(counts[key]?tones[key]??'':'text-zinc-500')}>
+    {key==='via'&&destinations&&counts[key]?
+      <div className="flex flex-wrap justify-end gap-1">
+        {Object.entries(destinations).map(([id,n])=>
+          <span key={id} className="whitespace-nowrap rounded bg-amber-200/10 px-1.5 py-0.5 text-xs text-amber-200">
+            → {labels[id]??id} {count(n)}
+          </span>)}
+      </div>:count(counts[key])}
+  </td>)}</>
+}
+
+function Routing({ids,rows,quick,busy}:{ids:string[];rows:FieldCounts;quick:boolean;busy:string[]}){
+  const [expanded,setExpanded]=useState<Record<string,boolean>>({})
   const steps=ids.map(id=>({id,...accounting(rows[id]??{})}))
   const keys=Object.keys(outcomes).filter(k=>['received','applied','same','via','pending',quick?'handoff':'review'].includes(k)||steps.some(s=>s.totals[k]))
   const gap=steps.reduce((n,s)=>n+s.difference,0)
   return <>
-    <div className="my-2 flex justify-between text-sm">
+    <div className="my-2 flex flex-wrap justify-between gap-2 text-sm text-zinc-400">
       <span>Field outcomes · Expand a step for destinations and field counts</span>
       {gap?<strong role="alert" className="text-amber-300">{gap} unmatched counts</strong>:
         steps.some(s=>s.totals.received)?<span className="text-emerald-300">All fields accounted for</span>:<span>No activity in this window</span>}
     </div>
-    <div className="overflow-x-auto"><table className="w-full text-right text-sm tabular-nums">
-      <thead className="bg-black/20 text-[#d6cdbd]"><tr><th className="min-w-52 px-3 text-left">Step</th>
-        {keys.map(key=><th className="px-3 py-2" key={key}>{outcomes[key]}</th>)}</tr></thead>
-      <tbody>{steps.map(({id,totals,details,difference})=>{
-        const title=!quick&&id==='apple_music'?'Apple Music fallback':labels[id]??id
-        return <tr className="border-t border-white/5 align-top" key={id}>
-          <th className="px-3 py-1 text-left font-medium">
-            {Object.keys(details).length?<details><summary className="cursor-pointer">{title}</summary>
-              <dl className="max-w-sm py-1 text-xs">{Object.entries(details).map(([field,group])=>
-                <div className="mb-2" key={field}><dt className="text-amber-200">{fieldNames[field]??field}</dt>
-                  <dd className="text-zinc-300">{Object.entries(group).map(([k,v])=>k+' '+v.toLocaleString()).join(' · ')}</dd></div>)}</dl>
-            </details>:title}
-            {!!difference&&<span className="text-amber-300">Check counts</span>}
-          </th>
-          {keys.map(k=><td key={k} className={'px-3 py-1 '+(!totals[k]?'text-zinc-500':k==='applied'?'text-emerald-300':'')}>{count(totals[k])}</td>)}
-        </tr>
-      })}</tbody>
-    </table></div>
+    <div className="overflow-x-auto rounded-lg border border-white/10">
+      <table aria-label={(quick?'Active Channel':'Deep Research')+' field outcomes'} className="w-full text-right text-sm tabular-nums">
+        <thead className="bg-white/[0.035] text-xs text-[#d6cdbd]"><tr>
+          <th scope="col" className="min-w-52 px-3 text-left">Step</th>
+          {keys.map(key=><th scope="col" className="whitespace-nowrap px-3 py-2.5" key={key}>{outcomes[key]}</th>)}
+        </tr></thead>
+        <tbody>{steps.map(({id,totals,details,difference})=>{
+          const title=!quick&&id==='apple_music'?'Apple Music fallback':labels[id]??id
+          const working=busy.includes(labels[id]??id)
+          const fields=[...new Set([...Object.keys(fieldNames),...Object.keys(details)])].filter(k=>details[k])
+          const open=!!expanded[id]&&fields.length>0
+          const name=<>{title}{working&&<span aria-label="Working" role="img" className="ml-2 inline-block size-1.5 rounded-full bg-emerald-400 align-middle"/>}</>
+          return <Fragment key={id}>
+            <tr className={'border-t border-white/10 '+(working?'bg-emerald-400/10 ':open?'bg-white/5 ':'')+(open?'font-semibold':'')}>
+              <th scope="row" className="px-3 text-left font-medium">
+                {fields.length?<button type="button" aria-expanded={open}
+                  className="w-full rounded py-1.5 text-left hover:text-amber-200 focus-visible:outline-amber-300"
+                  onClick={()=>setExpanded(prev=>({...prev,[id]:!prev[id]}))}>
+                  <span aria-hidden="true" className="inline-block w-5 text-[#e6c361]">{open?'⌄':'›'}</span>{name}
+                </button>:<span className="pl-5">{name}</span>}
+                {!!difference&&<span className="text-amber-300">Check counts</span>}
+              </th>
+              <OutcomeCells keys={keys} counts={totals}/>
+            </tr>
+            {open&&fields.map(field=><tr key={field} className="border-t border-white/5 bg-black/20">
+              <th scope="row" className="border-l-2 border-[#e6c361] pl-10 text-left font-normal text-zinc-400">{fieldNames[field]??field.replaceAll('_',' ')}</th>
+              <OutcomeCells keys={keys} {...details[field]}/>
+            </tr>)}
+          </Fragment>
+        })}</tbody>
+      </table>
+    </div>
   </>
 }
 
@@ -146,7 +181,7 @@ function FieldTable({flow,channel,rows,onReview}:{flow:EnrichmentFlow;channel:'q
     {!quick&&flow.breakdown&&<details className="ml-auto text-sm"><summary className="cursor-pointer text-[#e6c361]">View queue breakdown</summary>
       <div className="flex flex-wrap gap-5 py-2">{Object.entries(flow.breakdown).map(([k,n])=><span key={k}>{k} <strong>{n}</strong></span>)}</div>Each due album appears once.</details>}
     </header>
-    {routes&&<Routing ids={ids} rows={rows} quick={quick}/>}
+    {routes&&<Routing busy={busy} ids={ids} rows={rows} quick={quick}/>}
     <details open={!routes}><summary className="my-2 cursor-pointer text-sm text-[#e6c361]">Applied changes by evidence source and transfers by field</summary>
     <div className="overflow-x-auto"><table className="w-full min-w-[975px] table-fixed text-right text-sm tabular-nums">
       <thead className="bg-black/20 text-xs text-[#d6cdbd]"><tr>

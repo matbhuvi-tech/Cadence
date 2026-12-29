@@ -880,3 +880,5 @@ Windows checkout introduced CRLF and Bash rejected pipefail. Pin LF for Dragonfi
 ## #114 — Reconcile enrichment field outcomes
 
 Count received fields, transfers by destination and terminal decisions for each recorded attempt. Keep value attribution separate from the decision step. Verify the field view after upgrading the Playback Engine and desktop. Expand a provider to check the breakdown. Previous aggregate counters cannot establish field routes.
+
+Follow-up to #114. Both channels now expand providers into aligned field rows with separate destination badges. Verify multi-destination transfers in the desktop field view.
