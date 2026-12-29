@@ -1667,7 +1667,7 @@ mod tests {
         a.tracks
             .iter()
             .enumerate()
-            .map(|(i, t)| SoundtrackCredit {
+            .map(|(i, t)| SoundtrackCredit { lyricist:None,
                 discovery: None,
                 film_evidence: false,
                 seconds: None,
@@ -1684,6 +1684,24 @@ mod tests {
         let mut e = evaluate_album_candidates(a, &[]);
         reconcile(a, ed, rows, &mut e);
         e
+    }
+    #[test]
+    fn confirmed_film_genre_respects_locks_and_artwork_is_optional(){
+        let mut a=film();
+        a.has_genre=true;
+        a.has_composer=true;
+        a.year=Some(2000);
+        let mut rows=table(&a);
+        for r in &mut rows {r.film_evidence=true;}
+        let mut e=evaluate_album_candidates(&a,&[]);
+        e.outcome=MatchOutcome::AutoApply;
+        e.vetoes.clear();
+        e.proposal=Some(AlbumProposal{provider:"wikimedia".into(),external_release_id:rows[0].source_url.clone(),genre:Some("World".into()),..Default::default()});
+        assert!(super::super::outcomes::prepare(&a,&mut e,&rows,&mut HashSet::new()));
+        assert_eq!(e.proposal.as_ref().unwrap().genre.as_deref(),Some("Tamil Film Soundtrack"));
+        assert_eq!(e.outcome,MatchOutcome::AutoApply);
+        a.locked_release_fields.insert("genre".into());
+        assert!(!super::super::outcomes::prepare(&a,&mut e,&rows,&mut HashSet::new()));
     }
     #[test]
     fn timed_alignment_without_apple_and_paid_threshold() {

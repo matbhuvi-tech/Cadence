@@ -59,6 +59,21 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
           "active":r.get::<_,i64>(0)?,"due":r.get::<_,i64>(1)?,"batch":r.get::<_,i64>(2)?,
           "musicbrainzOnly":r.get::<_,i64>(3)?,"other":r.get::<_,i64>(4)?
       })))?;
+    data["breakdown"]=json!({});
+    {
+        let mut stmt=tx.prepare("WITH parents AS (
+        SELECT release_id FROM enrichment_jobs WHERE strategy='album_lookup' AND status IN ('leased','pending') GROUP BY release_id
+        HAVING max(status='leased' AND lease_expiry>?1)=0 AND max((status='leased' AND lease_expiry<=?1) OR (status='pending' AND next_attempt_at<=?1))=1
+        ), flags AS (
+        SELECT EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=p.release_id AND provider='wikimedia' AND pass='deep' AND ((status='pending' AND next_attempt_at<=?1) OR (status='leased' AND lease_expiry<=?1))) wiki,
+        EXISTS(SELECT 1 FROM enrichment_batches b WHERE b.release_id=p.release_id AND state='ready') ready,
+        EXISTS(SELECT 1 FROM enrichment_batches b WHERE b.release_id=p.release_id AND state='queued' AND due<=?1) submit
+        FROM parents p)
+        SELECT CASE WHEN wiki AND ready THEN 'Wikipedia due + Gemini ready' WHEN ready THEN 'Gemini ready'
+        WHEN wiki THEN 'Wikipedia due' WHEN submit THEN 'Gemini submission due' ELSE 'Other evaluations' END,count(*) FROM flags GROUP BY 1")?;
+        let mut rows=stmt.query([now])?;
+        while let Some(row)=rows.next()?{data["breakdown"][row.get::<_,String>(0)?]=json!(row.get::<_,i64>(1)?);}
+    }
     data["evidenceAlbums"] = json!(tx.query_row(
         "SELECT count(*) FROM (
         SELECT release_id FROM enrichment_jobs j WHERE status='completed'
@@ -123,6 +138,7 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
         }
     }
     data["steps"] = steps;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='enrichment_field_counts')",[],|r|r.get::<_,bool>(0))? { data["fields"]=super::outcomes::summary(&tx,now)?; }
     tx.commit()?;
     Ok(data)
 }
@@ -161,6 +177,7 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     assert_eq!(result["steps"]["deep"]["musicbrainz"]["waiting"], 2);
     assert_eq!(result["jobs"].as_array().unwrap().len(), 4);
     assert_eq!(result["evaluation"]["due"], 1);
+    assert_eq!(result["breakdown"]["Gemini ready"], 1);
     assert_eq!(result["evidenceAlbums"], 1);
     assert_eq!(result["waits"][1]["albums"], 1);
     assert_eq!(result["waits"][1]["next"], 201);

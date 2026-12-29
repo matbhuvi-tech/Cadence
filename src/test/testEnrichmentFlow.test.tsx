@@ -41,3 +41,17 @@ test('queue drilldown keeps the last idle snapshot, resumes and stops polling on
     expect(read).toHaveBeenCalledTimes(3)
   }finally{page.unmount();vi.useRealTimers()}
 })
+
+test('field view separates handoffs and saved changes and switches windows locally',async()=>{
+  const flow={fields:{since:100,'24h':{quick:{apple_music:{track_artist:7,moved:3},handoff:{year:2}}},'1h':{deep:{gemini:{composer:4}}}},steps:{},albums:{pending:0,completed:2,review:0},batch:{queued:0,ready:0,running:0},retryDue:0,jobs:[]}
+  const read=vi.fn().mockResolvedValue(flow)
+  const page=render(<EnrichmentStatusPage client={{getEnrichmentFlow:read} as unknown as EngineClient} onBack={vi.fn()} onClose={vi.fn()}/>)
+  try {
+    expect(await page.findByText('7 changes applied · 2 fields sent to Deep Research')).toBeTruthy()
+    fireEvent.click(page.getByText('1h'))
+    expect(page.getByText('4 changes applied · 0 fields sent to review')).toBeTruthy()
+    fireEvent.click(page.getByText('Provider results'))
+    expect(page.getAllByText('Hit rate')).toHaveLength(2)
+    expect(read).toHaveBeenCalledOnce()
+  }finally{page.unmount()}
+})

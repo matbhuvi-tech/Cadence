@@ -190,6 +190,7 @@ export interface CachedEnrichmentTrackProposal {
   title?: string
   artist?: string
   proposedTitle?: string
+  lyricist?: string
   proposedArtist?: string
   provenance?: string
   creditProvenance?: string
@@ -256,6 +257,7 @@ export function extractCachedEnrichmentProposal(
         artist: nonEmptyText(tr.candidateArtist),
         proposedTitle: nonEmptyText(tr.proposedTitle),
         proposedArtist: nonEmptyText(tr.proposedArtist),
+        lyricist: nonEmptyText(tr.lyricist),
         ...(provenance ? { provenance } : {}),
         ...(nonEmptyText(tr.creditProvenance) ? { creditProvenance: nonEmptyText(tr.creditProvenance) } : {}),
         trackDistance: typeof tr.trackDistance === 'number' ? tr.trackDistance : undefined,

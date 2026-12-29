@@ -809,6 +809,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   }, [onStopPlayback, stoppingPlayback, showToast,albumFirst])
   const [enrichmentBusy, setEnrichmentBusy] = useState(false)
   const [enrichmentRefreshNonce, setEnrichmentRefreshNonce] = useState(0)
+  const [showResolved,setShowResolved]=useState(false)
   const [cachedEnrichmentDetail, setCachedEnrichmentDetail] = useState<EngineEnrichmentAlbumDetail | null>(null)
   const cachedEnrichmentDetailRef = useRef<EngineEnrichmentAlbumDetail | null>(null)
   cachedEnrichmentDetailRef.current = cachedEnrichmentDetail
@@ -1315,6 +1316,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const selectedAlbum = activeItem && draftLoad?.id === activeItem.id && !draftLoad.failed ? activeItem : null
   useEffect(() => {
     lastAppliedAnchorKeyRef.current = null
+    setShowResolved(false)
     setCachedEnrichmentDetail(null)
   }, [selectedAlbum?.id])
   useEffect(() => {
@@ -1376,6 +1378,27 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     () => (selectedAlbum ? extractCachedEnrichmentProposal(selectedAlbum.id, cachedEnrichmentDetail) : null),
     [selectedAlbum?.id, cachedEnrichmentDetail],
   )
+  const reviewScope=useMemo(()=>{
+    const scope=new Map<string,Set<string>>()
+    function add(id:string,field:string){
+      const fields=scope.get(id)??new Set<string>()
+      fields.add(field.replace(/^release_/,''))
+      scope.set(id,fields)
+    }
+    if(selectedAlbum){
+      for(const item of queueRowsById.get(selectedAlbum.id)?.evidence??[]){
+        if(item.status==='needs_review'&&(item.field!=='album'||!cachedProposal||cachedProposal.reviewReleaseFields.includes('album')))add(item.trackId??'',item.field)
+      }
+      if(cachedProposal?.status==='needs_review'){
+        cachedProposal.reviewReleaseFields.forEach(k=>add('',k))
+        cachedProposal.tracksById.forEach((t,id)=>t.reviewFields.forEach(k=>add(id,k)))
+      }
+      if(!selectedAlbum.tracks.some(t=>scope.has(t.trackId))&&!Array.from(scope.get('')??[]).some(k=>['album','album_artist','year','composer','genre'].includes(k)))scope.clear()
+    }
+    return scope
+  },[selectedAlbum,cachedProposal,queueRowsById])
+  const focused=reviewScope.size>0&&!showResolved
+  const showField=(key:string)=>!focused||reviewScope.get('')?.has(key)
   const isSelectedAlbumDsdOnly = Boolean(
     selectedAlbum &&
       selectedAlbum.tracks.length > 0 &&
@@ -1691,7 +1714,10 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       if (!current) return prev
 
       const updatedTracks = current.tracks.map((t) =>
-        t.trackId === trackId ? applyCurateTrackSelection(t, selection) : t,
+        t.trackId === trackId ? applyCurateTrackSelection(t, focused?{
+          ...selection,title:reviewScope.get(trackId)?.has('track_title')?selection.title:undefined,
+          artists:reviewScope.get(trackId)?.has('track_artist')?selection.artists:undefined,
+        }:selection) : t,
       )
 
       next.set(selectedAlbum.id, { ...current, tracks: updatedTracks })
@@ -2045,6 +2071,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   }, [selectedAlbum, showToast])
 
   const acceptSuggestions = (overwriteProviderChoices?: boolean) => {
+    if(focused){ showToast('Show all fields before applying album-wide suggestions.'); return }
     if (!selectedAlbum) return
     const shouldOverwrite = overwriteProviderChoices === true
     const apple = savedAppleEvidence?.albumId === selectedAlbum.id && !savedAppleEvidence.rejectionReason ? savedAppleEvidence : undefined
@@ -3286,7 +3313,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                               status={enrichmentStatus}
                               refreshNonce={enrichmentRefreshNonce}
                               onDetailChange={setCachedEnrichmentDetail}
-                              onApplyProposal={applyProposalIntoSelected}
+                              onApplyProposal={focused?undefined:applyProposalIntoSelected}
                               onOpenHistory={toggleTraceDrawer}
                               showToast={showToast}
                               onCatalogMutated={async () => {
@@ -4423,6 +4450,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               /></>
             )}
 
+            {reviewScope.size>0&&<button className="text-sm text-[#e6c361]" onClick={()=>setShowResolved(v=>!v)}>{focused?'Showing unresolved fields · Show all':'Show unresolved fields only'}</button>}
+            {(!focused || !!reviewScope.get('')?.size)&&<>
             {/* TABLE 1: Album-Level 4-Way Metadata Reconciliation Table */}
             <section className="space-y-3">
               <div className="flex items-center justify-between">
@@ -4449,7 +4478,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                       <th className="py-2.5 px-4 w-1/4 text-emerald-400 font-semibold bg-emerald-500/[0.03]">
                         Selected Output
                         <button type="button" onClick={() => acceptSuggestions(false)}
-                          disabled={Boolean(stagingAlbumId || queuingAlbumId || isBatchCommitting)}
+                          disabled={focused||Boolean(stagingAlbumId || queuingAlbumId || isBatchCommitting)}
                           className="mt-1 block rounded border border-emerald-500/40 px-2 py-1 text-[10px] hover:bg-emerald-500/15 disabled:opacity-50">
                           Accept Suggestions
                         </button>
@@ -4458,23 +4487,24 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   </thead>
                   <tbody className="divide-y divide-white/[0.04]">
                     {/* Album Title */}
-                    {renderFieldRow('albumTitle', 'Album Title', selectedAlbum.albumTitle)}
+                    {showField('album')&&renderFieldRow('albumTitle', 'Album Title', selectedAlbum.albumTitle)}
                     {/* Album Artist */}
-                    {renderFieldRow('albumArtist', 'Album Artist', selectedAlbum.albumArtist)}
+                    {showField('album_artist')&&renderFieldRow('albumArtist', 'Album Artist', selectedAlbum.albumArtist)}
                     {/* Composer */}
-                    {renderFieldRow('composer', 'Composer', selectedAlbum.composer)}
+                    {showField('composer')&&renderFieldRow('composer', 'Composer', selectedAlbum.composer)}
                     {/* Release Year */}
-                    {renderFieldRow('year', 'Release Year', selectedAlbum.year)}
+                    {showField('year')&&renderFieldRow('year', 'Release Year', selectedAlbum.year)}
                     {/* Cover Art */}
-                    {renderArtworkRow(selectedAlbum.coverArt)}
+                    {!focused&&renderArtworkRow(selectedAlbum.coverArt)}
                     {/* Genre */}
-                    {renderFieldRow('genre', 'Genre', selectedAlbum.genre)}
+                    {showField('genre')&&renderFieldRow('genre', 'Genre', selectedAlbum.genre)}
                   </tbody>
                 </table>
               </div>
             </section>
 
-              {genreFilterPreview && (
+              </>}
+              {!focused&&genreFilterPreview && (
                 <dl className="flex flex-wrap gap-x-6 gap-y-2 rounded-lg border border-white/10 px-3 py-2 text-xs">
                   <div>
                     <dt className="text-zinc-400">Genre used in filters</dt>
@@ -4547,6 +4577,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   </thead>
                   <tbody className="divide-y divide-white/[0.04]">
                     {selectedAlbum.tracks.map((trk, idx) => {
+                      const unresolved=reviewScope.get(trk.trackId)
+                      if(focused&&!unresolved)return null
                       const savedAppleTrack = savedAppleEvidence?.albumId === selectedAlbum.id
                         ? savedAppleEvidence.trackRows.get(trk.trackId) : undefined
                       const cachedTrack = cachedProposal?.tracksById.get(trk.trackId)
@@ -4594,6 +4626,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                             className="py-3 px-3 cursor-pointer text-white/60 hover:text-white transition-colors"
                           >
                             <div className="font-medium text-white/80">{trk.localTitle}</div>
+                            {focused&&<div className="text-amber-300">{Array.from(unresolved??[]).map(k=>k.replaceAll('_',' ')).join(' · ')}</div>}
+                            {!focused&&cachedTrack?.lyricist&&<div className="text-zinc-400">Lyrics by {cachedTrack.lyricist}</div>}
                             <div className="text-[10px] text-white/40 font-mono">{trk.localArtists || 'Unknown'}</div>
                             {(() => {
                               const rawTrk = selectedAlbum.rawTracks?.find((t) => t.id === trk.trackId);
@@ -4739,7 +4773,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                               </div>
                             ) : (
                               <div className="group relative">
-                                <div className="flex items-center justify-between gap-2">
+                                {(!focused||unresolved?.has('track_title'))&&<div className="flex items-center justify-between gap-2">
                                   <div className="min-w-0">
                                     <div className="break-words font-medium text-emerald-300">{trk.matchedTitle}</div>
                                     <SelectedChangeNote change={change?.title} />
@@ -4754,8 +4788,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                                   >
                                     <Edit2 className="w-3 h-3" />
                                   </button>
-                                </div>
-                                <div className="flex items-center justify-between gap-2 mt-0.5">
+                                </div>}
+                                {(!focused||unresolved?.has('track_artist'))&&<div className="flex items-center justify-between gap-2 mt-0.5">
                                   <SelectedTrackArtistDisplay
                                     matchedArtists={trk.matchedArtists}
                                     change={change?.singers}
@@ -4770,7 +4804,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                                   >
                                     <Edit2 className="w-3 h-3" />
                                   </button>
-                                </div>
+                                </div>}
 
                                 {trk.providerDecisions?.filter(decision => decision.status === 'needs_review').map((decision, index) => (
                                   <p key={index} className="mt-1 text-[10px] text-amber-300">

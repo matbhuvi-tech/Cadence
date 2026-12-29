@@ -88,7 +88,11 @@ export type EngineArtworkFetchFn = (
 ) => Promise<EngineArtworkFetchResult>
 
 export type EnrichmentStep = Partial<Record<'due'|'busy'|'waiting'|'passed'|'empty'|'error'|'blocked', number>>
+export type FieldWindow='1h'|'8h'|'24h'|'all'
+export type FieldCounts=Record<string,Record<string,number>>
 export interface EnrichmentFlow {
+  fields?: { since:number } & Partial<Record<FieldWindow, Partial<Record<'quick'|'deep',FieldCounts>>>>
+  breakdown?: Record<string,number>
   steps?: Partial<Record<'quick'|'deep', Record<string, EnrichmentStep>>>
   evaluation?: { active: number; due: number; batch: number; musicbrainzOnly: number; other: number }
   evidenceAlbums?: number

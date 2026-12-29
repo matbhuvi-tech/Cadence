@@ -242,6 +242,7 @@ pub fn strip_core_release_prefix(release_id: &str) -> &str {
 
 pub fn ensure_schema(conn: &Connection) -> Result<()> {
     super::grounded::batch::schema(conn)?;
+    super::outcomes::schema(conn)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS metadata_overlays (

@@ -24,6 +24,8 @@ const USER_AGENT: &str =
 #[serde(rename_all = "camelCase")]
 pub struct SoundtrackCredit {
     #[serde(default,skip_serializing_if="Option::is_none")]
+    pub lyricist: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     pub discovery: Option<String>,
     #[serde(default)]
     pub film_evidence: bool,
@@ -438,6 +440,8 @@ pub(super) fn collect_credits(
             if !current() {
                 return Err(ProviderError::Cancelled);
             }
+            let lyricist=table[header_idx].iter().position(|h|matches!(normalize_alnum_string(h).as_str(),"lyrics"|"lyricsby"|"lyricist"|"lyricists"))
+                .and_then(|i|super::discovery::singer(&row[i])).map(str::to_owned);
             let seconds = table[header_idx]
                 .iter()
                 .position(|s| matches!(normalize_alnum_string(s).as_str(), "length" | "duration" | "time" | "lengthmmss"))
@@ -474,7 +478,7 @@ pub(super) fn collect_credits(
                     artist: artist.to_string(),
                     source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
                     release_year,
-                    composer: table_composer.clone(),
+                    composer: table_composer.clone(), lyricist:lyricist.clone(),
                 });
             }
             let matches: Vec<_> = local
@@ -496,7 +500,7 @@ pub(super) fn collect_credits(
                 artist: artist.to_string(),
                 source_url: format!("https://en.wikipedia.org/w/index.php?oldid={revision}"),
                 release_year,
-                composer: table_composer.clone(),
+                composer: table_composer.clone(), lyricist:lyricist.clone(),
             });
         }
         // Require two distinct tracks from the local release. A same-name film
@@ -928,6 +932,7 @@ mod tests {
         let credits = collect_credits(&album(), TABLE, 123, &|| true).unwrap();
         let first = unique_credit(&credits, "1").unwrap();
         assert_eq!(first.artist, "Minmini");
+        assert_eq!(first.lyricist.as_deref(),Some("Vairamuthu"));
         assert_eq!(
             first.source_url,
             "https://en.wikipedia.org/w/index.php?oldid=123"

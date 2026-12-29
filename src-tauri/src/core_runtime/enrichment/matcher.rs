@@ -147,6 +147,8 @@ pub enum MatchOutcome {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackProposal {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub lyricist: Option<String>,
     pub local_track_id: String,
     pub candidate_title: String,
     pub candidate_artist: String,
@@ -1688,6 +1690,7 @@ pub fn evaluate_album_candidates(
         }
 
         track_proposals.push(TrackProposal {
+            lyricist:None,
             local_track_id: lt.track_id.clone(),
             candidate_title: cleaned_cand_title.clone(),
             candidate_artist: ct.artist.clone(),

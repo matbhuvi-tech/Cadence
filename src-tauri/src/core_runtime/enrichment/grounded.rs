@@ -9,11 +9,12 @@ use super::{gate::GateOutcome, providers::ProviderError, worker::EnrichmentIdleG
 
 #[path="batch.rs"]
 pub(super) mod batch;
-const MAX_TRACKS: usize = 24;
+const MAX_TRACKS: usize = 128;
 const MAX_TEXT: usize = 180;
 
 #[derive(Deserialize)]
 struct Release {
+    composer: Option<String>,
     album: String,
     artist: String,
     year: Option<i32>,
@@ -24,6 +25,7 @@ struct Release {
 
 #[derive(Deserialize)]
 struct Track {
+    lyricist: Option<String>,
     title: String,
     duration: Option<f64>,
     #[serde(default)]
@@ -41,21 +43,18 @@ pub(super) fn gaps(a:&LocalAlbum,e:&super::matcher::MatchEvaluation)->Vec<String
     if !super::soundtrack::eligible(a) || e.outcome==MatchOutcome::AutoApply ||
         e.vetoes.iter().any(|v|v.code!=VetoCode::TrackCountMismatch){return vec![]}
     let p=e.proposal.as_ref();
-    let mut other=p.is_none_or(|p| !p.review_release_fields.is_empty()) || !e.vetoes.is_empty();
     let mut ids=vec![];
     for t in &a.tracks {
         let tr=p.and_then(|p|p.tracks.iter().find(|u|u.local_track_id==t.track_id));
         let held=super::soundtrack::ambiguous(a,t) || !t.locked_fields.is_empty()
             || a.placeholder_title_track_ids.contains(&t.track_id) || !informative(&t.title)
             || tr.is_some_and(|u|u.review_reason.as_deref()==Some("duplicate_title_on_release"));
-        other |= held || tr.is_none_or(|u|u.review_fields.iter().any(|f|f!="track_artist"));
         if held || tr.is_some_and(|u|u.auto_apply_fields.iter().any(|f|f=="track_artist") && u.proposed_artist.is_some()){continue}
         let weak=is_missing_track_artist(&t.artist) || super::soundtrack::equivalent_credit(&a.artist,&t.artist)
             || t.album_artist.as_deref().is_some_and(|n|super::soundtrack::equivalent_credit(n,&t.artist));
         if weak {ids.push(t.track_id.clone())}
-        else if tr.is_some_and(|u|!u.review_fields.is_empty()){other=true}
     }
-    if ids.len()>=2 || ids.len()==1 && !other {ids} else {vec![]}
+    if ids.len()>=2 || ids.len()==1 && p.is_some() {ids} else {vec![]}
 }
 
 // The model is never the sole source of an automatic playback credit.
@@ -222,6 +221,8 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
         && super::matcher::flexible_text_dist(&super::discovery::base(&local.title),&super::discovery::base(&release.album))>0.14 {return None}
     let trusted_times:Vec<_>=response.get("verifiedTimings").and_then(Value::as_array)
         .map(|v|v.iter().map(Value::as_f64).collect()).unwrap_or_default();
+    let composer=release.composer.as_deref().and_then(super::discovery::song_composer);
+    let mut lyricists=std::collections::HashMap::new();
     let mut singer_rows = std::collections::HashMap::new();
     let mut times=Vec::new();
     let candidate_tracks: Vec<_> = release
@@ -235,6 +236,9 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
         })
         .enumerate()
         .map(|(index, (original,track))| {
+            if let Some(v)=track.lyricist.as_deref().filter(|v|v.len()<200 && informative(v)).and_then(super::discovery::singer){
+                lyricists.insert(index,v.to_owned());
+            }
             times.push(trusted_times.get(original).copied().flatten());
             if let Some(credit) = track.singers.filter(|v| informative(v) && v.len()<=256
                 && !v.contains(['<','>','[',']','|','\n']) && !v.contains("://")) {
@@ -276,6 +280,7 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
     let mut local_tracks = Vec::new();
     let mut tracks = Vec::new();
     let mut suggestions = Vec::new();
+    let mut verified_titles=0;
     for (local_index, candidate_index) in pairs {
         let source = &corroborated.tracks[local_index];
         let candidate = &candidate_tracks[candidate_index];
@@ -293,13 +298,17 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
                 && super::matcher::normalize_alnum_string(&source.title)==super::matcher::normalize_alnum_string(&candidate.title)
                 && candidate_tracks.iter().filter(|other|super::matcher::flexible_text_dist(&source.title,&other.title)<=0.18).count()==1
             {
+                verified_titles+=1;
+                let lyricist=lyricists.remove(&candidate_index).filter(|_|!source.locked_fields.contains("lyricist"));
                 if let Some(credit)=singer_rows.get(&candidate_index).filter(|v|super::matcher::normalize_alnum_string(v)!=super::matcher::normalize_alnum_string(&source.artist)){
                     suggestions.push(super::matcher::TrackProposal{
-                        local_track_id:source.track_id.clone(),candidate_title:candidate.title.clone(),
+                        lyricist,local_track_id:source.track_id.clone(),candidate_title:candidate.title.clone(),
                         candidate_artist:credit.clone(),proposed_artist:Some(credit.clone()),
                         review_fields:vec!["track_artist".into()],review_reason:Some("grounded_playback_credit".into()),
                         ..Default::default()
                     });
+                } else if lyricist.is_some(){
+                    suggestions.push(super::matcher::TrackProposal{lyricist,local_track_id:source.track_id.clone(),candidate_title:candidate.title.clone(),..Default::default()});
                 }
             }
             if candidate.duration_secs.is_none(){continue}
@@ -312,11 +321,12 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
     if local_tracks.len() < 2 || local_tracks.len() * 2 <= corroborated.tracks.len() {
         let local_name=super::discovery::base(&local.title);
         let found_name=super::discovery::base(&release.album);
-        if !suggestions.is_empty() && (super::matcher::normalize_alnum_string(&local_name)==super::matcher::normalize_alnum_string(&found_name)
+        let release_only=verified_titles>=2 && (composer.is_some()||release.year.is_some());
+        if (release_only || !suggestions.is_empty()) && (super::matcher::normalize_alnum_string(&local_name)==super::matcher::normalize_alnum_string(&found_name)
             || (untimed && suggestions.len()>=2 && super::matcher::flexible_text_dist(&local_name,&found_name)<=0.14)) {
             return Some((MatchEvaluation{outcome:MatchOutcome::NeedsReview,distance:1.,effective_distance:1.,
                 runner_up_distance:None,vetoes:vec![],proposal:Some(super::matcher::AlbumProposal{
-                provider:"gemini".into(),external_release_id:sources[0].clone(),tracks:suggestions,..Default::default()})},sources));
+                provider:"gemini".into(),external_release_id:sources[0].clone(),tracks:suggestions,composer,year:release.year.filter(|y|(1877..=2100).contains(y)),album:Some(release.album),album_artist:Some(release.artist),..Default::default()})},sources));
         }
         return None;
     }
@@ -331,7 +341,7 @@ fn evaluate_with_sources(local:&LocalAlbum,response:&Value,reason:&mut &'static 
         year: release.year.filter(|year| (1877..=2100).contains(year)),
         original_year: None,
         mediums: local.discs_total.max(1),
-        composer: None,
+        composer,
         genre: None,
         artwork_url: None,
         tracks,
@@ -444,6 +454,17 @@ mod tests {
         assert!(!corroborated(&a,"apple_music",&row,&web));
     }
 
+    #[test]
+    fn release_only_result_reuses_verified_titles_without_changing_correct_singers(){
+        let mut a=roja();a.language_hint=Some("Tamil".into());
+        let answer=json!({"album":"Roja","artist":"A. R. Rahman","composer":"A. R. Rahman","year":1992,
+            "tracks":a.tracks.iter().take(4).map(|t|json!({"title":t.title})).collect::<Vec<_>>()});
+        let r=json!({"candidates":[{"content":{"parts":[{"text":answer.to_string()}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://en.wikipedia.org/wiki/Roja"}}]}}]});
+        let p=evaluate_gemini_response(&a,&r).unwrap().0.proposal.unwrap();
+        assert_eq!(p.year,Some(1992));
+        assert_eq!(p.composer.as_deref(),Some("A. R. Rahman"));
+        assert!(p.tracks.is_empty());
+    }
     #[test]
     fn untimed_singers_need_matching_film_and_sources() {
         let mut a=roja();

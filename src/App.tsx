@@ -2674,6 +2674,7 @@ function AppContentView({ onGeminiRemoved }: { onGeminiRemoved?: () => void }) {
 
       {/* Comprehensive Library & Storage Management Modal */}
       <StorageManagerModal
+        onReview={() => { setIsStorageManagerOpen(false); handleOpenCurate() }}
         isOpen={isStorageManagerOpen}
         onClose={() => setIsStorageManagerOpen(false)}
         mounts={storageMounts}

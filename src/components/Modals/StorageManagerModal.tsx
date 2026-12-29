@@ -28,6 +28,7 @@ import { AddMusicFolderModal } from './AddMusicFolderModal'
 import { NetworkConnectionsModal } from './NetworkConnectionsModal'
 
 interface StorageManagerModalProps {
+  onReview?: () => void
   isOpen: boolean
   onClose: () => void
   mounts: StorageMount[]
@@ -195,7 +196,7 @@ function getEnrichmentCardBadgeLabel(status: EngineEnrichmentStatus): string {
 
 export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   isOpen,
-  onClose,
+  onClose, onReview,
   watchedFolders,
   totalTracksCount,
   activeEngineLabel = 'Playback Engine',
@@ -326,7 +327,7 @@ export const StorageManagerModal: React.FC<StorageManagerModalProps> = ({
   }, [showFlow, isOpen, engine, refreshEngineStorage, onRefreshLibrary])
 
   if (!isOpen) return null
-  if (showFlow && engineClient) return <EnrichmentStatusPage client={engineClient} onBack={() => setShowFlow(false)} onClose={onClose} />
+  if (showFlow && engineClient) return <EnrichmentStatusPage onReview={onReview} client={engineClient} onBack={() => setShowFlow(false)} onClose={onClose} />
 
   const handleToggleFolderExpand = (folderId: string) => {
     setExpandedFolderIds((prev) => {
