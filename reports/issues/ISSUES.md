@@ -862,3 +862,7 @@ Legacy Gemini jobs repeatedly woke the same albums while others inherited unrela
 ## #111 — Optional provider waits and enrichment flow counts
 
 MusicBrainz delays kept independent album proposals open. Reconsider pending parents once, preserve provider limits through handoff, and distinguish saved evidence, live album evaluation and outstanding provider requests. Verify cycle completion and Batch activity after deployment.
+
+## #112 — Retire general MusicBrainz retries and show channel performance
+
+Active resolves soundtrack evidence through Apple, Wikipedia and optional discovery. Deep reuses revision-scoped results before Gemini and permits AcoustID after the album decision. The first idle migration supersedes legacy MusicBrainz retries while preserving locks, finished cycles and paid work. Verify step outcomes, replies ready, and fingerprint-only MusicBrainz traffic after deployment.

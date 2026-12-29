@@ -87,7 +87,9 @@ export type EngineArtworkFetchFn = (
   ifNoneMatch?: string,
 ) => Promise<EngineArtworkFetchResult>
 
+export type EnrichmentStep = Partial<Record<'due'|'busy'|'waiting'|'passed'|'empty'|'error'|'blocked', number>>
 export interface EnrichmentFlow {
+  steps?: Partial<Record<'quick'|'deep', Record<string, EnrichmentStep>>>
   evaluation?: { active: number; due: number; batch: number; musicbrainzOnly: number; other: number }
   evidenceAlbums?: number
   waits?: Array<{ provider: string; albums: number; reason: string; due: number; next: number | null }>

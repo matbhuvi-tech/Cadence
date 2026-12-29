@@ -75,7 +75,16 @@ impl MetadataProvider for QwenProvider {
             let payload=json!({"mode":"film_spellings","releaseId":album.release_id,"album":title,"year":album.year,"composer":album.artist,
                 "albumTracks":album.tracks.iter().take(5).map(|t|t.title.chars().take(80).collect::<String>()).collect::<Vec<_>>(),
                 "rows":[{"index":0,"title":title,"artist":""}]});
-            let reply=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&payload,cancel).await?;
+            self.gates.discovery_step("discovery","busy");
+            let result=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&payload,cancel).await;
+            self.gates.discovery_step("discovery",if result.is_err() {"error"} else {"passed"});
+            let reply=result?;
+            if reply["searched"]==true || reply["searchMatches"].as_array().is_some_and(|a|!a.is_empty()) {
+                self.gates.discovery_step("searxng",if reply["pageCount"].as_u64()==Some(0) {"empty"} else {"passed"});
+            }
+            if reply["modeled"]==true {
+                self.gates.discovery_step("qwen",if reply["spellings"].as_array().is_some_and(|a|!a.is_empty()) {"passed"} else {"empty"});
+            }
             Ok(reply["spellings"].as_array().into_iter().flatten().take(2).filter_map(|v|v.as_str())
                 .filter(|s|s.len()<=96 && s.chars().all(|c| c.is_alphanumeric() || " -'.".contains(c))
                     && super::discovery::plausible(&title,s)).map(|s|(s.to_owned(),reply["searchMatches"].as_array().is_some_and(|a|a.iter().any(|v|v==s)))).collect())

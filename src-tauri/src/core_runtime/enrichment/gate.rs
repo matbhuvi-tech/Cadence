@@ -463,6 +463,19 @@ impl GateRegistry {
         }))
     }
 
+    // Film discovery runs inside a Wikipedia job. Record the nested components
+    // separately, using the leased album and no query text or model responses.
+    pub(super) fn discovery_step(&self,step:&str,outcome:&str) {
+        let Some(job)=*self.active_job.lock() else {return};
+        let guard=self.journal.lock();
+        let Some(journal)=guard.as_ref() else {return};
+        if !journal.idle.upgrade().is_some_and(|g|g.is_idle_now() && g.deep_work_current()){return;}
+        let _=journal.conn.execute("INSERT OR REPLACE INTO enrichment_steps
+            SELECT pass,?1,release_id,'discovery',?2,?3 FROM enrichment_jobs
+            WHERE job_id=?4 AND status='leased' AND lease_expiry=?5 AND lease_expiry>?3",
+            rusqlite::params![step,outcome,super::schema::epoch_secs(),job.id,job.expiry]);
+    }
+
     pub(crate) fn cached_album_request(&self, provider:&str, key:&str) -> Result<Option<Option<serde_json::Value>>,super::providers::ProviderError> {
         use rusqlite::OptionalExtension;
         use super::providers::ProviderError;

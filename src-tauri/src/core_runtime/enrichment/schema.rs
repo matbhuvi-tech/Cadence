@@ -318,6 +318,17 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_enrichment_jobs_due ON enrichment_jobs(status,next_attempt_at,priority);
         CREATE INDEX IF NOT EXISTS idx_enrichment_jobs_provider_recovery
             ON enrichment_jobs(provider,status,last_error,next_attempt_at,job_id);
+        CREATE TABLE IF NOT EXISTS enrichment_stage_cache (
+            release_id TEXT NOT NULL, provider TEXT NOT NULL, strategy TEXT NOT NULL,
+            signature TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL,
+            saved INTEGER NOT NULL, PRIMARY KEY(release_id,provider,strategy)
+        );
+        CREATE TABLE IF NOT EXISTS enrichment_steps (
+            channel TEXT NOT NULL, step TEXT NOT NULL, release_id TEXT NOT NULL,
+            item TEXT NOT NULL, outcome TEXT NOT NULL, updated INTEGER NOT NULL,
+            PRIMARY KEY(channel,step,release_id,item)
+        );
+        CREATE INDEX IF NOT EXISTS enrichment_steps_time ON enrichment_steps(updated);
         CREATE TABLE IF NOT EXISTS enrichment_job_evidence (
             job_id INTEGER PRIMARY KEY REFERENCES enrichment_jobs(job_id) ON DELETE CASCADE,
             candidates_json TEXT NOT NULL

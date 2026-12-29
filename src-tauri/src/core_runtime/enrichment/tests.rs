@@ -5717,6 +5717,12 @@ fn continuous_quick_queue_reserves_actual_oldest_due_album() {
     for (id,reason,due) in [("old","ordinary",0),("new","historical_transient_recovery",0),("future","ordinary",i64::MAX),("offline","ordinary",0)] {
         conn.execute("INSERT INTO enrichment_track_state(track_id,release_id,status,reason_code,next_retry_at,updated_at) VALUES(?1,?1,'pending',?2,?3,CASE WHEN ?1='old' THEN '2020-01-01 00:00:00' ELSE '2021-01-01 00:00:00' END)",params![id,reason,due]).unwrap();
     }
+    // Album and Batch work must have first refusal before track fingerprinting.
+    assert!(super::worker::next_pending_track(&conn).is_none());
+    conn.execute("UPDATE enrichment_album_state SET status='needs_review'",[]).unwrap();
+    conn.execute("INSERT INTO enrichment_batches(release_id,signature,account,raw,revision,payload,state,created) VALUES('old','s','a','raw',0,'{}','running',0)",[]).unwrap();
+    assert_eq!(super::worker::next_pending_track(&conn).unwrap().0,"new");
+    conn.execute("UPDATE enrichment_batches SET state='consumed'",[]).unwrap();
     assert_eq!(super::worker::next_pending_track(&conn).unwrap().0,"old");
     let audit=super::schedule::scheduler_audit(&conn,epoch_secs()).unwrap();
     assert_eq!(audit["trackQueue"],serde_json::json!({"pending":4,"dueOnline":2,"dueBeforeDeepIdle":2,"dueRequiringDeepIdle":0,"futureOnline":1,"offlineOrMissing":1}));
@@ -6487,6 +6493,7 @@ fn continuous_review_album_visible_during_quick_and_deep_handoff_preserves_retry
     rt.block_on(process_text_enrichment_album(&mut conn,"r",&providers,&gate,None));
     let (status,proposal,vetoes):(String,String,String)=conn.query_row("SELECT status,proposal_json,vetoes_json FROM enrichment_album_state WHERE release_id='r'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
     assert_eq!(status,"needs_review"); assert!(proposal.contains("apple_music")); assert!(!vetoes.is_empty());
+    assert_eq!(wiki.0.load(Ordering::SeqCst),1,"Active should try Wikipedia");
     let mb_due:i64=conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE provider='musicbrainz' AND pass='quick'",[],|r|r.get(0)).unwrap();
     assert!(mb_due>epoch_secs());
     conn.execute("UPDATE enrichment_jobs SET next_attempt_at=1 WHERE strategy='album_lookup'",[]).unwrap();
@@ -6508,6 +6515,7 @@ fn continuous_review_album_visible_during_quick_and_deep_handoff_preserves_retry
     rt.block_on(super::worker::process_text_enrichment_album_inner(&mut conn,"r",&providers,&gate,None,Some(&next)));
     assert_eq!(mb.0.load(Ordering::SeqCst),1);
     assert_eq!(wiki.0.load(Ordering::SeqCst),2);
+    assert_eq!(apple.0.load(Ordering::SeqCst),1,"Deep must reuse Active candidates across retries");
     assert_eq!(conn.query_row("SELECT status FROM enrichment_jobs WHERE strategy='album_lookup'",[],|r|r.get::<_,String>(0)).unwrap(),"completed");
     assert_eq!(conn.query_row("SELECT count(*) FROM enrichment_cycles WHERE release_id='r'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     drop(conn); drop(db); let _=std::fs::remove_dir_all(&dir);
@@ -6915,4 +6923,30 @@ fn repeated_transient_failures_cap_but_explicit_retry_survives_a_fence() {
     restored.restore(&db,1000,now).unwrap();
     assert_eq!(restored.try_acquire_at("gemini",now).unwrap_err(),Duration::from_secs(7200));
     assert_eq!(restored.snapshot().into_iter().find(|g|g.provider=="gemini").unwrap().cooldown_reason.as_deref(),Some("daily_quota"));
+}
+
+#[test]
+fn musicbrainz_is_reserved_for_recording_hydration() {
+    let mb=super::providers::MusicBrainzProvider::new(Arc::new(GateRegistry::new()));
+    assert!(mb.fingerprint_only());
+    assert!(mb.supports_recording_id_lookup());
+}
+
+#[test]
+fn album_cache_survives_consumption_and_respects_revision() {
+    use super::schedule::{claim_provider_search,finish_provider_album,ProviderAlbumAdmission::*};
+    let mut db=rusqlite::Connection::open_in_memory().unwrap();
+    ensure_schema(&db).unwrap();
+    for (provider,strategy) in [("apple_music","provider_album_lookup"),("wikimedia","film_soundtrack"),("qwen","album_alignment")] {
+        let claim=|db:&mut rusqlite::Connection,pass,sig|claim_provider_search::<usize>(db,"r","","album_metadata",strategy,provider,pass,sig,100).unwrap();
+        let Ready(lease)=claim(&mut db,"quick","raw:0:standard") else {panic!()};
+        let answer=if provider=="apple_music" {vec![]} else {vec![1usize]};
+        assert!(finish_provider_album(&mut db,lease,101,&Ok(answer.clone())).unwrap());
+        let tx=db.transaction().unwrap();
+        super::schedule::consume_provider_album_evidence(&tx,"r","quick","raw:0:standard",102).unwrap();
+        tx.commit().unwrap();
+        let Cached(saved)=claim(&mut db,"deep","raw:0:standard") else {panic!("unexpected duplicate call")};
+        assert_eq!(saved,answer);
+        assert!(matches!(claim(&mut db,"deep","raw:1:standard"),Ready(_)));
+    }
 }

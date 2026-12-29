@@ -115,3 +115,11 @@ GROUP BY model, result;
 ```
 
 The standard gemini-3.5-flash-lite estimate uses USD 0.30 per million input tokens, 0.03 cached and 2.50 output including thoughts. Unknown models or missing usage yield NULL. Search queries are counted separately because shared project allowances and billing adjustments are unknown. Check https://aistudio.google.com/docs/pricing when changing models.
+
+### Active and Deep Research routing (#112)
+
+Active uses Apple Music and conditionally runs Wikipedia film lookup, SearXNG spelling discovery and Qwen alignment. Deep reuses the stage cache keyed by release, provider, strategy, evidence revision, route and parser version. A completed empty Apple result counts as a lookup. Missing or expired evidence may be fetched. Gemini Batch remains optional. Track work waits for the album job and any queued, submitted or ready batch. AcoustID retains the expensive idle threshold. Only AcoustID recording hydration uses MusicBrainz by default. CADENCE_MUSICBRAINZ_DEEP=1 explicitly opts into deep album lookup on restart.
+
+On the first eligible idle tick, acoustid_only_musicbrainz_v1 in enrichment_migration_checkpoints captures the previous job high-water mark and retires old retries in groups of 64. Each group rechecks idle state before commit. The migration preserves locked and completed albums, provider cooldowns, saved evidence and in-flight Batch requests. Do not re-enrich the library to trigger it.
+
+The enrichment.flow dashboard polls every 15 seconds while open and retains its last snapshot through playback. Live counts describe due jobs, leases, holds and batch requests. Recent provider outcomes in enrichment_steps retain the latest result per item and strategy for 24 hours. A pass signals returned data, not verified accuracy. Gemini counts returned requests submitted within the window. Search details require the updated Windows Recommendation Engine. Search runs inside film discovery and has no independent queue. No additional playback-time polling, filesystem scans or audio pipeline changes are required.

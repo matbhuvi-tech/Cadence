@@ -16,7 +16,10 @@ SYSTEM_PROMPT = (
 
 class FilmHints(list):
     """Keep the legacy list contract while reporting which suggestions came from search."""
-    def __init__(self, names, pages):
+    def __init__(self, names, pages, *, searched=False, modeled=False):
+        self.searched = searched
+        self.modeled = modeled
+        self.page_count = len(pages)
         super().__init__(names)
         self.search_matches = [name for name in names if name.casefold() in {p.casefold() for p in pages}]
 
@@ -146,7 +149,7 @@ def make_credit_reviewer(model, base_url, search=False):
                 if hints:
                     payload["messages"][1]["content"] = json.dumps(dict(body, wikipediaHints=hints, songSearchHints=[p for p in extra if p in pages]))
             if not model:
-                return FilmHints(pages[:2], pages)
+                return FilmHints(pages[:2], pages, searched=bool(search))
             payload["messages"][0]["content"] = (
                 "Prioritize films found in both songSearchHints and wikipediaHints when tracks and composer agree. Suggest up to two alternative Roman spellings of this same Tamil film title "
                 "for a Wikipedia search. Use song names only as context. Never suggest another "
@@ -173,7 +176,7 @@ def make_credit_reviewer(model, base_url, search=False):
                     isinstance(v, str) and 0 < len(v) <= 96 and
                     all(c.isalnum() or c in " -'." for c in v) for v in hints):
                 raise ValueError("Invalid film search hints")
-            return FilmHints(hints, pages)
+            return FilmHints(hints, pages, searched=bool(search), modeled=True)
         if album_review:
             if not isinstance(result, dict) or set(result) != set(choices):
                 raise ValueError("Missing song key")

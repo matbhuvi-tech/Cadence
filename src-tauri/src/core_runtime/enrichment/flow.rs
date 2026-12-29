@@ -96,6 +96,33 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         data["waits"] = json!(waits);
     }
+    // One current outcome per item and strategy over the rolling day. Do not count
+    // re-reading cache as a new provider success or a retry as a completed request.
+    let mut steps = json!({});
+    {
+        let mut q=tx.prepare("WITH events AS (
+          SELECT channel,CASE WHEN step='decision' THEN outcome ELSE step END step,
+            CASE WHEN step='decision' THEN 'passed' ELSE outcome END outcome FROM enrichment_steps
+            WHERE updated>=?1-86400 AND (outcome<>'busy' OR updated>?1-90) AND NOT (step='decision' AND outcome IN ('waiting','error'))
+          UNION ALL
+          SELECT pass,provider,CASE WHEN status='blocked' THEN 'blocked'
+             WHEN status='leased' AND lease_expiry>?1 THEN 'busy'
+             WHEN status='pending' AND next_attempt_at>?1 THEN 'waiting' ELSE 'due' END
+          FROM enrichment_jobs WHERE status IN ('blocked','pending','leased') AND provider<>'' AND strategy<>'grounded_lookup'
+          UNION ALL
+          SELECT 'deep','gemini',CASE WHEN state='queued' AND due>?1 THEN 'waiting'
+            WHEN state='queued' THEN 'due' WHEN state IN ('sending','running') THEN 'busy'
+            WHEN state='failed' THEN 'error' ELSE 'passed' END FROM enrichment_batches
+            WHERE state IN ('sending','running','queued') OR (state IN ('consumed','ready','failed') AND coalesce(submitted,created)>=?1-86400)
+        ) SELECT channel,step,outcome,count(*) FROM events GROUP BY 1,2,3")?;
+        let mut rows = q.query([now])?;
+        while let Some(r) = rows.next()? {
+            let (channel, step, outcome): (String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            steps[channel][step][outcome] = json!(r.get::<_, i64>(3)?);
+        }
+    }
+    data["steps"] = steps;
     tx.commit()?;
     Ok(data)
 }
@@ -108,6 +135,8 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     CREATE TABLE tracks(release_id,is_online);
     CREATE TABLE enrichment_album_state(release_id,status,next_retry_at,proposal_json,last_error);
     CREATE TABLE enrichment_batches(state,release_id);
+    CREATE TABLE enrichment_steps(channel,step,release_id,item,outcome,updated);
+    INSERT INTO enrichment_steps VALUES('quick','apple_music','r','','passed',90),('quick','decision','r','','handoff',95),('deep','qwen','r','','empty',96);
     INSERT INTO enrichment_jobs VALUES(1,'album_lookup','','deep','pending',0,50),
     (2,'grounded_lookup','gemini','deep','pending',0,200),(3,'film_soundtrack','wikimedia','deep','completed',0,0),
     (4,'film_soundtrack','wikimedia','deep','consumed',0,0);
@@ -121,8 +150,15 @@ fn flow_counts_only_open_work_and_unconsumed_evidence() {
     INSERT INTO enrichment_jobs(job_id,strategy,provider,pass,status,next_attempt_at,release_id,last_error)
     VALUES(5,'recording_search','musicbrainz','deep','pending',201,'r','circuit_open'),
           (6,'recording_search','musicbrainz','deep','pending',202,'r','rate_limited');
-    INSERT INTO enrichment_batches VALUES('queued','r'),('ready','r'),('running','r'),('stale','r');").unwrap();
+    INSERT INTO enrichment_batches VALUES('queued','r'),('ready','r'),('running','r'),('stale','r');
+    ALTER TABLE enrichment_batches ADD COLUMN due DEFAULT 0;
+    ALTER TABLE enrichment_batches ADD COLUMN submitted;
+    ALTER TABLE enrichment_batches ADD COLUMN created DEFAULT 5;").unwrap();
     let result = snapshot(&db, 100).unwrap();
+    assert_eq!(result["steps"]["quick"]["apple_music"]["passed"], 1);
+    assert_eq!(result["steps"]["quick"]["handoff"]["passed"], 1);
+    assert_eq!(result["steps"]["deep"]["gemini"]["busy"], 1);
+    assert_eq!(result["steps"]["deep"]["musicbrainz"]["waiting"], 2);
     assert_eq!(result["jobs"].as_array().unwrap().len(), 4);
     assert_eq!(result["evaluation"]["due"], 1);
     assert_eq!(result["evidenceAlbums"], 1);

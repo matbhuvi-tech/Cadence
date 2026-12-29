@@ -1302,6 +1302,9 @@ pub(crate) fn next_pending_track(conn: &Connection) -> Option<(String, String)> 
          WHERE (ets.status = 'pending' OR (ets.status='needs_review' AND ets.next_retry_at>0))
            AND ets.next_retry_at <= ?1
            AND t.is_online != 0
+           AND NOT EXISTS(SELECT 1 FROM enrichment_album_state a WHERE a.release_id=ets.release_id AND a.status IN ('pending','user_locked'))
+           AND NOT EXISTS(SELECT 1 FROM enrichment_jobs d WHERE d.release_id=ets.release_id AND d.strategy='album_lookup' AND d.status IN ('pending','leased'))
+           AND NOT EXISTS(SELECT 1 FROM enrichment_batches b WHERE b.release_id=ets.release_id AND b.state IN ('queued','sending','running','ready'))
          ORDER BY
            CASE WHEN CAST(strftime('%s',ets.updated_at) AS INTEGER)<=?1-3600 THEN 0 ELSE 1 END,
            ets.updated_at ASC,
@@ -1803,7 +1806,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut mb_retry = None;
     let mut any_provider_succeeded = false;
 
-    for provider in providers.iter().filter(|p| p.supports_album_lookup()) {
+    for provider in providers.iter().filter(|p| p.supports_album_lookup() && (!p.fingerprint_only() || (deep_job.is_some() && super::lifecycle::mb_deep()))) {
         if !gate.is_idle_now() {
             return false;
         }
@@ -1908,7 +1911,10 @@ pub(super) async fn process_text_enrichment_album_inner(
                      WHERE release_id = ?1",
                     params![release_id, attempts + 1, next_retry, err_msg, source_revision.0],
                 ).is_err() { return false; }
-                if gate.gates.is_quick_pass() && super::schedule::enqueue_deep_album(&tx, release_id, &source_revision.0, now).is_err() { return false; }
+                if gate.gates.is_quick_pass() {
+                    if super::schedule::enqueue_deep_album(&tx, release_id, &source_revision.0, now).is_err() { return false; }
+                    let _=tx.execute("INSERT OR REPLACE INTO enrichment_steps VALUES('quick','decision',?,'','handoff',?)",params![release_id,now]);
+                }
                 if tx.commit().is_err() { return false; }
                 let dur_us = enrich_t0.map(|t| t.elapsed().as_micros() as u64).unwrap_or(0);
                 crate::diag_flight!(
@@ -1954,7 +1960,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     let mut verified_singers=std::collections::HashSet::new();
     if !gate.is_idle_now(){return false;}
-    if !identity_conflict && gate.gates.is_deep_pass() && eval.outcome != MatchOutcome::AutoApply
+    if !identity_conflict && scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply
         && super::soundtrack::researchable(&local,&all_candidates) {
         let mut matching = local.clone();
         super::discovery::clean_tracks(&mut matching);
@@ -2439,7 +2445,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     } else if let Some(pass)=scheduled_pass {
         if deep_job.is_some() && super::lifecycle::finish(&tx,release_id,&sig,&cycle_model,eligible_for_batch,epoch_secs()).is_err(){return false;}
-        if super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
+        if !(pass=="quick" && status_str=="needs_review") && super::schedule::consume_provider_album_evidence(&tx,release_id,pass,&provider_signature,epoch_secs()).is_err() {return false;}
         // Quick may finish while a deep handoff is pending.
         if pass=="quick" && status_str=="auto_applied" && super::schedule::consume_provider_album_evidence(&tx,release_id,"deep",&provider_signature,epoch_secs()).is_err() {return false;}
         // Retain raw provider JSON responses in enrichment_album_request_evidence
@@ -2509,6 +2515,13 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
 
     if !gate.is_idle_now() || (!identity_conflict && super::listening::audited_fields(&tx,release_id,&sig).is_err()) || (!identity_conflict && status_str=="needs_review" && super::reconciliation::finish(&tx,release_id,&sig).is_err()) {return false;}
+    if let Some(pass)=scheduled_pass {
+        let _=tx.execute("INSERT OR REPLACE INTO enrichment_steps
+          SELECT ?1, 'decision',release_id,'',CASE WHEN status='auto_applied' THEN 'applied'
+            WHEN ?1='quick' THEN 'handoff' WHEN next_retry_at>0 THEN 'waiting'
+            WHEN status='failed' THEN 'error' ELSE 'review' END,?3
+          FROM enrichment_album_state WHERE release_id=?2",params![pass,release_id,epoch_secs()]);
+    }
     if reconcile_release_effective_credits(&tx, release_id).is_err() {
         return false;
     }
@@ -3345,9 +3358,10 @@ where T:serde::Serialize+serde::de::DeserializeOwned, F:std::future::Future<Outp
 
 async fn scheduled_strategy<T,F>(conn:&mut Connection,gate:&EnrichmentIdleGate,release_id:&str,track_id:&str,field:&str,provider:&str,strategy:&str,signature:&str,revision:&(String,i64),future:F)->Result<Vec<T>,ProviderError>
 where T:serde::Serialize+serde::de::DeserializeOwned, F:std::future::Future<Output=Result<Vec<T>,ProviderError>> {
-    if !gate.gates.is_deep_pass(){return future.await;}
+    if !gate.gates.is_deep_pass() && !gate.gates.is_quick_pass(){return future.await;}
+    let pass=if gate.gates.is_quick_pass() {"quick"} else {"deep"};
     if !gate.is_idle_now(){return Err(ProviderError::Cancelled);}
-    match super::schedule::claim_provider_search(conn,release_id,track_id,field,strategy,provider,"deep",signature,epoch_secs()) {
+    match super::schedule::claim_provider_search(conn,release_id,track_id,field,strategy,provider,pass,signature,epoch_secs()) {
         Ok(super::schedule::ProviderAlbumAdmission::Blocked)=>Err(ProviderError::NotFound),
         Ok(super::schedule::ProviderAlbumAdmission::Cached(cached))=>Ok(cached),
         Ok(super::schedule::ProviderAlbumAdmission::Deferred(seconds))=>Err(ProviderError::CircuitOpen(Duration::from_secs(seconds as u64))),
@@ -3474,7 +3488,12 @@ pub async fn process_track_artist_resolution_with_acoustid(
     let mut search_cands: Vec<RecordingCandidate> = Vec::new();
     let mut transient_error: Option<(String, Option<Duration>)> = None;
     let mut any_provider_succeeded = false;
-    for provider in providers.iter().filter(|p| !p.supports_soundtrack_credits() && !p.supports_model_credit_review()) {
+    let album_sig=format!("{}:{}:{}",source_revision.0,source_revision.1,route);
+    let saved=|provider,strategy|super::schedule::stage_cache(conn,release_id,provider,strategy,&album_sig,epoch_secs());
+    let apple_saved=saved("apple_music","provider_album_lookup").is_some();
+    let film_saved=saved("wikimedia","film_soundtrack").and_then(|v|serde_json::from_str::<Vec<super::wikimedia::SoundtrackCredit>>(&v).ok());
+    let aligned=saved("qwen","album_alignment").is_some();
+    for provider in providers.iter().filter(|p| !p.fingerprint_only() && !(apple_saved && p.name()=="apple_music") && !p.supports_soundtrack_credits() && !p.supports_model_credit_review()) {
         if !gate.is_idle_now() {
             return false;
         }
@@ -3571,7 +3590,11 @@ pub async fn process_track_artist_resolution_with_acoustid(
         && !is_placeholder_value(&local_track.title) && !is_placeholder_value(&local_album.title) {
         let mut evidence = Vec::new();
         let mut selected = None;
-        if let Some(provider) = wiki.filter(|_| !local_album.is_compilation && local_album.tracks.len() >= 2) {
+        let has_film=film_saved.is_some();
+        if let Some(rows)=film_saved {
+            selected=super::wikimedia::unique_credit(&rows,track_id).cloned().map(|c|("wikimedia",c));
+            evidence=rows;
+        } else if let Some(provider) = wiki.filter(|_| !local_album.is_compilation && local_album.tracks.len() >= 2) {
             let result = scheduled_recording_search(conn, gate, release_id, track_id, provider.name(),
                 "soundtrack_credits", &track_provider_signature, &source_revision,
                 async { provider.lookup_soundtrack_credits(&local_album, gate.cancel_notify()).await }).await;
@@ -3590,11 +3613,11 @@ pub async fn process_track_artist_resolution_with_acoustid(
             }
         }
         if selected.is_none() {
-            if let Some(provider) = qwen {
+            if let Some(provider) = qwen.filter(|_| !aligned) {
                 evidence.extend(by_id.iter().chain(search_cands.iter())
                     .filter_map(|candidate| super::qwen::recording_evidence(&local_album, &local_track, candidate)));
                 if !evidence.iter().any(|row| super::qwen::usable_evidence(&local_track, row)) {
-                    if let Some(source) = wiki.filter(|_| !local_album.is_compilation && local_album.tracks.len() >= 2) {
+                    if let Some(source) = wiki.filter(|_| !has_film && !local_album.is_compilation && local_album.tracks.len() >= 2) {
                         let result = scheduled_recording_search(conn, gate, release_id, track_id, source.name(),
                             "soundtrack_targeted_credits", &track_provider_signature, &source_revision,
                             async { source.lookup_targeted_soundtrack_credits(&local_album, &local_track, gate.cancel_notify()).await }).await;
@@ -3989,6 +4012,8 @@ pub async fn process_track_artist_resolution_with_acoustid(
         return false;
     }
     if gate.gates.is_deep_pass() && super::schedule::consume_track_provider_evidence(&tx,track_id,&track_provider_signature,epoch_secs()).is_err(){return false;}
+    let _=tx.execute("INSERT OR REPLACE INTO enrichment_steps VALUES('deep','tracks',?,?,?,?)",
+        params![release_id,track_id,if applied_overlay {"passed"} else {"empty"},epoch_secs()]);
 
     if tx.commit().is_err() {
         return false;

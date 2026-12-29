@@ -160,6 +160,7 @@ pub struct RecordingCandidate {
 pub trait MetadataProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn supports_album_lookup(&self) -> bool { true }
+    fn fingerprint_only(&self) -> bool { false }
     fn supports_soundtrack_credits(&self) -> bool { false }
     fn supports_model_credit_review(&self) -> bool { false }
     fn review_track_credits<'a>(&'a self, _album: &'a LocalAlbum, _track: &'a super::matcher::LocalTrack,
@@ -1135,6 +1136,7 @@ fn is_karaoke_or_instrumental_candidate(title: &str, disambiguation: Option<&str
 }
 
 impl MetadataProvider for MusicBrainzProvider {
+    fn fingerprint_only(&self) -> bool { true }
     fn supports_recording_id_lookup(&self) -> bool { true }
     fn supports_recording_search(&self) -> bool { true }
     fn name(&self) -> &'static str {

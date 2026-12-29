@@ -82,24 +82,28 @@ pub(crate) fn acknowledge_deep_album(
 }
 
 /// Atomically transfer the current quick provider jobs to the deep owner.
-    /// A completed quick result is a valid seed but not completed deep evidence;
-    /// the deep job still runs its extended candidate search. Pending deadlines
+    /// Reuse completed Active evidence, including an empty result. Pending deadlines
     /// are inherited, not reset. Quick evidence is removed only after its
     /// replacement is durable in the same transaction.
 pub(crate) fn handoff_quick_album(tx:&Transaction,job:&DeepAlbumJob,raw_signature:&str,signature:&str,now:i64)->Result<bool> {
     let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_jobs WHERE job_id=?1 AND status='leased' AND lease_expiry=?2 AND lease_expiry>?3 AND evidence_signature=?4)",params![job.id,job.lease,now,raw_signature],|r|r.get(0))?;
     if !valid { return Ok(false); }
+    tx.execute("INSERT OR IGNORE INTO enrichment_stage_cache
+        SELECT j.release_id,j.provider,j.strategy,j.evidence_signature,j.strategy_version,e.candidates_json,j.updated_at
+        FROM enrichment_jobs j JOIN enrichment_job_evidence e USING(job_id)
+        WHERE j.release_id=?1 AND j.pass='quick' AND j.field='album_metadata' AND j.status='completed'
+        AND j.provider IN ('apple_music','wikimedia','qwen') AND j.evidence_signature=?2 ORDER BY j.updated_at DESC",params![job.release_id,signature])?;
     tx.execute("INSERT OR IGNORE INTO enrichment_jobs(release_id,track_id,field,pass,strategy,provider,priority,status,next_attempt_at,evidence_signature,strategy_version,deferrals,last_error,updated_at)
         SELECT release_id,track_id,field,'deep',strategy,provider,priority,'pending',
             CASE WHEN status='completed' THEN ?3 WHEN status='leased' THEN MAX(next_attempt_at,lease_expiry) ELSE next_attempt_at END,
             evidence_signature,strategy_version,deferrals,last_error,?3 FROM enrichment_jobs
-        WHERE release_id=?1 AND pass='quick' AND strategy='provider_album_lookup' AND evidence_signature=?2 AND status IN ('pending','leased','completed')",params![job.release_id,signature,now])?;
+        WHERE release_id=?1 AND pass='quick' AND strategy IN ('provider_album_lookup','film_soundtrack','album_alignment') AND evidence_signature=?2 AND status IN ('pending','leased','completed')",params![job.release_id,signature,now])?;
     tx.execute("INSERT OR IGNORE INTO enrichment_job_evidence(job_id,candidates_json)
         SELECT d.job_id,e.candidates_json FROM enrichment_jobs q JOIN enrichment_job_evidence e ON e.job_id=q.job_id JOIN enrichment_jobs d
         ON d.release_id=q.release_id AND d.track_id=q.track_id AND d.field=q.field AND d.pass='deep' AND d.strategy=q.strategy AND d.provider=q.provider AND d.evidence_signature=q.evidence_signature AND d.strategy_version=q.strategy_version
-        WHERE q.release_id=?1 AND q.pass='quick' AND q.strategy='provider_album_lookup' AND q.evidence_signature=?2 AND q.status='completed' AND q.updated_at>?3-2592000 AND d.status IN ('pending','leased')",params![job.release_id,signature,now])?;
-    tx.execute("UPDATE enrichment_jobs SET status=CASE WHEN status='completed' AND evidence_signature=?2 THEN 'consumed' ELSE 'superseded' END,lease_expiry=0,updated_at=?3 WHERE release_id=?1 AND pass='quick' AND strategy='provider_album_lookup' AND status IN ('pending','leased','completed')",params![job.release_id,signature,now])?;
-    tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=?1 AND pass='quick' AND strategy='provider_album_lookup' AND status IN ('consumed','superseded'))",[&job.release_id])?;
+        WHERE q.release_id=?1 AND q.pass='quick' AND q.strategy IN ('provider_album_lookup','film_soundtrack','album_alignment') AND q.evidence_signature=?2 AND q.status='completed' AND q.updated_at>?3-2592000 AND d.status IN ('pending','leased')",params![job.release_id,signature,now])?;
+    tx.execute("UPDATE enrichment_jobs SET status=CASE WHEN status='completed' AND evidence_signature=?2 THEN 'consumed' ELSE 'superseded' END,lease_expiry=0,updated_at=?3 WHERE release_id=?1 AND pass='quick' AND strategy IN ('provider_album_lookup','film_soundtrack','album_alignment') AND status IN ('pending','leased','completed')",params![job.release_id,signature,now])?;
+    tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=?1 AND pass='quick' AND strategy IN ('provider_album_lookup','film_soundtrack','album_alignment') AND status IN ('consumed','superseded'))",[&job.release_id])?;
     Ok(true)
 }
 
@@ -331,6 +335,8 @@ pub(crate) fn reap_orphan_provider_jobs(conn:&mut Connection,now:i64)->Result<us
         tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?2 WHERE job_id=?1",params![id,now])?;
         tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id=?1",[id])?;
     }
+    tx.execute("DELETE FROM enrichment_stage_cache WHERE rowid IN (SELECT c.rowid FROM enrichment_stage_cache c WHERE saved<=?1 OR NOT EXISTS(SELECT 1 FROM enrichment_album_state a WHERE a.release_id=c.release_id) LIMIT 100)",[now-super::gate::RAW_RESPONSE_RETENTION_SECS])?;
+    tx.execute("DELETE FROM enrichment_steps WHERE rowid IN (SELECT rowid FROM enrichment_steps WHERE updated<? LIMIT 100)",[now-86400])?;
     let removed=tx.execute("DELETE FROM enrichment_album_request_evidence WHERE rowid IN(
         SELECT e.rowid FROM enrichment_album_request_evidence e LEFT JOIN enrichment_album_state a ON a.release_id=e.release_id
         WHERE e.updated_at<=?1-?2
@@ -426,6 +432,12 @@ pub(crate) fn next_track_provider_retry(conn: &Connection, track_id: &str, signa
     conn.query_row("SELECT MIN(next_attempt_at) FROM enrichment_jobs WHERE track_id=?1 AND field='track_artist' AND status='pending' AND (evidence_signature=?2 OR substr(evidence_signature,1,length(?2)+1)=?2||':')",params![track_id,signature],|r|r.get(0))
 }
 
+pub(super) fn stage_cache(db:&Connection,id:&str,provider:&str,strategy:&str,signature:&str,now:i64)->Option<String>{
+    let version=if strategy=="film_soundtrack"{3}else{1};
+    db.query_row("SELECT payload FROM enrichment_stage_cache WHERE release_id=? AND provider=? AND strategy=? AND signature=? AND version=? AND saved>?",
+        params![id,provider,strategy,signature,version,now-super::gate::RAW_RESPONSE_RETENTION_SECS],|r|r.get(0)).optional().ok().flatten()
+}
+
 pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
     conn: &mut Connection,
     release_id: &str,
@@ -438,6 +450,17 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
     now: i64,
 ) -> Result<ProviderAlbumAdmission<T>> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if pass=="deep" && field=="album_metadata" {
+        if let Some(payload)=stage_cache(&tx,release_id,provider,strategy,signature,now) {
+            if let Ok(rows)=serde_json::from_str(&payload) {
+                tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0 WHERE release_id=? AND provider=? AND strategy=? AND pass='deep' AND evidence_signature=? AND status='pending'",
+                    params![release_id,provider,strategy,signature])?;
+                tx.execute("INSERT OR REPLACE INTO enrichment_steps VALUES('deep','reuse',?,?, 'passed',?)",params![release_id,strategy,now])?;
+                tx.commit()?;
+                return Ok(ProviderAlbumAdmission::Cached(rows));
+            }
+        }
+    }
     // Apple v1 recording search was an unsupported no-op.
     let version = if provider=="wikimedia" && strategy=="film_soundtrack" {3} else if (provider == "apple_music" && strategy == "recording_search")
         || (provider == "wikimedia" && strategy=="soundtrack_targeted_credits") { 2 } else if provider=="wikimedia" && strategy=="soundtrack_credits" {3} else { 1 };
@@ -467,6 +490,9 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
             )
             .optional()?;
         if let Some(cached) = cached.and_then(|s| serde_json::from_str(&s).ok()) {
+            if field=="album_metadata" && provider!="musicbrainz" {
+                tx.execute("INSERT OR REPLACE INTO enrichment_stage_cache SELECT j.release_id,j.provider,j.strategy,j.evidence_signature,j.strategy_version,e.candidates_json,j.updated_at FROM enrichment_jobs j JOIN enrichment_job_evidence e USING(job_id) WHERE j.job_id=?",[id])?;
+            }
             tx.commit()?;
             return Ok(ProviderAlbumAdmission::Cached(cached));
         }
@@ -564,6 +590,15 @@ pub(crate) fn finish_provider_album<T: serde::Serialize>(
             };
             tx.execute("UPDATE enrichment_jobs SET status='pending',lease_expiry=0,next_attempt_at=?2,deferrals=deferrals+1,last_error=?3,updated_at=?4 WHERE job_id=?1",params![lease.id,now.saturating_add(delay),kind,now])?;
         }
+    }
+    if matches!(result, Ok(_) | Err(ProviderError::NotFound)) {
+        tx.execute("INSERT OR REPLACE INTO enrichment_stage_cache(release_id,provider,strategy,signature,version,payload,saved)
+            SELECT j.release_id,j.provider,j.strategy,j.evidence_signature,j.strategy_version,e.candidates_json,?2
+            FROM enrichment_jobs j JOIN enrichment_job_evidence e USING(job_id)
+            WHERE j.job_id=?1 AND j.field='album_metadata' AND j.provider IN ('apple_music','wikimedia','qwen')",params![lease.id,now])?;
+        tx.execute("INSERT OR REPLACE INTO enrichment_steps
+            SELECT pass,provider,release_id,track_id||':'||strategy,CASE WHEN e.candidates_json='[]' THEN 'empty' ELSE 'passed' END,?2
+            FROM enrichment_jobs JOIN enrichment_job_evidence e USING(job_id) WHERE job_id=?1",params![lease.id,now])?;
     }
     tx.commit()?;
     Ok(true)
