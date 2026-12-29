@@ -389,7 +389,7 @@ pub(crate) fn wake_provider_recovery(
                 AND (t.status='pending' OR (t.status='needs_review' AND t.next_retry_at>0))
                 AND a.status<>'user_locked'
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.id=j.track_id AND tr.is_online<>0))
-            OR (j.field='album_metadata' AND j.strategy IN ('provider_album_lookup','album_alignment','film_soundtrack','grounded_lookup')
+            OR (j.field='album_metadata' AND j.strategy IN ('provider_album_lookup','album_alignment','field_research','film_soundtrack','grounded_lookup')
                 AND (a.status='pending' OR (a.status='needs_review' AND (a.next_retry_at>0 OR d.job_id IS NOT NULL)) OR (j.pass='deep' AND a.status='no_match'))
                 AND EXISTS(SELECT 1 FROM tracks tr WHERE tr.release_id=j.release_id AND tr.is_online<>0)
                 AND ((j.pass='deep' AND ?3 AND d.job_id IS NOT NULL)
@@ -611,9 +611,9 @@ pub(crate) fn consume_provider_album_evidence(
     signature: &str,
     now: i64,
 ) -> Result<()> {
-    tx.execute("UPDATE enrichment_jobs SET status='consumed',updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3 OR strategy='grounded_lookup') AND status='completed'",params![release_id,pass,signature,now])?;
-    tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3 OR strategy='grounded_lookup') AND status IN ('pending','leased')",params![release_id,pass,signature,now])?;
-    tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND strategy IN ('provider_album_lookup','album_alignment','film_soundtrack','grounded_lookup') AND status IN ('consumed','superseded'))",params![release_id,pass])?;
+    tx.execute("UPDATE enrichment_jobs SET status='consumed',updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3 OR strategy IN ('grounded_lookup','field_research')) AND status='completed'",params![release_id,pass,signature,now])?;
+    tx.execute("UPDATE enrichment_jobs SET status='superseded',lease_expiry=0,updated_at=?4 WHERE release_id=?1 AND pass=?2 AND (strategy IN ('provider_album_lookup','album_alignment','film_soundtrack') AND evidence_signature=?3 OR strategy IN ('grounded_lookup','field_research')) AND status IN ('pending','leased')",params![release_id,pass,signature,now])?;
+    tx.execute("DELETE FROM enrichment_job_evidence WHERE job_id IN (SELECT job_id FROM enrichment_jobs WHERE release_id=?1 AND pass=?2 AND strategy IN ('provider_album_lookup','album_alignment','field_research','film_soundtrack','grounded_lookup') AND status IN ('consumed','superseded'))",params![release_id,pass])?;
     Ok(())
 }
 

@@ -25,7 +25,7 @@ from ingest import IngestConflictError, IngestStore
 from intent import preview
 from guided import GuidedTest, MAX_AUDIO
 from llm_intent import make_ollama_parser
-from credit_review import make_credit_reviewer
+from credit_review import configure_search_cache, make_credit_reviewer
 from more_like_this import MoreLikeThisResolver
 from setup_ui import create_setup_app
 
@@ -226,6 +226,8 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                                 return reply(499, error="Credit review cancelled")
                             await asyncio.wait({task}, timeout=0.25)
                         selected = task.result()
+                        if body.get("mode") == "field_research":
+                            return reply(**selected) if isinstance(selected, dict) else reply(available=False)
                         if body.get("mode") == "album_alignment":
                             return reply(indices=selected)
                         if body.get("mode") == "film_spellings":
@@ -795,6 +797,12 @@ def main():
             stage_dir,
             quota_bytes=quota_mib * 1024 * 1024,
         )
+    if args.data_dir and cfg.get("searxng"):
+        try:
+            configure_search_cache(data_dir / "searxng_cache.sqlite3")
+        except (sqlite3.Error, OSError):
+            configure_search_cache(None)
+            print("Search cache unavailable, using memory only", flush=True)
     llm_parser = make_ollama_parser(llm_model, llm_url) if llm_model else None
     credit_reviewer = make_credit_reviewer(llm_model, llm_url, bool(cfg.get("searxng")))
     index_path = args.audio_index or (data_dir / "audio_index.sqlite3")

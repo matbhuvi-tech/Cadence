@@ -882,3 +882,7 @@ Windows checkout introduced CRLF and Bash rejected pipefail. Pin LF for Dragonfi
 Count received fields, transfers by destination and terminal decisions for each recorded attempt. Keep value attribution separate from the decision step. Verify the field view after upgrading the Playback Engine and desktop. Expand a provider to check the breakdown. Previous aggregate counters cannot establish field routes.
 
 Follow-up to #114. Both channels now expand providers into aligned field rows with separate destination badges. Verify multi-destination transfers in the desktop field view.
+
+### #114 — Qwen field research and attribution
+
+Separate song alignment from field decisions, resolve uncontested single-option film consensus without spending a Qwen permit, and allow Qwen to adjudicate across any corroborated option (including Apple candidates corroborated by allowlisted multi-domain SearXNG excerpts when Wikipedia lacks a parsed track table). Curate `cadence-searxng` engines to disable CAPTCHA-prone Google/DuckDuckGo scrapers, preserve Wikipedia `(year film)` / `(soundtrack)` disambiguation suffixes, and add 10s plus jitter, per-engine cooldowns and a 90-day SQLite cache. Recheck the Thayin ManiKodi, Mugamoodi, and homonym film cases after deployment.

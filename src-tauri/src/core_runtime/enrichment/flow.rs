@@ -52,7 +52,7 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
         SELECT CASE WHEN active THEN 1 WHEN due THEN 2
           WHEN EXISTS(SELECT 1 FROM enrichment_batches b WHERE b.release_id=p.release_id AND state IN ('queued','sending','running')) THEN 3
           WHEN EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=p.release_id AND j.strategy='provider_album_lookup' AND j.provider='musicbrainz' AND j.status='pending')
-            AND NOT EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=p.release_id AND j.strategy IN ('provider_album_lookup','film_soundtrack','album_alignment') AND j.provider<>'musicbrainz' AND j.status IN ('pending','leased')) THEN 4
+            AND NOT EXISTS(SELECT 1 FROM enrichment_jobs j WHERE j.release_id=p.release_id AND j.strategy IN ('provider_album_lookup','film_soundtrack','album_alignment','field_research') AND j.provider<>'musicbrainz' AND j.status IN ('pending','leased')) THEN 4
           ELSE 5 END bucket FROM parents p)
       SELECT count(*) FILTER(WHERE bucket=1),count(*) FILTER(WHERE bucket=2),count(*) FILTER(WHERE bucket=3),
         count(*) FILTER(WHERE bucket=4),count(*) FILTER(WHERE bucket=5) FROM buckets",[now],|r|Ok(json!({

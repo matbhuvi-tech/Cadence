@@ -14,6 +14,27 @@ pub struct QwenProvider {
     gates: Arc<GateRegistry>,
 }
 
+fn balanced_hint_chars(s: &str) -> bool {
+    let mut depth = 0i32;
+    for c in s.chars() {
+        if !(c.is_alphanumeric() || " -'.()".contains(c)) {
+            return false;
+        }
+        if c == '(' {
+            depth += 1;
+            if depth > 1 {
+                return false;
+            }
+        } else if c == ')' {
+            depth -= 1;
+            if depth < 0 {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
 pub fn usable_evidence(track: &LocalTrack, row: &SoundtrackCredit) -> bool {
     row.title.len() <= 256 && track.title.len() <= 256 && row.artist.len() <= 512
         && (flexible_text_dist(&track.title, &row.title) <= 0.38
@@ -62,6 +83,17 @@ impl QwenProvider {
 impl MetadataProvider for QwenProvider {
     fn name(&self) -> &'static str { "qwen" }
     fn supports_album_lookup(&self) -> bool { false }
+    fn research_fields<'a>(&'a self, body: serde_json::Value, cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<serde_json::Value>,ProviderError>> {
+        Box::pin(async move {
+            let reply=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&body,cancel).await?;
+            // An older server or disabled model is not a cacheable evidence miss.
+            if reply["available"]!=true {return Err(ProviderError::RetryLater(Duration::from_secs(300)));}
+            if reply["searched"]==true {
+                self.gates.discovery_step("searxng",if reply["searchUnavailable"]==true {"error"}else if reply["pages"].as_array().is_some_and(|x|!x.is_empty()) {"passed"}else{"empty"});
+            }
+            Ok(vec![reply])
+        })
+    }
     fn align_album<'a>(&'a self, body: serde_json::Value, cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<Option<usize>>,ProviderError>> {
         Box::pin(async move {
             let reply=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&body,cancel).await?;
@@ -86,7 +118,7 @@ impl MetadataProvider for QwenProvider {
                 self.gates.discovery_step("qwen",if reply["spellings"].as_array().is_some_and(|a|!a.is_empty()) {"passed"} else {"empty"});
             }
             Ok(reply["spellings"].as_array().into_iter().flatten().take(2).filter_map(|v|v.as_str())
-                .filter(|s|s.len()<=96 && s.chars().all(|c| c.is_alphanumeric() || " -'.".contains(c))
+                .filter(|s|s.len()<=96 && balanced_hint_chars(s)
                     && super::discovery::plausible(&title,s)).map(|s|(s.to_owned(),reply["searchMatches"].as_array().is_some_and(|a|a.iter().any(|v|v==s)))).collect())
         })
     }

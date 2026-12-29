@@ -48,6 +48,102 @@ ACOUSTIC_GPU_PACKAGES = [
     "scipy>=1.14.0",
 ]
 
+SEARXNG_SETTINGS_HEADER = "# cadence-searxng-settings: v4"
+
+_MANAGED_ENGINES = {
+    "wikipedia": {"disabled": "false", "display_type": '["infobox", "list"]'},
+    "wikidata": {"disabled": "false", "display_type": '["infobox", "list"]'},
+    "bing": {"disabled": "false"},
+    "brave": {"disabled": "false"},
+    "qwant": {"disabled": "false"},
+    "yahoo": {"disabled": "false"},
+    "google": {"disabled": "true"},
+    "google cse": {"disabled": "true"},
+    "google cse images": {"disabled": "true"},
+    "duckduckgo": {"disabled": "true"},
+    "duckduckgo web": {"disabled": "true"},
+    "startpage": {"disabled": "true"},
+    "startpage news": {"disabled": "true"},
+    "startpage images": {"disabled": "true"},
+}
+
+
+def render_searxng_settings(secret_key: str) -> str:
+    return merge_searxng_settings("", default_secret=secret_key)
+
+
+def merge_searxng_settings(existing_text: str, *, default_secret: str | None = None) -> str:
+    """Non-destructively merge Cadence's SearXNG settings while preserving user customizations."""
+    import secrets
+    import yaml
+
+    try:
+        cfg = yaml.safe_load(existing_text)
+    except yaml.YAMLError as exc:
+        raise ValueError("Invalid SearXNG YAML, leaving settings untouched") from exc
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise ValueError("Expected a SearXNG settings mapping")
+    for key in ("general", "server", "search", "outgoing"):
+        if not isinstance(cfg.setdefault(key, {}), dict):
+            raise ValueError(f"Expected mapping for {key}")
+    cfg.setdefault("use_default_settings", True)
+    cfg["general"].setdefault("contact_url", "https://github.com/matbhuvi-tech/Cadence")
+    if not cfg["server"].get("secret_key"):
+        cfg["server"]["secret_key"] = default_secret or secrets.token_hex(32)
+    cfg["server"].setdefault("limiter", False)
+    formats = cfg["search"].setdefault("formats", [])
+    if not isinstance(formats, list):
+        raise ValueError("Expected a list of search formats")
+    formats.extend(fmt for fmt in ("html", "json") if fmt not in formats)
+    cfg["outgoing"].setdefault("request_timeout", 4.0)
+    cfg["outgoing"].setdefault("max_request_timeout", 6.0)
+    engines = cfg.setdefault("engines", [])
+    if not isinstance(engines, list) or any(not isinstance(row, dict) for row in engines):
+        raise ValueError("Expected a list of search engines")
+    for name, overrides in _MANAGED_ENGINES.items():
+        matching = [row for row in engines if row.get("name") == name]
+        if not matching:
+            matching = [{"name": name}]
+            engines.extend(matching)
+        for row in matching:
+            row.update({key: yaml.safe_load(value) for key, value in overrides.items()})
+    return SEARXNG_SETTINGS_HEADER + "\n" + yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
+
+
+def ensure_searxng_settings(settings: Path) -> bool:
+    """Create or non-destructively upgrade settings.yml to the current curated profile."""
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    existing_text = settings.read_text(encoding="utf-8") if settings.is_file() else ""
+    merged = merge_searxng_settings(existing_text)
+    if existing_text == merged:
+        return False
+    if existing_text and not existing_text.startswith(SEARXNG_SETTINGS_HEADER):
+        backup = settings.with_suffix(".yml.pre-v4")
+        if not backup.exists():
+            backup.write_bytes(settings.read_bytes())
+    temporary = settings.with_suffix(".yml.tmp")
+    temporary.write_text(merged, encoding="utf-8")
+    temporary.replace(settings)
+    return True
+
+
+def _restart_managed_searxng() -> None:
+    docker = shutil.which("docker")
+    if not docker:
+        return
+    try:
+        subprocess.run(
+            [docker, "--context", "desktop-linux", "restart", "cadence-searxng"],
+            capture_output=True,
+            timeout=15,
+            creationflags=_win_creationflags(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def search_ready():
     try:
         with urlopen("http://127.0.0.1:18787/healthz", timeout=1) as response:
@@ -339,8 +435,15 @@ def search_status(data_dir, cfg):
 
 def restore_search(data_dir, path, cfg):
     # Only recover prior Cadence installs. A missing flag alone is not consent.
-    if (cfg and "searxng" not in cfg and (data_dir / "searxng" / "settings.yml").is_file()
-            and managed_search_state() in ("Running", "Stopped")):
+    if not cfg or cfg.get("searxng") is False:
+        return
+    settings = data_dir / "searxng" / "settings.yml"
+    if not settings.is_file():
+        return
+    state = managed_search_state()
+    if state not in ("Running", "Stopped"):
+        return
+    if "searxng" not in cfg:
         latest = read_json_dict(path)
         if latest and "searxng" not in latest:
             latest["searxng"] = True
@@ -349,6 +452,13 @@ def restore_search(data_dir, path, cfg):
             except OSError:
                 return
             cfg["searxng"] = True
+    if cfg.get("searxng"):
+        try:
+            upgraded = ensure_searxng_settings(settings)
+        except (OSError, ValueError):
+            upgraded = False
+        if upgraded and state == "Running":
+            _restart_managed_searxng()
 
 
 def check_installed_packs(data_dir: Path) -> dict[str, bool]:
@@ -634,7 +744,6 @@ class AddonManager:
             job.append(f"ERROR: {exc}")
 
     def _install_search(self, job):
-        import secrets
         docker = shutil.which("docker")
         if not docker:
             raise RuntimeError("Install and start Docker Desktop with Linux containers, then retry SearXNG.")
@@ -642,18 +751,15 @@ class AddonManager:
         cmd = [docker, "--context", "desktop-linux"]
         self._run_subprocess(job, cmd + ["version"])
         settings = self.data_dir / "searxng" / "settings.yml"
-        settings.parent.mkdir(parents=True, exist_ok=True)
-        if not settings.exists():
-            settings.write_text("use_default_settings: true\nserver:\n  secret_key: " +
-                                secrets.token_hex(32) + "\n  limiter: false\nsearch:\n  formats: [html, json]\n",
-                                encoding="utf-8")
+        settings_updated = ensure_searxng_settings(settings)
         exists = subprocess.run(cmd + ["inspect", "--type", "container", name],
                                 capture_output=True, timeout=15)
         if exists.returncode == 0:
             info = json.loads(exists.stdout)[0]
             if (info["Config"].get("Labels") or {}).get("cadence.search") != "1":
                 raise RuntimeError("Container name already in use")
-            self._run_subprocess(job, cmd + ["start", name])
+            action = "restart" if settings_updated else "start"
+            self._run_subprocess(job, cmd + [action, name])
         else:
             self._run_subprocess(job, cmd + [
                 "run", "-d", "--name", name, "--label", "cadence.search=1",

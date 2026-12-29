@@ -30,9 +30,20 @@ class AddonInstallerTests(unittest.TestCase):
                 self.assertEqual(addon_installer.read_json_dict(path), {"other": 123, "searxng": True})
                 self.assertEqual(addon_installer.search_status(root, cfg), "Stopped")
             with patch.object(addon_installer, "managed_search_state", return_value="Running"), patch.object(
-                    addon_installer, "search_ready", side_effect=[False, True]):
+                    addon_installer, "search_ready", side_effect=[False, True]), patch.object(
+                    addon_installer, "_restart_managed_searxng") as restart_mock:
                 self.assertEqual(addon_installer.search_status(root, cfg), "Unavailable")
                 self.assertEqual(addon_installer.search_status(root, cfg), "Installed")
+                # Legacy v1 settings.yml while enabled & Running upgrades to v3 and restarts container once.
+                (root / "searxng/settings.yml").write_text(
+                    "use_default_settings: true\nserver:\n  secret_key: " + ("b" * 64) + "\n",
+                    encoding="utf8",
+                )
+                addon_installer.restore_search(root, path, cfg)
+                restart_mock.assert_called_once()
+                upgraded_text = (root / "searxng/settings.yml").read_text(encoding="utf8")
+                self.assertTrue(upgraded_text.startswith(addon_installer.SEARXNG_SETTINGS_HEADER))
+                self.assertIn("b" * 64, upgraded_text)
                 cfg["searxng"] = False
                 addon_installer.atomic_write_json(path, cfg)
                 addon_installer.restore_search(root, path, cfg)

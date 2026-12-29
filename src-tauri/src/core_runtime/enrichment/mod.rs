@@ -10,6 +10,7 @@ pub mod schema;
 mod schedule;
 mod flow;
 mod outcomes;
+mod field_research;
 mod lifecycle;
 mod qwen;
 mod discovery;

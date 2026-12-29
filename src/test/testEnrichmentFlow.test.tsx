@@ -60,11 +60,14 @@ test('field routing exposes destinations and detects discrepancies per field',as
   const flow={fields:{since:100,routes:true,'24h':{deep:{
     apple_music:{'received:track_artist':108,'via:wikimedia:track_artist':103,'via:qwen:track_artist':5,moved:108},
     wikimedia:{'received:track_artist':108,track_artist:3,'applied:track_artist':3,'pending:track_artist':103,'via:qwen:track_artist':2,moved:2},
-    qwen:{'received:track_artist':2,'review:track_artist':2},review:{track_artist:2}
+    qwen:{'search:unavailable':1,'audit:received:year':4,'audit:deterministic:year':1,'audit:investigated:year':2,'audit:cached:year':1,'audit:resolved:year':1,'audit:rejected:year':1,'audit:escalated:year':1,'received:track_artist':2,'review:track_artist':2},review:{track_artist:2}
   }},'1h':{deep:{gemini:{'received:composer':1,'applied:year':1,year:1}}}},steps:{},albums:{pending:0},jobs:[]}
   const page=render(<EnrichmentStatusPage client={{getEnrichmentFlow:async()=>flow} as unknown as EngineClient} onBack={vi.fn()} onClose={vi.fn()}/>)
   try{
     expect(await page.findByText('All fields accounted for')).toBeTruthy()
+    fireEvent.click(page.getByText(/1 deterministic · 2 investigated · 1 validated · 1 forwarded/))
+    expect(page.getByRole('table',{name:'Qwen field research'})).toBeTruthy()
+    expect(page.getByText(/1 unavailable or backing off/)).toBeTruthy()
     fireEvent.click(page.getByRole('button',{name:'Apple Music fallback'}))
     const row=page.getByText('→ Wikipedia 103').closest('tr')!
     expect(row.querySelector('th')?.textContent).toBe('Singers')

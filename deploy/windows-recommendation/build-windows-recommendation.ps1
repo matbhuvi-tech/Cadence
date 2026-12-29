@@ -146,7 +146,7 @@ if (-not $SkipPythonStage) {
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   Write-Host "Installing core runtime packages (aiohttp, numpy)..." -ForegroundColor Cyan
-  & $BundledPython -m pip install --no-warn-script-location "aiohttp==3.14.5" "numpy>=2.0"
+  & $BundledPython -m pip install --no-warn-script-location "aiohttp==3.14.5" "numpy>=2.0" "PyYAML==6.0.3"
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 

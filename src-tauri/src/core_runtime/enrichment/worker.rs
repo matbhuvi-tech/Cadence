@@ -1956,6 +1956,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut soundtrack_sources = Vec::new();
     let mut discovery=None;
     let mut alignment_audit=None;
+    let mut aligned_selected=Vec::new();
     // Check risky Apple fields before deciding whether to spend an idle research slot.
     if let Some(p)=eval.proposal.as_mut().filter(|p|p.provider=="apple_music") {
         match super::listening::guard(conn,release_id,p) {
@@ -1990,7 +1991,14 @@ pub(super) async fn process_text_enrichment_album_inner(
                                 super::soundtrack::alignment_input(&film,&all_candidates,&rows)) {
                                 let picks=scheduled_strategy(conn,gate,Some(&mut moves),release_id,"","album_metadata","qwen","album_alignment",
                                     &provider_signature,&source_revision,model.align_album(body,gate.cancel_notify())).await;
-                                moves.advance("qwen",eval.proposal.as_ref());
+                                // Alignment only examines song identities, not release metadata.
+                                if let Some(p)=eval.proposal.as_ref(){
+                                    for ((id,f),auto) in super::outcomes::proposed(p){
+                                        if !auto && !id.is_empty() && matches!(f.as_str(),"track_artist"|"track_title"){
+                                            moves.visit(&id,&f,"alignment");
+                                        }
+                                    }
+                                }
                                 if !gate.is_idle_now(){return false}
                                 if let Err(ProviderError::Cancelled)=&picks {return false}
                                 if let Err(ProviderError::CircuitOpen(delay)|ProviderError::RetryLater(delay))=&picks {
@@ -2005,6 +2013,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                                     alignment_audit=Some(json!({"indices":picks,"validated":0}));
                                     if let Some((aligned,selected))=super::soundtrack::aligned(&film,&all_candidates,&rows,&picks) {
                                         alignment_audit=Some(json!({"indices":picks,"validated":selected.len()}));
+                                        aligned_selected=selected.clone();
                                         let mut trial=eval.clone();
                                         super::soundtrack::reconcile(&aligned,&all_candidates,&rows,&mut trial);
                                         if trial.outcome==MatchOutcome::AutoApply || eval.proposal.as_ref().is_none_or(|old|
@@ -2057,9 +2066,47 @@ pub(super) async fn process_text_enrichment_album_inner(
             }
         }
     }
+    let mut local_fields=std::collections::HashSet::new();
+    let mut research_audit=None;
+    let mut research_due=None;
+    if gate.gates.is_deep_pass() && !identity_conflict && film_research && gate.is_idle_now(){
+        if let Some(plan)=super::field_research::plan_with_context(&effective,Some(&aligned_selected),&eval,&film_rows,&all_candidates,&mut moves){
+            let det_applied = eval
+                .proposal
+                .as_mut()
+                .map(|p| plan.apply_deterministic(p, &mut moves))
+                .unwrap_or_default();
+            if !plan.has_model_tasks() {
+                research_audit = Some(json!({"deterministic": true, "resolved": det_applied.len()}));
+            } else if let Some(model)=providers.iter().find(|p|p.supports_model_credit_review()){
+                use sha2::{Digest,Sha256};
+                let signature=format!("{}:{:x}",provider_signature,Sha256::digest(plan.body.to_string().as_bytes()));
+                let mut stage=super::outcomes::Transfers::default();
+                let reply=scheduled_strategy(conn,gate,Some(&mut stage),release_id,"","album_metadata","qwen","field_research",
+                    &signature,&source_revision,model.research_fields(plan.body.clone(),gate.cancel_notify())).await;
+                if !gate.is_idle_now() || matches!(reply,Err(ProviderError::Cancelled)){return false;}
+                // Alignment can consume the same provider's ten-second permit.
+                // Requeue a short pacing denial twice, never wait on an outage.
+                if matches!(&reply,Err(ProviderError::CircuitOpen(delay)) if delay.as_secs()<=11){
+                    research_due=conn.query_row("SELECT next_attempt_at FROM enrichment_jobs WHERE release_id=? AND strategy='field_research' AND evidence_signature=? AND status='pending' AND last_error='pacing' AND deferrals<=2",
+                        params![release_id,signature],|r|r.get::<_,i64>(0)).ok();
+                    if research_due.is_some(){
+                        transient_error=Some(("Waiting for local field research".into(),None));
+                        plan.deferred(&mut moves);
+                    }
+                }
+                if let (Some(answer),Some(p))=(reply.ok().and_then(|r|r.into_iter().next()),eval.proposal.as_mut()){
+                    let cached=stage.cached.contains("qwen");
+                    local_fields = super::field_research::apply_model(&plan,&answer,p,&mut moves,cached);
+                    research_audit=Some(json!({"cached":cached,"deterministic":det_applied.len(),"tasks":plan.body["fields"],"result":answer}));
+                }
+            }
+        }
+    }
+    if !gate.is_idle_now(){return false;}
     let gaps=super::grounded::gaps(&effective,&eval);
     let release_gap=eval.proposal.as_ref().is_some_and(|p|p.review_release_fields.iter().any(|k|!effective.locked_release_fields.contains(k)))
-        && eval.vetoes.iter().all(|v|v.code==super::matcher::VetoCode::TrackCountMismatch);
+        && super::field_research::permitted(&eval);
     let can_use_grounding=(if film_research {gate.gates.is_deep_pass() && (!gaps.is_empty() || release_gap)} else {soundtrack_sources.is_empty()})
         && !local.tracks.iter().any(|t|t.is_compilation)
         && !super::matcher::has_multi_soundtrack_cues(&local)
@@ -2069,7 +2116,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut batch_finished=false;
     let mut batch_failed=false;
     let mut cycle_model=String::new();
-    let eligible_for_batch=can_use_grounding && !identity_conflict && super::grounded::should_lookup(&local,eval.outcome);
+    let eligible_for_batch=research_due.is_none() && can_use_grounding && !identity_conflict && super::grounded::should_lookup(&local,eval.outcome);
     if let Some(config) = gemini_data_dir.filter(|_| eligible_for_batch && gate.gemini_ready(research_deferred && deep_job.is_none())).and_then(super::grounded::config) {
         cycle_model=config.model.clone();
         let config_signature=config.signature();
@@ -2155,6 +2202,7 @@ pub(super) async fn process_text_enrichment_album_inner(
         .and_then(|proposal| {
             let mut value = serde_json::to_value(proposal).ok()?;
             if proposal.provider=="wikimedia" || !verified_singers.is_empty(){value["filmDiscovery"]=json!(discovery);}
+            if let Some(audit)=&research_audit{value["fieldResearch"]=audit.clone();}
             if let Some(audit)=&alignment_audit {
                 value["qwenAlignment"]=audit.clone();
                 value["qwenAlignment"]["supplemented"]=json!(verified_singers);
@@ -2181,7 +2229,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             let now = epoch_secs();
             let due = scheduled_pass.and_then(|pass| super::schedule::next_album_provider_retry(conn,release_id,pass,&provider_signature,None).ok().flatten())
                 .map(|due|due.max(now+1)).unwrap_or_else(||now + delay + retry_jitter(release_id,delay));
-            let due=if batch_pending {due.min(now+600)} else {due};
+            let due=research_due.map(|d|d.max(now+1)).unwrap_or_else(||if batch_pending {due.min(now+600)} else {due});
             (attempts + 1, due, reason.clone())
         })
     } else { None };
@@ -2224,7 +2272,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                         distance = CASE WHEN metadata_overlays.origin = 'user' OR metadata_overlays.locked = 1 THEN metadata_overlays.distance ELSE excluded.distance END,
                         source_signature = excluded.source_signature,
                         updated_at = CURRENT_TIMESTAMP",
-                    params![release_id, field, v, if tamil_rule && field=="genre" {"tamil_genre"} else if gemini_fields.contains(field.as_str()){"gemini"}else{prop.provider.as_str()}, conf, eval.distance, sig],
+                    params![release_id, field, v, if local_fields.contains(&(String::new(),field.clone())){"qwen"}else if tamil_rule && field=="genre" {"tamil_genre"} else if gemini_fields.contains(field.as_str()){"gemini"}else{moves.consensus.get(&(String::new(),field.clone())).copied().unwrap_or(prop.provider.as_str())}, conf, eval.distance, sig],
                 ).is_err() { return false; }
                 if field == "album" {
                     wrote_release_album = true;
@@ -2284,7 +2332,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                             tr.local_track_id,
                             field,
                             v,
-                            if field=="track_artist" && web_verified.contains(&tr.local_track_id) {"gemini_corrob"}else if field=="track_artist" && verified_singers.contains(&tr.local_track_id) {"wikimedia"}else{prop.provider.as_str()},
+                            if local_fields.contains(&(tr.local_track_id.clone(),field.clone())){"qwen"}else if field=="track_artist" && web_verified.contains(&tr.local_track_id) {"gemini_corrob"}else if field=="track_artist" && verified_singers.contains(&tr.local_track_id) {"wikimedia"}else{moves.consensus.get(&(tr.local_track_id.clone(),field.clone())).copied().unwrap_or(prop.provider.as_str())},
                             conf,
                             tr.track_distance,
                             sig,

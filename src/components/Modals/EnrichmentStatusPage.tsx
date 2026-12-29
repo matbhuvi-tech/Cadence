@@ -68,7 +68,7 @@ const columns = [
   ['track_title','Track title'],['track_artist','Singers'],['lyricist','Lyricist*'],
 ]
 const labels:Record<string,string>={...Object.fromEntries([...active,...deep].map(([id,name])=>[id,name])),
-  tamil_genre:'Tamil genre rule',local_hygiene:'Local cleanup',folder_evidence:'Folder evidence',
+  alignment:'Qwen song alignment',tamil_genre:'Tamil genre rule',local_hygiene:'Local cleanup',folder_evidence:'Folder evidence',
   handoff:'To Deep Research',review:'To manual review'}
 const count=(n:number)=>n?n.toLocaleString():'—'
 
@@ -86,7 +86,7 @@ function accounting(values:Metrics){
   const totals:Metrics={}
   const details:Record<string,FieldDetail>={}
   for(const [key,n] of Object.entries(values)){
-    if(!n||!key.includes(':'))continue
+    if(!n||!key.includes(':')||key.startsWith('audit:')||key.startsWith('search:'))continue
     const parts=key.split(':')
     const field=parts.pop()!
     const [type,destination]=parts
@@ -115,6 +115,32 @@ function OutcomeCells({keys,counts,destinations}:{keys:string[];counts:Metrics;d
           </span>)}
       </div>:count(counts[key])}
   </td>)}</>
+}
+
+function ResearchAudit({values={}}:{values?:Metrics}){
+  const metrics:Record<string,string>={received:'Received',deterministic:'Deterministic',investigated:'Investigated',resolved:'Validated',rejected:'Rejected',abstained:'Abstained',cached:'Cached',deferred:'Deferred',skipped:'Skipped',escalated:'To Gemini'}
+  const fields:Record<string,Metrics>={}
+  const total:Metrics={}
+  for(const [key,n] of Object.entries(values)){
+    if(!n||!key.startsWith('audit:'))continue
+    const [,metric,field]=key.split(':')
+    const row=fields[field]??={}
+    row[metric]=n
+    total[metric]=(total[metric]??0)+n
+  }
+  if(!total.received)return null
+  return <details className="my-2 text-sm">
+    <summary className="cursor-pointer text-amber-200">Qwen field research · {total.deterministic?`${total.deterministic} deterministic · `:''}{total.investigated??0} investigated · {total.resolved??0} validated · {total.escalated??0} forwarded to Gemini</summary>
+    <p className="mt-2 text-xs text-zinc-300">SearXNG research attempts · {values['search:hit']??0} with pages · {values['search:empty']??0} no matches · {values['search:unavailable']??0} unavailable or backing off</p>
+    <p className="my-2 text-xs text-zinc-400">Received includes cached and skipped fields. Investigated splits into validated, rejected and abstained. Validated proposals still pass final write checks. Gemini can receive any unresolved field.</p>
+    <div className="overflow-x-auto"><table aria-label="Qwen field research" className="w-full text-right tabular-nums">
+      <thead><tr><th className="text-left">Field</th>{Object.entries(metrics).map(([key,name])=><th key={key} className="px-3">{name}</th>)}</tr></thead>
+      <tbody>{Object.entries({...fields,total}).map(([field,row])=><tr key={field} className="border-t border-white/10">
+        <th scope="row" className="text-left">{field==='total'?'Total':fieldNames[field]??field}</th>
+        <OutcomeCells keys={Object.keys(metrics)} counts={row}/>
+      </tr>)}</tbody>
+    </table></div>
+  </details>
 }
 
 function Routing({ids,rows,quick,busy}:{ids:string[];rows:FieldCounts;quick:boolean;busy:string[]}){
@@ -167,6 +193,10 @@ function FieldTable({flow,channel,rows,onReview}:{flow:EnrichmentFlow;channel:'q
   const quick=channel==='quick'
   const dest=quick?'handoff':'review'
   const ids=[...new Set([...(quick?active:deep).map(r=>r[0]).filter(id=>!['applied','review','handoff','tracks','discovery'].includes(id)), 'tamil_genre',...Object.keys(rows)])].filter(id=>id!==dest)
+  if(ids.includes('alignment')){
+    ids.splice(ids.indexOf('alignment'),1)
+    ids.splice(ids.indexOf('qwen'),0,'alignment')
+  }
   const busy=Object.entries(flow.steps?.[channel]??{}).filter(([,v])=>v.busy).map(([k])=>labels[k]??k)
   const due=quick?flow.albums.pending:flow.evaluation?.due
   const routes=flow.fields?.routes
@@ -181,6 +211,7 @@ function FieldTable({flow,channel,rows,onReview}:{flow:EnrichmentFlow;channel:'q
     {!quick&&flow.breakdown&&<details className="ml-auto text-sm"><summary className="cursor-pointer text-[#e6c361]">View queue breakdown</summary>
       <div className="flex flex-wrap gap-5 py-2">{Object.entries(flow.breakdown).map(([k,n])=><span key={k}>{k} <strong>{n}</strong></span>)}</div>Each due album appears once.</details>}
     </header>
+    {!quick&&routes&&<ResearchAudit values={rows.qwen}/>}
     {routes&&<Routing busy={busy} ids={ids} rows={rows} quick={quick}/>}
     <details open={!routes}><summary className="my-2 cursor-pointer text-sm text-[#e6c361]">Applied changes by evidence source and transfers by field</summary>
     <div className="overflow-x-auto"><table className="w-full min-w-[975px] table-fixed text-right text-sm tabular-nums">

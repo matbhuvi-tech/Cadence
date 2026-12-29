@@ -33,10 +33,13 @@ pub(super) struct Transfers {
     paths: BTreeMap<Field, Vec<String>>,
     pub cached: HashSet<String>,
     pub aligned: HashSet<String>,
+    pub consensus: BTreeMap<Field, &'static str>,
+    pub research: BTreeMap<(String, String), String>,
+    pub research_search: Option<&'static str>,
     pub pending_tracks: HashSet<String>,
     pub track_result: Option<&'static str>,
 }
-fn proposed(p: &AlbumProposal) -> BTreeMap<Field, bool> {
+pub(super) fn proposed(p: &AlbumProposal) -> BTreeMap<Field, bool> {
     let mut result = BTreeMap::new();
     let mut add = |item: &str, review: &[String], auto: &[String]| {
         for f in review.iter().chain(auto) {
@@ -70,7 +73,7 @@ impl Transfers {
         persist(c, "deep", super::schema::epoch_secs(), counts)
     }
     pub fn visit(&mut self, item: &str, field: &str, step: &str) {
-        let step = if self.cached.contains(step) {
+        let step = if step != "qwen" && self.cached.contains(step) {
             "reuse"
         } else {
             step
@@ -143,9 +146,23 @@ pub(super) fn record(
                 if moves.cached.contains("qwen") {
                     "reuse"
                 } else {
-                    "qwen"
+                    "alignment"
                 }
-            } else if moves.cached.contains(provider) {
+            } else if provider == "qwen"
+                && moves
+                    .research
+                    .get(&(
+                        if key.0 == "release" {
+                            String::new()
+                        } else {
+                            key.1.clone()
+                        },
+                        key.2.clone(),
+                    ))
+                    .is_some_and(|s| s == "cached")
+            {
+                "reuse"
+            } else if provider != "qwen" && moves.cached.contains(provider) {
                 "reuse"
             } else {
                 match provider.as_str() {
@@ -195,6 +212,28 @@ pub(super) fn record(
         *counts.entry((source.clone(), k.1.clone())).or_default() += 1;
         if !path.contains(source) {
             path.push(source.clone());
+        }
+    }
+    if let Some(state) = moves.research_search {
+        counts.insert(("qwen".into(), format!("search:{state}")), 1);
+    }
+    for (key, status) in &moves.research {
+        let mut note = |metric: &str| {
+            *counts
+                .entry(("qwen".into(), format!("audit:{metric}:{}", key.1)))
+                .or_default() += 1
+        };
+        note("received");
+        if matches!(status.as_str(), "abstained" | "resolved" | "rejected") {
+            note("investigated");
+        }
+        note(status);
+        if moves
+            .paths
+            .get(key)
+            .is_some_and(|path| path.iter().any(|step| step == "gemini"))
+        {
+            note("escalated");
         }
     }
     for (key, path) in moves.paths {
@@ -282,20 +321,29 @@ pub(super) fn prepare(
     rows: &[SoundtrackCredit],
     wiki: &mut HashSet<String>,
 ) -> bool {
-    if !soundtrack::eligible(a)
-        || e.vetoes
-            .iter()
-            .any(|v| v.code != VetoCode::TrackCountMismatch)
-    {
+    if !soundtrack::eligible(a) || !super::field_research::permitted(e) {
         return false;
     }
     let Some(p) = e.proposal.as_mut() else {
         return false;
     };
+    let wiki_anchors = rows
+        .iter()
+        .filter(|r| r.film_evidence && r.source_url == p.external_release_id)
+        .filter(|r| {
+            a.tracks.iter().any(|t| {
+                !is_placeholder_value(&t.title) && flexible_text_dist(&t.title, &r.title) <= 0.15
+            })
+        })
+        .map(|r| normalize_alnum_string(&r.title))
+        .collect::<HashSet<_>>()
+        .len();
     let confirmed = (p.provider == "wikimedia"
-        && rows
-            .iter()
-            .any(|r| r.film_evidence && r.source_url == p.external_release_id))
+        && (wiki_anchors >= 2
+            || (e.vetoes.iter().all(|v| v.code == VetoCode::TrackCountMismatch)
+                && rows
+                    .iter()
+                    .any(|r| r.film_evidence && r.source_url == p.external_release_id))))
         || (p.provider == "apple_music"
             && (has_soundtrack_title_cue(p.album.as_deref().unwrap_or(""))
                 || has_soundtrack_title_cue(&a.title))

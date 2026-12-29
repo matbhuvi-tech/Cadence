@@ -536,6 +536,63 @@ pub(super) fn collect_credits(
     Ok(credits)
 }
 
+fn extract_four_digit_year(qualifier: &str) -> Option<&str> {
+    qualifier
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|tok| {
+            tok.len() == 4
+                && tok
+                    .parse::<u32>()
+                    .is_ok_and(|y| (1900..=2100).contains(&y))
+        })
+}
+
+pub(crate) fn rank_wikipedia_title(
+    query: &str,
+    album: &str,
+    local_year: Option<i32>,
+    t: &str,
+) -> i32 {
+    let base = t.split('(').next().unwrap_or(t).trim();
+    let qualified_query_target = query
+        .find('(')
+        .and_then(|open| query[open..].find(')').map(|close| query[..=open + close].trim()));
+    let query_year = qualified_query_target.and_then(extract_four_digit_year);
+    let cand_year = t.find('(').and_then(|open| extract_four_digit_year(&t[open..]));
+
+    let qualified_bonus = if let Some(q_target) = qualified_query_target {
+        if t.eq_ignore_ascii_case(q_target) {
+            24
+        } else if query_year.is_some() && cand_year.is_some() && query_year != cand_year {
+            -16
+        } else {
+            0
+        }
+    } else if query.eq_ignore_ascii_case(t) {
+        12
+    } else {
+        0
+    };
+
+    let year_bonus = if let Some(y) = local_year {
+        if cand_year == Some(y.to_string().as_str()) {
+            10
+        } else if cand_year.is_some() {
+            -8
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    qualified_bonus
+        + year_bonus
+        + (t.contains("Tamil") as i32) * 4
+        + (t.contains("(soundtrack)") as i32) * 2
+        + (title_matches(album, base) as i32)
+}
+
 pub fn unique_credit<'a>(
     credits: &'a [SoundtrackCredit],
     track_id: &str,
@@ -665,7 +722,7 @@ impl WikimediaProvider {
                     vec![
                         ("action", "query".into()),
                         ("list", "search".into()),
-                        ("srsearch", query),
+                        ("srsearch", query.clone()),
                         ("srlimit", if film_lookup { "10" } else { "5" }.into()),
                         ("srprop", "".into()),
                     ],
@@ -694,10 +751,7 @@ impl WikimediaProvider {
                 {
                     continue;
                 }
-                let score = (local.year.is_some_and(|y| t.contains(&y.to_string())) as i32) * 8
-                    + (t.contains("Tamil") as i32) * 4
-                    + (t.contains("(soundtrack)") as i32) * 2
-                    + (title_matches(&album, base) as i32);
+                let score = rank_wikipedia_title(&query, &album, local.year, t);
                 ranked.push((score, page));
             }
             ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -766,7 +820,11 @@ impl WikimediaProvider {
                         Ok(names) => {
                             for (name,found) in names.into_iter().rev().take(2) {
                                 if !album.eq_ignore_ascii_case(&name) {
-                                    let q=format!("{name} Tamil film soundtrack");
+                                    let q = if name.contains('(') {
+                                        format!("{name} soundtrack")
+                                    } else {
+                                        format!("{name} Tamil film soundtrack")
+                                    };
                                     if !queries.contains(&q) && !searched.contains(&q) {
                                         assisted.insert(q.clone(), if found {"searxng_qwen"} else {"qwen"});
                                         queries.insert(0,q);

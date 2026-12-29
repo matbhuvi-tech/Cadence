@@ -172,6 +172,9 @@ pub trait MetadataProvider: Send + Sync {
         -> BoxFuture<'a, Result<Vec<super::wikimedia::SoundtrackCredit>, ProviderError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    fn research_fields<'a>(&'a self, _body: Value, _cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<Value>,ProviderError>> {
+        Box::pin(async {Ok(Vec::new())})
+    }
     fn align_album<'a>(&'a self, _body: Value, _cancel: &'a Notify) -> BoxFuture<'a,Result<Vec<Option<usize>>,ProviderError>> {
         Box::pin(async { Ok(Vec::new()) })
     }

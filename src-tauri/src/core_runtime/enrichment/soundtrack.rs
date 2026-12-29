@@ -1686,6 +1686,429 @@ mod tests {
         e
     }
     #[test]
+    fn field_research_separates_film_year_from_recording_drift(){
+        use super::super::{field_research as research,outcomes::Transfers};
+        let mut a=film();
+        let mut rows=table(&a);
+        for row in &mut rows {row.film_evidence=true;row.seconds=Some(272);}
+        let mut apple=edition(&["Nathiyae","Anbae Idhu"]);
+        apple.year=Some(1999);
+        let mut e=evaluate_album_candidates(&a,&[]);
+        e.outcome=MatchOutcome::NeedsReview;
+        e.vetoes=vec![VetoReason{code:VetoCode::DurationMismatch,message:String::new()}];
+        e.proposal=Some(AlbumProposal{provider:"wikimedia".into(),external_release_id:rows[0].source_url.clone(),
+            review_release_fields:vec!["year".into()],tracks:vec![TrackProposal{local_track_id:"0".into(),
+            review_fields:vec!["track_artist".into()],..Default::default()}],..Default::default()});
+        let mut moves=Transfers::default();
+        // Unwinnable 32s-drifted track_artist is pruned from the mixed plan upfront ("skipped").
+        let plan=research::plan(&a,&e,&rows,&[apple],&mut moves).unwrap();
+        assert_eq!(plan.body["fields"].as_array().unwrap().len(), 1);
+        assert_eq!(plan.body["fields"][0]["options"][1]["value"],"1999");
+        assert_eq!(moves.research[&("0".into(),"track_artist".into())],"skipped");
+        let mut p=e.proposal.clone().unwrap();
+        let answer=serde_json::json!({"decisions":[{"choice":0,"confidence":"high"}]});
+        assert_eq!(research::apply(&plan,&answer,&mut p,&mut moves,false).len(),1);
+        assert_eq!(p.year,Some(2000));
+        assert!(p.tracks[0].proposed_artist.is_none());
+
+        // When recording timing matches (240s) and there is no conflicting Apple option, both partition deterministically.
+        let mut timed=rows.clone();
+        timed[0].seconds=Some(240);
+        let mut det_moves=Transfers::default();
+        let replay=research::plan(&a,&e,&timed,&[],&mut det_moves).unwrap();
+        assert!(!replay.has_model_tasks());
+        let mut copy=e.proposal.clone().unwrap();
+        assert_eq!(replay.apply_deterministic(&mut copy,&mut det_moves).len(),2);
+        assert_eq!(copy.year,Some(2000));
+        assert_eq!(copy.tracks[0].proposed_artist.as_deref(),Some("Unni Menon"));
+        assert_eq!(det_moves.research[&("0".into(),"track_artist".into())],"deterministic");
+
+        let mut p_weak=e.proposal.clone().unwrap();
+        let mut weak=answer.clone();
+        weak["decisions"][0]["confidence"]=serde_json::json!("low");
+        assert!(research::apply(&plan,&weak,&mut p_weak,&mut moves,false).is_empty());
+        assert!(p_weak.year.is_none());
+        a.locked_release_fields.insert("year".into());
+        a.tracks[0].locked_fields.insert("track_artist".into());
+        assert!(research::plan(&a,&e,&rows,&[],&mut moves).is_none());
+        a.locked_release_fields.clear();
+        a.is_compilation=true;
+        assert!(research::plan(&a,&e,&rows,&[],&mut moves).is_none());
+    }
+
+    #[test]
+    fn field_research_rejects_misleading_role_and_production_year_excerpts() {
+        use super::super::field_research::{
+            verify_composer_in_excerpt, verify_singer_in_excerpt, verify_year_in_excerpt,
+        };
+        use super::super::matcher::normalize_alnum_string;
+
+        // Adversarial Case 1: Production year 2011 vs theatrical cinema release 2012.
+        let prod_text = "mugamoodi began production in 2011 and opened in cinemas in 2012.";
+        assert!(!verify_year_in_excerpt("2011", prod_text));
+        assert!(verify_year_in_excerpt("2012", prod_text));
+        assert!(!verify_year_in_excerpt("2011", "the soundtrack was released in 2011"));
+
+        // Adversarial Case 2: Reviewer initial "K. Raman" with contradictory "Music by Another Artist".
+        let rev_raw = "Mugamoodi reviewed by K. Raman. Music by Another Artist.";
+        assert!(!verify_composer_in_excerpt("K", rev_raw, &rev_raw.to_lowercase()));
+        let valid_k = "Mugamoodi is a 2012 Tamil film. Music composed by K.";
+        assert!(verify_composer_in_excerpt("K", valid_k, &valid_k.to_lowercase()));
+
+        // Adversarial Case 3: Lyricist "Vijay" vs playback singer "Chinmayi" on Maayavi.
+        let lyr_low = "mugamoodi: maayavi sung by chinmayi. lyrics by vijay.";
+        let lyr_alnum = normalize_alnum_string(lyr_low);
+        assert!(!verify_singer_in_excerpt(Some("Maayavi"), "Vijay", lyr_low, &lyr_alnum));
+        assert!(verify_singer_in_excerpt(Some("Maayavi"), "Chinmayi", lyr_low, &lyr_alnum));
+    }
+
+    #[test]
+    fn field_research_accepts_corroborated_secondary_option_and_searxng_without_wiki_table() {
+        use super::super::{field_research as research, outcomes::Transfers};
+        let mut a = film();
+        a.year = None;
+        a.has_composer = false;
+        a.has_genre = false;
+        a.artist = "Unknown Artist".into();
+        for t in &mut a.tracks {
+            t.artist = "Unknown Artist".into();
+        }
+
+        let mut rows = table(&a);
+        for row in &mut rows {
+            row.film_evidence = true;
+            row.seconds = Some(240);
+        }
+        let mut apple = edition(&["Nathiyae", "Anbae Idhu"]);
+        apple.year = Some(1999);
+        apple.composer = Some("K".into());
+        for t in &mut apple.tracks {
+            t.duration_secs = Some(240.0);
+        }
+        let mut e = evaluate_album_candidates(&a, &[]);
+        e.outcome = MatchOutcome::NeedsReview;
+        e.vetoes = vec![VetoReason {
+            code: VetoCode::DurationMismatch,
+            message: String::new(),
+        }];
+        e.proposal = Some(AlbumProposal {
+            provider: "wikimedia".into(),
+            external_release_id: rows[0].source_url.clone(),
+            review_release_fields: vec!["year".into(), "genre".into()],
+            ..Default::default()
+        });
+        let mut moves = Transfers::default();
+        // Mixed plan: genre resolves deterministically per-field while conflicting year (2000 vs 1999) goes to Qwen.
+        let plan = research::plan(&a, &e, &rows, &[apple.clone()], &mut moves).unwrap();
+        assert!(plan.has_model_tasks());
+        assert_eq!(plan.body["fields"].as_array().unwrap().len(), 1);
+        assert_eq!(plan.body["fields"][0]["field"], "year");
+
+        // Uncorroborated choice 1 -> genre still resolves deterministically, year is rejected.
+        let mut p_uncorrob = e.proposal.clone().unwrap();
+        let uncorrob_reply = serde_json::json!({"decisions": [{"choice": 1, "confidence": "high"}], "excerpts": []});
+        let det_only = research::apply(&plan, &uncorrob_reply, &mut p_uncorrob, &mut moves, false);
+        assert_eq!(det_only.len(), 1);
+        assert_eq!(p_uncorrob.genre.as_deref(), Some("Tamil Film Soundtrack"));
+        assert!(p_uncorrob.year.is_none());
+        assert_eq!(moves.research[&("".into(), "year".into())], "rejected");
+        assert_eq!(moves.research[&("".into(), "genre".into())], "deterministic");
+
+        // Even a matching search result cannot override the anchored film year.
+        let mut p_corrob = e.proposal.clone().unwrap();
+        let corrob_reply = serde_json::json!({
+            "decisions": [{"choice": 1, "confidence": "high"}],
+            "searched": true,
+            "pages": ["Rhythm (1999 film)"],
+            "excerpts": [{
+                "domain": "musicbrainz.org",
+                "page": "Rhythm (1999 Tamil film)",
+                "excerpt": "Rhythm is a 1999 Tamil film soundtrack featuring Nathiyae and Anbae Idhu."
+            }]
+        });
+        assert_eq!(research::apply(&plan, &corrob_reply, &mut p_corrob, &mut moves, false).len(), 1);
+        assert_ne!(p_corrob.year, Some(1999));
+        let wiki_reply = serde_json::json!({"decisions":[{"choice":0,"confidence":"high"}]});
+        assert_eq!(research::apply_model(&plan, &wiki_reply, &mut p_corrob, &mut moves, false).len(), 1);
+        assert_eq!(p_corrob.year, Some(2000));
+        assert_eq!(moves.research[&("".into(), "year".into())], "resolved");
+
+        // No Wikipedia table: Apple candidate + explicit role/release SearXNG excerpts resolve year, composer "K", genre, and track_artist.
+        apple.tracks[0].artist = "Unni Menon".into();
+        e.proposal = Some(AlbumProposal {
+            provider: "apple_music".into(),
+            external_release_id: apple.external_release_id.clone(),
+            review_release_fields: vec!["year".into(), "composer".into(), "genre".into()],
+            tracks: vec![TrackProposal {
+                local_track_id: "0".into(),
+                proposed_artist: Some("Unni Menon".into()),
+                review_fields: vec!["track_artist".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut no_wiki_moves = Transfers::default();
+        let no_wiki_plan = research::plan(&a, &e, &[], &[apple], &mut no_wiki_moves).unwrap();
+        let mut p_nowiki = e.proposal.clone().unwrap();
+        let searx_reply = serde_json::json!({
+            "decisions": [
+                {"choice": 0, "confidence": "high"},
+                {"choice": 0, "confidence": "high"},
+                {"choice": 0, "confidence": "high"},
+                {"choice": 0, "confidence": "high"}
+            ],
+            "searched": true,
+            "pages": ["Rhythm (soundtrack)"],
+            "excerpts": [{
+                "domain": "wikipedia.org",
+                "page": "Rhythm (soundtrack)",
+                "excerpt": "Rhythm is a 1999 Tamil film soundtrack. Music composed by K. Nathiyae sung by Unni Menon."
+            }]
+        });
+        let resolved = research::apply(&no_wiki_plan, &searx_reply, &mut p_nowiki, &mut no_wiki_moves, false);
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(p_nowiki.composer.as_deref(), Some("K"));
+        assert_eq!(p_nowiki.genre.as_deref(), Some("Tamil Film Soundtrack"));
+        assert_eq!(p_nowiki.year, Some(1999));
+        assert_eq!(p_nowiki.tracks[0].proposed_artist.as_deref(), Some("Unni Menon"));
+    }
+
+    #[test]
+    fn catalogue_inspired_mugamoodi_thayin_manikodi_and_amaran() {
+        use super::super::{
+            discovery::clean_tracks,
+            field_research as research,
+            outcomes::Transfers,
+            wikimedia::rank_wikipedia_title,
+        };
+
+        // 1. Homonym ranking on Amaran (1992 Adithyan vs 2024 G. V. Prakash Kumar vs bare Amaran).
+        let q = "Amaran (1992 film) soundtrack";
+        let s_1992 = rank_wikipedia_title(q, "Amaran", None, "Amaran (1992 film)");
+        let s_bare = rank_wikipedia_title(q, "Amaran", None, "Amaran");
+        let s_2024 = rank_wikipedia_title(q, "Amaran", None, "Amaran (2024 film)");
+        assert!(s_1992 > s_bare && s_bare > s_2024);
+
+        // 2. Actual Mugamoodi (release_fe94368e1a): 11 unnumbered local tracks, local year 2011, 4 Wikipedia rows, search-extracted composer "K".
+        let muga_tracks: Vec<LocalTrack> = [
+            ("0", "01 Vayamoodi Song with Strings", 273.5),
+            ("1", "02 Lullaby for Loss", 152.5),
+            ("2", "03 Bar Anthem . Kudi Vaazthu", 311.3),
+            ("3", "04 Blue Panther on the prowl", 97.4),
+            ("4", "05 Maayavi", 270.0),
+            ("5", "06 Dont Drive your car with this music ON", 282.6),
+            ("6", "07 Vayamoodi Song with guitar", 275.0),
+            ("7", "08 Cape of good Hope", 164.3),
+            ("8", "09 Hell, Heaven and the ladder", 100.4),
+            ("9", "10 Come lets fall in love", 263.9),
+            ("10", "11 Maayavi Flute Theme", 267.8),
+        ]
+        .into_iter()
+        .map(|(id, title, dur)| LocalTrack {
+            track_id: id.into(),
+            title: title.into(),
+            artist: "Unknown Artist".into(),
+            duration_secs: dur,
+            ..film().tracks.remove(0)
+        })
+        .collect();
+        let muga = LocalAlbum {
+            release_id: "release_fe94368e1a".into(),
+            title: "Mugamoodi".into(),
+            artist: "Unknown Artist".into(),
+            year: Some(2011),
+            has_composer: false,
+            has_genre: false,
+            language_hint: Some("Tamil".into()),
+            tracks: muga_tracks,
+            ..Default::default()
+        };
+        let mut cleaned_muga = muga.clone();
+        clean_tracks(&mut cleaned_muga);
+        assert_eq!(cleaned_muga.tracks[9].title, "Come lets fall in love");
+        assert_eq!(cleaned_muga.tracks[10].title, "Maayavi Flute Theme");
+
+        let muga_url = "https://en.wikipedia.org/w/index.php?oldid=111";
+        let muga_wiki: Vec<SoundtrackCredit> = [
+            ("Vaayamoodi Summa Iru Da", "Aalap Raju", 274u32),
+            ("Lullaby for Loss", "Instrumental", 153),
+            ("Bar Anthem", "Mysskin", 311),
+            ("Maayavi", "Chinmayi", 270),
+        ]
+        .into_iter()
+        .map(|(title, artist, secs)| SoundtrackCredit {
+            lyricist: None,
+            discovery: Some("searxng_qwen".into()),
+            film_evidence: true,
+            seconds: Some(secs),
+            track_id: String::new(),
+            title: title.into(),
+            artist: artist.into(),
+            source_url: muga_url.into(),
+            release_year: Some(2012),
+            composer: None, // Force search-derived extraction across >=2 domains!
+        })
+        .collect();
+        let mut muga_eval = evaluate_album_candidates(&muga, &[]);
+        muga_eval.outcome = MatchOutcome::NeedsReview;
+        muga_eval.vetoes = vec![VetoReason {
+            code: VetoCode::TrackCountMismatch,
+            message: String::new(),
+        }];
+        muga_eval.proposal = Some(AlbumProposal {
+            provider: "wikimedia".into(),
+            external_release_id: muga_url.into(),
+            review_release_fields: vec!["year".into(), "composer".into(), "genre".into()],
+            tracks: vec![TrackProposal {
+                local_track_id: "4".into(),
+                review_fields: vec!["track_artist".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut muga_moves = Transfers::default();
+        let muga_plan = research::plan(&muga, &muga_eval, &muga_wiki, &[], &mut muga_moves).unwrap();
+        // Year (2012), Genre (Tamil Film Soundtrack), and Maayavi singer (Chinmayi) partition deterministically;
+        // only missing composer requires Qwen search-derived extraction!
+        assert_eq!(muga_plan.body["fields"].as_array().unwrap().len(), 1);
+        assert_eq!(muga_plan.body["fields"][0]["field"], "composer");
+        let mut muga_prop = muga_eval.proposal.clone().unwrap();
+        let muga_reply = serde_json::json!({
+            "decisions": [{"choice": null, "extracted": "K", "confidence": "high"}],
+            "searched": true,
+            "pages": ["Mugamoodi", "Mugamoodi"],
+            "excerpts": [
+                {
+                    "domain": "wikipedia.org",
+                    "page": "Mugamoodi",
+                    "excerpt": "Mugamoodi is a 2012 Indian Tamil-language superhero film. The soundtrack was composed by K."
+                },
+                {
+                    "domain": "wikidata.org",
+                    "page": "Mugamoodi",
+                    "excerpt": "Mugamoodi. 2012 Tamil film; publication date: 2012; composer: K"
+                }
+            ]
+        });
+        let muga_applied = research::apply(&muga_plan, &muga_reply, &mut muga_prop, &mut muga_moves, false);
+        assert_eq!(muga_applied.len(), 4);
+        assert_eq!(muga_prop.year, Some(2012));
+        assert_eq!(muga_prop.composer.as_deref(), Some("K"));
+        assert_eq!(muga_prop.genre.as_deref(), Some("Tamil Film Soundtrack"));
+        assert_eq!(muga_prop.tracks[0].proposed_artist.as_deref(), Some("Chinmayi"));
+
+        // 3. Actual Thayin ManiKodi CD RIP (release_7070e02dbe): 8 local tracks, 1998 wiki vs 1997 Apple + 31.7s drift on track 7.
+        let thayin_tracks: Vec<LocalTrack> = [
+            ("1", "Sixteena", 278.0),
+            ("2", "Nooranduku Oru Murai", 315.1),
+            ("3", "Mr Hollywood", 306.0),
+            ("4", "Yehan Laduki", 266.7),
+            ("5", "Adi Rani Sulthana", 258.8),
+            ("6", "Ding Dong Ding", 306.0),
+            ("7", "Veli Kollusu", 301.5),
+            ("8", "Nitham Nitham", 298.5),
+        ]
+        .into_iter()
+        .map(|(id, title, dur)| LocalTrack {
+            track_id: id.into(),
+            title: title.into(),
+            artist: "Unknown Artist".into(),
+            duration_secs: dur,
+            ..film().tracks.remove(0)
+        })
+        .collect();
+        let thayin = LocalAlbum {
+            release_id: "release_7070e02dbe".into(),
+            title: "Thayin ManiKodi CD RIP".into(),
+            artist: "Unknown Artist".into(),
+            year: None,
+            has_composer: false,
+            has_genre: false,
+            language_hint: Some("Tamil".into()),
+            tracks: thayin_tracks,
+            ..Default::default()
+        };
+        let thayin_url = "https://en.wikipedia.org/w/index.php?oldid=222";
+        let thayin_wiki: Vec<SoundtrackCredit> = [
+            ("Sixteena", "Unnikrishnan", 278u32),
+            ("Nooraandukku Oru Murai", "Gopal Sharma, Devi", 315),
+            ("Uncleuya", "S. P. Balasubrahmanyam", 270), // 31.7s mismatch vs Veli Kollusu
+        ]
+        .into_iter()
+        .map(|(title, artist, secs)| SoundtrackCredit {
+            lyricist: None,
+            discovery: Some("wikimedia".into()),
+            film_evidence: true,
+            seconds: Some(secs),
+            track_id: String::new(),
+            title: title.into(),
+            artist: artist.into(),
+            source_url: thayin_url.into(),
+            release_year: Some(1998),
+            composer: Some("Vidyasagar".into()),
+        })
+        .collect();
+        let mut thayin_apple = CandidateAlbum {
+            provider: "apple_music".into(),
+            external_release_id: "apple-thayin".into(),
+            album: "Thayin Manikodi (Original Motion Picture Soundtrack)".into(),
+            artist: "Vidyasagar".into(),
+            composer: Some("Vidyasagar".into()),
+            year: Some(1997),
+            tracks: vec![
+                CandidateTrack {
+                    title: "Sixteena".into(),
+                    artist: "Unnikrishnan & Vidyasagar".into(),
+                    duration_secs: Some(278.0),
+                    ..Default::default()
+                },
+                CandidateTrack {
+                    title: "Nooranduku Oru Murai".into(),
+                    artist: "Gopal Sharma".into(),
+                    duration_secs: Some(315.0),
+                    ..Default::default()
+                },
+            ],
+            ..edition(&[])
+        };
+        thayin_apple.is_va = false;
+        let mut thayin_eval = evaluate_album_candidates(&thayin, &[]);
+        thayin_eval.outcome = MatchOutcome::NeedsReview;
+        thayin_eval.vetoes = vec![
+            VetoReason { code: VetoCode::TrackCountMismatch, message: String::new() },
+            VetoReason { code: VetoCode::DurationMismatch, message: String::new() },
+        ];
+        thayin_eval.proposal = Some(AlbumProposal {
+            provider: "apple_music".into(),
+            external_release_id: "apple-thayin".into(),
+            review_release_fields: vec!["year".into(), "composer".into(), "album_artist".into(), "genre".into()],
+            tracks: vec![TrackProposal {
+                local_track_id: "1".into(),
+                proposed_artist: Some("Unnikrishnan & Vidyasagar".into()),
+                review_fields: vec!["track_artist".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut thayin_moves = Transfers::default();
+        let thayin_plan = research::plan(&thayin, &thayin_eval, &thayin_wiki, &[thayin_apple], &mut thayin_moves).unwrap();
+        // Composer (Vidyasagar), Album Artist (Vidyasagar), Genre (Tamil Film Soundtrack), and Sixteena playback singer
+        // (Wikipedia "Unnikrishnan" taking precedence over mixed Apple "Unnikrishnan & Vidyasagar") ALL resolve deterministically!
+        // Only the 1998 vs 1997 year conflict is sent to Qwen.
+        assert_eq!(thayin_plan.body["fields"].as_array().unwrap().len(), 1);
+        assert_eq!(thayin_plan.body["fields"][0]["field"], "year");
+        let mut thayin_prop = thayin_eval.proposal.clone().unwrap();
+        let thayin_reply = serde_json::json!({"decisions": [{"choice": 0, "confidence": "high"}]});
+        let thayin_applied = research::apply(&thayin_plan, &thayin_reply, &mut thayin_prop, &mut thayin_moves, false);
+        assert_eq!(thayin_applied.len(), 5);
+        assert_eq!(thayin_prop.year, Some(1998));
+        assert_eq!(thayin_prop.composer.as_deref(), Some("Vidyasagar"));
+        assert_eq!(thayin_prop.album_artist.as_deref(), Some("Vidyasagar"));
+        assert_eq!(thayin_prop.genre.as_deref(), Some("Tamil Film Soundtrack"));
+        assert_eq!(thayin_prop.tracks[0].proposed_artist.as_deref(), Some("Unnikrishnan"));
+    }
+
+    #[test]
     fn confirmed_film_genre_respects_locks_and_artwork_is_optional(){
         let mut a=film();
         a.has_genre=true;

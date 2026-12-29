@@ -8,6 +8,19 @@ use std::collections::HashSet;
 // Normalize only the matching copy. Never strip a trailing version or a year.
 pub(super) fn clean_tracks(a: &mut LocalAlbum) {
     let album = clean_folder_album_title(&film_title(&a.title)).0;
+    let zero_padded_siblings = a
+        .tracks
+        .iter()
+        .filter(|t| {
+            let s = t.title.trim();
+            s.len() >= 4
+                && s.as_bytes()[0] == b'0'
+                && s.as_bytes()[1].is_ascii_digit()
+                && s[2..].starts_with([' ', '-', '.', '_'])
+        })
+        .count()
+        >= 2;
+    let track_total = a.tracks.len() as u32;
     for t in &mut a.tracks {
         let mut s = t.title.trim();
         if let Some((tag, rest)) = s.strip_prefix('[').and_then(|v| v.split_once(']')) {
@@ -30,7 +43,9 @@ pub(super) fn clean_tracks(a: &mut LocalAlbum) {
         let Some(n) = s[..digits].parse::<u32>().ok().filter(|n| *n > 0) else {
             continue;
         };
-        if (digits == 1 || !s.starts_with('0')) && t.track_number != Some(n) {
+        let sequential_two_digit =
+            digits == 2 && zero_padded_siblings && n >= 10 && n <= track_total;
+        if !sequential_two_digit && (digits == 1 || !s.starts_with('0')) && t.track_number != Some(n) {
             continue;
         }
         let title = s[digits..].trim_start_matches([' ', '-', '.', '_']);
