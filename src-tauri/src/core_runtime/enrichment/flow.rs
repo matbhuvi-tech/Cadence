@@ -43,6 +43,20 @@ pub(super) fn snapshot(db: &Connection, now: i64) -> rusqlite::Result<Value> {
     data["batch"]=tx.query_row("SELECT count(*) FILTER(WHERE state='queued'),
         count(*) FILTER(WHERE state IN ('sending','running')),count(*) FILTER(WHERE state='ready'), count(*) FILTER(WHERE state='failed')
         FROM enrichment_batches",[],|r|Ok(json!({"queued":r.get::<_,i64>(0)?,"running":r.get::<_,i64>(1)?,"ready":r.get::<_,i64>(2)?,"failed":r.get::<_,i64>(3)?})))?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='enrichment_gemini_audit')",[],|r|r.get::<_,bool>(0))? {
+        data["geminiUsage"]=tx.query_row(
+            "SELECT count(*),count(estimated_token_usd),sum(estimated_token_usd),
+             (SELECT coalesce(sum(n),0) FROM enrichment_field_routes WHERE step='gemini' AND field LIKE 'applied:%')
+             FROM enrichment_gemini_audit",[],|r|{
+                let replies=r.get::<_,i64>(0)?;
+                let priced=r.get::<_,i64>(1)?;
+                let usd=r.get::<_,Option<f64>>(2)?;
+                let applied=r.get::<_,i64>(3)?;
+                let per_field=usd.filter(|_|priced==replies && applied>0).map(|v|v/applied as f64);
+                Ok(json!({"replies":replies,"priced":priced,"estimatedTokenUsd":usd,"applied":applied,
+                    "usdPerField":per_field,"searchMode":super::grounded::batch::policy()}))
+            })?;
+    }
     // One bucket per deep album. A due timer only authorizes evaluation.
     data["evaluation"]=tx.query_row("WITH parents AS (
         SELECT release_id, max(status='leased' AND lease_expiry>?1) active,

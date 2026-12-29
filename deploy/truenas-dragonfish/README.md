@@ -96,10 +96,11 @@ Remove a previous `CADENCE_GEMINI_MODEL` override to use this default. The
 model must support inline batch requests and Google Search for web research.
 Interactive requests retain their existing configuration.
 
-Set `CADENCE_GEMINI_SEARCH` to `auto` (default), `always` or `never`.
+Set `CADENCE_GEMINI_SEARCH` to `never` (default), `auto` or `always`.
+Unknown values disable paid search. Restart after changing the setting.
 Auto uses relevant Wikipedia soundtrack rows when available and enables Google
 Search when no usable table is available. Always uses the Search tool for every
-eligible batch request. Never skips unsupported cases. Search can incur separate
+eligible batch request. With `never`, requests require usable Wikipedia evidence and queued web searches retire. Submitted jobs continue polling. Search can incur separate
 charges. Qwen and SearXNG are optional. With neither installed, the Playback
 Engine can still research albums using just the Gemini key and external
 metadata enabled.

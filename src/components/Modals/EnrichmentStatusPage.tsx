@@ -268,6 +268,7 @@ export function QueueMap({flow,onReview}:{flow:EnrichmentFlow;onReview?:()=>void
 }
 
 function Live({flow}:{flow:EnrichmentFlow}){
+  const usage = flow.geminiUsage
   return <>
     <div className="mb-4 flex flex-wrap gap-x-6 gap-y-2 text-sm text-[#d6cdbd]">
       <span>{flow.albums.completed.toLocaleString()} auto-applied</span>
@@ -277,6 +278,17 @@ function Live({flow}:{flow:EnrichmentFlow}){
       <span>{flow.batch.ready.toLocaleString()} replies ready</span>
       <span>{flow.retryDue.toLocaleString()} retries due</span>
     </div>
+    {usage && <div className="mb-4 rounded-md border border-zinc-700 p-3 text-sm">
+      <div className="flex flex-wrap gap-x-5 gap-y-1">
+        <strong>Gemini Batch · all tracked activity</strong>
+        <span>Google Search {usage.searchMode === 'never' ? 'off' : usage.searchMode}</span>
+        <span>{usage.replies.toLocaleString()} evaluated replies</span>
+        <span>{usage.applied.toLocaleString()} fields applied</span>
+        <span>{usage.estimatedTokenUsd == null ? '—' : '$' + usage.estimatedTokenUsd.toFixed(3)} estimated token cost</span>
+        <span>{usage.usdPerField == null ? '—' : '$' + usage.usdPerField.toFixed(4)} per applied field</span>
+      </div>
+      <p className="mt-1 text-xs text-zinc-400">Pricing available for {usage.priced} of {usage.replies} replies. Excludes search charges and unevaluated replies.</p>
+    </div>}
     {!flow.steps && <p className="mb-3 text-sm text-amber-300">Update the Playback Engine to see step metrics.</p>}
     {flow.steps && <div className="grid min-w-[500px] grid-cols-[repeat(auto-fit,minmax(490px,1fr))] items-start gap-4">
       <Channel flow={flow} channel="quick"/><Channel flow={flow} channel="deep"/>

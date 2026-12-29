@@ -100,6 +100,7 @@ export interface EnrichmentFlow {
   blocked?: number
   retryDue: number
   albums: { pending: number; completed: number; review: number }
+  geminiUsage?: { replies: number; priced: number; estimatedTokenUsd: number | null; applied: number; usdPerField: number | null; searchMode: string }
   batch: { queued: number; running: number; ready: number; failed?: number }
   jobs: Array<{ kind: 'deep' | 'quick' | 'research' | 'legacy'; provider: string; phase: 'leased' | 'due' | 'delayed' | 'evidence'; count: number }>
 }

@@ -886,3 +886,6 @@ Follow-up to #114. Both channels now expand providers into aligned field rows wi
 ### #114 — Qwen field research and attribution
 
 Separate song alignment from field decisions, resolve uncontested single-option film consensus without spending a Qwen permit, and allow Qwen to adjudicate across any corroborated option (including Apple candidates corroborated by allowlisted multi-domain SearXNG excerpts when Wikipedia lacks a parsed track table). Curate `cadence-searxng` engines to disable CAPTCHA-prone Google/DuckDuckGo scrapers, preserve Wikipedia `(year film)` / `(soundtrack)` disambiguation suffixes, and add 10s plus jitter, per-engine cooldowns and a 90-day SQLite cache. Recheck the Thayin ManiKodi, Mugamoodi, and homonym film cases after deployment.
+
+## #115 · Gemini Batch replies discarded without field evaluation
+Search-enabled responses lacked citations and album-wide gates suppressed independently supported corrections. Search now defaults off. The idle worker rechecks paid responses against saved evidence, preserves recovered fields for the matching revision and records the results. Validate on redeployment with search disabled and inspect Enrichment status → Live requests.

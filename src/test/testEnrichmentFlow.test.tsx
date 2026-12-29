@@ -9,6 +9,7 @@ test('queue drilldown keeps the last idle snapshot, resumes and stops polling on
   const flow = {
     steps:{quick:{apple_music:{passed:43,due:4},searxng:{passed:6}},deep:{gemini:{busy:25,due:7}}},
     albums:{pending:5,completed:20,review:3}, retryDue:12,
+    geminiUsage:{replies:20,priced:20,estimatedTokenUsd:1.2,applied:10,usdPerField:0.12,searchMode:"never"},
     batch:{queued:7,running:25,ready:2},
     evaluation:{active:1,due:0,batch:2,musicbrainzOnly:12,other:3},
     evidenceAlbums:4, waits:[{provider:'musicbrainz',albums:7,due:3,reason:'Circuit delay',next:2000000000}],
@@ -26,6 +27,8 @@ test('queue drilldown keeps the last idle snapshot, resumes and stops polling on
     expect(page.getByText('25')).toBeTruthy()
     expect(page.getAllByText('SearXNG')).toHaveLength(2)
     expect(page.getByText('7 queued for Gemini')).toBeTruthy()
+    expect(page.getByText('Google Search off')).toBeTruthy()
+    expect(page.getByText('$0.1200 per applied field')).toBeTruthy()
     expect(page.getByText('2 replies ready')).toBeTruthy()
     expect(page.getAllByRole('table')).toHaveLength(2)
     expect(page.getAllByText('MusicBrainz')).toHaveLength(1)

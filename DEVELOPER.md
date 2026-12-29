@@ -127,3 +127,11 @@ Active uses Apple Music and conditionally runs Wikipedia film lookup, SearXNG sp
 On the first eligible idle tick, acoustid_only_musicbrainz_v1 in enrichment_migration_checkpoints captures the previous job high-water mark and retires old retries in groups of 64. Each group rechecks idle state before commit. The migration preserves locked and completed albums, provider cooldowns, saved evidence and in-flight Batch requests. Do not re-enrich the library to trigger it.
 
 The enrichment.flow dashboard polls every 15 seconds while open and retains its last snapshot through playback. Live counts describe due jobs, leases, holds and batch requests. Recent provider outcomes in enrichment_steps retain the latest result per item and strategy for 24 hours. A pass signals returned data, not verified accuracy. Gemini counts returned requests submitted within the window. Search details require the updated Windows Recommendation Engine. Search runs inside film discovery and has no independent queue. No additional playback-time polling, filesystem scans or audio pipeline changes are required.
+
+### Gemini Batch recovery
+
+`CADENCE_GEMINI_SEARCH` defaults to `never`. Choose `auto` for Google Search fallback or `always` to explicitly enable search on every new batch item. Restart the Playback Engine to change it. Evidence-only requests still incur token charges. The idle worker retires queued searches when disabled and removes the emergency SQLite hold. Already submitted requests keep polling.
+
+The batch dispatcher processes up to four saved replies per idle tick before new submissions. It evaluates each batch item once, checks the source revision and locks, and records recovered overlays in `enrichment_recovery_history`. Existing overlays win over delayed responses. Two uniquely aligned titles can identify a film across editions. Track credits additionally require an exact normalized song, verified timing within five seconds and agreement with Wikipedia. Ambiguous versions stay unresolved. The field pass and the normal album matcher reuse the same stored response.
+
+Enrichment status → Live requests compares audited Gemini token estimates with recorded Gemini field writes across all tracking history. The ratio is unavailable for zero writes or incomplete pricing. Search fees, unprocessed replies and unrelated API activity are excluded.

@@ -1718,6 +1718,17 @@ pub fn load_local_album_from_folder_evidence(
     Ok(Some((local, folder_ev)))
 }
 
+// Keep verified paid evidence through automatic passes for this exact
+// revision. User edits and explicit rejections remain independent.
+fn recovered_field(db:&Connection, entity:&str, field:&str, revision:&(String,i64))->bool {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM enrichment_recovery_history h
+        JOIN enrichment_batches b ON b.id=h.batch_id
+        JOIN metadata_overlays m ON m.entity_id=h.entity_id AND m.field_name=h.field
+        WHERE h.entity_id=?1 AND h.field=?2 AND b.raw=?3 AND b.revision=?4
+        AND m.origin='auto' AND m.value_text=h.value)",
+        params![entity,field,revision.0,revision.1], |row|row.get(0)).unwrap_or(false)
+}
+
 pub(super) fn enrichment_evidence_revision(conn: &Connection, release_id: &str) -> rusqlite::Result<(String,i64)> {
     let sig = compute_release_raw_signature(conn,release_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let revision = conn.query_row("SELECT COALESCE(MAX(id),0) FROM metadata_user_actions WHERE (entity_type='release' AND entity_id=?1) OR (entity_type='track' AND entity_id IN (SELECT id FROM tracks WHERE release_id=?1))",[release_id],|r|r.get(0))?;
@@ -2116,7 +2127,8 @@ pub(super) async fn process_text_enrichment_album_inner(
     let mut batch_finished=false;
     let mut batch_failed=false;
     let mut cycle_model=String::new();
-    let eligible_for_batch=research_due.is_none() && can_use_grounding && !identity_conflict && super::grounded::should_lookup(&local,eval.outcome);
+    let eligible_for_batch=research_due.is_none() && can_use_grounding && !identity_conflict && super::grounded::should_lookup(&local,eval.outcome)
+        && super::grounded::batch::can_research(conn,&local,&gaps,&film_rows,&source_revision);
     if let Some(config) = gemini_data_dir.filter(|_| eligible_for_batch && gate.gemini_ready(research_deferred && deep_job.is_none())).and_then(super::grounded::config) {
         cycle_model=config.model.clone();
         let config_signature=config.signature();
@@ -2248,6 +2260,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     if let Some(ref prop) = eval.proposal {
         let conf = (1.0 - eval.effective_distance).clamp(0.0, 1.0);
         for field in &prop.auto_apply_release_fields {
+            if recovered_field(&tx,release_id,field,&source_revision){continue}
             if is_entity_or_field_user_locked(&tx, "release", release_id, field).unwrap_or(true) {
                 continue;
             }
@@ -2293,6 +2306,7 @@ pub(super) async fn process_text_enrichment_album_inner(
                 }
             }
             for field in &tr.auto_apply_fields {
+                if recovered_field(&tx,&tr.local_track_id,field,&source_revision){continue}
                 if is_entity_or_field_user_locked(&tx, "track", &tr.local_track_id, field).unwrap_or(true) {
                     continue;
                 }
@@ -2350,6 +2364,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     // in place just because an online provider returned NeedsReview or NoMatch.
     if route == "folder_evidence" && !local.album_locked && !identity_conflict {
         if !wrote_release_album
+            && !recovered_field(&tx,release_id,"album",&source_revision)
             && !is_placeholder_value(&local.title)
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
         {
@@ -2370,6 +2385,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             applied_any = true;
         }
         if !wrote_release_artist
+            && !recovered_field(&tx,release_id,"album_artist",&source_revision)
             && !is_placeholder_value(&local.artist)
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album_artist").unwrap_or(true)
         {
@@ -2395,6 +2411,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     // and merge inline (feat. ...) credits into missing/incomplete track_artist tags.
     if !local.album_locked && !identity_conflict {
         if !wrote_release_album
+            && !recovered_field(&tx,release_id,"album",&source_revision)
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
         {
             let cur_title: Option<String> = tx
@@ -2451,6 +2468,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             })
             .unwrap_or_default();
         for (tid, eff_title, eff_artist) in track_hygiene_rows {
+            if recovered_field(&tx,&tid,"track_artist",&source_revision){continue}
             if is_entity_or_field_user_locked(&tx, "track", &tid, "track_artist").unwrap_or(true) {
                 continue;
             }
@@ -3963,7 +3981,8 @@ pub async fn process_track_artist_resolution_with_acoustid(
                 .as_ref()
                 .filter(|s| !is_missing_track_artist(s))
             {
-                let still_unlocked = !is_entity_or_field_user_locked(&tx, "release", release_id, "*")
+                let still_unlocked = !recovered_field(&tx,track_id,"track_artist",&source_revision)
+                    && !is_entity_or_field_user_locked(&tx, "release", release_id, "*")
                     .unwrap_or(true)
                     && !is_entity_or_field_user_locked(&tx, "track", track_id, "track_artist")
                         .unwrap_or(true);
