@@ -1,6 +1,6 @@
 import { isMissingTrackArtist } from '../../core/taxonomyUtils'
-import { useState, type ReactNode } from 'react'
-import { Check, Disc, Image as ImageIcon, Loader2, Pencil, X } from 'lucide-react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Check, Copy, Disc, FolderOpen, Image as ImageIcon, Loader2, Pencil, X } from 'lucide-react'
 import { sources, type Choice, type Provider } from './albumChoices'
 import { CurateArtworkThumbnail } from './CurateArtworkThumbnail'
 
@@ -20,6 +20,21 @@ type Props = {
   onStopPlayback?: () => void
   recovery?: ReactNode
   formatSummary?: string
+  folderPath?: string
+}
+
+function splitFolderPathParts(folderPath: string): { prefixParts: string[]; leaf: string } {
+  const trimmed = folderPath.trim()
+  if (!trimmed) return { prefixParts: [], leaf: '' }
+  const isRootOnly = /^[A-Za-z]:[\\/]+$/.test(trimmed) || /^[\\/]+$/.test(trimmed)
+  if (isRootOnly) return { prefixParts: [], leaf: trimmed }
+  const normalized = trimmed.replace(/[\\/]+$/, '')
+  const segments = normalized.match(/[^\\/]+[\\/]+|[\\/]+|[^\\/]+/g)
+  if (!segments || segments.length <= 1) return { prefixParts: [], leaf: normalized }
+  return {
+    prefixParts: segments.slice(0, -1),
+    leaf: segments[segments.length - 1],
+  }
 }
 
 const providers = Object.keys(sources) as Provider[]
@@ -73,6 +88,7 @@ export function AlbumReview({
   onStopPlayback,
   recovery,
   formatSummary,
+  folderPath,
 }: Props) {
   const trackMeta = numbers.map((number, i) => {
     const titleIndex = 6 + i * 2
@@ -95,6 +111,32 @@ export function AlbumReview({
   const [activeSource, setActiveSource] = useState<'cadence' | Provider>('cadence')
   const [editing, setEditing] = useState(-1)
   const [manual, setManual] = useState('')
+  const [copiedPath, setCopiedPath] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    }
+  }, [])
+
+  const trimmedFolderPath = folderPath?.trim() || ''
+  const folderParts = trimmedFolderPath ? splitFolderPathParts(trimmedFolderPath) : null
+
+  const handleCopyFolderPath = () => {
+    if (!trimmedFolderPath) return
+    void navigator.clipboard?.writeText(trimmedFolderPath)
+    setCopiedPath(true)
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedPath(false)
+      copyTimerRef.current = null
+    }, 1500)
+  }
 
   const changed = new Set(rows.filter((r) => r.explicit && r.value !== r.original))
   const available = providers.filter((p) => p !== 'local' && rows.some((r) => r.options[p]))
@@ -386,6 +428,42 @@ export function AlbumReview({
           <p className="mt-1 text-xs font-mono tabular-nums text-zinc-400">
             {[numbers.length + ' tracks', formatSummary].filter(Boolean).join(' · ')}
           </p>
+          {folderParts && (
+            <div className="mt-4 rounded-lg border border-white/[0.09] bg-[#141518] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Folder</span>
+                </span>
+                <button
+                  type="button"
+                  className="album-review-icon-btn"
+                  aria-label={copiedPath ? 'Copied folder path' : 'Copy folder path'}
+                  title={copiedPath ? 'Copied' : 'Copy folder path'}
+                  onClick={handleCopyFolderPath}
+                >
+                  {copiedPath ? (
+                    <Check className="w-3.5 h-3.5 text-[#e6c257]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+              <p
+                className="mt-1.5 text-xs font-mono leading-relaxed break-words select-text"
+                title={trimmedFolderPath}
+                data-testid="album-review-folder-path"
+              >
+                {folderParts.prefixParts.map((part, idx) => (
+                  <span key={idx} className="text-zinc-400">
+                    {part}
+                    <wbr />
+                  </span>
+                ))}
+                <span className="text-zinc-100 font-medium">{folderParts.leaf}</span>
+              </p>
+            </div>
+          )}
         </aside>
 
         <div className="album-review-main min-w-0">

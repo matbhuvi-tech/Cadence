@@ -3,6 +3,7 @@ import { beforeEach, expect, test, vi } from 'vitest'
 import type { EnrichmentReviewPage, EngineEnrichmentAlbumSummary } from '../../core/coreProtocol'
 import { reviewFixture } from '../../test/enrichmentReviewFixture'
 import { UnifiedCurateCockpit } from './UnifiedCurateCockpit'
+import { saveUiCurateDraft } from '../../services/engineCurateBridge'
 import type { EngineEnrichmentAlbumDetail } from '../../core/coreProtocol'
 
 const { controller } = vi.hoisted(() => ({
@@ -774,4 +775,121 @@ test('album browsing does not read details while playback is busy', async () => 
   expect((screen.getByRole('button', { name: 'Search providers' }) as HTMLButtonElement).disabled).toBe(true)
   expect(controller.engineClient.getEnrichmentAlbumDetail).not.toHaveBeenCalled()
   expect(controller.engineClient.listEnrichmentReview).not.toHaveBeenCalled()
+})
+
+test('album review displays full root-level folder path and falls back to track filePath', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const fullFolder = 'E:\\Music\\Tamil\\Devendhran\\Uzhaithu Vazha Vendum'
+  const releasesWithFolder = releases.map((r) =>
+    r.id === 'r0' ? { ...r, folderPath: fullFolder } : r,
+  )
+  const rawWithFolder = raw.map((t) =>
+    t.releaseId === 'r0' ? { ...t, folderPath: fullFolder } : t,
+  )
+  const view1 = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={rawWithFolder}
+      releases={releasesWithFolder}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  const folderEl1 = await screen.findByTestId('album-review-folder-path')
+  expect(folderEl1.textContent).toBe(fullFolder)
+  expect(folderEl1.getAttribute('title')).toBe(fullFolder)
+  view1.unmount()
+
+  const derivedFolder = '/mnt/nas/Tamil/Devendhran/Uzhaithu Vazha Vendum'
+  const releasesWithoutFolder = releases.map((r) =>
+    r.id === 'r0' ? { ...r, folderPath: undefined } : r,
+  )
+  const rawWithFilePath = raw.map((t) =>
+    t.releaseId === 'r0'
+      ? { ...t, folderPath: undefined, filePath: `${derivedFolder}/01.wav` }
+      : t,
+  )
+  const view2 = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={rawWithFilePath}
+      releases={releasesWithoutFolder}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  const folderEl2 = await screen.findByTestId('album-review-folder-path')
+  expect(folderEl2.textContent).toBe(derivedFolder)
+  expect(folderEl2.getAttribute('title')).toBe(derivedFolder)
+  view2.unmount()
+})
+
+test('stale saved draft baseline does not block Apply button in album review', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const rawAlbumTracks = raw.filter((t) => t.releaseId === 'r0')
+  saveUiCurateDraft(
+    'r0',
+    {
+      version: 1,
+      baseline: 'stale-baseline-that-does-not-match',
+      staged: false,
+      fields: {
+        albumTitle: { selected: 'Updated Album Title', userOverridden: true, source: 'local_fallback', confidence: 1 },
+        albumArtist: { selected: 'Ensemble', source: 'local_fallback', confidence: 1 },
+        composer: { selected: 'Composer', source: 'local_fallback', confidence: 1 },
+        year: { selected: 2004, source: 'local_fallback', confidence: 1 },
+        coverArt: { selected: '', source: 'local_fallback', confidence: 1 },
+        genre: { selected: 'Soundtrack', source: 'local_fallback', confidence: 1 },
+      },
+      tracks: rawAlbumTracks.map((t) => ({
+        trackId: t.id,
+        matchedTitle: t.title,
+        matchedArtists: t.artistCredit || '',
+        source: 'local_fallback',
+        confidence: 1,
+      })),
+    },
+    'test',
+    'synthetic',
+  )
+  const detail = {
+    releaseId: 'r0',
+    status: 'needs_review',
+    rawTitle: 'Fixture 00',
+    rawArtist: 'Ensemble',
+    rawAlbumArtist: 'Ensemble',
+    rawYear: 2004,
+    rawComposer: 'Composer',
+    rawGenre: 'Soundtrack',
+    decisionRevision: 'rev-1',
+    sourceSignature: 'sig-1',
+    artworkTrace: [],
+    userActions: [],
+    overlays: [],
+    vetoes: [],
+    tracks: rawAlbumTracks.map((t) => ({ trackId: t.id, title: t.title, artist: t.artistCredit })),
+    proposal: null,
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+
+  const view = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={raw}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+
+  const applyBtn = (await screen.findByRole('button', { name: /Apply \d+ changes?/i })) as HTMLButtonElement
+  await waitFor(() => expect(applyBtn.disabled).toBe(false))
+  expect(screen.queryByText(/Resolve draft in Advanced/i)).toBeNull()
+  view.unmount()
 })

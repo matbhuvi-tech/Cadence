@@ -160,7 +160,6 @@ export interface AlbumWorkItem {
   coverArt: MetadataFieldState<string>
   genre: MetadataFieldState<string>
   tracks: CurateDraftTrack[]
-  draftBasedOn?: string
   heldTrackEdits?: CurateDraft['heldTrackEdits']
   proposal?: CurateDraft
   rawRelease?: Release
@@ -168,11 +167,27 @@ export interface AlbumWorkItem {
 }
 
 function captureAlbumDraft(album: AlbumWorkItem): CurateDraft {
-  const draft = captureCurateDraft(album)
-  return { ...draft, baseline: album.draftBasedOn ?? draft.baseline }
+  return captureCurateDraft(album)
 }
 
 const albumReviewFields = ['albumTitle', 'albumArtist', 'composer', 'year', 'coverArt', 'genre'] as const
+
+function resolveAlbumFolderPath(album: AlbumWorkItem): string | undefined {
+  const firstFile = album.rawTracks?.[0]?.filePath
+  const fromFile = firstFile && /[\\/]/.test(firstFile)
+    ? firstFile.replace(/[\\/][^\\/]+$/, '')
+    : undefined
+  const candidates = [
+    album.rawRelease?.folderPath,
+    album.rawTracks?.[0]?.folderPath,
+    fromFile,
+    album.folderName,
+  ]
+    .map((p) => p?.trim() || '')
+    .filter(Boolean)
+  const rooted = candidates.find((p) => /[\\/]/.test(p))
+  return rooted ?? candidates[0] ?? undefined
+}
 
 const priorityChipNames: Record<string, string> = { P0: 'Critical', P1: 'High', P2: 'Medium', P3: 'Low' }
 
@@ -607,7 +622,6 @@ function applyEnrichmentDetailToAlbumItem(
 
   return mergeDetailPreservingManualEdits({
     ...album,
-    draftBasedOn: undefined,
     rawRelease: anchoredRelease,
     rawTracks: anchoredTracks,
     albumTitle: {
@@ -1186,7 +1200,6 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             folderName: baseline.folderName,
             rawRelease: rel,
             rawTracks: albTracks,
-            draftBasedOn: undefined,
           })
         } else if (draft.staged && recentSelfMutationIdsRef.current.has(albumId)) {
           next.set(albumId, {
@@ -1194,14 +1207,10 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             folderName: baseline.folderName,
             rawRelease: rel,
             rawTracks: albTracks,
-            draftBasedOn: undefined,
           })
         } else if (draft.staged || draft.tracks.some(track => track.selectedOverrides?.length) ||
           Object.values(draft.fields).some(field => field.userOverridden)) {
-          next.set(albumId, {
-            ...restoreCurateDraft(baseline, migrateCurateDraft(draft, fresh)),
-            draftBasedOn: draft.baseline,
-          })
+          next.set(albumId, restoreCurateDraft(baseline, migrateCurateDraft(draft, fresh)))
         } else {
           const preserveSelfMutatedCover =
             recentSelfMutationIdsRef.current.has(albumId) &&
@@ -1285,16 +1294,13 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       )
       const restored = restoredDraft ? restoreCurateDraft(activeItem, restoredDraft) : activeItem
       const snapshot = restoredDraft
-        ? { ...captureCurateDraft(restored), baseline: restoredDraft.baseline }
+        ? captureCurateDraft(restored)
         : initial
       if (restoredDraft) {
         setAlbumItems(prev => {
           const current = prev.get(activeItemId)
           if (!current) return prev
-          return new Map(prev).set(activeItemId, {
-            ...restoreCurateDraft(current, restoredDraft),
-            draftBasedOn: initial.baseline === restoredDraft.baseline ? undefined : restoredDraft.baseline,
-          })
+          return new Map(prev).set(activeItemId, restoreCurateDraft(current, restoredDraft))
         })
       }
       loadedDrafts.current.set(activeItemId, {
@@ -1485,8 +1491,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       const next = new Map(prev)
       for (const id of verifiedAlbumIds) {
         const cur = next.get(id)
-        if (cur && (cur.draftBasedOn || cur.userOverridden)) {
-          next.set(id, { ...cur, draftBasedOn: undefined, userOverridden: false })
+        if (cur && cur.userOverridden) {
+          next.set(id, { ...cur, userOverridden: false })
           changed = true
         }
       }
@@ -1538,7 +1544,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     previousDraftItems.current = albumItems
     for (const id of loadedDrafts.current.keys()) {
       const album = albumItems.get(id)
-      if (!album || album === previous.get(id) || album.draftBasedOn) continue
+      if (!album || album === previous.get(id)) continue
       void saveAlbumDraft(album).then(draft => {
         const state = loadedDrafts.current.get(album.id)
         if (state?.saved && state.draft === draft && draft.revision &&
@@ -2182,7 +2188,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   // Stage Album: saves Selected Output directly into Cadence Engine Cache (live in Listen; files untouched),
   // keeps writable PCM albums queued for Commit All (N), and advances to the next album.
   const handleStage = useCallback(async () => {
-    if (!selectedAlbum || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || batchAbort.current) return
+    if (!selectedAlbum || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || batchAbort.current) return
     if (transportBusy) {
       showToast(
         isPlaying
@@ -2261,7 +2267,6 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       const next = new Map(prev)
       next.set(selectedAlbum.id, {
         ...anchoredAlbum,
-        draftBasedOn: undefined,
         userOverridden: !isDsdOnly && !isEngineReadOnly,
       })
       return next
@@ -2377,7 +2382,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       const next = new Map(previous)
       for (const id of queued) {
         const album = next.get(id)
-        if (album) next.set(id, { ...album, draftBasedOn: undefined, userOverridden: false })
+        if (album) next.set(id, { ...album, userOverridden: false })
       }
       return next
     })
@@ -2386,7 +2391,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   // Commit Album: ensures Selected Output (including cover art) is synced into Cadence Cache,
   // then diffs staged metadata against the true raw embedded file tags and writes to disk.
   const handleCommitAlbum = async () => {
-    if (!selectedAlbum || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || batchAbort.current) return
+    if (!selectedAlbum || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || batchAbort.current) return
     if (transportBusy) {
       showToast(
         isPlaying
@@ -3167,13 +3172,11 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                           ? 'Save after playback and cooldown'
                           : !engineClient
                             ? 'Connect a playback engine'
-                            : selectedAlbum.draftBasedOn
-                              ? 'Resolve draft in Advanced'
-                              : stagingAlbumId || queuingAlbumId || isBatchCommitting
-                                ? 'Saving…'
-                                : selectedCommitReconciled
-                                  ? 'Already saved'
-                                  : ''
+                            : stagingAlbumId || queuingAlbumId || isBatchCommitting
+                              ? 'Saving…'
+                              : selectedCommitReconciled
+                                ? 'Already saved'
+                                : ''
                       }
                       onStopPlayback={
                         engine?.isCoreActive &&
@@ -3202,6 +3205,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                         const spec = t0.sampleRateStr || (t0.bitDepth && t0.sampleRate ? `${t0.bitDepth}-bit / ${t0.sampleRate / 1000} kHz` : '')
                         return [fmt, spec].filter(Boolean).join(' ') || undefined
                       })()}
+                      folderPath={resolveAlbumFolderPath(selectedAlbum)}
                       assist={
                         <form className="space-y-3" onSubmit={submitProviderSearch}>
                           <div>
@@ -4122,7 +4126,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 )}
                 <button
                   onClick={handleStage}
-                  disabled={Boolean(transportBusy || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
+                  disabled={Boolean(transportBusy || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
                   data-testid="btn-stage-next"
                   className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-white font-medium text-xs border border-white/20 transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                   title={
@@ -4140,7 +4144,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 {/* Commit staged/selected metadata directly to audio files */}
                 <button
                   onClick={handleCommitAlbum}
-                  disabled={Boolean(transportBusy || isEngineReadOnly || isSelectedAlbumDsdOnly || selectedAlbum.draftBasedOn || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || isBatchCommitting)}
+                  disabled={Boolean(transportBusy || isEngineReadOnly || isSelectedAlbumDsdOnly || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || isBatchCommitting)}
                   data-testid="btn-commit-album"
                   className="px-4 py-1.5 rounded-lg bg-[#D4AF37] hover:bg-[#c29e2f] text-black font-semibold text-xs transition-colors cursor-pointer shadow-md flex items-center gap-1.5 disabled:opacity-50"
                   title={
@@ -4190,20 +4194,6 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
               <p role="status" className="px-4 text-xs text-amber-200">
                 Some track edits are held for review because their original tracks are absent from this album.
               </p>
-            )}
-            {selectedAlbum.draftBasedOn && (
-              <div role="alert" className="px-4 py-3 text-xs bg-amber-500/10 text-amber-200">
-                Local metadata changed since this draft was saved. Review the Local and Selected columns before staging or committing.
-                <button
-                  className="ml-3 underline"
-                  onClick={() => setAlbumItems(prev => {
-                    const album = prev.get(selectedAlbum.id)
-                    return album ? new Map(prev).set(album.id, { ...album, draftBasedOn: undefined }) : prev
-                  })}
-                >
-                  Keep Selected Output against current tags
-                </button>
-              </div>
             )}
             {draftSaveError === selectedAlbum.id && (
               <div role="alert" className="px-4 py-3 text-xs bg-red-500/10 text-red-200">

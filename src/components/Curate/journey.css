@@ -161,6 +161,12 @@
   opacity: 0.5;
   cursor: not-allowed;
 }
+.journey button.album-review-icon-btn {
+  padding: 4px;
+  border-radius: 6px;
+  line-height: 0;
+  color: #a1a1aa;
+}
 .journey :focus-visible {
   outline: 2px solid #e6c257;
   outline-offset: 2px;
