@@ -34,6 +34,7 @@ Cadence Engines are configured via command-line flags and `CADENCE_*` environmen
 | `CADENCE_UPNP_DESC_URL` | Auto-discovered via SSDP | Explicit UPnP `MediaRenderer` device description XML URL override (useful when VLANs or router IGMP settings block multicast SSDP; legacy alias `CADENCE_RS130_DESC_URL` is still accepted). |
 | `CADENCE_SSDP_INTERFACE_IP` | `CADENCE_ADVERTISED_IP` | Outbound local IPv4 interface bound via `IP_MULTICAST_IF` for SSDP `M-SEARCH` on multi-NIC Linux hosts. |
 | `CADENCE_DISABLE_ENRICHMENT` | Unset (`enabled`) | Set to `1` to disable the background enrichment worker. |
+| `CADENCE_GEMINI_SEARCH` | `never` | Controls Google Search for Gemini Batch. Opting into `auto` or `always` can incur extra charges. [How enrichment uses providers](./album-enrichment#privacy-and-cost) |
 | `CADENCE_DISABLE_ENRICHMENT_EXTERNAL` | Unset (`enabled`) | Set to `1` to keep enrichment strictly offline without external artwork lookups. |
 
 ### Linux Headless / Container Variables (`cadence-headless --dragonfish`)

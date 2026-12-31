@@ -46,7 +46,7 @@ Published installers do **not** require Node.js, Rust, or a developer environmen
 - **Engine-first control:** The engine owns the catalog, scanning, queue, artwork, metadata commits, and audio delivery. Desktop and Mobile Remote control it locally or over your LAN.
 - **A library beyond artist and album:** Browse musical relationships including composers, lyricists, vocalists, soundtracks, release years, and languages.
 - **Reviewable curation:** Inspect proposed metadata and artwork changes before approving writes to your files. File-writing work yields to playback.
-- **Local ownership:** Music files and the catalog stay on your hardware. Online metadata enrichment is optional and user initiated.
+- **Local ownership:** Music files and the catalog stay on your hardware. [Album enrichment](website/docs/docs/usage/album-enrichment.md) can look up metadata online while playback is idle. You can pause it and review changes in Curate.
 
 ## Development
 

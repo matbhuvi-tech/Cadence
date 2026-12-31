@@ -70,6 +70,8 @@ Use a UPnP/DLNA network streamer (e.g. WiiM, Eversolo, HiFi Rose, BubbleUPnP) on
 
 ## 4. Curate Metadata Safely When Idle *(Windows Desktop)*
 
+See [Album enrichment](./album-enrichment) to check what Cadence has already applied, follow unresolved credits and manage optional online research.
+
 When playback is stopped (and the 30-second storage cooldown has elapsed), open the **Curate** tab in **Cadence Desktop** to inspect musical credits (Composers, Lyricists, Vocalists, Soundtrack Provenance), preview federated metadata candidates, and review diffs before writing tags to disk.
 
 ::: warning Playback Storage Silence

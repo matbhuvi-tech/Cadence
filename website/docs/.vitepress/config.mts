@@ -62,6 +62,7 @@ export default defineConfig({
           collapsed: false,
           items: [
             { text: 'First Steps & Pairing', link: '/docs/usage/getting-started' },
+            { text: 'Album Enrichment', link: '/docs/usage/album-enrichment' },
             { text: 'Configuration & CLI Reference', link: '/docs/usage/configuration' },
             { text: 'UPnP Renderer Pacing', link: '/docs/usage/renderer-pacing' },
             { text: 'Recommendation Engine', link: '/docs/usage/recommendation-engine' },
