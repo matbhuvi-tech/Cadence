@@ -378,6 +378,24 @@ pub(super) fn save(
     {
         return Err("Revision or source signature conflict".into());
     }
+    // A provider's combined recording must not replace distinct local movements.
+    let mut targets = std::collections::HashMap::new();
+    for c in changes {
+        if c["operation"] != "set" || c["field"] != "track_title" || c["selectionSource"] == "manual" {
+            continue;
+        }
+        if let (Some(tid), Some(value)) = (c["trackId"].as_str(), c["value"].as_str()) {
+            let id = track_db_ids.get(tid).map(String::as_str).unwrap_or(tid);
+            let original: String = tx.query_row(
+                "SELECT lower(trim(coalesce(nullif(title,''), file_name))) FROM tracks WHERE id=?1 AND release_id=?2",
+                params![id, rid], |r| r.get(0),
+            ).map_err(|e| e.to_string())?;
+            let key = value.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            if targets.insert(key, original.clone()).is_some_and(|prior| prior != original) {
+                return Err("Multiple distinct tracks would receive one title. Review the individual recordings.".into());
+            }
+        }
+    }
     let ev_sig = current_evidence_signature(&before);
     let mut touched_tracks = false;
     let mut touched_all_tracks = false;
@@ -423,6 +441,15 @@ pub(super) fn save(
                 .or_else(|| read_raw_field_value(&tx, rid, kind, &id, field))
         };
 
+        let selection_provider = match c["selectionSource"].as_str() {
+                Some("apple") => "user_apple_music",
+                Some("musicbrainz") => "user_musicbrainz",
+                Some("wikimedia") => "user_wikimedia",
+                Some("ai") => "user_ai",
+                Some("local") => "user_local",
+                Some("manual") => "user_manual",
+                _ => "user_selection",
+            };
         match op {
             "set" => {
                 let value = c
@@ -432,11 +459,11 @@ pub(super) fn save(
                     .ok_or("Invalid value")?;
                 tx.execute(
                     "INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked,source_signature)
-                     VALUES(?1,?2,?3,?4,'user','user_manual',1,?5)
+                     VALUES(?1,?2,?3,?4,'user',?6,1,?5)
                      ON CONFLICT(entity_type,entity_id,field_name) DO UPDATE SET
                         value_text=excluded.value_text,
                         origin='user',
-                        provider='user_manual',
+                        provider=excluded.provider,
                         confidence=NULL,
                         distance=NULL,
                         locked=1,
@@ -444,7 +471,7 @@ pub(super) fn save(
                         credit_provenance=NULL,
                         structured_credits_json=NULL,
                         updated_at=CURRENT_TIMESTAMP",
-                    params![kind, id, field, value, raw_sig],
+                    params![kind, id, field, value, raw_sig, selection_provider],
                 )
                 .map_err(|e| e.to_string())?;
                 tx.execute(
@@ -458,11 +485,11 @@ pub(super) fn save(
             "clear" => {
                 tx.execute(
                     "INSERT INTO metadata_overlays(entity_type,entity_id,field_name,value_text,origin,provider,locked,source_signature)
-                     VALUES(?1,?2,?3,'','user','user_manual',1,?4)
+                     VALUES(?1,?2,?3,'','user',?5,1,?4)
                      ON CONFLICT(entity_type,entity_id,field_name) DO UPDATE SET
                         value_text='',
                         origin='user',
-                        provider='user_manual',
+                        provider=excluded.provider,
                         confidence=NULL,
                         distance=NULL,
                         locked=1,
@@ -470,7 +497,7 @@ pub(super) fn save(
                         credit_provenance=NULL,
                         structured_credits_json=NULL,
                         updated_at=CURRENT_TIMESTAMP",
-                    params![kind, id, field, raw_sig],
+                    params![kind, id, field, raw_sig, selection_provider],
                 )
                 .map_err(|e| e.to_string())?;
                 record_user_action(&tx, kind, &id, field, "clear", prev_val.as_deref(), Some(""), "user")

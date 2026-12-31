@@ -18,10 +18,10 @@ type Proposal = {
 }
 
 type FieldSelection = Pick<MetadataFieldState<string | number | undefined>,
-  'selected' | 'userOverridden' | 'source' | 'confidence' | 'requiresHumanReview'>
+  'selectionSource' | 'selected' | 'userOverridden' | 'source' | 'confidence' | 'requiresHumanReview'>
 type TrackSelection = Pick<CurateDraftTrack, CurateTrackField |
   'trackId' | 'source' | 'confidence' | 'requiresHumanReview' | 'selectedOverrides' | 'userOverridden' |
-  'provenanceSource' | 'providerDecisions'>
+  'selectionSources' | 'provenanceSource' | 'providerDecisions'>
 
 export interface CurateDraft {
   version: 1
@@ -35,8 +35,8 @@ export interface CurateDraft {
 }
 
 function selection(field: FieldSelection): FieldSelection {
-  const { selected, userOverridden, source, confidence, requiresHumanReview } = field
-  return { selected, userOverridden, source, confidence, requiresHumanReview }
+  const { selected, userOverridden, selectionSource, source, confidence, requiresHumanReview } = field
+  return { selected, userOverridden, selectionSource, source, confidence, requiresHumanReview }
 }
 
 export function captureCurateDraft(album: Proposal): CurateDraft {
@@ -53,9 +53,9 @@ export function captureCurateDraft(album: Proposal): CurateDraft {
     fields: Object.fromEntries(albumFields.map(key => [key, selection(album[key])])) as CurateDraft['fields'],
     tracks: album.tracks.map(t => {
       const { trackId, matchedTitle, matchedArtists, originalAlbum, originalYear, provenanceSource,
-        source, confidence, requiresHumanReview, selectedOverrides, userOverridden, providerDecisions } = t
+        source, confidence, requiresHumanReview, selectedOverrides, userOverridden, selectionSources, providerDecisions } = t
       return { trackId, matchedTitle, matchedArtists, originalAlbum, originalYear, provenanceSource,
-        source, confidence, requiresHumanReview, selectedOverrides, userOverridden, providerDecisions }
+        source, confidence, requiresHumanReview, selectedOverrides, userOverridden, selectionSources, providerDecisions }
     }),
   }
 }
@@ -108,6 +108,7 @@ export function migrateCurateDraft(draft: CurateDraft, baseline: CurateDraft): C
     return {
       ...track,
       ...Object.fromEntries(overrides.map(key => [key, saved[key]])),
+      selectionSources: saved.selectionSources,
       selectedOverrides: overrides.length ? overrides : undefined,
       provenanceSource: overrides.includes('originalAlbum') ? saved.provenanceSource : track.provenanceSource,
       providerDecisions: saved.providerDecisions?.map(decision => decision.status === 'needs_review' ? decision : {
@@ -137,6 +138,7 @@ export function mergeCurateProposal<T extends Proposal>(current: T, fresh: T): T
     return {
       ...track,
       ...overrides,
+      selectionSources: previous.selectionSources,
       selectedOverrides: previous.selectedOverrides,
       userOverridden: previous.userOverridden,
       source: previous.source,

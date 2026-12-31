@@ -624,7 +624,9 @@ export interface NavigationAnchor {
 
 export type CurateTier = 'tier1' | 'tier2'
 
+export type CurateSelectionSource = 'apple' | 'musicbrainz' | 'wikimedia' | 'ai' | 'manual' | 'local'
 export interface MetadataFieldState<T = string | number> {
+  selectionSource?: CurateSelectionSource
   local?: T
   apple?: T
   musicbrainz?: T
@@ -637,6 +639,7 @@ export interface MetadataFieldState<T = string | number> {
 }
 
 export interface TrackCandidateState {
+  selectionSources?: Partial<Record<'title' | 'artists', CurateSelectionSource>>
   trackId: string
   trackNumber: number
   localTitle: string

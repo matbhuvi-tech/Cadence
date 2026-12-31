@@ -951,6 +951,7 @@ export interface EngineEnrichmentAlbumDetail {
 }
 
 export interface EnrichmentDecisionChange {
+  selectionSource?: import('./types').CurateSelectionSource
   trackId?: string
   field: string
   operation: 'set' | 'clear' | 'reject' | 'protect' | 'unlock' | 'restore' | 'undo'

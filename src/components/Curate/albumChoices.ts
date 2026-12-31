@@ -29,6 +29,7 @@ export type Choice = {
   explicit: boolean
   manual?: boolean
   citation?: string
+  heldProvider?: Provider
 }
 type Archive = {
   albumId: string
@@ -133,7 +134,7 @@ export function albumChoices(
         original: trackValues.get(id + '/' + (title ? 'track_title' : 'track_artist')) ?? original,
         value: (title ? t.matchedTitle : t.matchedArtists) ?? original,
         explicit,
-        manual: Boolean(explicit && t.source === 'manual_override'),
+        manual: Boolean(explicit && (t.selectionSources?.[key] ? t.selectionSources[key] === 'manual' : t.source === 'manual_override')),
         citation: title ? undefined : wiki?.sourceUrl,
         options: {
           local: original,
@@ -150,6 +151,32 @@ export function albumChoices(
           wikimedia: title ? '' : clean(wiki?.artist),
         },
       })
+    }
+  }
+  // Never offer the parent recording as a replacement for multiple movements.
+  for (const provider of ['apple', 'musicbrainz', 'ai'] as const) {
+    const groups = new Map<string, Choice[]>()
+    for (const row of choices) {
+      const name = row.options[provider]?.trim().toLowerCase().replace(/\s+/g, ' ')
+      if (row.key !== 'title' || !name) continue
+      const group = groups.get(name) ?? []
+      group.push(row)
+      groups.set(name, group)
+    }
+    const held = new Set<string>()
+    for (const track of album.tracks) {
+      if (track.durationDeltaSec != null && Math.abs(track.durationDeltaSec) > 15 &&
+          track.providerDecisions?.some(d => d.mapping?.provider === provider)) held.add(track.trackId)
+    }
+    for (const group of groups.values()) {
+      if (new Set(group.map(r => r.original.trim().toLowerCase())).size < 2) continue
+      for (const row of group) if (row.trackId) held.add(row.trackId)
+    }
+    for (const row of choices) {
+      if (row.trackId && held.has(row.trackId)) {
+        delete row.options[provider]
+        row.heldProvider = provider
+      }
     }
   }
   return choices
@@ -194,6 +221,7 @@ export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider |
                 ? Number(v)
                 : undefined
               : (v ?? ''),
+          selectionSource: provider === 'cadence' ? undefined : provider,
           userOverridden: !isRevertToOriginal,
           requiresHumanReview: false,
           source,
@@ -204,7 +232,13 @@ export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider |
   if (edits.size)
     next.tracks = album.tracks.map((t) => {
       const edit = edits.get(t.trackId)
-      return edit ? applyCurateTrackSelection(t, { ...edit, source }) : t
+      if (!edit) return t
+      const selected = applyCurateTrackSelection(t, { ...edit, source })
+      const selectionSources = { ...t.selectionSources }
+      for (const key of ['title', 'artists'] as const) {
+        if (edit[key] !== undefined) selectionSources[key] = provider === 'cadence' ? undefined : provider
+      }
+      return { ...selected, selectionSources }
     })
   return next
 }

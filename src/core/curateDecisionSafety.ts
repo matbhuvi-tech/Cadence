@@ -64,8 +64,8 @@ export function buildSparseDecisionChanges(
     if (nextVal === effectiveBaseline) return
     changes.push(
       nextVal
-        ? { field: fieldName, operation: 'set', value: nextVal }
-        : { field: fieldName, operation: 'clear' },
+        ? { field: fieldName, operation: 'set', value: nextVal, selectionSource: field.selectionSource }
+        : { field: fieldName, operation: 'clear', selectionSource: field.selectionSource },
     )
   }
 
@@ -97,8 +97,8 @@ export function buildSparseDecisionChanges(
       if (nextVal === effBase) return
       changes.push(
         nextVal
-          ? { trackId: trk.trackId, field: fieldName, operation: 'set', value: nextVal }
-          : { trackId: trk.trackId, field: fieldName, operation: 'clear' },
+          ? { trackId: trk.trackId, field: fieldName, operation: 'set', value: nextVal, selectionSource: trk.selectionSources?.[alias] }
+          : { trackId: trk.trackId, field: fieldName, operation: 'clear', selectionSource: trk.selectionSources?.[alias] },
       )
     }
 
@@ -126,6 +126,7 @@ export function makeDecisionIdempotencyKey(
       f: c.field,
       o: c.operation,
       v: c.value ?? '',
+      source: c.selectionSource,
     })),
   })
   // FNV-1a 32-bit x 2 for compact, deterministic, collision-resistant key.

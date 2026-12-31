@@ -1,5 +1,9 @@
 # Issue Log
 
+## #117 Curate split recording protection
+
+Selecting a provider could assign one combined recording to several local movements. The save endpoint previously labelled every selection as manual. Album review now holds overlapping provider rows, checks the preview against the sparse request and records the selection source. The Playback Engine rejects bulk title collapse transactionally. Test six distinct movements with one shared provider title and verify only the selected album correction is saved.
+
 ## #104 SearXNG status after upgrades
 
 The Windows launcher dropped add-on settings on bootstrap. Preserve unknown keys and detect the Cadence Docker container independently of health. Verify restart, stopped container and explicit disablement.

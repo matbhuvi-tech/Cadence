@@ -487,7 +487,7 @@ test('album journey finds a song and stages only the connected Wikimedia credit'
   fireEvent.click(screen.getByRole('button', { name: 'Apply 1 change' }))
   await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
   expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
-    { trackId: 'r0-7', field: 'track_artist', operation: 'set', value: 'Guest singer' },
+    { trackId: 'r0-7', field: 'track_artist', operation: 'set', value: 'Guest singer', selectionSource: 'wikimedia' },
   ])
   await screen.findByText(/Fixture 00 saved in Cadence/)
   expect(controller.engineClient.approveCurateDraft).not.toHaveBeenCalled()
@@ -892,4 +892,30 @@ test('stale saved draft baseline does not block Apply button in album review', a
   await waitFor(() => expect(applyBtn.disabled).toBe(false))
   expect(screen.queryByText(/Resolve draft in Advanced/i)).toBeNull()
   view.unmount()
+})
+
+test('Apple Music then Apply preserves six split movements and saves only previewed album changes', async () => {
+  const { releases, raw } = reviewFixture()
+  const tracks = raw.slice(0, 6).map((t, i) => ({ ...t, title: 'Alli Arjuna Movement ' + (i + 1), artistCredit: 'Unknown Artist' }))
+  const detail = {
+    releaseId: 'r0', status: 'needs_review', rawTitle: 'Fixture 00', rawArtist: 'Ensemble',
+    decisionRevision: '1', sourceSignature: 'sig', artworkTrace: [], userActions: [], overlays: [], vetoes: [],
+    tracks: tracks.map(t => ({ trackId: t.id, title: t.title, artist: t.artistCredit })),
+    proposal: {
+      provider: 'apple_music', album: 'Deluxe',
+      tracks: tracks.map(t => ({ localTrackId: t.id, candidateTitle: 'Alli Arjuna', candidateArtist: 'Combined cast' })),
+    },
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue({ ...detail, lastDecisionId: 'new' })
+  render(<UnifiedCurateCockpit albumFirst initialSelectedAlbumId="r0" tracks={tracks} rawTracks={tracks}
+    releases={releases} showToast={vi.fn()} onBackToLibrary={vi.fn()} />)
+  fireEvent.click(await screen.findByRole('button', { name: /Apple Music \d+\// }))
+  expect(screen.getByText(/Shared recording or duration conflict/)).toBeTruthy()
+  for (const track of tracks) expect(screen.getByText(track.title)).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Apply 1 change' }))
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
+  expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
+    { field: 'album', value: 'Deluxe', operation: 'set', selectionSource: 'apple' },
+  ])
 })

@@ -8,6 +8,8 @@ In Cadence Desktop, open **Engine Storage & Library Folders → Album Enrichment
 
 Suppose you kept five songs from a film whose soundtrack lists seven. Cadence can identify the film and verify the five recordings without requiring the two missing songs. If one title appears twice with different singers, you may still need to listen to your copy to identify the version.
 
+If a provider lists several movements as one recording, Curate can exclude the shared title and credits from the provider selection. You can still apply album details. Open **All tracks** to review the individual movements and enter any credits you can verify.
+
 ### Active Channel
 
 Cadence compares local tags, folder names and tracks with Apple Music candidates and Wikipedia soundtrack credits. When a film name is unclear, it can search using pairs of distinctive song titles. Optional SearXNG and Qwen can help find alternate spellings and align credits. Steps run as needed. A successful match can skip later lookups.

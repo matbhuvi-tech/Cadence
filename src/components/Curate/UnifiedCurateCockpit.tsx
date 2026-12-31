@@ -546,6 +546,7 @@ function anchorRawReleaseAndTracks(
     return { release: rawRelease, tracks: rawTracks }
   }
   const detailTracksById = new Map(detail.tracks.map((t) => [t.trackId, t]))
+
   const anchoredArtist = detail.rawAlbumArtist ?? detail.rawArtist ?? ''
   const release: Release | undefined = rawRelease
     ? {
@@ -598,6 +599,17 @@ function applyEnrichmentDetailToAlbumItem(
     }
   }
   const detailTracksById = new Map(detail.tracks.map((t) => [t.trackId, t]))
+  // A staged legacy provider draft may outlive a catalogue restore. Never replay
+  // the collapsed recording over distinct raw movements after the locks are gone.
+  const stagedTitles = new Map<string, Set<string>>()
+  for (const t of album.tracks) {
+    if (!t.matchedTitle || t.source !== 'single_provider_match' || t.selectionSources?.title === 'manual') continue
+    const original = detailTracksById.get(t.trackId)?.title
+    if (!original) continue
+    const titles = stagedTitles.get(t.matchedTitle) ?? new Set<string>()
+    titles.add(original)
+    stagedTitles.set(t.matchedTitle, titles)
+  }
   const rawAlbumArtist = detail.rawAlbumArtist ?? detail.rawArtist ?? ''
   const rawYear = detail.rawYear ?? undefined
   const rawComposer = detail.rawComposer ?? ''
@@ -668,6 +680,13 @@ function applyEnrichmentDetailToAlbumItem(
       const tOv = trackOverlays.get(t.trackId)
       const localTitle = dt?.title ?? t.localTitle
       const localArtists = dt?.artist ?? t.localArtists
+      if (t.matchedTitle && t.source === 'single_provider_match' &&
+          (stagedTitles.get(t.matchedTitle)?.size ?? 0) > 1 && !tOv && dt &&
+          !t.selectionSources?.title && !t.selectionSources?.artists) {
+        return { ...t, localTitle, localArtists, matchedTitle: localTitle, matchedArtists: localArtists,
+          selectedOverrides: t.selectedOverrides?.filter(key => key !== 'matchedTitle' && key !== 'matchedArtists'),
+          userOverridden: false, requiresHumanReview: true }
+      }
       const overrides = new Set(t.selectedOverrides ?? [])
       const keepAll = Boolean(t.userOverridden && overrides.size === 0)
       const keepTitle = keepAll || overrides.has('matchedTitle')
@@ -1381,8 +1400,12 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     }
   }, [selectedAlbum?.id, selectedAlbum?.decisionRevision, selectedAlbum?.sourceSignature, cachedEnrichmentDetail])
   const cachedProposal = useMemo(
-    () => (selectedAlbum ? extractCachedEnrichmentProposal(selectedAlbum.id, cachedEnrichmentDetail) : null),
-    [selectedAlbum?.id, cachedEnrichmentDetail],
+    // Don't offer a provider selection before the display and save baseline agree.
+    () => selectedAlbum && cachedEnrichmentDetail &&
+      selectedAlbum.decisionRevision === cachedEnrichmentDetail.decisionRevision &&
+      selectedAlbum.sourceSignature === cachedEnrichmentDetail.sourceSignature
+        ? extractCachedEnrichmentProposal(selectedAlbum.id, cachedEnrichmentDetail) : null,
+    [selectedAlbum?.id, selectedAlbum?.decisionRevision, selectedAlbum?.sourceSignature, cachedEnrichmentDetail],
   )
   const reviewScope=useMemo(()=>{
     const scope=new Map<string,Set<string>>()
@@ -2187,7 +2210,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
   // Stage Album: saves Selected Output directly into Cadence Engine Cache (live in Listen; files untouched),
   // keeps writable PCM albums queued for Commit All (N), and advances to the next album.
-  const handleStage = useCallback(async () => {
+  const handleStage = useCallback(async (preview?: ReturnType<typeof albumChoices>) => {
     if (!selectedAlbum || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || batchAbort.current) return
     if (transportBusy) {
       showToast(
@@ -2211,6 +2234,15 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           }
         }
         const overlayPayload = buildSaveOverlayPayload(selectedAlbum)
+        if (preview) {
+          const fields: Record<string, string> = { albumTitle: 'album', albumArtist: 'album_artist', title: 'track_title', artists: 'track_artist' }
+          const displayed = preview.filter(row => row.explicit && row.key !== 'coverArt' && row.value.trim() !== row.original.trim())
+          const patch = buildSparseDecisionChanges(selectedAlbum, activeDetail?.overlays)
+          if (patch.length !== displayed.length || patch.some(change => !displayed.some(row =>
+            row.trackId === change.trackId && (fields[row.key] ?? row.key) === change.field &&
+            row.value.trim() === (change.value ?? '')
+          ))) throw new Error('The saved fields differ from the preview. Reopen the album and review the changes.')
+        }
         const { detail: savedDetail, artworkSaved } = await saveCurateSelection(
           engineClient, selectedAlbum, activeDetail,
           selectedAlbum.coverArt.userOverridden ? overlayPayload.coverArtUrl : undefined,
@@ -3196,7 +3228,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                             }
                           : undefined
                       }
-                      save={() => void handleStage()}
+                      save={(preview) => void handleStage(preview)}
                       fetching={isSteeringLoading}
                       formatSummary={(() => {
                         const t0 = selectedAlbum.rawTracks[0]
@@ -4125,7 +4157,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                   </button>
                 )}
                 <button
-                  onClick={handleStage}
+                  onClick={() => void handleStage()}
                   disabled={Boolean(transportBusy || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
                   data-testid="btn-stage-next"
                   className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-white font-medium text-xs border border-white/20 transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"

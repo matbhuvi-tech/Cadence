@@ -11,7 +11,7 @@ type Props = {
   assist: ReactNode
   history: () => void
   apply: (rows: Choice[], provider: Provider | 'cadence' | 'manual', manual?: string) => void
-  save: () => void
+  save: (preview: Choice[]) => void
   blocked: string
   busy: boolean
   fetching: boolean
@@ -511,6 +511,9 @@ export function AlbumReview({
                     Cadence {cadencePopulatedCount}/{rows.length}
                   </button>
                 )}
+                {rows.some(row => row.heldProvider) && (
+                  <span role="status">Shared recording or duration conflict. Affected titles and credits were excluded.</span>
+                )}
                 {available.map((p) => {
                   const count = rows.filter((r) => r.options[p]).length
                   return (
@@ -752,7 +755,7 @@ export function AlbumReview({
                 type="button"
                 className="primary"
                 disabled={fetching || !changed.size || !!blocked}
-                onClick={save}
+                onClick={() => save(rows)}
               >
                 {applyLabel}
               </button>

@@ -5167,10 +5167,18 @@ fn sparse_decision_preserves_siblings_replays_and_rejects_stale_sources() {
     let before = detail(&db);
     assert!(before["decisionRevision"].is_string(), "{before}");
     assert!(before["sourceSignature"].is_string(), "{before}");
-    let correction = save(&before, "title-02", json!([{"trackId":"public-02","field":"track_title","operation":"set","value":"Verified title"}]));
+    let collapse = save(&before, "split", json!([
+        {"trackId":"t01","field":"track_title","operation":"set","value":"Alli Arjuna"},
+        {"trackId":"public-02","field":"track_title","operation":"set","value":"Alli Arjuna"}
+    ]));
+    let denied = request(&db, "enrichment.decisions.save", &collapse);
+    assert!(denied.to_string().contains("Multiple distinct tracks"), "{denied}");
+    assert_eq!(detail(&db)["decisionRevision"], before["decisionRevision"]);
+    let correction = save(&before, "title-02", json!([{"trackId":"public-02","field":"track_title","operation":"set","value":"Verified title","selectionSource":"apple"}]));
     let start = Instant::now();
     let response = request(&db, "enrichment.decisions.save", &correction);
     assert_eq!(response["ok"], true, "{response}");
+    assert!(response["data"]["overlays"].as_array().unwrap().iter().any(|o| o["provider"] == "user_apple_music"));
     eprintln!("Synthetic scoped decision save: {:?}", start.elapsed());
     let after = detail(&db);
     assert_ne!(before["decisionRevision"], after["decisionRevision"]);
