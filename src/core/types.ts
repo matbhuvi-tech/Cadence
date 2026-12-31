@@ -624,7 +624,7 @@ export interface NavigationAnchor {
 
 export type CurateTier = 'tier1' | 'tier2'
 
-export type CurateSelectionSource = 'apple' | 'musicbrainz' | 'wikimedia' | 'ai' | 'manual' | 'local'
+export type CurateSelectionSource = 'filename' | 'apple' | 'musicbrainz' | 'wikimedia' | 'ai' | 'manual' | 'local'
 export interface MetadataFieldState<T = string | number> {
   selectionSource?: CurateSelectionSource
   local?: T

@@ -1,5 +1,9 @@
 # Issue Log
 
+## #119 Split soundtrack folders and filename title preview
+
+Reconcile compatible folder-derived and embedded release titles at the end of an idle scan. Preserve a locked release and never merge two locked groups. Curate can preview filenames without extensions and save only the selected title fields.
+
 ## #117 Curate split recording protection
 
 Selecting a provider could assign one combined recording to several local movements. The save endpoint previously labelled every selection as manual. Album review now holds overlapping provider rows, checks the preview against the sparse request and records the selection source. The Playback Engine rejects bulk title collapse transactionally. Test six distinct movements with one shared provider title and verify only the selected album correction is saved.

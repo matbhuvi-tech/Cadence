@@ -935,3 +935,22 @@ test('a rescan cannot substitute another open review', async () => {
   await screen.findByRole('button', { name: 'Album title album' })
   expect(screen.getAllByText('Fixture 00').length).toBeGreaterThan(0)
 })
+
+test('filename titles preview before Apply and preserve credits', async () => {
+  const { releases, raw } = reviewFixture()
+  const tracks = raw.slice(0, 2).map((t, i) => ({ ...t, fileName: i ? 'Part.2.wav' : 'Part.1.wav', artistCredit: 'Singer' }))
+  const detail = { releaseId: 'r0', rawTitle: 'Fixture 00', rawArtist: 'Ensemble', decisionRevision: 'r',
+    sourceSignature: 's', overlays: [], vetoes: [], userActions: [], artworkTrace: [],
+    tracks: tracks.map(t => ({ trackId: t.id, title: t.title, artist: t.artistCredit })) } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue(detail)
+  render(<UnifiedCurateCockpit albumFirst initialSelectedAlbumId="r0" tracks={tracks} rawTracks={tracks}
+    releases={releases} showToast={vi.fn()} onBackToLibrary={vi.fn()} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Use filenames as track titles' }))
+  expect(await screen.findByText('Part.1')).toBeTruthy()
+  expect(controller.engineClient.saveEnrichmentDecisions).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Apply 2 changes' }))
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
+  expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual(tracks.map((t,i) =>
+    ({ trackId: t.id, field: 'track_title', operation: 'set', value: 'Part.' + (i+1), selectionSource: 'filename' })))
+})

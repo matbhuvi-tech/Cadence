@@ -446,7 +446,8 @@ pub(super) fn save(
                 Some("musicbrainz") => "user_musicbrainz",
                 Some("wikimedia") => "user_wikimedia",
                 Some("ai") => "user_ai",
-                Some("local") => "user_local",
+                Some("filename") => "user_filename",
+            Some("local") => "user_local",
                 Some("manual") => "user_manual",
                 _ => "user_selection",
             };

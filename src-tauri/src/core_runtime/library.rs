@@ -971,6 +971,7 @@ impl Library {
                         .is_some_and(|p| self.open_path(Path::new(p)).is_ok());
                     let conn = self.db.conn.lock();
                     if root_online {
+                        reconcile_folder_releases(&conn, root_id).map_err(|e| e.to_string())?;
                         conn.execute("UPDATE tracks SET is_online=0 WHERE mount_id=(SELECT mount_id FROM watched_folders WHERE id=?1) AND id NOT IN (SELECT track_id FROM engine_scan_seen WHERE folder_id=?1)",params![root_id]).map_err(|e|e.to_string())?;
                     }
                     conn.execute("UPDATE watched_folders SET last_scanned_timestamp=CURRENT_TIMESTAMP WHERE id=?1",params![root_id]).map_err(|e|e.to_string())?;
@@ -1888,9 +1889,79 @@ pub fn windows_default_browse_roots(_db: &AppDb) -> Vec<PathBuf> {
     Vec::new()
 }
 
+// Only consider tracks observed by this idle scan. Keep IDs, raw tags and
+// historical release records intact so a partial scan cannot erase decisions.
+fn reconcile_folder_releases(conn: &rusqlite::Connection, root: &str) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let pairs = {
+        let mut stmt = tx.prepare(
+            "SELECT t.folder_path,t.folder_name,min(t.album_title),max(t.album_title),
+                    min(t.release_id),max(t.release_id)
+             FROM engine_scan_seen s JOIN tracks t ON t.id=s.track_id
+             WHERE s.folder_id=?1 AND t.is_online=1
+             GROUP BY t.mount_id,t.folder_path,t.folder_name
+             HAVING count(DISTINCT t.release_id)=2 AND count(DISTINCT t.album_title)=2
+               AND count(DISTINCT t.release_year)<=1 AND max(coalesce(t.is_compilation,0))=0
+               AND count(DISTINCT nullif(lower(replace(replace(t.album_artist,'.',''),' ','')),''))<=1
+               AND count(DISTINCT nullif(lower(replace(replace(t.composer,'.',''),' ','')),''))<=1
+               AND sum(t.album_title=t.folder_name AND t.album_artist IS NULL AND t.release_year IS NULL)>0"
+        )?;
+        let rows = stmt.query_map([root], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+            r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (path, folder, a, b, left, right) in pairs {
+        let tagged = if a == folder { b } else { a };
+        let key = |name: &str| name.to_lowercase().replace(' ', "").replace("aa", "a");
+        if key(&folder).len() < 6 || key(&folder) != key(&tagged) { continue; }
+        let fallback = token("release", &format!("{path}\0{folder}"));
+        let other = token("release", &format!("{path}\0{tagged}"));
+        if ![&left,&right].contains(&&fallback) || ![&left,&right].contains(&&other) { continue; }
+        let locked = |id: &str| tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND locked=1)",
+            [id], |r| r.get::<_,bool>(0));
+        let (keep, from) = match (locked(&fallback)?, locked(&other)?) {
+            (true,true) => continue,
+            (true,false) => (fallback,other),
+            _ => (other,fallback),
+        };
+        tx.execute("UPDATE tracks SET release_id=?1 WHERE release_id=?2 AND folder_path=?3
+            AND id IN (SELECT track_id FROM engine_scan_seen WHERE folder_id=?4)",
+            params![keep,from,path,root])?;
+        tx.execute("INSERT OR IGNORE INTO engine_artwork(release_id,etag,jpeg)
+            SELECT ?1,etag,jpeg FROM engine_artwork WHERE release_id=?2",params![keep,from])?;
+    }
+    tx.commit()
+}
+
 #[cfg(test)]
 mod artwork_regression_tests {
     use super::*;
+
+    #[test]
+    fn join_split_folder_preserves_user_release_and_skips_conflicts() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE tracks(id INTEGER,release_id TEXT,mount_id TEXT,folder_path TEXT,folder_name TEXT,album_title TEXT,album_artist TEXT,composer TEXT,release_year INTEGER,is_compilation INTEGER,is_online INTEGER);
+            CREATE TABLE engine_scan_seen(folder_id TEXT,track_id INTEGER);
+            CREATE TABLE metadata_overlays(entity_type TEXT,entity_id TEXT,locked INTEGER);
+            CREATE TABLE engine_artwork(release_id TEXT PRIMARY KEY,etag TEXT,jpeg BLOB);").unwrap();
+        let keep = token("release", "/test\0Kaviya Thalaivan");
+        for i in 0..14 {
+            let name = if i < 6 { "Kaviya Thalaivan" } else { "Kaaviya Thalaivan" };
+            db.execute("INSERT INTO tracks VALUES(?1,?2,'m','/test','Kaviya Thalaivan',?3,NULL,NULL,?4,0,1)",
+                params![i,token("release",&format!("/test\0{name}")),name,if i < 6 { None } else { Some(2014) }]).unwrap();
+        }
+        db.execute_batch("INSERT INTO engine_scan_seen SELECT 'root',id FROM tracks;
+            UPDATE tracks SET is_compilation=1 WHERE id=0").unwrap();
+        db.execute("INSERT INTO metadata_overlays VALUES('release',?1,1)",[&keep]).unwrap();
+        let count = || db.query_row("SELECT count(*) FROM tracks WHERE release_id=?1",[&keep],|r|r.get::<_,i64>(0)).unwrap();
+        reconcile_folder_releases(&db,"root").unwrap();
+        assert_eq!(count(),6);
+        db.execute_batch("UPDATE tracks SET is_compilation=0").unwrap();
+        reconcile_folder_releases(&db,"root").unwrap();
+        reconcile_folder_releases(&db,"root").unwrap();
+        assert_eq!(count(),14);
+    }
 
     fn fixture() -> (PathBuf, Library, PathBuf) {
         let raw_root = std::env::temp_dir().join(format!("cadence-art-test-{}", uuid::Uuid::new_v4()));

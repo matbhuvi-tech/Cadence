@@ -12,6 +12,7 @@ export const fields = {
   coverArt: 'Cover art',
 }
 export const sources = {
+  filename: 'Use filenames as track titles',
   apple: 'Apple Music',
   musicbrainz: 'MusicBrainz',
   ai: 'AI',
@@ -137,6 +138,7 @@ export function albumChoices(
         manual: Boolean(explicit && (t.selectionSources?.[key] ? t.selectionSources[key] === 'manual' : t.source === 'manual_override')),
         citation: title ? undefined : wiki?.sourceUrl,
         options: {
+          filename: title ? (t.fileName || (t.filePath !== t.trackId ? t.filePath : '') || '').split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '').trim() : undefined,
           local: original,
           apple: conflict('apple')
             ? ''
@@ -185,7 +187,7 @@ export function albumChoices(
 export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider | 'cadence' | 'manual', manual?: string) {
   const next = { ...album }
   const source =
-    provider === 'local' || provider === 'cadence'
+    provider === 'filename' || provider === 'local' || provider === 'cadence'
       ? 'local_fallback'
       : provider === 'manual'
         ? 'manual_override'
@@ -204,7 +206,8 @@ export function adopt(album: AlbumWorkItem, rows: Choice[], provider: Provider |
     if (provider === 'cadence' && rows.length > 1 && row.manual) continue
     const isBulkProvider =
       provider !== 'cadence' && provider !== 'local' && provider !== 'manual' && rows.length > 1
-    if (isBulkProvider && (row.manual || (v === row.value && v === row.original))) continue
+    if (provider === 'filename' && (row.manual || row.key !== 'title' || v === row.value)) continue
+    if (isBulkProvider && provider !== 'filename' && (row.manual || (v === row.value && v === row.original))) continue
     const key = row.key
     if (key === 'title' || key === 'artists') {
       if (row.trackId) edits.set(row.trackId, { ...edits.get(row.trackId), [key]: v ?? '' })

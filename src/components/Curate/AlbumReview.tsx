@@ -37,7 +37,7 @@ function splitFolderPathParts(folderPath: string): { prefixParts: string[]; leaf
   }
 }
 
-const providers = Object.keys(sources) as Provider[]
+const providers = (Object.keys(sources) as Provider[]).filter(p => p !== 'filename')
 
 function renderValue(row: Choice, value: string, busy: boolean, thumbSize = 'w-9 h-9') {
   if (!value) return <span className="italic text-zinc-400">Missing</span>
@@ -583,6 +583,16 @@ export function AlbumReview({
           <div className="mt-6">
             <div className="flex items-center gap-4 border-b border-white/[0.08] mb-3">
               <h2 className="font-semibold text-base mr-auto pb-2">Tracks</h2>
+              {rows.some(r => r.options.filename && !r.manual && r.options.filename !== r.value) && (
+                <button type="button" className="text-sm text-[#E6C361] pb-2 hover:underline"
+                  onClick={() => {
+                    apply(rows, 'filename')
+                    setTrackTab('changed')
+                    setEditing(-1)
+                  }}>
+                  Use filenames as track titles
+                </button>
+              )}
               <button
                 type="button"
                 className={`text-xs font-medium pb-2 rounded-none border-b-2 transition-colors ${

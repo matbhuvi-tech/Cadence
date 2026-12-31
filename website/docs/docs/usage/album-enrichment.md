@@ -10,6 +10,10 @@ Suppose you kept five songs from a film whose soundtrack lists seven. Cadence ca
 
 If a provider lists several movements as one recording, Curate can exclude the shared title and credits from the provider selection. You can still apply album details. Open **All tracks** to review the individual movements and enter any credits you can verify.
 
+### Use filenames as track titles
+
+Renaming a file leaves its embedded title intact. After rescanning, open the album in Curate and choose **Use filenames as track titles** above Tracks. Check **Changed** before selecting **Apply**. Cadence removes the last extension and keeps numbering and punctuation. The command leaves manually edited titles in the current draft and singer credits alone. Apply updates the catalogue. The files keep their names and tags.
+
 ### Active Channel
 
 Cadence compares local tags, folder names and tracks with Apple Music candidates and Wikipedia soundtrack credits. When a film name is unclear, it can search using pairs of distinctive song titles. Optional SearXNG and Qwen can help find alternate spellings and align credits. Steps run as needed. A successful match can skip later lookups.
