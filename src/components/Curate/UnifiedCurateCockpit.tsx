@@ -1282,6 +1282,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     const preserveSelection = preserveSelectionOnRank.current
     preserveSelectionOnRank.current = false
     setSelectedAlbumId(id => {
+      // A queue refresh must never substitute another open review.
+      if (page === 'album' && id) return id
       if (queueFinished) return null
       if (id && (preserveSelection || (directSelection.current === id && !previous.some(album => album.id === id)))) return id
       if (id && !previous.some(album => album.id === id) && !filteredAlbums.some(album => album.id === id)) {
@@ -1289,7 +1291,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       }
       return resolvePostCommitNavigation(previous, filteredAlbums, id)
     })
-  }, [filteredAlbums, queueFinished, scopeKey, hydratedScope, engineClient, dispositions.length, reviewProjection, reviewUnavailable])
+  }, [page, filteredAlbums, queueFinished, scopeKey, hydratedScope, engineClient, dispositions.length, reviewProjection, reviewUnavailable])
   const activeItem = selectedAlbumId && (page==='album'||page==='advanced') ? albumItems.get(selectedAlbumId) : undefined
   const activeItemId = activeItem?.id
 
@@ -3367,7 +3369,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                     {draftLoad?.failed
                       ? 'Draft unavailable. Open Advanced to retry.'
                       : !activeItem
-                        ? 'No album selected. Return to albums.'
+                        ? selectedAlbumId ? 'Album unavailable after refresh. Return to albums.' : 'No album selected. Return to albums.'
                         : 'Loading album…'}
                   </p>
                 )

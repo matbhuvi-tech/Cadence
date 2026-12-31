@@ -896,3 +896,7 @@ Search-enabled responses lacked citations and album-wide gates suppressed indepe
 ## #116 · Film discovery and partial soundtrack reconciliation
 
 Search could exhaust its page budget before trying song titles. False Various Artists boundaries and incomplete editions held supported fields. Algorithm 4 reserves paired song searches, keeps verified fields on open albums and rechecks unresolved cycles while idle. Validate the five Anjaan tracks and Yuvan Shankar Raja credit after upgrade. Confirm genuine compilations and ambiguous versions remain protected.
+
+## #118 Keep the open review stable through rescans
+
+Queue refreshes could substitute another album. Preserve the release ID and hide editing while unavailable.

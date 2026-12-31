@@ -919,3 +919,19 @@ test('Apple Music then Apply preserves six split movements and saves only previe
     { field: 'album', value: 'Deluxe', operation: 'set', selectionSource: 'apple' },
   ])
 })
+
+test('a rescan cannot substitute another open review', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(null)
+  const props = { albumFirst: true, initialSelectedAlbumId: 'r0', tracks, rawTracks: raw, releases,
+    showToast: vi.fn(), onBackToLibrary: vi.fn() }
+  const view = render(<UnifiedCurateCockpit {...props} />)
+  await screen.findByRole('button', { name: 'Album title album' })
+  view.rerender(<UnifiedCurateCockpit {...props} tracks={tracks.slice(8)} rawTracks={raw.slice(8)}
+    releases={releases.slice(1)} />)
+  await screen.findByText(/Album unavailable after refresh/)
+  expect(screen.queryByRole('button', { name: 'Album title album' })).toBeNull()
+  view.rerender(<UnifiedCurateCockpit {...props} />)
+  await screen.findByRole('button', { name: 'Album title album' })
+  expect(screen.getAllByText('Fixture 00').length).toBeGreaterThan(0)
+})
