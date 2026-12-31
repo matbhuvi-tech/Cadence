@@ -540,7 +540,7 @@ mod tests {
         }
     }
     fn credit() -> SoundtrackCredit {
-        SoundtrackCredit { lyricist:None,
+        SoundtrackCredit { film_page: None, lyricist:None,
             title: "Kadhal Rojave".into(),
             artist: "S. P. Balasubrahmanyam".into(),
             source_url: "https://en.wikipedia.org/wiki/Roja".into(),

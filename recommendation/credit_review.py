@@ -111,13 +111,23 @@ def track_query(body):
     tracks = body.get("albumTracks")
     if not isinstance(tracks, list):
         return ""
-    names = list(dict.fromkeys(clean(t) for t in tracks[:5]))
+    names = []
+    for t in tracks[:24]:
+        if not isinstance(t, str) or re.search(r"[/\\:@]", t):
+            continue
+        title = re.sub(r"^\s*\d{1,2}[. _-]+", "", t)
+        title = re.split(r"(?i)\s*[\[(](?:pggb|cd rip|from |16_|24_)", title)[0]
+        name = clean(title)
+        if re.fullmatch(r"(?i)(?:theme|title music|bgm|instrumental|intro|karaoke)(?: music)?(?: \d+)?", name):
+            continue
+        if name.casefold() not in {s.casefold() for s in names}:
+            names.append(name)
     names = [n for n in names if len(n) >= 5 and not re.match(
         r"(?i)^(track|unknown|audio|song|untitled)\b|^\d+$", n)]
     artist = clean(body.get("composer"))
     if artist.casefold() in ("unknown artist", "various artists"):
         artist = ""
-    return " ".join(names[:2] + [artist]).strip()[:96] if names else ""
+    return " ".join(names[:3] + ([artist] if len(names) < 2 else [])).strip()[:96] if names else ""
 
 
 def rank_pages(primary, contextual):

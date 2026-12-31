@@ -433,8 +433,8 @@ pub(crate) fn next_track_provider_retry(conn: &Connection, track_id: &str, signa
 }
 
 pub(super) fn stage_cache(db:&Connection,id:&str,provider:&str,strategy:&str,signature:&str,now:i64)->Option<String>{
-    let version=if strategy=="film_soundtrack"{3}else{1};
-    db.query_row("SELECT payload FROM enrichment_stage_cache WHERE release_id=? AND provider=? AND strategy=? AND signature=? AND version=? AND saved>?",
+    let version=if strategy=="film_soundtrack"{4}else{1};
+    db.query_row("SELECT payload FROM enrichment_stage_cache WHERE release_id=? AND provider=? AND strategy=? AND signature=? AND (version=? OR (strategy='film_soundtrack' AND version=3 AND payload!='[]')) AND saved>?",
         params![id,provider,strategy,signature,version,now-super::gate::RAW_RESPONSE_RETENTION_SECS],|r|r.get(0)).optional().ok().flatten()
 }
 
@@ -462,7 +462,7 @@ pub(crate) fn claim_provider_search<T: serde::de::DeserializeOwned>(
         }
     }
     // Apple v1 recording search was an unsupported no-op.
-    let version = if provider=="wikimedia" && strategy=="film_soundtrack" {3} else if (provider == "apple_music" && strategy == "recording_search")
+    let version = if provider=="wikimedia" && strategy=="film_soundtrack" {4} else if (provider == "apple_music" && strategy == "recording_search")
         || (provider == "wikimedia" && strategy=="soundtrack_targeted_credits") { 2 } else if provider=="wikimedia" && strategy=="soundtrack_credits" {3} else { 1 };
     // A parser upgrade cannot shorten an already-issued provider restriction.
     if provider=="wikimedia" {

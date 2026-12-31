@@ -163,6 +163,24 @@ fn roman_variant(s: &str) -> Option<String> {
     None
 }
 
+pub(super) fn song_titles(a: &LocalAlbum) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut songs = Vec::new();
+    for t in a.tracks.iter().take(128) {
+        let name = t.title.trim();
+        if name.len() > 80 || name.contains(['/', '\\', ':', '@']) || a.placeholder_title_track_ids.contains(&t.track_id) { continue }
+        let key = normalize_alnum_string(name).to_lowercase();
+        if key.len() < 5 || !key.chars().any(char::is_alphabetic)
+            || ["unknown","track","audio","theme","karaoke","instrumental","titlemusic","intro"].iter()
+                .any(|v| key.trim_end_matches(|c:char| c.is_ascii_digit()) == *v)
+            || key == normalize_alnum_string(&t.artist).to_lowercase() || !seen.insert(key) { continue }
+        songs.push(name.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    songs.sort_by_key(|v| std::cmp::Reverse(v.len().min(32)));
+    songs.truncate(3);
+    songs
+}
+
 pub(super) fn queries(a: &LocalAlbum, candidates: &[CandidateAlbum]) -> Vec<String> {
     let album = base(&a.title);
     let mut out = vec![format!(
@@ -291,6 +309,17 @@ pub(super) fn repair_roles(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rip_titles_are_clean_before_querying() {
+        for (raw,name) in [("Mouna Raagam CD RIP [PGGB]","Mouna Raagam"),
+            ("Kadhalan [Lahari]","Kadhalan"),("Boys (2)","Boys"),
+            ("Chokka Thangam[Star Music]","Chokka Thangam"),
+            ("DC (Original Motion Picture Soundtrack) [PGGB]","DC"),
+            ("Aasai [Pyramid]","Aasai")] {
+            assert_eq!(base(raw),name);
+        }
+    }
+
     #[test]
     fn roles_and_identity_are_not_interchangeable() {
         assert_eq!(

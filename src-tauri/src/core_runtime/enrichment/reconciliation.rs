@@ -11,7 +11,7 @@ fn same(a: &str, b: &str) -> bool {
     !is_placeholder_value(a) && !a.trim().is_empty() && fold(a) == fold(b)
 }
 fn album_same(a: &str, b: &str, live: bool) -> bool {
-    same(a, b) || live && b.strip_suffix(" (Live)").is_some_and(|s| same(a, s))
+    same(a, b) || b.strip_suffix(" (Original Motion Picture Soundtrack)").is_some_and(|s| same(a,s)) || live && b.strip_suffix(" (Live)").is_some_and(|s| same(a, s))
 }
 fn existing_roles(artist: &str, candidate: &str, composer: &str) -> bool {
     if is_missing_track_artist(artist)
@@ -96,7 +96,7 @@ pub(super) fn finish(tx: &Transaction, id: &str, sig: &str) -> Result<bool> {
     let Ok(mut p) = serde_json::from_str::<AlbumProposal>(&json) else {
         return Ok(false);
     };
-    if p.tracks.len() < 3
+    if p.tracks.len() < 3 && !(p.provider=="wikimedia" && p.tracks.len()==2 && p.external_release_id.starts_with("https://en.wikipedia.org/w/index.php?oldid="))
         || p.tracks.len() > 128
         || !matches!(
             p.provider.as_str(),

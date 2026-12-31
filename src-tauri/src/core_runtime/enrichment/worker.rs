@@ -1886,7 +1886,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     super::soundtrack::infer_language(&mut local, &all_candidates);
     let mut eval = evaluate_album_candidates(&local, &all_candidates);
     backfill_missing_fields_from_siblings(&local, &mut eval, &all_candidates);
-    let identity_conflict = if local.folder_evidence_mode && super::soundtrack::researchable(&local,&all_candidates) {
+    let mut identity_conflict = if local.folder_evidence_mode && super::soundtrack::researchable(&local,&all_candidates) {
         let Ok(conflict)=super::discovery::identity_conflict(conn,&local) else {return false;};
         conflict
     } else {false};
@@ -1978,9 +1978,21 @@ pub(super) async fn process_text_enrichment_album_inner(
     }
     let mut verified_singers=std::collections::HashSet::new();
     if !gate.is_idle_now(){return false;}
-    if !identity_conflict && scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply
+    if scheduled_pass.is_some() && eval.outcome != MatchOutcome::AutoApply
         && super::soundtrack::researchable(&local,&all_candidates) {
         let mut matching = local.clone();
+        // Prefer current-revision catalog titles to a rip's abbreviated filenames.
+        if matching.folder_evidence_mode {
+            let Ok(mut stmt)=conn.prepare("SELECT m.entity_id,m.value_text FROM metadata_overlays m JOIN tracks t ON m.entity_id=t.id WHERE t.release_id=?1 AND m.entity_type='track' AND m.field_name='track_title' AND m.source_signature=?2 AND m.provider='apple_music' AND length(m.value_text) BETWEEN 1 AND 180") else{return false;};
+            let Ok(values)=stmt.query_map(params![release_id,source_revision.0],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))) else{return false;};
+            for pair in values {
+                let Ok((id,name))=pair else{return false;};
+                if let Some(t)=matching.tracks.iter_mut().find(|t|t.track_id==id && !t.locked_fields.contains("track_title")
+                    && super::soundtrack::version(&t.title)==super::soundtrack::version(&name)) {
+                    t.title=name;
+                }
+            }
+        }
         super::discovery::clean_tracks(&mut matching);
         if let Some(wiki) = providers.iter().find(|p| p.supports_soundtrack_credits()) {
             let evidence = scheduled_strategy(conn,gate,Some(&mut moves),release_id,"","album_metadata",wiki.name(),
@@ -1996,6 +2008,12 @@ pub(super) async fn process_text_enrichment_album_inner(
                         discovery=rows[0].discovery.clone();
                         let mut film=matching.clone();
                         if super::soundtrack::protect_existing(conn,&mut film).is_err() || !gate.is_idle_now(){return false}
+                        if film.folder_evidence_mode {
+                            let Ok(mut stmt)=conn.prepare("SELECT id,title FROM tracks WHERE release_id=?1 AND is_online<>0 AND title IS NOT NULL LIMIT 129") else{return false;};
+                            let Ok(raw)=stmt.query_map([release_id], |r|Ok((r.get(0)?,r.get(1)?))) else{return false;};
+                            let Ok(raw)=raw.collect::<rusqlite::Result<std::collections::HashMap<String,String>>>() else{return false;};
+                            super::soundtrack::corroborate_titles(&mut film,&rows,&raw);
+                        }
                         super::soundtrack::reconcile(&film,&all_candidates,&rows,&mut eval);
                         if eval.outcome!=MatchOutcome::AutoApply && eval.proposal.as_ref().is_none_or(|p|p.provider!="wikimedia" || p.tracks.len()<film.tracks.len() || p.tracks.iter().any(|t|!t.review_fields.is_empty())) {
                             if let (Some(model),Some(body))=(providers.iter().find(|p|p.supports_model_credit_review()),
@@ -2055,6 +2073,14 @@ pub(super) async fn process_text_enrichment_album_inner(
         }
     }
     if !gate.is_idle_now(){return false;}
+    if identity_conflict {
+        if eval.proposal.as_ref().is_some_and(|p| p.provider=="wikimedia" && p.tracks.len()==local.tracks.len() && p.tracks.len()>=3 && p.tracks.iter().all(|t| t.review_fields.is_empty()))
+            && !eval.vetoes.iter().any(|v|v.code==super::matcher::VetoCode::SevereTextDivergence) {
+            identity_conflict=false;
+        } else {
+            super::discovery::hold_identity(&mut eval);
+        }
+    }
     // A soundtrack with an existing proposal cannot consume a grounded replacement.
     let mut effective=local.clone();
     let film_research=super::soundtrack::eligible(&local);
@@ -2364,6 +2390,7 @@ pub(super) async fn process_text_enrichment_album_inner(
     // in place just because an online provider returned NeedsReview or NoMatch.
     if route == "folder_evidence" && !local.album_locked && !identity_conflict {
         if !wrote_release_album
+            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='album' AND provider!='folder_evidence')",[release_id],|r|r.get::<_,bool>(0)).unwrap_or(true)
             && !recovered_field(&tx,release_id,"album",&source_revision)
             && !is_placeholder_value(&local.title)
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album").unwrap_or(true)
@@ -2385,6 +2412,7 @@ pub(super) async fn process_text_enrichment_album_inner(
             applied_any = true;
         }
         if !wrote_release_artist
+            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='album_artist' AND provider!='folder_evidence')",[release_id],|r|r.get::<_,bool>(0)).unwrap_or(true)
             && !recovered_field(&tx,release_id,"album_artist",&source_revision)
             && !is_placeholder_value(&local.artist)
             && !is_entity_or_field_user_locked(&tx, "release", release_id, "album_artist").unwrap_or(true)

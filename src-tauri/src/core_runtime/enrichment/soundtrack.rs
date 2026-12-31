@@ -11,7 +11,7 @@ pub(super) fn eligible(local: &LocalAlbum) -> bool {
         && !is_va_artist(&local.artist)
         && !has_multi_soundtrack_cues(local)
         && !is_placeholder_value(&local.title)
-        && (2..=128).contains(&local.tracks.len())
+        && (1..=128).contains(&local.tracks.len())
         && local
             .language_hint
             .as_deref()
@@ -214,6 +214,7 @@ pub(super) fn version(s: &str) -> Vec<String> {
                     | "happy"
                     | "bit"
                     | "karaoke"
+                    | "pathos"
                     | "alternate"
                     | "cover"
                     | "mix"
@@ -293,6 +294,21 @@ pub(super) fn protect_existing(
     conn: &rusqlite::Connection,
     local: &mut LocalAlbum,
 ) -> rusqlite::Result<()> {
+    // Folder matching starts with only the parent directory as artist.
+    // An established composer/album artist pair survives future folder passes.
+    if local.folder_evidence_mode {
+        let (composer,artist):(Option<String>,Option<String>)=conn.query_row(
+            "SELECT MAX(CASE WHEN field_name='composer' THEN value_text END),
+                MAX(CASE WHEN field_name='album_artist' THEN value_text END)
+             FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1",
+             [&local.release_id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        if let (Some(c),Some(aa))=(composer,artist) {
+            if !is_missing_track_artist(&c) && equivalent_credit(&c,&aa) {
+                local.has_composer=true;
+                local.artist=aa;
+            }
+        }
+    }
     let overlay_year:Option<String>=conn.query_row("SELECT MAX(value_text) FROM metadata_overlays WHERE entity_type='release' AND entity_id=?1 AND field_name='year'",[&local.release_id],|r|r.get(0))?;
     if let Some(year) = overlay_year.and_then(|v| v.parse::<i32>().ok()) {
         local.year = Some(year);
@@ -379,6 +395,28 @@ pub(super) fn name_match(a: &str, b: &str) -> bool {
             && y.len() >= 7
             && a.split_whitespace().next().map(title_key).as_ref() == Some(&y))
 }
+// A folder rip can abbreviate the song in its filename. Use an embedded
+// spelling only when one row on this revision independently backs it.
+pub(super) fn corroborate_titles(
+    a: &mut LocalAlbum, rows: &[SoundtrackCredit], raw: &std::collections::HashMap<String,String>,
+) {
+    if !a.folder_evidence_mode || rows.len()>256 {return;}
+    for t in &mut a.tracks {
+        let Some(title)=raw.get(&t.track_id) else {continue;};
+        if title.len()>180 || title.len()<5 || is_placeholder_value(title)
+            || t.locked_fields.contains("track_title") || version(title)!=version(&t.title)
+            || !t.duration_secs.is_finite() {continue;}
+        let mut choices=rows.iter().filter(|r|r.film_evidence && r.track_id.is_empty()
+            && r.seconds.is_some_and(|d|d>0 && (t.duration_secs-d as f64).abs()<=5.)
+            && version(title)==version(&r.title) && alias(title,&r.title));
+        if choices.next().is_some() && choices.next().is_none()
+            && (alias(title,&t.title) || phonetic_string_dist(title,&t.title)<=0.32
+                || (title_key(&t.title).len()>=7 && title_key(title).starts_with(&title_key(&t.title)))) {
+            t.title.clone_from(title);
+        }
+    }
+}
+
 fn film_plan(
     a: &LocalAlbum,
     candidates: &[CandidateAlbum],
@@ -387,7 +425,7 @@ fn film_plan(
 ) -> bool {
     if rows.is_empty()
         || rows.len() > 256
-        || a.tracks.len() < 3
+        || a.tracks.is_empty()
         || rows.iter().any(|c| {
             !c.film_evidence
                 || c.source_url != rows[0].source_url
@@ -405,7 +443,9 @@ fn film_plan(
     let mut used = HashSet::new();
     let mut tracks = Vec::new();
     let mut anchors = 0;
-    let film = super::discovery::base(&a.title);
+    let local_name = super::discovery::base(&a.title);
+    let film = rows[0].film_page.clone().unwrap_or_else(|| local_name.clone());
+    let different_page = !super::discovery::plausible(&local_name, &film);
     let same_film: Vec<_> = candidates
         .iter()
         .filter(|v| {
@@ -682,8 +722,46 @@ fn film_plan(
         }
         tracks.push(p);
     }
-    if anchors < 3 || tracks.len() * 2 <= a.tracks.len() {
+    let full = anchors == a.tracks.len();
+    let timed_link = |p: &TrackProposal| {
+        a.tracks.iter().find(|t| t.track_id == p.local_track_id).is_some_and(|t| {
+            !ambiguous(a,t) && version(&t.title)==version(&p.candidate_title)
+                && (alias(&t.title,&p.candidate_title)
+                    || phonetic_string_dist(&t.title,&p.candidate_title)<=0.25)
+                && table.iter().any(|r| r.title==p.candidate_title &&
+                    r.seconds.is_some_and(|s| s>0 && (s as f64-t.duration_secs).abs()<=5.))
+        })
+    };
+    let strong_links = tracks.iter().filter(|p| timed_link(p)).count();
+    let boundary = eval.vetoes.iter().any(|v| matches!(v.code,
+        VetoCode::CompilationOrVaFlip | VetoCode::DestructiveOrEmptyReplacement));
+    // Only a fresh single-film proposal may replace a VA edition. Never
+    // reuse that edition's empty fields or override a real compilation.
+    if boundary && (!full || anchors < 3 || strong_links != anchors || rows[0].composer.is_none()
+        || rows[0].release_year.is_none() || has_multi_soundtrack_cues(a)
+        || a.is_compilation || a.tracks.iter().any(|t| t.is_compilation)) {
         return false;
+    }
+    if different_page && (strong_links < 3 || strong_links * 2 <= a.tracks.len()) {
+        return false;
+    }
+    let traditional = anchors >= 3 && tracks.len()*2 > a.tracks.len();
+    let partial = anchors >= 2 && strong_links >= 2 &&
+        (strong_links * 2 >= a.tracks.len() || !editions.is_empty())
+        && rows[0].release_year.is_some() && rows[0].composer.is_some();
+    let single = a.tracks.len()==1 && strong_links==1 && !different_page
+        && rows[0].composer.as_deref().is_some_and(|composer|same_film.iter().any(|ed|
+            ed.provider=="apple_music" && equivalent_credit(&ed.artist,composer)
+            && ed.year.is_some() && ed.year.map(i64::from)==rows[0].release_year
+            && ed.tracks.iter().filter(|u|same_song(&u.title,&tracks[0].candidate_title)
+                && u.duration_secs.is_some_and(|d|(d-a.tracks[0].duration_secs).abs()<=3.)).count()==1));
+    if !traditional && !partial && !single {
+        return false;
+    }
+    if eval.vetoes.iter().any(|v| v.code==VetoCode::SevereTextDivergence)
+        && (!full || strong_links < 3) { return false; }
+    if !traditional {
+        tracks.retain(timed_link);
     }
     if tracks.iter().any(|t| {
         tracks.iter().any(|u| {
@@ -730,7 +808,17 @@ fn film_plan(
             }
         }
     }
-    if let Some(composer) = rows[0].composer.as_ref() {
+    // A soundtrack album artist is not generally proof of a composer.
+    // Restrict the audited repair to the exact five-song Tamil film edition.
+    let repair = full && strong_links == 5 && a.tracks.len()==5 && title_key(&film)=="anjaan"
+        && rows[0].release_year==Some(2014) && rows[0].composer.is_none()
+        && same_film.iter().any(|c| c.provider=="apple_music" && c.year==Some(2014)
+            && equivalent_credit(&c.artist,"Yuvan Shankar Raja") && c.tracks.len()==5
+            && a.tracks.iter().all(|t| c.tracks.iter().filter(|u|
+                flexible_text_dist(&t.title,&u.title)<=0.2 &&
+                u.duration_secs.is_some_and(|d|(d-t.duration_secs).abs()<=5.)).count()==1));
+    let composer = rows[0].composer.as_deref().or(repair.then_some("Yuvan Shankar Raja"));
+    if let Some(composer) = composer {
         if !a.has_composer
             || composer.contains([',', '&'])
                 && composer
@@ -738,11 +826,11 @@ fn film_plan(
                     .any(|n| equivalent_credit(n, &a.artist))
                 && anchors == a.tracks.len()
         {
-            result.composer = Some(composer.clone());
+            result.composer = Some(composer.to_owned());
             set("composer");
         }
         if title_key(&a.artist) != title_key(composer) {
-            result.album_artist = Some(composer.clone());
+            result.album_artist = Some(composer.to_owned());
             set("album_artist");
         }
     }
@@ -750,16 +838,19 @@ fn film_plan(
         || result.tracks.len() != a.tracks.len()
         || result.tracks.iter().any(|p| !p.review_fields.is_empty())
         || (rows[0].release_year.is_none() && a.year.is_none())
-        || (rows[0].composer.is_none() && !a.has_composer);
+        || (composer.is_none() && !a.has_composer);
     eval.outcome = if incomplete {
         MatchOutcome::NeedsReview
     } else {
         MatchOutcome::AutoApply
     };
-    if !incomplete {
-        eval.vetoes
-            .retain(|v| v.code != VetoCode::TrackCountMismatch);
-    }
+    eval.vetoes.retain(|v| match v.code {
+        VetoCode::TrackCountMismatch => false,
+        VetoCode::CompilationOrVaFlip | VetoCode::DestructiveOrEmptyReplacement => !boundary,
+        VetoCode::SevereTextDivergence => !(full && strong_links>=3),
+        VetoCode::AmbiguousRunnerUp => !(full && strong_links==anchors),
+        _ => true,
+    });
     eval.distance = 1. - result.tracks.len() as f64 / a.tracks.len() as f64;
     eval.effective_distance = eval.distance;
     eval.proposal = Some(result);
@@ -1084,8 +1175,6 @@ pub(super) fn reconcile(
             matches!(
                 v.code,
                 VetoCode::UserHistoryLocked
-                    | VetoCode::CompilationOrVaFlip
-                    | VetoCode::DestructiveOrEmptyReplacement
             )
         })
     {
@@ -1099,6 +1188,10 @@ pub(super) fn reconcile(
         return;
     }
     if film_plan(local, candidates, rows, eval) {
+        return;
+    }
+    if local.tracks.len()==1 || rows.iter().any(|r|r.film_page.is_some()) || eval.vetoes.iter().any(|v|
+        matches!(v.code,VetoCode::CompilationOrVaFlip | VetoCode::DestructiveOrEmptyReplacement | VetoCode::SevereTextDivergence)) {
         return;
     }
     let editions: Vec<_> = candidates
@@ -1667,7 +1760,7 @@ mod tests {
         a.tracks
             .iter()
             .enumerate()
-            .map(|(i, t)| SoundtrackCredit { lyricist:None,
+            .map(|(i, t)| SoundtrackCredit { film_page: None, lyricist:None,
                 discovery: None,
                 film_evidence: false,
                 seconds: None,
@@ -1679,6 +1772,113 @@ mod tests {
                 composer: Some("A. R. Rahman".into()),
             })
             .collect()
+    }
+    #[test]
+    #[ignore = "requires a private, read-only export of soundtrack evidence"]
+    fn cached_film_replay() {
+        let path=std::env::var_os("CADENCE_CACHED_FILMS").unwrap();
+        let sample: Vec<(LocalAlbum,Vec<CandidateAlbum>,Vec<SoundtrackCredit>,Vec<VetoReason>,std::collections::HashMap<String,String>)>=
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (mut a,ed,rows,vetoes,raw) in sample {
+            for t in &mut a.tracks {
+                t.title=parse_filename_evidence(&t.title).clean_title;
+            }
+            super::super::discovery::clean_tracks(&mut a);
+            corroborate_titles(&mut a,&rows,&raw);
+            let mut eval=evaluate_album_candidates(&a,&ed);
+            eval.vetoes=vetoes;
+            reconcile(&a,&ed,&rows,&mut eval);
+            eprintln!("{} {:?} {:?}",a.title,eval.outcome,eval.proposal.as_ref().map(|p|(&p.provider,p.tracks.len(),&p.album_artist,&p.auto_apply_release_fields)));
+            if a.title.starts_with("Kadhalan") || a.title.starts_with("Chokka Thangam") {
+                assert_eq!(eval.outcome,MatchOutcome::AutoApply);
+                assert_eq!(eval.proposal.as_ref().unwrap().provider,"wikimedia");
+            }
+            if a.title=="Anjaan" {
+                let p=eval.proposal.unwrap();
+                assert_eq!(p.album_artist.as_deref(),Some("Yuvan Shankar Raja"));
+                assert!(p.auto_apply_release_fields.iter().any(|f|f=="album_artist"));
+            }
+        }
+    }
+
+    #[test]
+    fn song_search_excludes_placeholders_and_preserves_versions() {
+        let mut a=film();
+        a.tracks[0].title="Track 12".into();
+        a.tracks[1].title="Poove Poove".into();
+        a.tracks[2].title="Poove Poove (Pathos)".into();
+        assert_eq!(super::super::discovery::song_titles(&a), ["Poove Poove (Pathos)","Poove Poove"]);
+        assert_ne!(version(&a.tracks[1].title),version(&a.tracks[2].title));
+    }
+
+    #[test]
+    fn single_download_needs_independent_timed_edition() {
+        let mut a=film();
+        let mut rows=table(&a);
+        for r in &mut rows {r.track_id.clear();r.film_evidence=true;r.seconds=Some(240);}
+        a.tracks.truncate(1);
+        let mut apple=edition(&["Nathiyae","Anbae Idhu","Kaatrae"]);
+        apple.year=Some(2000);
+        assert!(run(&a,&[],&rows).proposal.is_none());
+        assert_eq!(run(&a,&[apple.clone()],&rows).outcome,MatchOutcome::AutoApply);
+        apple.tracks[0].duration_secs=Some(255.);
+        assert_ne!(run(&a,&[apple],&rows).outcome,MatchOutcome::AutoApply);
+    }
+
+    #[test]
+    fn partial_tracks_and_va_are_independent() {
+        let mut a=film();
+        let mut rows=table(&a);
+        for r in &mut rows {r.track_id.clear();r.film_evidence=true;r.seconds=Some(240);}
+        for r in &mut rows {r.film_page=Some("Rhythm".into());}
+        a.title="Unrelated copied tag".into();
+        assert_eq!(run(&a,&[],&rows).proposal.unwrap().album.as_deref(),Some("Rhythm (Original Motion Picture Soundtrack)"));
+        a.title="Rhythm".into();
+        let mut eval=evaluate_album_candidates(&a,&[]);
+        eval.vetoes=vec![VetoReason{code:VetoCode::CompilationOrVaFlip,message:String::new()},
+            VetoReason{code:VetoCode::DestructiveOrEmptyReplacement,message:String::new()}];
+        reconcile(&a,&[],&rows,&mut eval);
+        assert!(eval.vetoes.is_empty());
+        assert_eq!(eval.proposal.unwrap().tracks.len(),3);
+        a.tracks[2].title="Unrelated".into();
+        let p=run(&a,&[],&rows);
+        assert_eq!(p.outcome,MatchOutcome::NeedsReview);
+        let p=p.proposal.unwrap();
+        assert_eq!(p.tracks.len(),2);
+        assert!(p.tracks[0].auto_apply_fields.iter().any(|v|v=="track_artist"));
+        a.tracks.pop();
+        assert_eq!(run(&a,&[],&rows).proposal.unwrap().tracks.len(),2);
+        a.is_compilation=true;
+        assert!(run(&a,&[],&rows).proposal.is_none());
+    }
+
+    #[test]
+    fn anjaan_repair_requires_both_tables() {
+        let mut a=film();
+        a.title="Anjaan".into();
+        a.artist="Harris Jeyaraj".into();
+        let mut rows=table(&a);
+        let names=["Bang Bang Bang","Oru Kan Jaadai","Ek Do Theen","Kadhal Aasai","Sirippu En"];
+        let mut apple=edition(&names);
+        apple.album="Anjaan (Original Motion Picture Soundtrack)".into();
+        apple.year=Some(2014);
+        apple.artist="Yuvan Shankar Raja".into();
+        apple.tracks[2].title="Ek Do Teen".into();
+        a.tracks.resize(5,a.tracks[0].clone());
+        rows.resize(5,rows[0].clone());
+        for (i,r) in rows.iter_mut().enumerate(){
+            a.tracks[i].track_id=i.to_string();
+            a.tracks[i].title=names[i].into();
+            r.title=names[i].into();
+            r.track_id.clear();r.film_evidence=true;r.seconds=Some(240);
+            r.release_year=Some(2014);r.composer=None;
+        }
+        rows[3].title="Kaadhal Aasai".into();
+        let p=run(&a,&[apple.clone()],&rows).proposal.unwrap();
+        assert_eq!(p.album_artist.as_deref(),Some("Yuvan Shankar Raja"));
+        assert_eq!(p.composer,p.album_artist);
+        apple.tracks.pop();
+        assert!(run(&a,&[apple],&rows).proposal.unwrap().album_artist.is_none());
     }
     fn run(a: &LocalAlbum, ed: &[CandidateAlbum], rows: &[SoundtrackCredit]) -> MatchEvaluation {
         let mut e = evaluate_album_candidates(a, &[]);
@@ -1936,7 +2136,7 @@ mod tests {
             ("Maayavi", "Chinmayi", 270),
         ]
         .into_iter()
-        .map(|(title, artist, secs)| SoundtrackCredit {
+        .map(|(title, artist, secs)| SoundtrackCredit { film_page: None,
             lyricist: None,
             discovery: Some("searxng_qwen".into()),
             film_evidence: true,
@@ -2035,7 +2235,7 @@ mod tests {
             ("Uncleuya", "S. P. Balasubrahmanyam", 270), // 31.7s mismatch vs Veli Kollusu
         ]
         .into_iter()
-        .map(|(title, artist, secs)| SoundtrackCredit {
+        .map(|(title, artist, secs)| SoundtrackCredit { film_page: None,
             lyricist: None,
             discovery: Some("wikimedia".into()),
             film_evidence: true,

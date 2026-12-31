@@ -340,6 +340,8 @@ pub fn ensure_schema(conn: &Connection) -> Result<()> {
             updated_at INTEGER NOT NULL,
             PRIMARY KEY(release_id,provider,evidence_signature,request_key)
         );
+        CREATE INDEX IF NOT EXISTS idx_enrichment_wiki_request ON enrichment_album_request_evidence(request_key,updated_at)
+            WHERE provider='wikimedia' AND not_found=0;
         CREATE INDEX IF NOT EXISTS idx_enrichment_album_request_age ON enrichment_album_request_evidence(updated_at);
         CREATE TABLE IF NOT EXISTS enrichment_transient_recovery (
             track_id TEXT PRIMARY KEY,

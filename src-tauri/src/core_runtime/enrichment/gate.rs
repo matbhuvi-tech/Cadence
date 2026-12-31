@@ -484,6 +484,22 @@ impl GateRegistry {
         let Some(journal)=guard.as_ref() else {return Ok(None);};
         let Some((release,signature))=self.album_request_scope(journal,provider)? else {return Ok(None);};
         let row:Option<(bool,String)>=journal.conn.query_row("SELECT not_found,response_json FROM enrichment_album_request_evidence WHERE release_id=?1 AND provider=?2 AND evidence_signature=?3 AND request_key=?4 AND updated_at>?5",rusqlite::params![release,provider,signature,key,super::schema::epoch_secs()-RAW_RESPONSE_RETENTION_SECS],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|ProviderError::Transient("album request checkpoint unavailable".into()))?;
+        // Public URL + query hashes can share pages across rips. Never share
+        // a parsed match, track ID, or negative search result between albums.
+        if row.is_none() && provider=="wikimedia" {
+            let payload:Option<String>=journal.conn.query_row(
+                "SELECT response_json FROM enrichment_album_request_evidence
+                 WHERE provider='wikimedia' AND not_found=0 AND request_key=?1 AND updated_at>?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                rusqlite::params![key,super::schema::epoch_secs()-RAW_RESPONSE_RETENTION_SECS],
+                |r|r.get(0)).optional().map_err(|_|ProviderError::Transient("Wikimedia checkpoint unavailable".into()))?;
+            if let Some(value)=payload.and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok()) {
+                if value.pointer("/parse/text").is_some_and(|v|v.is_string())
+                    || value.pointer("/query/search").and_then(|v|v.as_array()).is_some_and(|a|!a.is_empty()) {
+                    return Ok(Some(Some(value)));
+                }
+            }
+        }
         Ok(row.and_then(|(missing,payload)| if missing {Some(None)} else {serde_json::from_str(&payload).ok().map(Some)}))
     }
 

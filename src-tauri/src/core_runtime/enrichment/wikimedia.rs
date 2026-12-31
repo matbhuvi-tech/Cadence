@@ -24,6 +24,8 @@ const USER_AGENT: &str =
 #[serde(rename_all = "camelCase")]
 pub struct SoundtrackCredit {
     #[serde(default,skip_serializing_if="Option::is_none")]
+    pub film_page: Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
     pub lyricist: Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub discovery: Option<String>,
@@ -469,7 +471,7 @@ pub(super) fn collect_credits(
                         contextual_titles.insert(normalize_alnum_string(&local_track.title));
                     }
                 }
-                contextual_rows.push(SoundtrackCredit {
+                contextual_rows.push(SoundtrackCredit { film_page: None,
                     discovery:None,
                     film_evidence: tamil,
                     seconds,
@@ -491,7 +493,7 @@ pub(super) fn collect_credits(
             }
             let track = matches[0];
             matched_titles.insert(normalize_alnum_string(&track.title));
-            matched.push(SoundtrackCredit {
+            matched.push(SoundtrackCredit { film_page: None,
                 discovery:None,
                 film_evidence: tamil,
                 seconds,
@@ -506,7 +508,8 @@ pub(super) fn collect_credits(
         // Require two distinct tracks from the local release. A same-name film
         // or alternate-language soundtrack must establish its own overlap.
         let score = contextual_titles.len();
-        if score < 2 || score < best {
+        let required=local.tracks.len().clamp(1,2);
+        if score < required || score < best {
             continue;
         }
         if score > best {
@@ -521,7 +524,7 @@ pub(super) fn collect_credits(
         }
         // Keep explicit rows from a plausibly identified soundtrack for the
         // separate model review; blank track IDs cannot become native proposals.
-        if contextual_titles.len() >= 2 {
+        if contextual_titles.len() >= required {
             credits.extend(contextual_rows);
         }
         if credits.len() > 256 {
@@ -654,7 +657,7 @@ impl WikimediaProvider {
         cancel: &Notify,
     ) -> Result<Vec<SoundtrackCredit>, ProviderError> {
         if local.is_compilation
-            || local.tracks.len() < 2
+            || local.tracks.is_empty()
             || local.tracks.len() > 128
             || is_placeholder_value(&local.title)
         {
@@ -702,6 +705,17 @@ impl WikimediaProvider {
         } else {
             vec![format!("{album} {language} film soundtrack")]
         };
+        // Reserve a search and two page reads for song evidence, even when
+        // a stale album tag yields many homonyms. Stay within the five-call caps.
+        let songs = super::discovery::song_titles(local);
+        let song_query = (film_lookup && songs.len() >= 2).then(|| {
+            format!("{} {} Tamil", songs[0], songs[1])
+        });
+        if let Some(q) = &song_query { queries.insert(1, q.clone()); }
+        if film_lookup && songs.len() == 3 {
+            queries.insert(2, format!("{} {} Tamil", songs[1], songs[2]));
+        }
+        let song_queries: HashSet<_> = queries.iter().skip(1).take(if film_lookup {songs.len().saturating_sub(1)} else {0}).cloned().collect();
         let mut seen = HashSet::new();
         let mut assisted=std::collections::HashMap::new();
         let mut searched = HashSet::new();
@@ -716,6 +730,7 @@ impl WikimediaProvider {
             if !searched.insert(query.clone()) {
                 continue;
             }
+            let by_song = song_queries.contains(&query);
             let via=assisted.get(&query).copied().unwrap_or("wikimedia");
             let search = self
                 .get(
@@ -746,16 +761,19 @@ impl WikimediaProvider {
                     continue;
                 }
                 let base = t.split('(').next().unwrap_or(t).trim();
-                if !title_matches(&album, base)
+                if !by_song && !title_matches(&album, base)
                     && !(film_lookup && super::discovery::plausible(&album, t))
                 {
                     continue;
                 }
                 let score = rank_wikipedia_title(&query, &album, local.year, t);
-                ranked.push((score, page));
+                ranked.push((score, page, base.to_owned()));
             }
-            ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-            for (_, page) in ranked.into_iter().take(if film_lookup { 3 } else { 2 }) {
+            ranked.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
+            let budget = if !song_queries.is_empty() && searched.len() <= 3 {
+                if by_song { 1 } else { 2 }
+            } else if film_lookup { 3 } else { 2 };
+            for (_, page, page_name) in ranked.into_iter().take(budget) {
                 if seen.len() >= 5 || !seen.insert(page) {
                     continue;
                 }
@@ -783,7 +801,10 @@ impl WikimediaProvider {
                     self.gates.provider_work_current()
                 })?;
                 if film_lookup {
-                    for row in &mut rows {row.discovery=Some(via.into());}
+                    for row in &mut rows {
+                        row.discovery=Some(via.into());
+                        if by_song {row.film_page=Some(page_name.clone());}
+                    }
                     // Never combine language variants or revisions. Require source-backed
                     // film evidence and let reconciliation enforce the stronger majority rule.
                     if rows.is_empty() { eprintln!("[film] revision={revision} no unique soundtrack table with two matching tracks"); } else if rows.iter().any(|r| !r.film_evidence) { eprintln!("[film] revision={revision} missing Tamil film evidence"); }
@@ -811,7 +832,7 @@ impl WikimediaProvider {
             if !credits.is_empty() || !film_lookup {
                 break;
             }
-            if searched.len() >= 2 && searched.len() < 5 && seen.len() < 5 && fallback.is_empty() {
+            if searched.len() >= 2.max(1 + song_queries.len()) && searched.len() < 5 && seen.len() < 5 && fallback.is_empty() {
                 if !self.gates.provider_work_current() {
                     return Err(ProviderError::Cancelled);
                 }

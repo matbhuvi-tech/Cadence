@@ -105,7 +105,7 @@ impl MetadataProvider for QwenProvider {
             // Legacy reviewers only return an index, which cannot become a spelling.
             let title=super::discovery::base(&album.title);
             let payload=json!({"mode":"film_spellings","releaseId":album.release_id,"album":title,"year":album.year,"composer":album.artist,
-                "albumTracks":album.tracks.iter().take(5).map(|t|t.title.chars().take(80).collect::<String>()).collect::<Vec<_>>(),
+                "albumTracks":super::discovery::song_titles(album),
                 "rows":[{"index":0,"title":title,"artist":""}]});
             self.gates.discovery_step("discovery","busy");
             let result=gated_model_json(&self.client,&self.gates,&self.url,&self.token,&payload,cancel).await;
@@ -148,5 +148,5 @@ pub fn recording_evidence(album: &LocalAlbum, track: &LocalTrack, candidate: &Re
             format!("https://musicbrainz.org/recording/{}", candidate.recording_id),
         _ => return None,
     };
-    Some(SoundtrackCredit { lyricist:None, discovery:None, film_evidence:false, seconds:None, track_id: track.track_id.clone(), title: candidate.title.clone(), artist: candidate.artist.clone(), source_url, release_year: None, composer: None })
+    Some(SoundtrackCredit { film_page: None, lyricist:None, discovery:None, film_evidence:false, seconds:None, track_id: track.track_id.clone(), title: candidate.title.clone(), artist: candidate.artist.clone(), source_url, release_year: None, composer: None })
 }

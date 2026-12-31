@@ -1,7 +1,7 @@
 //! Durable channels use SQLite as the queue. Only the existing idle worker claims work.
 use rusqlite::{params, Connection, Result, Transaction};
 
-const ALGORITHM: i64 = 3;
+const ALGORITHM: i64 = 4;
 
 pub(super) fn mb_deep() -> bool {
     std::env::var("CADENCE_MUSICBRAINZ_DEEP").is_ok_and(|v| v == "1")

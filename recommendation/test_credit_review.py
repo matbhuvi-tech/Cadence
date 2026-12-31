@@ -172,7 +172,8 @@ class SearchAttributionTests(unittest.TestCase):
             track_query,
         )
         self.assertEqual(track_query({"albumTracks":["Track 12","Kothu Parotta","Orey Kannil"],
-                                      "composer":"Vidyasagar"}), "Kothu Parotta Orey Kannil Vidyasagar")
+                                      "composer":"Vidyasagar"}), "Kothu Parotta Orey Kannil")
+        self.assertEqual(track_query({"albumTracks":["01. Theme Music","Track 3","02. Ennavale [PGGB]","URVASI","Urvasi","Mukkala"]}), "Ennavale URVASI Mukkala")
         self.assertEqual(track_query({"albumTracks":["C:/private/file","Unknown"]}), "")
         sample = FilmHints([], ["Ratchagan"], searched=True, modeled=True)
         self.assertEqual((sample.searched, sample.modeled, sample.page_count), (True, True, 1))

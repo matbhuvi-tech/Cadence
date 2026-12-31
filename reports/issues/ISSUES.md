@@ -889,3 +889,6 @@ Separate song alignment from field decisions, resolve uncontested single-option 
 
 ## #115 · Gemini Batch replies discarded without field evaluation
 Search-enabled responses lacked citations and album-wide gates suppressed independently supported corrections. Search now defaults off. The idle worker rechecks paid responses against saved evidence, preserves recovered fields for the matching revision and records the results. Validate on redeployment with search disabled and inspect Enrichment status → Live requests.
+## #116 · Film discovery and partial soundtrack reconciliation
+
+Search could exhaust its page budget before trying song titles. False Various Artists boundaries and incomplete editions held supported fields. Algorithm 4 reserves paired song searches, keeps verified fields on open albums and rechecks unresolved cycles while idle. Validate the five Anjaan tracks and Yuvan Shankar Raja credit after upgrade. Confirm genuine compilations and ambiguous versions remain protected.
