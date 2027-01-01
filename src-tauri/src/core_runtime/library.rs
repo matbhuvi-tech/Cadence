@@ -1963,6 +1963,37 @@ mod artwork_regression_tests {
         assert_eq!(count(),14);
     }
 
+    #[test]
+    fn split_folder_reconciliation_excludes_conflicting_evidence() {
+        for (name, setup) in [
+            ("different years", "UPDATE tracks SET release_year=CASE id WHEN 1 THEN 2014 ELSE 2015 END"),
+            ("different composers", "UPDATE tracks SET composer=CASE id WHEN 1 THEN 'Composer A' ELSE 'Composer B' END"),
+            ("different album artists", "UPDATE tracks SET album_artist=CASE id WHEN 1 THEN 'Artist A' ELSE 'Artist B' END"),
+            ("compilation", "UPDATE tracks SET is_compilation=1 WHERE id=1"),
+            ("both releases locked", "INSERT INTO metadata_overlays SELECT DISTINCT 'release',release_id,1 FROM tracks"),
+            ("unrelated titles", "UPDATE tracks SET album_title='Unrelated Album' WHERE id=2"),
+            ("other scan root", "UPDATE engine_scan_seen SET folder_id='other'"),
+        ] {
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            db.execute_batch("CREATE TABLE tracks(id INTEGER,release_id TEXT,mount_id TEXT,folder_path TEXT,folder_name TEXT,album_title TEXT,album_artist TEXT,composer TEXT,release_year INTEGER,is_compilation INTEGER,is_online INTEGER);
+                CREATE TABLE engine_scan_seen(folder_id TEXT,track_id INTEGER);
+                CREATE TABLE metadata_overlays(entity_type TEXT,entity_id TEXT,locked INTEGER);
+                CREATE TABLE engine_artwork(release_id TEXT PRIMARY KEY,etag TEXT,jpeg BLOB);").unwrap();
+            for (id, title) in [(1, "Kaviya Thalaivan"), (2, "Kaaviya Thalaivan")] {
+                db.execute("INSERT INTO tracks VALUES(?1,?2,'m','/test','Kaviya Thalaivan',?3,NULL,NULL,NULL,0,1)",
+                    params![id, token("release", &format!("/test\0{title}")), title]).unwrap();
+            }
+            db.execute_batch("INSERT INTO engine_scan_seen SELECT 'root',id FROM tracks").unwrap();
+            db.execute_batch(setup).unwrap();
+            let before: Vec<String> = db.prepare("SELECT release_id FROM tracks ORDER BY id").unwrap()
+                .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            reconcile_folder_releases(&db, "root").unwrap();
+            let after: Vec<String> = db.prepare("SELECT release_id FROM tracks ORDER BY id").unwrap()
+                .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(after, before, "{name} must prevent reconciliation");
+        }
+    }
+
     fn fixture() -> (PathBuf, Library, PathBuf) {
         let raw_root = std::env::temp_dir().join(format!("cadence-art-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&raw_root).unwrap();

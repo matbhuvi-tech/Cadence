@@ -148,6 +148,31 @@ class AddonInstallerTests(unittest.TestCase):
             self.assertEqual(cfg["llm_model"], "qwen2.5:7b")
             self.assertTrue(any("Reusing existing Ollama model" in line for line in job.logs))
 
+    def test_configured_qwen4_is_preserved_detected_and_displayed(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            cfg_path = data_dir / "config.json"
+            addon_installer.atomic_write_json(cfg_path, {"llm_model": "qwen4:35b-a3b", "other": "preserve"})
+            mgr = addon_installer.AddonManager(data_dir, cfg_path)
+            ollama = {"installed": True, "running": True, "models": ["qwen4:35b-a3b"], "url": "http://127.0.0.1:11434"}
+            job = addon_installer.PackJobState(state="running")
+            with mock.patch.object(addon_installer, "_detect_ollama", return_value=ollama), mock.patch.object(addon_installer, "urlopen") as http:
+                mgr._install_ollama_qwen(job)
+                http.assert_not_called()
+                self.assertTrue(addon_installer.check_installed_packs(data_dir)["ollama_qwen"])
+            cfg = addon_installer.read_json_dict(cfg_path)
+            self.assertEqual(cfg["llm_model"], "qwen4:35b-a3b")
+            self.assertEqual(cfg["other"], "preserve")
+            mgr._cached_hw = {"gpu": {"present": False}, "ram_gib": 32, "disk_free_gib": 100,
+                              "wsl": {"available": False, "ubuntu_installed": False, "essentia_ready": False},
+                              "ollama": ollama, "python": "python.exe"}
+            pack = next(p for p in mgr.pack_statuses() if p["id"] == "ollama_qwen")
+            self.assertTrue(pack["installed"])
+            self.assertTrue(pack["enabled"])
+            self.assertIn("qwen4:35b-a3b", pack["description"])
+
     def test_install_whisper_cuda_skips_pip_and_download_when_present(self):
         from unittest import mock
 
@@ -379,10 +404,10 @@ class AudioWorkerEnvTests(unittest.TestCase):
             return DummyResp()
 
         with mock.patch.object(llm_intent, "urlopen", side_effect=fake_urlopen):
-            parser = llm_intent.make_ollama_parser("qwen3.5:9b")
+            parser = llm_intent.make_ollama_parser("qwen4:35b-a3b")
             parser("Play Roja")
 
-        self.assertEqual(captured["payload"]["model"], "qwen3.5:9b")
+        self.assertEqual(captured["payload"]["model"], "qwen4:35b-a3b")
         self.assertIs(captured["payload"]["think"], False)
         self.assertEqual(captured["payload"]["keep_alive"], "5m")
 

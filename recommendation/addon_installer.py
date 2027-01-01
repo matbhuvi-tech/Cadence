@@ -628,9 +628,9 @@ class AddonManager:
             },
             {
                 "id": "ollama_qwen",
-                "title": "Natural Language Understanding (Ollama + Qwen 7B)",
-                "description": "Local loopback-only query parser for natural Tamil and English requests using Qwen 2.5 7B.",
-                "size_hint": "~4.7 GB model",
+                "title": "Natural Language Understanding (Ollama)",
+                "description": f"Local Tamil and English query parsing and enrichment using {llm_model}.",
+                "size_hint": "Model size depends on your selection",
                 "installed": has_qwen and hw["ollama"]["running"],
                 "enabled": has_qwen and bool(cfg.get("llm_model")),
                 "can_install": True,
@@ -822,7 +822,7 @@ class AddonManager:
                 job.append("Downloading official Ollama installer for Windows...")
                 with urlopen(OLLAMA_INSTALLER_URL, timeout=60) as resp, installer_path.open("wb") as out:
                     shutil.copyfileobj(resp, out)
-                job.append("Launching OllamaSetup.exe. Finish installation, then click Install again to pull Qwen 7B.")
+                job.append(f"Launching OllamaSetup.exe. Finish installation, then click Install again to pull {model_name}.")
                 subprocess.Popen([str(installer_path)], creationflags=0x00000008)
                 job.state = "action_required"
                 return

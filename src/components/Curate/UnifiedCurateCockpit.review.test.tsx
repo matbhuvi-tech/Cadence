@@ -954,3 +954,32 @@ test('filename titles preview before Apply and preserve credits', async () => {
   expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual(tracks.map((t,i) =>
     ({ trackId: t.id, field: 'track_title', operation: 'set', value: 'Part.' + (i+1), selectionSource: 'filename' })))
 })
+
+test('filename titles preserve manual edits, punctuation, Unicode and missing filenames', async () => {
+  const { releases, raw } = reviewFixture()
+  const names = ['01 - கண்ணா (Live).FLAC', 'Part.2.mix.wav', 'No extension', 'ignored.wav']
+  const tracks = raw.slice(0, 5).map((t, i) => ({
+    ...t, fileName: names[i], filePath: i === 4 ? t.id : t.filePath, artistCredit: 'Singer',
+  }))
+  const detail = { releaseId: 'r0', rawTitle: 'Fixture 00', rawArtist: 'Ensemble', decisionRevision: 'r',
+    sourceSignature: 's', overlays: [], vetoes: [], userActions: [], artworkTrace: [],
+    tracks: tracks.map(t => ({ trackId: t.id, title: t.title, artist: t.artistCredit })) } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue(detail)
+  render(<UnifiedCurateCockpit albumFirst initialSelectedAlbumId="r0" tracks={tracks} rawTracks={tracks}
+    releases={releases} showToast={vi.fn()} onBackToLibrary={vi.fn()} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit track 4' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Track title' }))
+  fireEvent.change(screen.getByLabelText('Edit Track title'), { target: { value: 'My corrected title' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Use filenames as track titles' }))
+  expect(screen.getByText('My corrected title')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Apply 4 changes' }))
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
+  expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
+    { trackId: tracks[0].id, field: 'track_title', operation: 'set', value: '01 - கண்ணா (Live)', selectionSource: 'filename' },
+    { trackId: tracks[1].id, field: 'track_title', operation: 'set', value: 'Part.2.mix', selectionSource: 'filename' },
+    { trackId: tracks[2].id, field: 'track_title', operation: 'set', value: 'No extension', selectionSource: 'filename' },
+    { trackId: tracks[3].id, field: 'track_title', operation: 'set', value: 'My corrected title', selectionSource: 'manual' },
+  ])
+})

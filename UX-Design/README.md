@@ -45,3 +45,25 @@ Each track row displays:
    - Header button opens the learned spelling and delimiter conventions modal (`A.R. Rahman` $\rightarrow$ `A. R. Rahman`).
 6. **Transport Purity Guard Simulation:**
    - Click the audio engine status button in the header to simulate WASAPI Exclusive playback pausing background tag writes.
+
+## Interface
+
+- [`UnifiedCurateCockpitMockup.tsx`](./UnifiedCurateCockpitMockup.tsx): Exports named `UnifiedCurateCockpitMockup` and default export (`React.FC`). Self-contained interactive 2-Tier Curate cockpit mockup using local React `useState` and `lucide-react` icons, with no backend/Tauri IPC calls.
+- [`cadence_startup_splash_animation.html`](./cadence_startup_splash_animation.html): Standalone HTML/CSS/JS startup splash animation prototype ("Luxury Gold Reveal") featuring staggered SVG concentric-C ring `stroke-dashoffset` animations, spark particles, and configurable `--speed-factor`.
+- `Playback.png`: Static visual design reference image for playback layout.
+- `Screenshots/`: Visual reference screenshots directory (non-code assets).
+
+## Invariants
+
+- Artifacts in this directory are standalone design prototypes and visual references; they are not imported into the production bundle or Tauri backend.
+- `UnifiedCurateCockpitMockup.tsx` uses strictly mocked in-memory data (`MockAlbumItem`, `MockLearnedRule`) and simulates the WASAPI Exclusive transport purity guard purely in UI state.
+
+## Side Effects
+
+- `cadence_startup_splash_animation.html` loads Tailwind CSS from `cdn.tailwindcss.com` and Google Fonts (`Cinzel`, `Inter`, `Montserrat`) over the network when opened in a browser.
+- No local filesystem, database, audio hardware, or Tauri backend side effects.
+
+## Verification
+
+- Repository lint check: `npm run lint`
+- Manual visual review: open [`cadence_startup_splash_animation.html`](./cadence_startup_splash_animation.html) in a browser and inspect [`UnifiedCurateCockpitMockup.tsx`](./UnifiedCurateCockpitMockup.tsx) / `Playback.png`.

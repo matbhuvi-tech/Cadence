@@ -54,3 +54,32 @@ python -m unittest discover -s scripts/qa -p test_catalogue_diagnostics.py
 ```
 
 The tests create isolated temporary databases/audio/images. They never use your live library. CLI-path tests replace the process guard only for these temporary fixtures. Real DSF/DFF collections, remote NAS access, and affected released versions still require before/after user validation.
+
+## Overview
+
+Read-only offline catalogue diagnostics toolset for capturing before/after filesystem and SQLite database snapshots and comparing them for metadata, technical, and artwork discrepancies. Also contains the nested [`renderer-calibration`](./renderer-calibration/README.md) utility suite.
+
+## Interface
+
+- [`Export-CadenceDatabase.py`](./Export-CadenceDatabase.py): Dual-mode CLI (`--db`, `--output`, `--offline-confirmed`, optional `--filesystem`) exporting `watched_folders`, `storage_mounts`, `tracks`, `releases`, `artwork_cache_state`, `engine_artwork`, `skipped_files`, and `engine_library_state` plus SQLite integrity/FK checks. Key helpers: `key`, `within`, `digest`, `fingerprint`, `registered_roots`, `offline_guard`, `connect`, `database_snapshot`, `image_info`, `inspect_audio`, `filesystem_snapshot`.
+- [`Export-CadenceMetadata.ps1`](./Export-CadenceMetadata.ps1): PowerShell wrapper (`-DatabasePath`, `-OutputJson`, `-OfflineConfirmed`, `-PythonPath`) invoking `Export-CadenceDatabase.py --filesystem` to inspect only paths registered in `watched_folders`.
+- [`Compare-CadenceCatalogue.py`](./Compare-CadenceCatalogue.py): Offline comparator (`--files`, `--database`, `--output`, optional `--baseline`) exporting `normalized` and `compare`. Exit codes: `0` (no findings), `1` (differences/warnings), `2` (invalid input/runtime failure).
+- [`./renderer-calibration/README.md`](./renderer-calibration/README.md): Stdlib-only UPnP renderer pacer calibration wizard, deterministic test-track generator, and TShark profile merger.
+
+## Invariants
+
+- Strictly read-only: opens SQLite via `?mode=ro` URI + `PRAGMA query_only=ON` inside a single read transaction, never modifies source tags/sidecars/DB rows, and refuses to overwrite existing output files.
+- `offline_guard` fails closed on Windows (`CreateToolhelp32Snapshot`) and Linux (`/proc`) if any known Cadence binary (`cadence`, `cadence-core`, `cadence-engine`, `cadence-headless`, `cadence core`) is running; rechecked before each table/file.
+- Filesystem inspection scopes strictly to registered `watched_folders` (including disabled ones) and refuses symlinks/junctions.
+- Image decoding is capped at 32 MiB and 16 megapixels; DSF/DSDIFF bit depth is set to `1` from native container semantics rather than packed codec clocks.
+- `Compare-CadenceCatalogue.py` rejects mismatched `databasePath` or `scopeFingerprint` pairs and suppresses missing-file conclusions when snapshots are incomplete.
+
+## Side Effects
+
+- Reads the target SQLite database and registered music folders (via Mutagen and Pillow).
+- Writes new JSON snapshot/consistency reports outside registered music folders (never fetches remote URLs or reads external cache paths).
+
+## Verification
+
+- Isolated fixture unit tests: `python -m unittest discover -s scripts/qa -p test_catalogue_diagnostics.py`
+- Renderer calibration tests: `python -m unittest discover -s tools/renderer-calibration -p "test_*.py"`

@@ -171,3 +171,35 @@ If an upgrade introduces an incompatible schema or needs rollback:
    cadence-headless --app-data-dir /var/lib/cadence --restore pre-0.2.0
    ```
 3. Pin the matching image version (e.g. `0.1.0`) and start with `replicas: 1`.
+
+## Overview
+
+Legacy TrueNAS SCALE Dragonfish 24.04 (Kubernetes) deployment manifests, Docker build recipe, local Compose test harness, and ad-hoc LAN rebuild scripts for the headless `cadence-core` (`cadence-headless --dragonfish`) engine. For TrueNAS SCALE 24.10+/25.10+ and standard Linux hosts, use [`deploy/playback-engine/`](../playback-engine/README.md).
+
+## Interface
+
+- [`custom-app-24.04.yaml`](./custom-app-24.04.yaml): Kubernetes `apps/v1` `Deployment` (`replicas: 1`, `strategy.type: Recreate`, `hostNetwork: true`, UID/GID `568`, `readOnlyRootFilesystem: true`, `CAP_IPC_LOCK` only, `4Gi` limit, `/healthz` HTTPS probes on port `4040`, `hostPath` volumes for `/var/lib/cadence` and read-only `/music`, memory-backed 128 MiB `/tmp`).
+- [`Dockerfile`](./Dockerfile): `linux/amd64`-pinned multi-stage build (`rust:1-bookworm` → `debian:bookworm-slim`) installing `cifs-utils`, `ca-certificates`, UID/GID `568` (`apps`), `USER 568:568`, `CADENCE_MUSIC_READ_ONLY=true`, and `/healthz` healthcheck via `--healthcheck`.
+- [`docker-compose.yml`](./docker-compose.yml): Local Linux test harness mirroring Dragonfish 24.04 security invariants (`user: "568:568"`, `read_only: true`, `cap_add: [IPC_LOCK]`, `memlock: -1`, `mem_limit: 4g`, `noexec,nosuid` `/tmp`).
+- [`install-local.sh`](./install-local.sh): On-host Bash script extracting a source tarball (default `~/cadence-core-src.tar`), building `deploy/playback-engine/Dockerfile` with BuildKit, recreating the Compose stack with `--pull never`, and polling `/healthz` / `--healthcheck` up to 20 seconds.
+- [`deploy-truenas.local.ps1`](./deploy-truenas.local.ps1): Local Windows PowerShell helper that packages `src-tauri/` source files into `cadence-core-src.tar`, detects Windows Recommendation Engine TLS cert and ingest token (from `%LOCALAPPDATA%\CadenceRecommendation` or legacy `%USERPROFILE%\.cadence\voice-test`), uploads via `scp`, rebuilds remotely via SSH, writes `rec-sync.override.yml`, and recreates the Compose stack.
+
+## Invariants
+
+- Kubernetes `Deployment` must keep `replicas: 1` with `strategy.type: Recreate` because SQLite WAL state requires a single writer.
+- Default manifests run unprivileged as UID/GID `568` with `read_only: true` on `/music` and `CADENCE_MUSIC_READ_ONLY=true`; Curate tag writes require read-write mount, `CADENCE_MUSIC_READ_ONLY=false`, and host ACLs.
+- Fixed host-network ports: TCP `4040` (HTTPS control), TCP `18890` (UPnP media HTTP), UDP `1900` (SSDP); conflicts fail `/healthz` immediately.
+- `CADENCE_ADVERTISED_IP` must be a wired LAN IPv4 address; pod, loopback, unspecified, link-local, and `100.64.0.0/10` addresses are rejected by the engine.
+
+## Side Effects
+
+- `install-local.sh` removes legacy `cadence-core` / `rendered-playback-engine-1` containers, replaces `$CADENCE_SRC_DIR`, runs `sudo docker build` and `sudo docker compose up -d --force-recreate --pull never`.
+- `deploy-truenas.local.ps1` may invoke `recommendation/server.py --issue ingest`, creates temporary files in `$env:TEMP` and repo root (cleaned up in `finally`), connects via `scp`/`ssh` to a hardcoded workstation LAN host, installs `rec-server.pem` (`0644`), and writes `rec-sync.override.yml` (`0600`) in the TrueNAS Compose directory.
+- `custom-app-24.04.yaml` mounts host paths directly into the pod (`DirectoryOrCreate` for app data).
+
+## Verification
+
+- Backend unit/integration suite: `cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features bundled-sqlite`
+- Shell syntax check: `bash -n deploy/truenas-dragonfish/install-local.sh`
+- Compose harness validation: `docker compose -f deploy/truenas-dragonfish/docker-compose.yml config`
+- Full Linux disposable regression harness (from repo root): `docker build -f deploy/engine-regression/Dockerfile -t cadence-engine-regression:phase1 . && docker run --rm --network none --cap-add SYS_PTRACE cadence-engine-regression:phase1`

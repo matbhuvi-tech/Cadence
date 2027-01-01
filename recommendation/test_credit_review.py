@@ -51,7 +51,7 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
             with patch("credit_review.search_titles", new=AsyncMock(return_value=[{"page":"Film","excerpt":"1998 film"}])) as search:
                 self.assertFalse((await make_credit_reviewer(None,None,True)(body))["available"])
                 search.assert_not_awaited()
-                review = make_credit_reviewer("qwen2.5:7b",str(server.make_url("/")),True)
+                review = make_credit_reviewer("qwen4:35b-a3b",str(server.make_url("/")),True)
                 self.assertEqual((await review(body))["decisions"][0]["choice"],0)
                 search.assert_awaited_once_with("Film", excerpts=True)
                 skipped = await review({**body, "fields": [{"field": "year", "options": [], "allowExtract": True}]})
@@ -90,7 +90,7 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post("/api/chat", chat)
         async with TestServer(app) as server:
-            review = make_credit_reviewer("qwen2.5:7b", str(server.make_url("/")))
+            review = make_credit_reviewer("qwen4:35b-a3b", str(server.make_url("/")))
             body = {"mode": "album_alignment", "albumTracks": ["A", "B"], "rows": [{"index":0,"title":"A","artist":"Singer"}]}
             self.assertEqual(await review(body), [0, None])
             for _ in range(3):
@@ -107,7 +107,7 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post("/api/chat", chat)
         async with TestServer(app) as server:
-            review = make_credit_reviewer("qwen2.5:7b", str(server.make_url("/")))
+            review = make_credit_reviewer("qwen4:35b-a3b", str(server.make_url("/")))
             body = {"mode": "film_spellings", "album": "Ratchakan"}
             self.assertEqual(await review(body), ["Ratchagan"])
             for _ in range(2):
@@ -124,10 +124,10 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post("/api/chat", chat)
         async with TestServer(app) as server:
-            reviewer = make_credit_reviewer("qwen2.5:7b", str(server.make_url("/")))
+            reviewer = make_credit_reviewer("qwen4:35b-a3b", str(server.make_url("/")))
             selected = await reviewer({"album": "Roja", "track": "Song", "rows": [{"index": 0, "title": "Song", "artist": "Minmini"}]})
             self.assertEqual(selected, 0)
-            self.assertEqual(received[0]["model"], "qwen2.5:7b")
+            self.assertEqual(received[0]["model"], "qwen4:35b-a3b")
             self.assertIs(received[0]["think"], False)
             self.assertEqual(received[0]["keep_alive"], "5m")
             self.assertEqual(received[0]["format"]["required"], ["index"])

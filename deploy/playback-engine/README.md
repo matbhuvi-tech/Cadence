@@ -27,14 +27,14 @@ sh install.sh
 
 The wizard:
 1. Verifies downloaded release artifacts (`install.py`, `backup.py`, and remote `compose.yml` / `compose.hardened.yml` templates) against the release's `cadence_checksums.txt` manifest (failing closed on mismatch or missing manifest unless `CADENCE_ALLOW_UNVERIFIED=1` is explicitly set).
-2. Suggests the latest published release (including pre-releases) and the machine's LAN IPv4 address.
+2. Suggests the latest published release (queries GitHub `releases/latest` first, falling back to `releases?per_page=10` if that fails) and the machine's LAN IPv4 address.
 3. Prompts you to choose **1. Standard (Default — SMB mounting & Curate read/write)** or **2. Hardened Read-Only (Non-root UID 568, `/music:ro`, no runtime SMB)**.
 4. Selects your music folder (optional in **Standard** mode if you plan to add SMB shares in Cadence; required in **Hardened Read-Only** mode). Internal engine data (`/var/lib/cadence`) automatically uses a **Docker-managed persistent volume (`cadence_data`)**, eliminating manual data-directory permission setup while preserving state across upgrades.
 5. Probes music folder permissions as UID/GID `568` (if a local music folder is mounted), validates the Compose template, pulls the GHCR image, and starts the engine.
 
 - **Linux hosts:** On Debian/Ubuntu, missing `python3`, `curl`, `docker`, and Compose v2 packages are installed from configured `apt` repositories (an administrator password may be requested). On other distributions, install Docker Engine, the Compose v2 plugin, Python 3, and `curl` first, and ensure Docker is running.
 - **TrueNAS SCALE 25.10 or later:** Configure the Apps pool in TrueNAS first, then download `install.sh` to the NAS and run `sudo sh install.sh` in the TrueNAS shell. If mounting a local music folder, provide an existing path under `/mnt` and grant UID/GID `568` read/traverse ACL access to music (no manual ACL changes are required for internal Cadence app data). The installer submits a custom app through TrueNAS middleware (`midclt`) so it appears under **Apps** without installing OS packages into TrueNAS. Use the Apps screen for status and logs. TrueNAS 24.10/25.04 users can use the manual YAML method below; the automated API path has not been verified on those versions.
-- **Re-running on an existing installation:** `install.sh` / `install.py` supports repeatable redeploys (including on the same release tag). When an existing installer-managed directory is detected (`~/cadence-playback-engine` on Linux or `<pool>/cadence-installation` on TrueNAS), it backs up `.env` and `compose.yml` into `backup-before-redeploy-<timestamp>` before applying changes and restores them automatically if Compose validation fails. If the existing installation still uses a legacy host bind mount (`CADENCE_HOST_DATA_DIR`), `install.py` automatically migrates existing `cadence.db`/identity state into the Docker-managed `cadence_data` volume (leaving the old host folder untouched as a rollback copy). The generated `pairing-token` remains private in `/var/lib/cadence`.
+- **Re-running on an existing installation:** `install.sh` / `install.py` supports repeatable redeploys (including on the same release tag). When an existing installer-managed directory is detected (`~/cadence-playback-engine` on Linux or `<pool>/cadence-installation` on TrueNAS), it backs up `.env`, `compose.yml`, and `rec-server.pem` (when present) into `backup-before-redeploy-<timestamp>` before applying changes and restores them automatically if Compose validation fails. If the existing installation still uses a legacy host bind mount (`CADENCE_HOST_DATA_DIR`), `install.py` automatically migrates existing `cadence.db`/identity state into the Docker-managed `cadence_data` volume (leaving the old host folder untouched as a rollback copy). The generated `pairing-token` remains private in `/var/lib/cadence`.
 
 ## Manual Docker Compose
 
@@ -127,3 +127,41 @@ To roll back, stop the service, restore with the matching old image's `--restore
 ## Publishing
 
 Pushing a version tag (`v*`) triggers [`.github/workflows/release.yml`](../../.github/workflows/release.yml), which verifies tests, builds native `linux/amd64` and `linux/arm64` OCI images (no QEMU emulation) + Linux `.tar.gz`/`.deb`/`.rpm` packages, Windows Unified Suite + standalone Desktop & Playback Engine NSIS installers, and the Android Remote APK, merges the multi-arch GHCR manifest (`ghcr.io/matbhuvi-tech/cadence-playback-engine`), attaches `cadence_checksums.txt` and build provenance attestations, and creates a **Draft** GitHub Release. Stable tags (`vX.Y.Z` without pre-release suffix) also update `:latest`. Ensure GHCR package visibility is configured as public by the repository owner.
+
+## Overview
+
+Deployment, containerization, guided installation, backup/restore, and native Linux packaging assets for the headless Cadence Playback Engine (`cadence-headless --dragonfish`). Includes the multi-stage Debian Bookworm [`Dockerfile`](./Dockerfile), Standard and Hardened Read-Only Docker Compose profiles, the checksum-verified [`install.sh`](./install.sh) / [`install.py`](./install.py) setup wizard, the [`backup.py`](./backup.py) export/restore/migration helper, and the [`nfpm`](./nfpm/README.md) package recipe.
+
+## Interface
+
+- [`Dockerfile`](./Dockerfile): Multi-stage build (`rust:1-bookworm` → `binary` scratch stage → `debian:bookworm-slim` runtime) producing `/usr/local/bin/cadence-headless` with `cifs-utils`, `ca-certificates`, UID/GID `568` (`cadence`), `EXPOSE 4040/tcp 18890/tcp`, and `HEALTHCHECK` via `--healthcheck`.
+- [`compose.yml`](./compose.yml) (Standard default): `network_mode: host`, `user: "0:0"`, `cap_add: [IPC_LOCK, SYS_ADMIN, DAC_READ_SEARCH, DAC_OVERRIDE]`, `apparmor:unconfined`, `memlock: -1`, `mem_limit: 4g`, `read_only: true`, `tmpfs /tmp` (128 MB), `cadence_data` named volume, and optional `/music` bind mount (`LOCAL_MUSIC_VOLUME_START`/`END`).
+- [`compose.hardened.yml`](./compose.hardened.yml) (Hardened Read-Only): Same host-network and memory limits, but `user: "568:568"`, `cap_add: [IPC_LOCK]` only, AppArmor enforced, `noexec` on `/tmp`, and mandatory read-only `/music` mount (`CADENCE_MUSIC_READ_ONLY: "true"`).
+- [`install.sh`](./install.sh): POSIX bootstrapper verifying release tag format and SHA-256 digests against `cadence_checksums.txt`, installing missing `python3`/`curl` on Debian/Ubuntu, elevating once via `sudo` on TrueNAS (`midclt`), and invoking `install.py`.
+- [`install.py`](./install.py): Interactive installer and repeatable redeployer exposing `valid_address`, `valid_tag`, `paths_separate`, `parse_checksums`, `verify_release_digest`, `find_existing_install`, `backup_deployment_files`, `choose_profile`, `truenas_music_picker`, `configure_recommendation_sync`, `migrate_legacy_host_data_to_volume`, `deploy_truenas_app`, `check_cifs_support`, and `main`.
+- [`backup.py`](./backup.py): CLI tool with subcommands `export <destination> [--tag] [--stop] [--install-dir]`, `restore <source> [--tag] [--stop] [--install-dir]`, and `migrate-to-volume [--stop] [--install-dir]`.
+- [`cadence-playback-engine.service`](./cadence-playback-engine.service), [`.env.example`](./.env.example), and [`playback-engine.env.example`](./playback-engine.env.example): Reference `systemd` unit (using `/usr/local/bin/cadence-headless` as UID/GID `568`) and environment templates.
+- [`./nfpm/README.md`](./nfpm/README.md): nFPM packaging recipe for native `.deb` and `.rpm` releases (installs to `/usr/bin/cadence-headless` with `cadence` user/group and maintainer scripts).
+
+## Invariants
+
+- Downloaded `install.py`, `compose.yml`, and (when listed in `cadence_checksums.txt`) `compose.hardened.yml` and `backup.py` artifacts are verified against `cadence_checksums.txt` using constant-time `hmac.compare_digest` (failing closed on mismatch or missing manifest in remote mode unless `CADENCE_ALLOW_UNVERIFIED=1`; in local mode when `install.py` sits beside `install.sh`, verification is skipped if `cadence_checksums.txt` is absent).
+- `valid_address` accepts only non-loopback, non-link-local, non-unspecified, non-multicast, non-reserved IPv4 addresses outside `100.64.0.0/10` (CGNAT/Tailscale).
+- `paths_separate` enforces that app-data and music directories do not overlap; Linux kernel `openat2` (5.6+) containment and symlink rejection apply at runtime.
+- `validate_tar_archive` in `backup.py` rejects absolute paths, `..` traversal, symlinks/special files, and archives missing `backup-manifest.json` or `cadence.db`.
+- Secret files (`tls-key.pem`, `pairing-token`, `localhost-pairing.json`) and generated `.env` files are written with restrictive permissions (`0600`).
+- `read_env_values` parses `.env` data strictly as key/value literals and never sources it as shell code.
+
+## Side Effects
+
+- `install.sh` may run `apt-get install` for `python3`, `curl`, and `ca-certificates` on non-TrueNAS Debian/Ubuntu hosts, download release assets over HTTPS TLS 1.2+, and invoke `sudo` on TrueNAS.
+- `install.py` writes `.env` (`0600`), `compose.yml`, optional `rec-server.pem`, backs up prior configs into `backup-before-redeploy-<timestamp>`, stages `backup.py`, pulls GHCR images, submits TrueNAS apps via `midclt`, or starts Docker Compose stacks.
+- `backup.py` optionally stops and restarts the engine (`--stop` via `midclt` or `docker compose`), runs `--backup`/`--restore` inside the engine image, writes `.tar.gz` archives (`0600`), and migrates legacy bind-mount data into the `cadence_data` Docker volume.
+- `Dockerfile` installs `cifs-utils` and `ca-certificates` and creates user/group `cadence` (`568:568`).
+
+## Verification
+
+- Backend unit/integration suite: `cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features bundled-sqlite`
+- Installer & backup unit tests: `python3 -m unittest discover -s deploy/playback-engine -p "test_*.py"`
+- Shell syntax check: `sh -n deploy/playback-engine/install.sh`
+- Compose validation: `docker compose -f deploy/playback-engine/compose.yml config` (with required env vars set)

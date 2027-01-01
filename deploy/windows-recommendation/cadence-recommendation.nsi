@@ -105,7 +105,7 @@ SectionGroup /e "AI Capabilities (Guided Download)" SecGroupAI
   Section /o "Voice Search (Whisper large-v3 + CUDA, ~4.5 GB)" SecWhisper
   SectionEnd
 
-  Section /o "Natural Language (Ollama + Qwen 7B, ~4.7 GB)" SecOllama
+  Section /o "Natural Language (Ollama)" SecOllama
   SectionEnd
 
   Section /o "SearXNG soundtrack search (requires Docker Desktop)" SecSearch
@@ -147,11 +147,11 @@ Section "-Finalize" SecFinalize
     ${EndIf}
   ${EndIf}
   ${If} ${SectionIsSelected} ${SecOllama}
-    DetailPrint "Installing Natural Language Understanding (Ollama + Qwen 7B)..."
+    DetailPrint "Installing Natural Language Understanding (Ollama)..."
     nsExec::ExecToLog '"$INSTDIR\runtime\python.exe" -u "$INSTDIR\app\addon_installer.py" --data-dir "$LOCALAPPDATA\CadenceRecommendation" --install ollama_qwen'
     Pop $0
     ${If} $0 != 0
-      DetailPrint "Warning: Ollama + Qwen 7B setup did not finish cleanly (exit $0). You can retry from Setup & AI Models at http://127.0.0.1:8444/."
+      DetailPrint "Warning: Ollama setup did not finish cleanly (exit $0). You can retry from Setup & AI Models at http://127.0.0.1:8444/."
     ${EndIf}
   ${EndIf}
 
@@ -234,7 +234,7 @@ Function .onInit
         ${EndIf}
         ${StrStr} $R4 $R3 "ollama_qwen=1"
         ${If} $R4 != ""
-          SectionSetText ${SecOllama} "Natural Language (Ollama + Qwen 7B) [Installed]"
+          SectionSetText ${SecOllama} "Natural Language (Ollama) [Installed]"
         ${EndIf}
         ${StrStr} $R4 $R3 "searxng=1"
         ${If} $R4 != ""
@@ -310,7 +310,7 @@ FunctionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecGroupAI} "Optional AI capability packs downloaded and configured during Windows Setup. You can also install or manage them later via http://127.0.0.1:8444/ (used on Windows, Linux, and macOS)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecWhisper} "Installs faster-whisper + CUDA 12 wheels and reuses an existing HuggingFace Whisper large-v3 snapshot if present (~4.5 GB download otherwise)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecSearch} "Installs a loopback-only Docker container. Sends album, song title and composer searches to external search engines for Wikipedia discovery."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecOllama} "Detects local Ollama (or launches the official Ollama Windows installer) and pulls qwen2.5:7b (~4.7 GB) for natural Tamil/English queries."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecOllama} "Uses the configured Ollama model, or qwen2.5:7b (~4.7 GB) by default for a new installation."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAcoustic} "Installs PyTorch CUDA and caches MERT-v1-95M & LAION CLAP Music models (~3.8 GB) for automatic More-Like-This indexing."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecEssentia} "Sets up ~/.cadence-essentia inside WSL2 Ubuntu-24.04 with SHA-256-verified voice.pb (~1.2 GB). Requires WSL2 with Ubuntu-24.04."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecFirewall} "Adds a Windows Defender Firewall (Private network) allow rule for TCP 8443 so Desktop and Mobile remotes on your LAN can pair."

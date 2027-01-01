@@ -70,3 +70,34 @@ python -m unittest discover -s tools/renderer-calibration -p "test_*.py"
 ```
 
 Automated tests cover DSF/WAV header correctness, determinism, checksum verification, TShark row parsing, `wifi` vs `wired` profile generation, atomic merge/backup/duplicate-UDN protection, and wizard helper/API logic. Live TShark capture and physical renderer acceptance remain separate hardware validation steps.
+
+## Overview
+
+Stdlib-only UPnP renderer pacer calibration toolkit for generating deterministic quiet-tone test tracks, capturing sender-to-renderer TCP pacing with TShark, computing `wired` or `wifi` pacing recommendations, and atomically merging/backing up `renderer-profiles.json` on TrueNAS SCALE, Linux Docker, native Linux `systemd`, and Windows hosts.
+
+## Interface
+
+- [`calibrate-renderer.sh`](./calibrate-renderer.sh): POSIX launcher that checks for `python3`, elevates once via `sudo` on TrueNAS (`midclt`) or active native Linux `systemd` installs (unless `-h`/`--help`), and executes `calibrate_wizard.py`.
+- [`calibrate_wizard.py`](./calibrate_wizard.py): End-to-end guided CLI orchestrator supporting `--mode auto|native|docker`, `--install-dir`, `--data-dir`, `--service-name`, `--control-port`, `--media-port`, `--seconds` (`45`–`600`, default `90`), `--tshark-image` (default `nicolaka/netshoot:latest`), `--replace-existing`, `--keep-tracks`, `--http`, `--dry-run`, and `--rollback`.
+- [`calibrate.py`](./calibrate.py): Standalone CLI and library exporting `analyze`, `combine_media_streams`, `normalize_udn`, `make_profile`, `merge_profile_into_registry`, `extract_rows`, and `capture`.
+- [`gen_test_tracks.py`](./gen_test_tracks.py) + [`checksums.txt`](./checksums.txt): CLI (`--out-dir`, `--seconds`, `--checksums`, `--verify-only`) generating header-verified deterministic `-40 dBFS` `calibration-redbook-44k1-16.wav` (44.1 kHz / 16-bit stereo PCM) and `calibration-dsd256.dsf` (DSD256 / 11.2896 MHz stereo, 4096-byte LSB-first blocks).
+
+## Invariants
+
+- Calibration requires idle playback (stopped for at least 30 s; `COOLDOWN_SECONDS = 32`); cleanup removes only track files created by that run.
+- `make_profile` produces `1.000x` cruise-locked parameters for `wired` and adaptive `1.08x`–`1.12x` overfeed for `wifi`, rejecting missing UDNs or invalid link types.
+- `merge_profile_into_registry` writes a timestamped `.bak-<UTC>` backup before committing, validates serialized JSON before atomic `os.replace`, updates only the measured link's recommendation (leaving saved `cadence.db` settings untouched), and refuses to overwrite an existing UDN unless `--replace-existing` is passed.
+- `gen_test_tracks.py` refuses to overwrite existing files whose SHA-256 differs from `checksums.txt` and validates WAV/DSF headers and exact byte lengths before moving `.part` files into place.
+- `analyze` rejects captures with insufficient duration, zero unique payload, or observed rates outside `0.8x`–`1.5x` of the target track bitrate.
+
+## Side Effects
+
+- `calibrate_wizard.py` writes ~340 MB of calibration tracks into a writable configured library root (or stages via SMB), triggers a library scan and test playback over `/v1/core`, runs `tshark` (local or throwaway Docker container), backs up and atomically replaces `renderer-profiles.json`, and can restart `cadence-playback-engine` when idle.
+- `gen_test_tracks.py` lowers process priority (`os.nice(10)`) and performs sequential writes to `--out-dir`.
+- `--dry-run` performs preflight and discovery without writing tracks or modifying `renderer-profiles.json`.
+
+## Verification
+
+- Unit tests: `python -m unittest discover -s tools/renderer-calibration -p "test_*.py"`
+- Syntax check: `sh -n tools/renderer-calibration/calibrate-renderer.sh`
+- Live calibration dry run: `sh tools/renderer-calibration/calibrate-renderer.sh --dry-run`

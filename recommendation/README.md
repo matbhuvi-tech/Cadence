@@ -41,7 +41,7 @@ $model = & $python -c "from faster_whisper.utils import download_model; print(do
 & $python recommendation/server.py --issue query
 ```
 
-Copy the printed token privately. The service stores only its hash. Stop the service, reissue the token and restart to revoke the old token. The separate --issue ingest command reserves an independent credential for Phase 3. No ingestion route exists.
+Copy the printed token privately. The service stores only its hash. Stop the service, reissue the token and restart to revoke the old token. The separate `--issue ingest` command creates an independent credential used by the ingestion and audio-staging routes (`/v1/catalogue/batches`, `/v1/history/batches`, `/v1/audio/needed`, `/v1/audio/chunks`) and `/v1/enrichment/credit-review`.
 
 Use a certificate with a matching hostname trusted by the client. Android uses system trust anchors. Point private DNS for the hostname at the Windows private IPv4 address. Allow inbound TCP 8443 only from your remote on the private LAN. Do not port-forward. Use exact HTTPS origins without a trailing slash. The Android Capacitor origin is https://localhost. A browser needs the secure Remote origin and a reachable Core connection. Replace the example addresses, certificate paths and affinity mask with values for the deployment. Omit cores 0, 1 and all audio cores. Omit --model for typed-only testing.
 
@@ -51,9 +51,9 @@ Use a certificate with a matching hostname trusted by the client. Android uses s
 
 1. Connect Remote to Core. On Home, open **Ask for music**. Enter the Windows HTTPS origin including port 8443 and the query token. Pairing lives in memory while this view is mounted. Never enter a NAS credential here.
 2. Type “eighties duet” and preview. Expect மழை from Hits 2005. Try the microphone, cancel, then finish another recording and correct the transcript. A recording is limited to 15 seconds. Finish sends mono 16 kHz signed little-endian PCM to Windows. Cancel before Finish discards it. Cancel after upload ignores the response. Already running inference can still finish. Ordinary music requests do not save audio or transcripts. Guided testing below stores explicitly saved takes.
-3. For a verified offline export, pass --snapshot pointing to a v1 JSON file with the real Core library ID and track IDs. Check the interpretation and result titles. Only **Add to queue** submits a revision-checked append through Core. Verify the current entry and existing queue remain intact. Switch libraries and check that stale previews cannot be submitted. No NAS sync or export is included.
+3. For a verified offline export, pass --snapshot pointing to a v1 JSON file with the real Core library ID and track IDs. Check the interpretation and result titles. Only **Add to queue** submits a revision-checked append through Core. Verify the current entry and existing queue remain intact. Switch libraries and check that stale previews cannot be submitted. (For live Core Engine ingestion and audio staging, see the `ingest_digest`-gated routes in `## Interface` below, paired with `src-tauri/src/core_runtime/rec_sync.rs`.)
 
-POST /v1/pair, /v1/query and /v1/transcribe require an allowed Origin and Authorization Bearer token. Send JSON v1 text with optional current and exclude track IDs, or structured filters. For similar requests current must identify the seed. Use structured seed for structured requests. History uses min_days (six months approximated as 180 days). Mood matches optional snapshot mood labels exactly. Explicit years require original years. Suggestions never auto-apply. Speech uses application/octet-stream and optional X-Language ta or en. Requests are processed serially during inference. The service has no idle analysis loop.
+POST `/v1/pair`, `/v1/query`, `/v1/transcribe`, `/v1/voice-query`, and `/v1/feedback` (plus `/v1/test`, `/v1/test/save`, and `/v1/test/score` when `--voice-test-dir` is enabled) require an allowed Origin and Authorization Bearer token. Send JSON v1 text with optional current and exclude track IDs, or structured filters. For similar requests current must identify the seed. Use structured seed for structured requests. History uses min_days (six months approximated as 180 days). Mood matches optional snapshot mood labels exactly. Explicit years require original years. Suggestions never auto-apply. Speech uses application/octet-stream and optional X-Language ta or en. Query/transcription requests are processed serially during inference. When audio staging is enabled (unless `--no-audio-worker` is passed or `--data-dir` config leaves `audio_worker_enabled` disabled), `server.py` also spawns `audio_worker.py` as a background subprocess.
 
 ### Soundtrack credit review
 
@@ -129,3 +129,38 @@ For manual comparison, use evaluate.py with the saved clips directory, --device 
 Run Start-Voice-Test.cmd, then run `npm run dev:voice` from the repository root. Open the localhost URL printed by Vite. Choose **Start or resume voice test**, paste the temporary token from the Windows launcher, and pair. Grant microphone access when you record. Use the same saved takes as the Android test. Stop both processes with Ctrl+C when finished.
 
 Only Vite's voice-test development mode forwards local pairing and test POSTs. It reads the Windows public certificate from ~/.cadence/voice-test/server.pem and verifies the HTTPS service at its IP address on port 8443. No browser certificate installation is needed.
+
+## Overview
+
+Standalone Python recommendation, voice-query, catalogue ingestion, audio-embedding, and optional local-LLM credit-review service. Runs either offline via the `engine.py` CLI against a local fixture/SQLite snapshot or as a single-process HTTPS LAN service (`server.py`, default port `8443`) separate from NAS playback.
+
+## Interface
+
+- [`server.py`](./server.py): `aiohttp` HTTPS service exposing `POST /v1/pair`, `/v1/query`, `/v1/transcribe`, `/v1/voice-query`, `/v1/feedback` (plus `/v1/test`, `/v1/test/save`, `/v1/test/score` when `--voice-test-dir` is enabled), ingest routes `/v1/catalogue/batches` and `/v1/history/batches`, audio staging routes `/v1/audio/needed` and `/v1/audio/chunks`, and `/v1/enrichment/credit-review`. Key CLI flags: `--issue query|ingest`, `--data-dir`, `--config`, `--host`, `--port`, `--setup-port`, `--origin`, `--cert`, `--key`, `--model`, `--device cpu|cuda`, `--music-context`, `--snapshot`, `--store`, `--audio-stage-dir`, `--audio-stage-quota-mib`, `--audio-index`, `--llm-model`, `--llm-url`, `--no-audio-worker`, `--require-query-key`, `--voice-test-dir`, `--ready-manifest`, `--mask`.
+- [`engine.py`](./engine.py): Offline v1 fixture/query CLI (`import`, `coverage`, `query`) plus normalization/phonetic/alias utilities (`key`, `has_tamil`, `unified_phonetic`, `aliases`, `validate`).
+- [`intent.py`](./intent.py): Conservative catalogue-grounded typed/voice parser (`tamil_phonetic`, `phonetic`, `extract_action`, `preview`) returning structured v1 filters, actions (`play_now`, `play_next`, `queue_append`, `find`), and confidence tiers.
+- [`llm_intent.py`](./llm_intent.py): Optional loopback-only Ollama schema-constrained natural-language translator (`INTENT_SCHEMA`, `make_ollama_parser`) invoked only when deterministic rules fail or return an empty catch-all with ≥ 3 words.
+- [`ingest.py`](./ingest.py): Atomic SQLite catalogue and deduplicated listening-history store (`IngestStore`, `IngestConflictError`, `MAX_BATCH_TRACKS = 500`, `MAX_BATCH_EVENTS = 500`).
+- [`playback_gate.py`](./playback_gate.py): Fail-closed async coordination primitive (`PlaybackGate`, `PlaybackPermit`) admitting work only under an authenticated, unexpired idle lease (`0 < lease_seconds <= 30`).
+- Supporting modules & companion assets: `entity_index.py` (in-memory entity linker & Tanglish matcher), `more_like_this.py` & `reconcile.py` (recording-group dedup & PGGB DSD preference), `audio_embed.py` / `audio_index.py` / `audio_stage.py` / `audio_worker.py` (MERT/CLAP extraction & cosine search), `gpu_coord.py` (cross-process GPU priority), `credit_review.py` (bounded Ollama credit selection), `guided.py` (resumable voice test), `addon_installer.py` & `setup_ui.py` (loopback-only Setup UI, default port `8444`), `build_aliases.py`, `refresh_index.py`, `bootstrap_linux.py`, `manage_headless_models.py`, evaluation scripts (`evaluate.py`, `evaluate_voice_v2.py`, `eval_audio.py`, `synthetic.py`, `film_test.py`, `personal_test.py`, `listening_set.py`, `listening_pack.py`, `pilot_passages.py`, `pilot_listen.py`, `tamil_collection.py`, `essentia_pilot.py`), plus scripts/assets `Start-Voice-Test.cmd`, `Start-Voice-Test.local.cmd`, `run_collection.ps1`, `listening_template.html`, and `requirements-audio.txt`.
+
+## Invariants
+
+- Query, voice, ingest, and credit-review credentials are stored as hashes (`query.key`, `ingest.key`); separate credentials isolate read/query from catalogue/history ingestion.
+- `llm_intent.py` restricts Ollama HTTP calls strictly to loopback (`127.0.0.1` / `localhost`), never sends catalogue tracks or accepts LLM-invented track IDs, and strips credits not lexically/phonetically present in user text; every query is re-validated by `engine.interpret()` / `intent.preview()`.
+- `server.py` never escalates explicit `song_from_film`, `songs_from_film`, `exact_title`, `grounded_entity`, or facet parses to Ollama, and processes query/transcription inference serially. Optional background audio embedding runs in a separate `audio_worker.py` subprocess when `audio_stage` and `audio_worker_enabled` are active (disable via `--no-audio-worker`).
+- `playback_gate.py` fails closed: unconfirmed/expired leases (`> 30 s`) revoke active `PlaybackPermit` instances immediately.
+- Ordinary music voice requests do not persist audio or transcripts; only explicit guided voice testing (`--voice-test-dir`) writes PCM takes.
+
+## Side Effects
+
+- Opens and updates local SQLite stores (`fixture.sqlite3`, `ingest.sqlite3`, `audio_index.sqlite3`, or `--store` paths).
+- Binds HTTPS listener on `--host:--port` (and optional loopback setup UI on `--setup-port`).
+- Runs local Whisper (`faster_whisper`), optional GPU extraction worker (`audio_worker.py`), and loopback Ollama inference when configured.
+- Writes staged audio chunks under `--audio-stage-dir` (quota-bounded) and saved test takes under `--voice-test-dir` when enabled.
+
+## Verification
+
+- Unit test suite (run in `recommendation/`): `pytest` (or `python -m unittest discover -s recommendation` from repo root)
+- Offline CLI smoke check: `py -3 recommendation/engine.py coverage`
+- Note: Several evaluation scripts (`evaluate.py`, `evaluate_voice_v2.py`, `synthetic.py`) require downloaded local models, optional CUDA/Ollama runtimes, or private audio clips.
