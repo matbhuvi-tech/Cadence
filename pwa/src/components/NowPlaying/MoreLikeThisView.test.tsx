@@ -295,4 +295,246 @@ describe('MoreLikeThisView', () => {
     expect(fourthBody.exclude).not.toContain('trk_1_dsd');
     expect(fourthBody.exclude).not.toContain('trk_2');
   });
+
+  it('switches between For You, Artist (with Pick pills), and Composer without re-fetching For You', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        library: 'lib_tamil',
+        as_of: '2026-12-18T00:00:00Z',
+        results: [
+          {
+            id: 'trk_rec',
+            title: 'Engine Pick',
+            album: 'Soundtrack X',
+            composer: 'Composer X',
+            release_id: 'rel_x',
+            format: 'FLAC',
+          },
+        ],
+      }),
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const snap: CoreSnapshot = {
+      ...makeSnapshot(),
+      catalog: {
+        revision: 12,
+        nextCursor: null,
+        tracks: [
+          {
+            id: 'trk_seed',
+            title: 'Chola Chola',
+            artist: 'A. R. Rahman, Sathya Prakash, V.M. Mahalingam',
+            album: 'Ponniyin Selvan Part - 1 (Original Motion Picture Soundtrack)',
+            composerName: 'A. R. Rahman',
+            durationSeconds: 219,
+            releaseId: 'rel_ps1',
+            format: 'DSF',
+          },
+          {
+            id: 'trk_sathya',
+            title: 'Sathya Solo',
+            artist: 'Sathya Prakash',
+            album: 'Album Sathya',
+            composerName: 'Other Composer',
+            durationSeconds: 240,
+            releaseId: 'rel_s',
+            format: 'FLAC',
+          },
+          {
+            id: 'trk_raathu',
+            title: 'Raathu Raasan',
+            artist: 'Sai Abhyankkar, V.M. Mahalingam',
+            album: 'Karrupu',
+            composerName: 'Sai Abhyankkar',
+            durationSeconds: 210,
+            releaseId: 'rel_k',
+            format: 'DSF',
+          },
+          {
+            id: 'trk_arr',
+            title: 'Roja Jaaneman',
+            artist: 'S. P. Balasubrahmanyam',
+            album: 'Roja',
+            composerName: 'AR Rahman',
+            durationSeconds: 290,
+            releaseId: 'rel_r',
+            format: 'DSF',
+          },
+        ],
+      },
+    };
+
+    render(
+      <MoreLikeThisView
+        seedTrackId="trk_seed"
+        seedTitle="Chola Chola"
+        snapshot={snap}
+        status={makeStatus()}
+        token="tok"
+        initialHost="https://192.168.1.50:8443"
+        onBack={vi.fn()}
+        onPlayPause={vi.fn()}
+      />
+    );
+
+    await screen.findByText('Engine Pick');
+    expect(screen.getByRole('tablist', { name: 'Recommendation filter' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'For You' })).toHaveAttribute('aria-selected', 'true');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Switch to Artist tab: Pick pills order non-composer singers ahead of composer
+    await user.click(screen.getByRole('tab', { name: 'Artist' }));
+    const radios = screen.getAllByRole('radio');
+    expect(radios.map((r) => r.textContent)).toEqual([
+      'Sathya Prakash',
+      'V.M. Mahalingam',
+      'A. R. Rahman',
+    ]);
+    expect(radios[0]).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByText('Sathya Solo')).toBeInTheDocument();
+    expect(screen.queryByText('Raathu Raasan')).not.toBeInTheDocument();
+    // Shows matched artist on row credit line, not Other Composer
+    expect(screen.queryByText('Other Composer')).not.toBeInTheDocument();
+
+    // Tap V.M. Mahalingam pill
+    await user.click(screen.getByRole('radio', { name: 'V.M. Mahalingam' }));
+    expect(screen.getByText('Raathu Raasan')).toBeInTheDocument();
+    expect(screen.queryByText('Sathya Solo')).not.toBeInTheDocument();
+    expect(screen.getByText('V.M. Mahalingam, Sai Abhyankkar')).toBeInTheDocument();
+
+    // Switch to Composer tab: matches A. R. Rahman / AR Rahman via normalized key
+    await user.click(screen.getByRole('tab', { name: 'Composer' }));
+    expect(screen.getByText('Roja Jaaneman')).toBeInTheDocument();
+    expect(screen.queryByText('Raathu Raasan')).not.toBeInTheDocument();
+
+    // Return to For You: cached result persists with zero extra fetch
+    await user.click(screen.getByRole('tab', { name: 'For You' }));
+    expect(screen.getByText('Engine Pick')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('omits Pick pills for single-artist seed and falls back to albumArtist on Composer tab', async () => {
+    const user = userEvent.setup();
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ library: 'lib_tamil', as_of: '2026-12-18T00:00:00Z', results: [] }),
+    }) as unknown as typeof fetch;
+
+    const snap: CoreSnapshot = {
+      ...makeSnapshot(),
+      catalog: {
+        revision: 12,
+        nextCursor: null,
+        tracks: [
+          {
+            id: 'trk_seed',
+            title: 'Time',
+            artist: 'David Gilmour',
+            album: 'Dark Side of the Moon',
+            albumArtist: 'Pink Floyd',
+            durationSeconds: 410,
+            releaseId: 'rel_dsotm',
+            format: 'DSF',
+          },
+          {
+            id: 'trk_aa',
+            title: 'Wish You Were Here',
+            artist: 'Roger Waters',
+            album: 'Wish You Were Here',
+            albumArtist: 'Pink Floyd',
+            durationSeconds: 334,
+            releaseId: 'rel_wywh',
+            format: 'DSF',
+          },
+        ],
+      },
+    };
+
+    render(
+      <MoreLikeThisView
+        seedTrackId="trk_seed"
+        seedTitle="Time"
+        snapshot={snap}
+        status={makeStatus()}
+        token="tok"
+        initialHost="https://192.168.1.50:8443"
+        onBack={vi.fn()}
+        onPlayPause={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('tab', { name: 'Artist' }));
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Composer' }));
+    expect(screen.getAllByText('Wish You Were Here').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('cycles unseen tracks on local Composer refresh without calling /v1/query', async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ library: 'lib_tamil', as_of: '2026-12-18T00:00:00Z', results: [] }),
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const extraTracks = Array.from({ length: 7 }, (_, i) => ({
+      id: `trk_c_${i}`,
+      title: `Track ${i}`,
+      artist: 'Singer',
+      album: `Album ${i}`,
+      composerName: 'A. R. Rahman',
+      durationSeconds: 200,
+      releaseId: `rel_${i}`,
+      format: 'FLAC',
+    }));
+    const snap: CoreSnapshot = {
+      ...makeSnapshot(),
+      catalog: {
+        revision: 12,
+        nextCursor: null,
+        tracks: [
+          {
+            id: 'trk_seed',
+            title: 'Seed',
+            artist: 'Seed Singer',
+            album: 'Seed Album',
+            composerName: 'A. R. Rahman',
+            durationSeconds: 200,
+            releaseId: 'rel_seed',
+            format: 'FLAC',
+          },
+          ...extraTracks,
+        ],
+      },
+    };
+
+    render(
+      <MoreLikeThisView
+        seedTrackId="trk_seed"
+        seedTitle="Seed"
+        snapshot={snap}
+        status={makeStatus()}
+        token="tok"
+        initialHost="https://192.168.1.50:8443"
+        onBack={vi.fn()}
+        onPlayPause={vi.fn()}
+      />
+    );
+
+    await user.click(screen.getByRole('tab', { name: 'Composer' }));
+    const firstBatch = screen.getAllByRole('listitem').map((el) => el.textContent);
+    expect(firstBatch).toHaveLength(5);
+
+    await user.click(screen.getByRole('button', { name: 'Refresh recommendations' }));
+    const secondBatch = screen.getAllByRole('listitem').map((el) => el.textContent);
+    expect(secondBatch).toHaveLength(2);
+    for (const row of secondBatch) {
+      expect(firstBatch).not.toContain(row);
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

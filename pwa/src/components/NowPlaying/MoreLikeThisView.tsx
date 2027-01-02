@@ -5,33 +5,19 @@ import type { QueueSessionOptions, QueueSessionResult } from '../../hooks/useRem
 import type { EngineKind, PlaybackStatus } from '../../types/remote';
 import { getArtworkUrl } from '../../services/api';
 import { validateCachedMix } from '../../services/cachedMixes';
+import {
+  buildLocalMoreLikeThisMatches,
+  extractSeedComposerOrAlbumArtist,
+  extractSeedTrackArtists,
+  orderArtistsForPicker,
+  type MobileSimilarPreviewResponse,
+  type MobileSimilarTrackItem,
+  type MoreLikeThisTab,
+} from '../../services/moreLikeThisFilters';
 import { postRecommendation, readRecommendationHost } from '../../services/recommendationSettings';
 
-export interface SimilarTrackItem {
-  id: string;
-  title: string;
-  album?: string | null;
-  composer?: string | null;
-  singers?: string[];
-  release_id?: string | null;
-  format?: string | null;
-  edition?: string | null;
-  seconds?: number | null;
-  score?: number;
-  reasons?: string[];
-  is_dsd?: boolean;
-  is_pggb?: boolean;
-  preferred_dsd_used?: boolean;
-}
-
-interface SimilarPreviewResponse {
-  library: string;
-  as_of: string;
-  results: SimilarTrackItem[];
-  ranking_source?: string;
-  notice?: string;
-  suggestion?: string;
-}
+export type SimilarTrackItem = MobileSimilarTrackItem;
+type SimilarPreviewResponse = MobileSimilarPreviewResponse;
 
 export interface MoreLikeThisViewProps {
   seedTrackId: string;
@@ -123,23 +109,51 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
   onOpenSettings,
   onTriggerToast,
 }) => {
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<SimilarPreviewResponse | null>(null);
+  const [activeTab, setActiveTab] = useState<MoreLikeThisTab>('sound');
+  const [selectedArtistState, setSelectedArtistState] = useState<{
+    seedKey: string;
+    artist: string;
+  } | null>(null);
+  const [soundLoading, setSoundLoading] = useState<boolean>(true);
+  const [soundError, setSoundError] = useState<string | null>(null);
+  const [soundPreview, setSoundPreview] = useState<SimilarPreviewResponse | null>(null);
   const [queuedIds, setQueuedIds] = useState<Set<string>>(() => new Set());
   const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
   const [addingAll, setAddingAll] = useState<boolean>(false);
-  const [refreshTick, setRefreshTick] = useState<number>(0);
+  const [soundRefreshTick, setSoundRefreshTick] = useState<number>(0);
+
+  const seedKey = `${snapshot.libraryId}:${seedTrackId}`;
+  const liveQueueTrackIdList = useMemo(
+    () => snapshot.queue.entries.map((e) => e.trackId),
+    [snapshot.queue.entries]
+  );
+
+  const [localSeen, setLocalSeen] = useState<{
+    seedKey: string;
+    artistByKey: Record<string, string[]>;
+    composer: string[];
+    queuedSnapshot: string[];
+  }>(() => ({
+    seedKey,
+    artistByKey: {},
+    composer: [],
+    queuedSnapshot: liveQueueTrackIdList,
+  }));
 
   const submittingKeysRef = useRef<Set<string>>(new Set());
   const commandIdsRef = useRef<Map<string, string>>(new Map());
-  const seenTrackIdsRef = useRef<Set<string>>(new Set());
-  const prevSeedKeyRef = useRef<string>(`${snapshot.libraryId}:${seedTrackId}`);
+  const soundSeenTrackIdsRef = useRef<Set<string>>(new Set());
+  const tabButtonRefs = useRef<Record<MoreLikeThisTab, HTMLButtonElement | null>>({
+    sound: null,
+    artist: null,
+    composer: null,
+  });
+  const prevSeedKeyRef = useRef<string>(seedKey);
 
   const host = useMemo(() => {
     const configured = initialHost?.trim() || readRecommendationHost();
     return configured.replace(/\/+$/, '');
-  }, [initialHost, refreshTick]);
+  }, [initialHost, soundRefreshTick]);
 
   // Index live catalog tracks by ID for artwork releaseId & composer enrichment
   const catalogById = useMemo(() => {
@@ -150,32 +164,62 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
     return map;
   }, [snapshot.catalog.tracks]);
 
+  const seedTrack = catalogById.get(seedTrackId);
+  const seedArtists = useMemo(() => extractSeedTrackArtists(seedTrack), [seedTrack]);
+  const seedComposerFilter = useMemo(
+    () => extractSeedComposerOrAlbumArtist(seedTrack),
+    [seedTrack]
+  );
+  const orderedSeedArtists = useMemo(
+    () => orderArtistsForPicker(seedArtists, seedComposerFilter),
+    [seedArtists, seedComposerFilter]
+  );
+  const activeArtist =
+    selectedArtistState?.seedKey === seedKey &&
+    orderedSeedArtists.includes(selectedArtistState.artist)
+      ? selectedArtistState.artist
+      : (orderedSeedArtists[0] ?? '');
+  const activeArtistKey = activeArtist.trim().toLowerCase();
+  const hasArtistFilter = orderedSeedArtists.length > 0;
+  const hasComposerFilter = seedComposerFilter !== null;
+
   const liveQueueTrackIds = useMemo(
-    () => new Set(snapshot.queue.entries.map((e) => e.trackId)),
-    [snapshot.queue.entries]
+    () => new Set(liveQueueTrackIdList),
+    [liveQueueTrackIdList]
   );
 
-  // Fetch 5 related songs for the pinned seedTrackId
+  // Reset per-seed state when the seed track or library changes
   useEffect(() => {
-    const seedKey = `${snapshot.libraryId}:${seedTrackId}`;
     if (prevSeedKeyRef.current !== seedKey) {
       prevSeedKeyRef.current = seedKey;
-      seenTrackIdsRef.current.clear();
+      soundSeenTrackIdsRef.current.clear();
+      setActiveTab('sound');
+      setSelectedArtistState(null);
+      setQueuedIds(new Set());
+      setLocalSeen({
+        seedKey,
+        artistByKey: {},
+        composer: [],
+        queuedSnapshot: liveQueueTrackIdList,
+      });
     }
+  }, [seedKey, liveQueueTrackIdList]);
 
+  // Fetch 5 related songs for the pinned seedTrackId (For You tab)
+  useEffect(() => {
     if (!host) {
-      setLoading(false);
-      setPreview(null);
-      setError('Set your Recommendation Engine IP address in Settings.');
+      setSoundLoading(false);
+      setSoundPreview(null);
+      setSoundError('Set your Recommendation Engine IP address in Settings.');
       return;
     }
 
     const controller = new AbortController();
-    setLoading(true);
-    setError(null);
+    setSoundLoading(true);
+    setSoundError(null);
 
-    const queuedIds = snapshot.queue.entries.map((e) => e.trackId);
-    const excludeIds = Array.from(new Set([...queuedIds, ...seenTrackIdsRef.current]));
+    const queueIds = snapshot.queue.entries.map((e) => e.trackId);
+    const excludeIds = Array.from(new Set([...queueIds, ...soundSeenTrackIdsRef.current]));
 
     const querySimilar = async (exclude: string[]): Promise<SimilarPreviewResponse> => {
       const typed = await postRecommendation<SimilarPreviewResponse>(host, 'query', {
@@ -200,35 +244,119 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
     querySimilar(excludeIds)
       .then(async (data) => {
         if (controller.signal.aborted) return;
-        if ((data.results?.length ?? 0) === 0 && seenTrackIdsRef.current.size > 0) {
-          seenTrackIdsRef.current.clear();
-          const wrapped = await querySimilar(queuedIds);
+        if ((data.results?.length ?? 0) === 0 && soundSeenTrackIdsRef.current.size > 0) {
+          soundSeenTrackIdsRef.current.clear();
+          const wrapped = await querySimilar(queueIds);
           if (controller.signal.aborted) return;
-          setPreview(wrapped);
-          setLoading(false);
+          setSoundPreview(wrapped);
+          setSoundLoading(false);
           return;
         }
-        setPreview(data);
-        setLoading(false);
+        setSoundPreview(data);
+        setSoundLoading(false);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : 'Recommendation Engine is unavailable.');
-        setLoading(false);
+        setSoundError(err instanceof Error ? err.message : 'Recommendation Engine is unavailable.');
+        setSoundLoading(false);
       });
 
     return () => controller.abort();
-    // Pinned on seedTrackId + libraryId + manual refreshTick so playback advances do not reset the list
+    // Pinned on seedTrackId + libraryId + manual soundRefreshTick so playback advances do not reset the list
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host, seedTrackId, snapshot.libraryId, refreshTick]);
+  }, [host, seedTrackId, snapshot.libraryId, soundRefreshTick]);
+
+  const localPreview = useMemo(() => {
+    if (activeTab === 'sound') return null;
+    const isSameSeed = localSeen.seedKey === seedKey;
+    const activeSeen =
+      activeTab === 'artist'
+        ? isSameSeed
+          ? (localSeen.artistByKey[activeArtistKey] ?? [])
+          : []
+        : isSameSeed
+          ? localSeen.composer
+          : [];
+    const baseQueued = isSameSeed ? localSeen.queuedSnapshot : liveQueueTrackIdList;
+    const selectedArtist = activeTab === 'artist' ? activeArtist : undefined;
+    const excludeTrackIds = Array.from(new Set([...baseQueued, ...activeSeen]));
+    const initial = buildLocalMoreLikeThisMatches({
+      tab: activeTab,
+      seedTrack,
+      catalogTracks: snapshot.catalog.tracks,
+      excludeTrackIds,
+      selectedArtist,
+      limit: 5,
+    });
+    if (initial.results.length === 0 && activeSeen.length > 0) {
+      return buildLocalMoreLikeThisMatches({
+        tab: activeTab,
+        seedTrack,
+        catalogTracks: snapshot.catalog.tracks,
+        excludeTrackIds: baseQueued,
+        selectedArtist,
+        limit: 5,
+      });
+    }
+    return initial;
+  }, [
+    activeTab,
+    activeArtist,
+    activeArtistKey,
+    localSeen,
+    seedKey,
+    liveQueueTrackIdList,
+    seedTrack,
+    snapshot.catalog.tracks,
+  ]);
+
+  const preview = activeTab === 'sound' ? soundPreview : localPreview;
+  const loading = activeTab === 'sound' ? soundLoading : false;
+  const error = activeTab === 'sound' ? soundError : null;
 
   function handleRefresh() {
-    if (preview?.results) {
-      for (const item of preview.results) {
-        if (item.id) seenTrackIdsRef.current.add(item.id);
+    if (activeTab === 'sound') {
+      if (soundPreview?.results) {
+        for (const item of soundPreview.results) {
+          if (item.id) soundSeenTrackIdsRef.current.add(item.id);
+        }
       }
+      setSoundRefreshTick((n) => n + 1);
+      return;
     }
-    setRefreshTick((n) => n + 1);
+
+    const shownIds = (localPreview?.results ?? []).map((item) => item.id).filter(Boolean);
+    const selectedArtist = activeTab === 'artist' ? activeArtist : undefined;
+    setLocalSeen((prev) => {
+      const prevArtistByKey = prev.seedKey === seedKey ? prev.artistByKey : {};
+      const prevComposer = prev.seedKey === seedKey ? prev.composer : [];
+      const currentSeen =
+        activeTab === 'artist' ? (prevArtistByKey[activeArtistKey] ?? []) : prevComposer;
+      const nextSeen = Array.from(new Set([...currentSeen, ...shownIds]));
+      const nextCheck = buildLocalMoreLikeThisMatches({
+        tab: activeTab,
+        seedTrack,
+        catalogTracks: snapshot.catalog.tracks,
+        excludeTrackIds: Array.from(new Set([...liveQueueTrackIdList, ...nextSeen])),
+        selectedArtist,
+        limit: 5,
+      });
+      const wrappedSeen = nextCheck.results.length === 0 && nextSeen.length > 0 ? [] : nextSeen;
+      if (activeTab === 'artist') {
+        return {
+          seedKey,
+          artistByKey: { ...prevArtistByKey, [activeArtistKey]: wrappedSeen },
+          composer: prevComposer,
+          queuedSnapshot: liveQueueTrackIdList,
+        };
+      }
+      return {
+        seedKey,
+        artistByKey: prevArtistByKey,
+        composer: wrappedSeen,
+        queuedSnapshot: liveQueueTrackIdList,
+      };
+    });
   }
 
   // Escape key navigates back to Now Playing
@@ -338,6 +466,75 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
     ? getArtworkUrl(miniArtworkId, token, baseUrl, engineKind, getArtworkVersion?.(miniArtworkId))
     : '';
 
+  const tabs: Array<{
+    id: MoreLikeThisTab;
+    label: string;
+    disabled: boolean;
+    title: string;
+  }> = [
+    {
+      id: 'sound',
+      label: 'For You',
+      disabled: false,
+      title: 'Songs you might also like',
+    },
+    {
+      id: 'artist',
+      label: 'Artist',
+      disabled: !hasArtistFilter,
+      title: hasArtistFilter
+        ? `Artist: ${orderedSeedArtists.join(', ')}`
+        : 'No track artist metadata on this track',
+    },
+    {
+      id: 'composer',
+      label: 'Composer',
+      disabled: !hasComposerFilter,
+      title: seedComposerFilter
+        ? `${seedComposerFilter.source === 'composer' ? 'Composer' : 'Album Artist'}: ${seedComposerFilter.names.join(', ')}`
+        : 'No composer or album artist metadata on this track',
+    },
+  ];
+
+  function selectTab(tabId: MoreLikeThisTab) {
+    setActiveTab(tabId);
+    if (tabId !== 'sound') {
+      setLocalSeen((prev) => ({
+        seedKey,
+        artistByKey: prev.seedKey === seedKey ? prev.artistByKey : {},
+        composer: prev.seedKey === seedKey ? prev.composer : [],
+        queuedSnapshot: liveQueueTrackIdList,
+      }));
+    }
+  }
+
+  function handleTabKeyDown(event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) {
+    const enabledIndices = tabs
+      .map((tab, idx) => (tab.disabled ? -1 : idx))
+      .filter((idx) => idx >= 0);
+    if (enabledIndices.length === 0) return;
+
+    let targetIndex: number | undefined;
+    if (event.key === 'ArrowRight') {
+      const pos = enabledIndices.indexOf(currentIndex);
+      targetIndex = enabledIndices[(pos + 1) % enabledIndices.length];
+    } else if (event.key === 'ArrowLeft') {
+      const pos = enabledIndices.indexOf(currentIndex);
+      targetIndex = enabledIndices[(pos - 1 + enabledIndices.length) % enabledIndices.length];
+    } else if (event.key === 'Home') {
+      targetIndex = enabledIndices[0];
+    } else if (event.key === 'End') {
+      targetIndex = enabledIndices[enabledIndices.length - 1];
+    }
+
+    if (targetIndex === undefined) return;
+    event.preventDefault();
+    const nextTab = tabs[targetIndex];
+    if (!nextTab) return;
+    selectTab(nextTab.id);
+    tabButtonRefs.current[nextTab.id]?.focus();
+  }
+
   return (
     <div
       role="dialog"
@@ -359,13 +556,99 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
         <button
           type="button"
           onClick={handleRefresh}
-          disabled={loading}
+          disabled={activeTab === 'sound' && soundLoading}
           aria-label="Refresh recommendations"
           className="min-w-[44px] min-h-[44px] rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/60 disabled:opacity-40 active:scale-95 transition-all"
         >
           <RefreshCw className="w-4 h-4" />
         </button>
       </header>
+
+      {/* Segmented Tabs & Artist Picker */}
+      <div className="px-4 pb-2 space-y-2 shrink-0">
+        <div
+          role="tablist"
+          aria-label="Recommendation filter"
+          className="grid grid-cols-3 p-0.5 rounded-[10px] bg-zinc-950/80 border border-white/[0.08] shadow-inner"
+        >
+          {tabs.map((tab, index) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabButtonRefs.current[tab.id] = el;
+                }}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
+                disabled={tab.disabled}
+                title={tab.title}
+                onClick={() => {
+                  if (tab.disabled) return;
+                  selectTab(tab.id);
+                }}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                className={`min-h-[36px] px-2.5 py-1.5 rounded-[8px] text-xs font-medium transition-all flex items-center justify-center truncate focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2 ${
+                  isActive
+                    ? 'bg-white/[0.12] text-white shadow-sm border border-white/[0.08]'
+                    : tab.disabled
+                      ? 'text-zinc-500 border border-transparent opacity-40 cursor-not-allowed'
+                      : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+                }`}
+              >
+                <span className="truncate">{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {activeTab === 'artist' && orderedSeedArtists.length > 1 && (
+          <div
+            role="radiogroup"
+            aria-label="Filter by artist"
+            className="flex items-center gap-1.5 min-w-0"
+          >
+            <span className="text-[11px] font-medium text-zinc-500 shrink-0">Pick:</span>
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar min-w-0 py-0.5">
+              {orderedSeedArtists.map((artist) => {
+                const isSelected = artist === activeArtist;
+                return (
+                  <button
+                    key={artist}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    onClick={() => {
+                      setSelectedArtistState({ seedKey, artist });
+                      setLocalSeen((prev) => ({
+                        seedKey,
+                        artistByKey: prev.seedKey === seedKey ? prev.artistByKey : {},
+                        composer: prev.seedKey === seedKey ? prev.composer : [],
+                        queuedSnapshot: liveQueueTrackIdList,
+                      }));
+                    }}
+                    className={`min-h-[32px] px-3 py-1 rounded-full text-xs font-medium transition-colors flex items-center gap-1.5 shrink-0 focus-visible:outline-2 focus-visible:outline-white focus-visible:outline-offset-2 ${
+                      isSelected
+                        ? 'bg-[#D4AF37]/15 text-[#F3D77A] border border-[#D4AF37]/40'
+                        : 'bg-zinc-900/90 hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 border border-zinc-800'
+                    }`}
+                  >
+                    {isSelected && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-[#D4AF37] shrink-0"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{artist}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto px-4 pb-3 no-scrollbar">
@@ -397,7 +680,7 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
             <div className="flex items-center justify-center gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setRefreshTick((n) => n + 1)}
+                onClick={() => setSoundRefreshTick((n) => n + 1)}
                 className="min-h-[44px] px-4 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-semibold text-zinc-100"
               >
                 Retry
@@ -434,12 +717,13 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
                   ? getArtworkUrl(releaseId, token, baseUrl, engineKind, getArtworkVersion?.(releaseId))
                   : '';
                 const albumLabel = item.album || liveTrack?.album || '';
-                const composerLabel =
-                  item.composer ||
-                  liveTrack?.composerName ||
+                const artistLabel =
                   (item.singers && item.singers.length > 0 ? item.singers.join(', ') : '') ||
                   liveTrack?.artist ||
                   '';
+                const composerLabel = item.composer || liveTrack?.composerName || artistLabel;
+                const creditLabel =
+                  activeTab === 'artist' ? artistLabel || composerLabel : composerLabel;
                 const formatUpper = (item.format || liveTrack?.format || '').toUpperCase();
                 const isDsd =
                   Boolean(item.is_dsd) ||
@@ -485,9 +769,9 @@ export const MoreLikeThisView: React.FC<MoreLikeThisViewProps> = ({
                           {albumLabel}
                         </p>
                       )}
-                      {composerLabel && (
+                      {creditLabel && (
                         <p className="text-xs text-zinc-500 truncate mt-0.5">
-                          {composerLabel}
+                          {creditLabel}
                         </p>
                       )}
                     </div>
