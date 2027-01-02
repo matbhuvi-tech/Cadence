@@ -584,13 +584,10 @@ function applyEnrichmentDetailToAlbumItem(
     album.rawTracks,
     detail,
   )
-  const releaseOverlays = new Map<string, string>()
   const trackOverlays = new Map<string, Map<string, string>>()
   for (const ov of detail.overlays) {
     if (ov.valueText === null || ov.valueText === undefined) continue
-    if (ov.entityType === 'release') {
-      releaseOverlays.set(ov.fieldName, ov.valueText)
-    } else if (ov.entityType === 'track') {
+    if (ov.entityType === 'track') {
       let byField = trackOverlays.get(ov.entityId)
       if (!byField) {
         byField = new Map()
@@ -616,11 +613,6 @@ function applyEnrichmentDetailToAlbumItem(
   const rawComposer = detail.rawComposer ?? ''
   const rawGenre = detail.rawGenre ?? ''
 
-  const overlayYearRaw = releaseOverlays.get('year')
-  const overlayYear = overlayYearRaw && /^\d{4}$/.test(overlayYearRaw.trim())
-    ? parseInt(overlayYearRaw.trim(), 10)
-    : undefined
-
   const pendingArtUrl = detail.pendingArtworkUrl?.trim() || undefined
   const cachedArtUrl =
     detail.artworkStatus === 'user_override' || detail.artworkStatus === 'found'
@@ -640,37 +632,22 @@ function applyEnrichmentDetailToAlbumItem(
     albumTitle: {
       ...album.albumTitle,
       local: detail.rawTitle,
-      selected: album.albumTitle.userOverridden
-        ? album.albumTitle.selected
-        : (releaseOverlays.get('album') ?? album.albumTitle.selected),
     },
     albumArtist: {
       ...album.albumArtist,
       local: rawAlbumArtist,
-      selected: album.albumArtist.userOverridden
-        ? album.albumArtist.selected
-        : (releaseOverlays.get('album_artist') ?? album.albumArtist.selected),
     },
     composer: {
       ...album.composer,
       local: rawComposer,
-      selected: album.composer.userOverridden
-        ? album.composer.selected
-        : (releaseOverlays.get('composer') ?? album.composer.selected),
     },
     year: {
       ...album.year,
       local: rawYear,
-      selected: album.year.userOverridden
-        ? album.year.selected
-        : (overlayYear ?? album.year.selected),
     },
     genre: {
       ...album.genre,
       local: rawGenre,
-      selected: album.genre.userOverridden
-        ? album.genre.selected
-        : (releaseOverlays.get('genre') ?? album.genre.selected),
     },
     coverArt: {
       ...album.coverArt,
@@ -688,16 +665,10 @@ function applyEnrichmentDetailToAlbumItem(
           selectedOverrides: t.selectedOverrides?.filter(key => key !== 'matchedTitle' && key !== 'matchedArtists'),
           userOverridden: false, requiresHumanReview: true }
       }
-      const overrides = new Set(t.selectedOverrides ?? [])
-      const keepAll = Boolean(t.userOverridden && overrides.size === 0)
-      const keepTitle = keepAll || overrides.has('matchedTitle')
-      const keepArtists = keepAll || overrides.has('matchedArtists')
       return {
         ...t,
         localTitle,
         localArtists,
-        matchedTitle: keepTitle ? t.matchedTitle : (tOv?.get('track_title') ?? t.matchedTitle),
-        matchedArtists: keepArtists ? t.matchedArtists : (tOv?.get('track_artist') ?? t.matchedArtists),
       }
     }),
   }, detail)

@@ -146,6 +146,29 @@ pub(super) fn plausible(album: &str, title: &str) -> bool {
             && flexible_text_dist(album, t) <= 0.29)
 }
 
+fn joined_compound_variant(s: &str) -> Option<String> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let last = words[words.len() - 1];
+    let prev = words[words.len() - 2];
+    if prev.len() < 3
+        || last.len() < 3
+        || !prev.chars().all(char::is_alphabetic)
+        || !last.chars().all(char::is_alphabetic)
+    {
+        return None;
+    }
+    let mut out = words[..words.len() - 2].join(" ");
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(prev);
+    out.push_str(last);
+    Some(out)
+}
+
 fn roman_variant(s: &str) -> Option<String> {
     let lower = s.to_ascii_lowercase();
     for (from, to) in [
@@ -199,6 +222,11 @@ pub(super) fn queries(a: &LocalAlbum, candidates: &[CandidateAlbum]) -> Vec<Stri
         }
     }
     out.push(format!("{album} Tamil film"));
+    if let Some(joined) = joined_compound_variant(&album) {
+        if names.insert(joined.to_lowercase()) {
+            out.push(format!("{joined} Tamil film soundtrack"));
+        }
+    }
     // Initial results can omit the article altogether. Try a bounded
     // intervocalic consonant variant even on installations without Qwen.
     if let Some(alt) = roman_variant(&album) {
@@ -344,6 +372,28 @@ mod tests {
         assert!(plausible("Kaadal Mannan", "Kaadhal Mannan"));
         assert!(!plausible("Mayavi", "Chellamae"));
         assert_eq!(base("Parthen Rasithen V 2.0"), "Parthen Rasithen");
+    }
+
+    #[test]
+    fn compound_word_titles_join_last_two_words_in_queries() {
+        assert_eq!(
+            joined_compound_variant("Enga Ooru kaval Karan").as_deref(),
+            Some("Enga Ooru kavalKaran")
+        );
+        assert!(joined_compound_variant("Roja").is_none());
+        assert!(joined_compound_variant("A 1988").is_none());
+        let a = LocalAlbum {
+            title: "Enga Ooru kaval Karan".into(),
+            language_hint: Some("Tamil".into()),
+            year: Some(1988),
+            ..Default::default()
+        };
+        let qs = queries(&a, &[]);
+        assert!(
+            qs.iter()
+                .any(|q| q == "Enga Ooru kavalKaran Tamil film soundtrack"),
+            "expected compound query in {qs:?}"
+        );
     }
 
     #[test]

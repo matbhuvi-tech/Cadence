@@ -1,4 +1,5 @@
 import { applyCurateTrackSelection } from '../../core/curateDraft'
+import { isMissingTrackArtist } from '../../core/taxonomyUtils'
 import type { AlbumWorkItem } from './UnifiedCurateCockpit'
 import type { CachedEnrichmentProposal } from './AutoEnrichmentPanel'
 import type { EngineEnrichmentAlbumDetail } from '../../core/coreProtocol'
@@ -86,18 +87,34 @@ export function albumChoices(
           : key === 'albumArtist'
             ? saved?.artist
             : saved?.[key]
+    const overlayVal = releaseValues.get(names[key])
+    const isArtistField = key === 'albumArtist' || key === 'composer'
+    const manual = Boolean(f.userOverridden && (f.source === 'manual_override' || f.selectionSource === 'manual'))
+    const explicit = !!f.userOverridden
+    let value = String(f.selected ?? '')
+    const hasValidOverlay = Boolean(overlayVal && !(isArtistField && isMissingTrackArtist(overlayVal)))
+    if (
+      hasValidOverlay &&
+      !manual &&
+      (!value.trim() ||
+        (isArtistField && isMissingTrackArtist(value)) ||
+        (!explicit && value.trim() === String(f.local ?? '').trim()))
+    ) {
+      value = overlayVal!
+    }
     choices.push({
       key,
       label: fields[key],
-      original: releaseValues.get(names[key]) ?? String(f.local ?? ''),
-      value: String(f.selected ?? ''),
-      explicit: !!f.userOverridden,
-      manual: Boolean(f.userOverridden && f.source === 'manual_override'),
+      original: overlayVal ?? String(f.local ?? ''),
+      value,
+      explicit,
+      manual,
       options: {
         local: String(f.local ?? ''),
         apple: clean(f.apple) || clean(cached?.provider === 'apple' ? candidate : previous) || clean(previous),
         musicbrainz: clean(f.musicbrainz) || clean(cached?.provider === 'musicbrainz' ? candidate : null),
         ai: clean(f.ai),
+        wikimedia: clean(cached?.provider === 'wikimedia' ? candidate : null),
       },
     })
   }
@@ -128,14 +145,27 @@ export function albumChoices(
       const explicit =
         !!(t.userOverridden && !t.selectedOverrides?.length) ||
         !!t.selectedOverrides?.includes(title ? 'matchedTitle' : 'matchedArtists')
+      const manual = Boolean(explicit && (t.selectionSources?.[key] ? t.selectionSources[key] === 'manual' : t.source === 'manual_override'))
+      const overlayVal = trackValues.get(id + '/' + (title ? 'track_title' : 'track_artist'))
+      let value = (title ? t.matchedTitle : t.matchedArtists) ?? original
+      const hasValidOverlay = Boolean(overlayVal && !(!title && isMissingTrackArtist(overlayVal)))
+      if (
+        hasValidOverlay &&
+        !manual &&
+        (!value.trim() ||
+          (!title && isMissingTrackArtist(value)) ||
+          (!explicit && value.trim() === original.trim()))
+      ) {
+        value = overlayVal!
+      }
       choices.push({
         key,
         trackId: id,
         label: title ? 'Track title' : 'Track artist',
-        original: trackValues.get(id + '/' + (title ? 'track_title' : 'track_artist')) ?? original,
-        value: (title ? t.matchedTitle : t.matchedArtists) ?? original,
+        original: overlayVal ?? original,
+        value,
         explicit,
-        manual: Boolean(explicit && (t.selectionSources?.[key] ? t.selectionSources[key] === 'manual' : t.source === 'manual_override')),
+        manual,
         citation: title ? undefined : wiki?.sourceUrl,
         options: {
           filename: title ? (t.fileName || (t.filePath !== t.trackId ? t.filePath : '') || '').split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '').trim() : undefined,
@@ -156,7 +186,8 @@ export function albumChoices(
     }
   }
   // Never offer the parent recording as a replacement for multiple movements.
-  for (const provider of ['apple', 'musicbrainz', 'ai'] as const) {
+  const sharedConflictTrackIds = new Set<string>()
+  for (const provider of ['apple', 'musicbrainz'] as const) {
     const groups = new Map<string, Choice[]>()
     for (const row of choices) {
       const name = row.options[provider]?.trim().toLowerCase().replace(/\s+/g, ' ')
@@ -173,6 +204,47 @@ export function albumChoices(
     for (const group of groups.values()) {
       if (new Set(group.map(r => r.original.trim().toLowerCase())).size < 2) continue
       for (const row of group) if (row.trackId) held.add(row.trackId)
+    }
+    for (const id of held) sharedConflictTrackIds.add(id)
+    for (const row of choices) {
+      if (row.trackId && held.has(row.trackId)) {
+        delete row.options[provider]
+        row.heldProvider = provider
+      }
+    }
+  }
+  {
+    const provider = 'ai' as const
+    const titleGroups = new Map<string, Choice[]>()
+    const artistGroups = new Map<string, Choice[]>()
+    const localTitleById = new Map(album.tracks.map(t => [t.trackId, t.localTitle.trim().toLowerCase()]))
+    for (const row of choices) {
+      const name = row.options[provider]?.trim().toLowerCase().replace(/\s+/g, ' ')
+      if (!name) continue
+      if (row.key === 'title') {
+        const group = titleGroups.get(name) ?? []
+        group.push(row)
+        titleGroups.set(name, group)
+      } else if (row.key === 'artists' && row.trackId && sharedConflictTrackIds.has(row.trackId)) {
+        const group = artistGroups.get(name) ?? []
+        group.push(row)
+        artistGroups.set(name, group)
+      }
+    }
+    const held = new Set<string>()
+    for (const track of album.tracks) {
+      if (track.durationDeltaSec != null && Math.abs(track.durationDeltaSec) > 15 &&
+          track.providerDecisions?.some(d => d.mapping?.provider === provider)) held.add(track.trackId)
+    }
+    for (const group of titleGroups.values()) {
+      if (new Set(group.map(r => r.original.trim().toLowerCase())).size < 2) continue
+      for (const row of group) if (row.trackId) held.add(row.trackId)
+    }
+    for (const group of artistGroups.values()) {
+      const distinctIds = new Set(group.map(r => r.trackId).filter((id): id is string => Boolean(id)))
+      const distinctTitles = new Set([...distinctIds].map(id => localTitleById.get(id) ?? ''))
+      if (distinctIds.size < 2 || distinctTitles.size < 2) continue
+      for (const id of distinctIds) held.add(id)
     }
     for (const row of choices) {
       if (row.trackId && held.has(row.trackId)) {

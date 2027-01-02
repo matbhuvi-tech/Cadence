@@ -282,4 +282,86 @@ describe('Phase 2 Decision Safety (R4-R7)', () => {
       'track:t02:track_artist',
     ])
   })
+
+  it('Option C: stale local_fallback, placeholder Unknown Artist, and raw-tag overrides yield to valid overlays', () => {
+    const album = makeSevenGAlbum()
+    album.albumArtist = {
+      local: 'Unknown Artist',
+      selected: 'Unknown Artist',
+      source: 'local_fallback',
+      userOverridden: true,
+    }
+    album.composer = {
+      local: 'Original Composer',
+      selected: 'Custom Manual Composer',
+      source: 'manual_override',
+      userOverridden: true,
+    }
+    album.genre = {
+      local: 'Raw Genre',
+      selected: 'Raw Genre',
+      userOverridden: true,
+    }
+    album.albumTitle = {
+      local: '7G Rainbow Colony',
+      selected: '7G Rainbow Colony (Apple)',
+      source: 'single_provider_match',
+      userOverridden: true,
+    }
+    album.tracks[0] = {
+      ...album.tracks[0],
+      localTitle: 'Boom Boom -Shakakhan',
+      localArtists: 'Unknown Artist',
+      matchedTitle: 'Boom Boom -Shakakhan',
+      matchedArtists: 'Unknown Artist',
+      source: 'local_fallback',
+      userOverridden: true,
+      selectedOverrides: ['matchedTitle', 'matchedArtists'],
+    }
+    album.tracks[1] = {
+      ...album.tracks[1],
+      localArtists: 'Unknown Artist',
+      matchedArtists: 'My Confirmed Singer',
+      source: 'manual_override',
+      selectionSources: { artists: 'manual' },
+      userOverridden: true,
+      selectedOverrides: ['matchedArtists'],
+    }
+
+    const detail: EngineEnrichmentAlbumDetail = {
+      releaseId: 'release-7g',
+      decisionRevision: 'rev-3',
+      sourceSignature: 'sig-1',
+      rawTitle: '7G Rainbow Colony',
+      rawArtist: 'Unknown Artist',
+      status: 'needs_review',
+      vetoes: [],
+      overlays: [
+        { entityType: 'release', entityId: 'release-7g', fieldName: 'album', valueText: '7G Rainbow Colony (OST)', origin: 'auto', locked: false },
+        { entityType: 'release', entityId: 'release-7g', fieldName: 'album_artist', valueText: 'A.R. Rahman', origin: 'auto', locked: false },
+        { entityType: 'release', entityId: 'release-7g', fieldName: 'composer', valueText: 'Auto Composer', origin: 'auto', locked: false },
+        { entityType: 'release', entityId: 'release-7g', fieldName: 'genre', valueText: 'Tamil', origin: 'auto', locked: false },
+        { entityType: 'track', entityId: 't01', fieldName: 'track_title', valueText: 'Boom Boom', origin: 'auto', locked: false },
+        { entityType: 'track', entityId: 't01', fieldName: 'track_artist', valueText: 'Udit Narayan & Sadhana Sargam', origin: 'auto', locked: false },
+        { entityType: 'track', entityId: 't02', fieldName: 'track_artist', valueText: 'Other Auto Singer', origin: 'auto', locked: false },
+      ],
+      tracks: [],
+      userActions: [],
+    }
+
+    const merged = mergeDetailPreservingManualEdits(album, detail)
+    // Stale local_fallback / placeholder / raw-tag overrides adopt valid overlays:
+    expect(merged.albumArtist.selected).toBe('A.R. Rahman')
+    expect(merged.albumArtist.userOverridden).toBe(false)
+    expect(merged.genre.selected).toBe('Tamil')
+    expect(merged.genre.userOverridden).toBe(false)
+    expect(merged.tracks[0].matchedTitle).toBe('Boom Boom')
+    expect(merged.tracks[0].matchedArtists).toBe('Udit Narayan & Sadhana Sargam')
+    expect(merged.tracks[0].selectedOverrides).toEqual([])
+    expect(merged.tracks[0].userOverridden).toBe(false)
+    // Genuine manual_override and distinct single_provider_match survive:
+    expect(merged.composer.selected).toBe('Custom Manual Composer')
+    expect(merged.albumTitle.selected).toBe('7G Rainbow Colony (Apple)')
+    expect(merged.tracks[1].matchedArtists).toBe('My Confirmed Singer')
+  })
 })

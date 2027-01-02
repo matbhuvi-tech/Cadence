@@ -2,7 +2,9 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, expect, test, vi } from 'vitest'
 import type { EnrichmentReviewPage, EngineEnrichmentAlbumSummary } from '../../core/coreProtocol'
 import { reviewFixture } from '../../test/enrichmentReviewFixture'
-import { UnifiedCurateCockpit } from './UnifiedCurateCockpit'
+import { UnifiedCurateCockpit, type AlbumWorkItem } from './UnifiedCurateCockpit'
+import { albumChoices } from './albumChoices'
+import type { CachedEnrichmentProposal } from './AutoEnrichmentPanel'
 import { saveUiCurateDraft } from '../../services/engineCurateBridge'
 import type { EngineEnrichmentAlbumDetail } from '../../core/coreProtocol'
 
@@ -1136,4 +1138,141 @@ test('Commit Album queues commit during playback without extra detail or catalog
   expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalledTimes(1)
   expect(controller.coreRefreshCatalog).not.toHaveBeenCalled()
   expect(showToast).toHaveBeenCalledWith(expect.stringContaining('after playback stops and 30s cooldown'))
+})
+
+test('albumChoices never renders valid overlay -> Unknown Artist / raw tag inversion', () => {
+  const { releases, raw } = reviewFixture()
+  const baseTrack = raw[0]
+  const album = {
+    id: 'boys',
+    folderName: '/Boys',
+    currentTitle: 'Boys',
+    confidenceScore: 0.9,
+    rawRelease: releases[0],
+    rawTracks: [baseTrack],
+    albumTitle: { local: 'Boys', selected: 'Boys', confidence: 0.9, source: 'local_fallback' },
+    albumArtist: { local: 'Unknown Artist', selected: 'Unknown Artist', confidence: 0.3, source: 'local_fallback' },
+    composer: { local: '', selected: '', confidence: 0.4, source: 'local_fallback' },
+    year: { local: 2003, selected: 2003, confidence: 0.9, source: 'local_fallback' },
+    genre: { local: '', selected: '', confidence: 0.4, source: 'local_fallback' },
+    coverArt: { local: '', selected: '', confidence: 0.3, source: 'local_fallback' },
+    tracks: [
+      {
+        trackId: baseTrack.id,
+        trackNumber: 1,
+        localTitle: 'Boom Boom -Shakakhan',
+        localArtists: 'Unknown Artist',
+        matchedTitle: 'Boom Boom -Shakakhan',
+        matchedArtists: 'Unknown Artist',
+        confidence: 0.9,
+        source: 'local_fallback',
+      },
+    ],
+  } as unknown as AlbumWorkItem
+  const detail = {
+    releaseId: 'boys',
+    overlays: [
+      { entityType: 'release', entityId: 'boys', fieldName: 'album_artist', valueText: 'A.R. Rahman' },
+      { entityType: 'release', entityId: 'boys', fieldName: 'composer', valueText: 'A.R. Rahman' },
+      { entityType: 'release', entityId: 'boys', fieldName: 'genre', valueText: 'Tamil' },
+      { entityType: 'track', entityId: baseTrack.id, fieldName: 'track_title', valueText: 'Boom Boom' },
+      { entityType: 'track', entityId: baseTrack.id, fieldName: 'track_artist', valueText: 'Udit Narayan & Sadhana Sargam' },
+    ],
+    tracks: [],
+  } as unknown as EngineEnrichmentAlbumDetail
+  const rows = albumChoices(album, null, null, detail)
+  const byKey = (key: string) => rows.find(r => r.key === key)!
+  expect(byKey('albumArtist').value).toBe('A.R. Rahman')
+  expect(byKey('composer').value).toBe('A.R. Rahman')
+  expect(byKey('genre').value).toBe('Tamil')
+  expect(byKey('title').value).toBe('Boom Boom')
+  expect(byKey('artists').value).toBe('Udit Narayan & Sadhana Sargam')
+})
+
+test('albumChoices excludes AI repeated medley singers on shared-conflict tracks, but keeps standalone tracks', () => {
+  const { releases, raw } = reviewFixture()
+  const t1 = { ...raw[0], id: 'm1', title: 'Kanna Kanna', artistCredit: 'Unknown Artist' }
+  const t2 = { ...raw[1], id: 'm2', title: 'Vandhanam Vandhanam', artistCredit: 'Unknown Artist' }
+  const t3 = { ...raw[2], id: 's1', title: 'Solo One', artistCredit: 'Unknown Artist' }
+  const t4 = { ...raw[3], id: 's2', title: 'Solo Two', artistCredit: 'Unknown Artist' }
+  const makeTrack = (t: typeof t1, idx: number, conflicted: boolean) => ({
+    trackId: t.id,
+    trackNumber: idx + 1,
+    localTitle: t.title,
+    localArtists: 'Unknown Artist',
+    matchedTitle: t.title,
+    matchedArtists: 'Unknown Artist',
+    appleTitle: conflicted ? 'Alli Arjuna' : t.title,
+    appleArtists: conflicted ? 'Haricharan, Bela Shende' : 'Solo Singer',
+    aiTitle: t.title,
+    aiArtists: conflicted ? 'Haricharan, Bela Shende' : 'Solo Singer',
+    confidence: 0.7,
+    source: 'local_fallback',
+  })
+  const album = {
+    id: 'kt',
+    folderName: '/KT',
+    currentTitle: 'Kaaviyathalaivan',
+    confidenceScore: 0.9,
+    rawRelease: releases[0],
+    rawTracks: [t1, t2, t3, t4],
+    albumTitle: { local: 'Kaaviyathalaivan', selected: 'Kaaviyathalaivan', confidence: 0.9, source: 'local_fallback' },
+    albumArtist: { local: 'A. R. Rahman', selected: 'A. R. Rahman', confidence: 0.9, source: 'local_fallback' },
+    composer: { local: 'A. R. Rahman', selected: 'A. R. Rahman', confidence: 0.9, source: 'local_fallback' },
+    year: { local: 2014, selected: 2014, confidence: 0.9, source: 'local_fallback' },
+    genre: { local: 'Tamil', selected: 'Tamil', confidence: 0.9, source: 'local_fallback' },
+    coverArt: { local: '', selected: '', confidence: 0.3, source: 'local_fallback' },
+    tracks: [
+      makeTrack(t1, 0, true),
+      makeTrack(t2, 1, true),
+      makeTrack(t3, 2, false),
+      makeTrack(t4, 3, false),
+    ],
+  } as unknown as AlbumWorkItem
+  const rows = albumChoices(album, null, null, null)
+  const artistsRow = (id: string) => rows.find(r => r.trackId === id && r.key === 'artists')!
+  expect(artistsRow('m1').options.apple).toBeUndefined()
+  expect(artistsRow('m1').options.ai).toBeUndefined()
+  expect(artistsRow('m1').heldProvider).toBe('ai')
+  expect(artistsRow('m2').options.ai).toBeUndefined()
+  expect(artistsRow('s1').options.ai).toBe('Solo Singer')
+  expect(artistsRow('s2').options.ai).toBe('Solo Singer')
+})
+
+test('albumChoices populates Wikimedia release-level options when cached provider is wikimedia', () => {
+  const { releases, raw } = reviewFixture()
+  const album = {
+    id: 'eok',
+    folderName: '/EOK',
+    currentTitle: 'Enga Ooru kaval Karan',
+    confidenceScore: 0.9,
+    rawRelease: releases[0],
+    rawTracks: [raw[0]],
+    albumTitle: { local: 'Enga Ooru kaval Karan', selected: 'Enga Ooru kaval Karan', confidence: 0.9, source: 'local_fallback' },
+    albumArtist: { local: 'Ilaiyaraaja', selected: 'Ilaiyaraaja', confidence: 0.9, source: 'local_fallback' },
+    composer: { local: 'Ilaiyaraaja', selected: 'Ilaiyaraaja', confidence: 0.9, source: 'local_fallback' },
+    year: { local: 1988, selected: 1988, confidence: 0.9, source: 'local_fallback' },
+    genre: { local: '', selected: '', confidence: 0.4, source: 'local_fallback' },
+    coverArt: { local: '', selected: '', confidence: 0.3, source: 'local_fallback' },
+    tracks: [],
+  } as unknown as AlbumWorkItem
+  const cached: CachedEnrichmentProposal = {
+    releaseId: 'eok',
+    status: 'needs_review',
+    provider: 'wikimedia',
+    albumTitle: 'Enga Ooru Kavakkaran',
+    albumArtist: 'Ilaiyaraaja',
+    composer: 'Ilaiyaraaja',
+    year: 1988,
+    genre: 'Tamil Film Soundtrack',
+    reviewReleaseFields: [],
+    tracksById: new Map(),
+  }
+  const rows = albumChoices(album, cached, null, null)
+  const byKey = (key: string) => rows.find(r => r.key === key)!
+  expect(byKey('albumTitle').options.wikimedia).toBe('Enga Ooru Kavakkaran')
+  expect(byKey('albumArtist').options.wikimedia).toBe('Ilaiyaraaja')
+  expect(byKey('composer').options.wikimedia).toBe('Ilaiyaraaja')
+  expect(byKey('year').options.wikimedia).toBe('1988')
+  expect(byKey('genre').options.wikimedia).toBe('Tamil Film Soundtrack')
 })
