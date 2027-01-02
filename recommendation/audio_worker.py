@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -38,6 +39,31 @@ from ingest import IngestStore
 from server import isolate
 
 DSD_EXTENSIONS = frozenset({"dsf", "dff"})
+
+
+def _is_sqlite_lock_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def reconcile_transient_failures(embed_store: EmbeddingStore, stage_store: AudioStageStore) -> int:
+    """Clear structured transient failures and their staging receipts so Playback Engine can re-upload them."""
+    entries = embed_store.pop_transient_failures()
+    if not entries:
+        return 0
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for lib, gen, tid in entries:
+        grouped.setdefault((lib, gen), []).append(tid)
+    for (lib, gen), tids in grouped.items():
+        stage_store.clear_receipts_for_tracks(
+            tids,
+            library=lib or None,
+            generation=gen or None,
+        )
+    print(f"[audio-worker] cleared {len(entries)} transient failure entries for retry", flush=True)
+    return len(entries)
 
 
 def _atomic_write_json(path: Path, value) -> None:
@@ -339,7 +365,30 @@ def _run_collection_pass(
                     "spans": spans,
                 })
             except Exception as exc:
+                if _is_sqlite_lock_error(exc):
+                    print(
+                        f"[audio-worker] transient SQLite lock during prep for {tid} (will retry): {exc}",
+                        flush=True,
+                    )
+                    stats["yielded"] += 1
+                    continue
                 msg = str(exc)
+                if isinstance(exc, FileNotFoundError):
+                    embed_store.record_failure(
+                        audio_sha256=sha,
+                        track_id=tid,
+                        model_id="essentia",
+                        error_kind="missing_staged_file",
+                        error_message=msg,
+                        preproc_version=PREPROC_VERSION,
+                        library=item["library"],
+                        generation=item["generation"],
+                    )
+                    stage_store.discard_failed_audio(
+                        item["library"], item["generation"], tid, item["file_rev"]
+                    )
+                    stats["failed"] += 1
+                    continue
                 kind = (
                     "silent_or_short"
                     if "eight seconds" in msg or "Insufficient active audio" in msg
@@ -354,6 +403,8 @@ def _run_collection_pass(
                     error_kind=kind,
                     error_message=msg,
                     preproc_version=PREPROC_VERSION,
+                    library=item["library"],
+                    generation=item["generation"],
                 )
                 stats["failed"] += 1
                 if purge_after_all:
@@ -435,7 +486,30 @@ def _run_collection_pass(
                         completed_models[sha].add(model_key)
                         stats["processed"] += 1
                     except Exception as exc:
+                        if _is_sqlite_lock_error(exc):
+                            print(
+                                f"[audio-worker] transient SQLite lock for {tid} ({model_key}, will retry): {exc}",
+                                flush=True,
+                            )
+                            stats["yielded"] += 1
+                            continue
                         msg = str(exc)
+                        if isinstance(exc, FileNotFoundError):
+                            embed_store.record_failure(
+                                audio_sha256=sha,
+                                track_id=tid,
+                                model_id=model_key,
+                                error_kind="missing_staged_file",
+                                error_message=msg,
+                                preproc_version=PREPROC_VERSION,
+                                library=item["library"],
+                                generation=item["generation"],
+                            )
+                            stage_store.discard_failed_audio(
+                                item["library"], item["generation"], tid, item["file_rev"]
+                            )
+                            stats["failed"] += 1
+                            continue
                         kind = "unsupported_format" if "stream" in msg.lower() else "decode_or_extract_error"
                         embed_store.record_failure(
                             audio_sha256=sha,
@@ -444,6 +518,8 @@ def _run_collection_pass(
                             error_kind=kind,
                             error_message=msg,
                             preproc_version=PREPROC_VERSION,
+                            library=item["library"],
+                            generation=item["generation"],
                         )
                         stats["failed"] += 1
             finally:
@@ -590,14 +666,40 @@ def run_extraction_pass(
                     completed_models[sha].add(model_key)
                     stats["processed"] += 1
                 except Exception as exc:
-                    kind = "unsupported_format" if "stream" in str(exc).lower() else "decode_or_extract_error"
+                    if _is_sqlite_lock_error(exc):
+                        print(
+                            f"[audio-worker] transient SQLite lock for {item['track_id']} ({model_key}, will retry): {exc}",
+                            flush=True,
+                        )
+                        stats["yielded"] += 1
+                        continue
+                    msg = str(exc)
+                    if isinstance(exc, FileNotFoundError):
+                        embed_store.record_failure(
+                            audio_sha256=sha,
+                            track_id=item["track_id"],
+                            model_id=model_key,
+                            error_kind="missing_staged_file",
+                            error_message=msg,
+                            preproc_version=PREPROC_VERSION,
+                            library=item["library"],
+                            generation=item["generation"],
+                        )
+                        stage_store.discard_failed_audio(
+                            item["library"], item["generation"], item["track_id"], item["file_rev"]
+                        )
+                        stats["failed"] += 1
+                        continue
+                    kind = "unsupported_format" if "stream" in msg.lower() else "decode_or_extract_error"
                     embed_store.record_failure(
                         audio_sha256=sha,
                         track_id=item["track_id"],
                         model_id=model_key,
                         error_kind=kind,
-                        error_message=str(exc),
+                        error_message=msg,
                         preproc_version=PREPROC_VERSION,
+                        library=item["library"],
+                        generation=item["generation"],
                     )
                     stats["failed"] += 1
         finally:
@@ -662,6 +764,10 @@ def main():
     )
     pending_index_tracks = 0
     batch_size = max(1, int(args.index_batch_size))
+    try:
+        reconcile_transient_failures(embed_store, stage_store)
+    except Exception as exc:
+        print(f"[audio-worker] transient failure reconciliation deferred: {exc}", flush=True)
     while True:
         try:
             stage_store.expire_abandoned_partials()

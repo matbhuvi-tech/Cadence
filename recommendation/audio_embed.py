@@ -9,6 +9,7 @@ import time
 import numpy as np
 
 PREPROC_VERSION = "v1"
+TRANSIENT_FAILURE_KINDS = frozenset({"transient_lock", "missing_staged_file"})
 EXCERPT_WINDOW_SEC = 24.0
 SILENCE_FRAME_SEC = 0.5
 SILENCE_THRESHOLD_DBFS = -45.0
@@ -192,9 +193,8 @@ class EmbeddingStore:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             with conn:
                 yield conn
         finally:
@@ -202,6 +202,7 @@ class EmbeddingStore:
 
     def _init_schema(self):
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS audio_embeddings (
@@ -237,9 +238,35 @@ class EmbeddingStore:
                     error_kind TEXT NOT NULL,
                     error_message TEXT NOT NULL,
                     recorded_at TEXT NOT NULL,
+                    library TEXT NOT NULL DEFAULT '',
+                    generation TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (audio_sha256, model_id, preproc_version)
                 );
                 """
+            )
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(audio_extract_failures)").fetchall()
+            }
+            if "library" not in cols:
+                conn.execute(
+                    "ALTER TABLE audio_extract_failures ADD COLUMN library TEXT NOT NULL DEFAULT ''"
+                )
+            if "generation" not in cols:
+                conn.execute(
+                    "ALTER TABLE audio_extract_failures ADD COLUMN generation TEXT NOT NULL DEFAULT ''"
+                )
+            # One-time idempotent reclassification of legacy unstructured transient rows.
+            conn.execute(
+                "UPDATE audio_extract_failures SET error_kind = 'transient_lock' "
+                "WHERE error_kind = 'decode_or_extract_error' "
+                "AND (LOWER(error_message) LIKE '%database is locked%' "
+                "OR LOWER(error_message) LIKE '%database table is locked%')"
+            )
+            conn.execute(
+                "UPDATE audio_extract_failures SET error_kind = 'missing_staged_file' "
+                "WHERE error_kind = 'decode_or_extract_error' "
+                "AND error_message LIKE 'Audio file not found:%'"
             )
 
     def has_aggregate(self, audio_sha256, model_id, model_revision, preproc_version=PREPROC_VERSION):
@@ -308,15 +335,35 @@ class EmbeddingStore:
         error_kind,
         error_message,
         preproc_version=PREPROC_VERSION,
+        library="",
+        generation="",
     ):
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO audio_extract_failures "
-                "(audio_sha256, track_id, model_id, preproc_version, error_kind, error_message, recorded_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(audio_sha256, track_id, model_id, preproc_version, error_kind, error_message, recorded_at, library, generation) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (audio_sha256, track_id, model_id, preproc_version,
-                 str(error_kind), str(error_message)[:500], _utc_now_iso()),
+                 str(error_kind), str(error_message)[:500], _utc_now_iso(),
+                 str(library or ""), str(generation or "")),
             )
+
+    def pop_transient_failures(self):
+        """Remove transient failure rows and return distinct (library, generation, track_id) tuples."""
+        placeholders = ",".join("?" for _ in TRANSIENT_FAILURE_KINDS)
+        kinds = tuple(sorted(TRANSIENT_FAILURE_KINDS))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT library, generation, track_id FROM audio_extract_failures "
+                f"WHERE error_kind IN ({placeholders})",
+                kinds,
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    f"DELETE FROM audio_extract_failures WHERE error_kind IN ({placeholders})",
+                    kinds,
+                )
+        return [(r[0] or "", r[1] or "", r[2]) for r in rows if r[2]]
 
     def load_track_vectors(
         self,

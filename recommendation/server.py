@@ -377,10 +377,21 @@ def application(snapshot, origins, digest=None, recognize=None, guided=None,
                 for item in audio_stage.list_verified_files(snap.get("library"), snap.get("generation")):
                     excluded.add(item["track_id"])
             try:
-                with closing(sqlite3.connect(store.db_path, timeout=5.0)) as conn:
-                    rows = conn.execute(
-                        "SELECT DISTINCT track_id FROM audio_extract_failures"
-                    ).fetchall()
+                with closing(sqlite3.connect(store.db_path, timeout=30.0)) as conn:
+                    lib = snap.get("library") or ""
+                    gen = snap.get("generation") or ""
+                    try:
+                        rows = conn.execute(
+                            "SELECT DISTINCT track_id FROM audio_extract_failures "
+                            "WHERE error_kind NOT IN ('transient_lock', 'missing_staged_file') "
+                            "AND (library = '' OR (library = ? AND generation = ?))",
+                            (lib, gen),
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = conn.execute(
+                            "SELECT DISTINCT track_id FROM audio_extract_failures "
+                            "WHERE error_kind NOT IN ('transient_lock', 'missing_staged_file')"
+                        ).fetchall()
                     for (tid,) in rows:
                         if tid:
                             excluded.add(tid)

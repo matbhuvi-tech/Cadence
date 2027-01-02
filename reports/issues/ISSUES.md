@@ -1,5 +1,21 @@
 # Issue Log
 
+## GitHub #122 — Acoustic indexing stalled: 3,240 of 7,463 catalogue tracks missing audio vectors
+
+- [Issue #122](https://github.com/matbhuvi-tech/Cadence/issues/122)
+- **Branch:** `fix/122-acoustic-indexing-stall-recovery`
+- **Reported behavior:** Tracks such as *Minnalae* fall back to metadata matches in More Like This → For You with `"Audio similarity is not yet indexed for this track. Showing metadata matches."`. `ingest.sqlite3` shows 4,223 / 7,463 indexed, 3,240 unindexed, 37 extraction failures (including transient SQLite `database is locked` errors and missing staged `.dsf` files), and one stalled `in_progress` partial from `2026-12-27T08:59:58Z` (`50,855,936 / 65,020,648` bytes).
+- **Root causes:**
+  1. `audio_export.rs` marked any `File::open` error as `'missing'` with zero backoff, never re-queued `'completed'`/`'missing'` tracks returned by `/v1/audio/needed`, and `compose.yml`/`compose.hardened.yml`/`install.py` dropped `CADENCE_ENABLE_AUDIO_EXPORT` across redeploys.
+  2. `audio_stage.py` kept abandoned partials for 7 days and did not expire them under quota pressure; `audio_worker.py` retained `audio_completion_receipts` on failed tracks, causing re-uploads with the same `file_rev` to hit `already_completed`.
+  3. `audio_embed.py`/`audio_stage.py` ran `PRAGMA journal_mode=WAL` on every `_connect()` with a 15 s busy timeout; `audio_worker.py` blacklisted transient SQLite locks and missing staged files; `server.py` excluded all `audio_extract_failures` rows without `error_kind` or `(library, generation)` scoping.
+- **Fixes:**
+  1. `audio_export.rs`: mark `'missing'` only for `NotFound` when parent dir exists (otherwise `Backoff`); re-queue `'completed'` tracks capped at `MAX_COMPLETED_REQUEUE_PER_REFRESH = 32` per refresh and `'missing'` tracks after `MISSING_RETRY_COOLDOWN_MS` (1 h).
+  2. `deploy/playback-engine/`: pass through opt-in `CADENCE_ENABLE_AUDIO_EXPORT` (default empty/disabled) in `compose.yml`, `compose.hardened.yml`, and preserve in `install.py`.
+  3. `audio_stage.py`: 24 h `updated_at`-based partial TTL, expire abandoned partials before raising `AudioQuotaExceeded`, move WAL pragma to `_init_schema()`, bump busy timeout to 30 s, and add `discard_failed_audio()` / `clear_receipts_for_tracks()`.
+  4. `audio_embed.py`, `audio_worker.py`, `server.py`: add structured `error_kind` (`transient_lock`, `missing_staged_file`) and `(library, generation)` columns with idempotent migration, reconcile transient failures on worker startup, retry SQLite locks without purging/blacklisting, discard receipts on `FileNotFoundError`, and scope `/v1/audio/needed` strictly by `error_kind` and `(library, generation)`.
+- **Status:** Implemented on `fix/122-acoustic-indexing-stall-recovery`; awaiting user verification.
+
 ## #119 Split soundtrack folders and filename title preview
 
 Reconcile compatible folder-derived and embedded release titles at the end of an idle scan. Preserve a locked release and never merge two locked groups. Curate can preview filenames without extensions and save only the selected title fields.

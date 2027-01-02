@@ -468,17 +468,21 @@ def configure_recommendation_sync(destination, existing_env):
     prev_url = existing_env.get('CADENCE_REC_URL', '').strip()
     prev_token = existing_env.get('CADENCE_REC_INGEST_TOKEN', '').strip()
     prev_cert = existing_env.get('CADENCE_REC_CERT', '').strip()
+    prev_audio_export = existing_env.get('CADENCE_ENABLE_AUDIO_EXPORT', '').strip()
     cert_file = destination / 'rec-server.pem'
 
     if prev_url and prev_token:
         keep = input(f'Keep existing Windows Recommendation PC ({prev_url})? [Y/n]: ').strip().lower()
         if keep in ('', 'y', 'yes'):
+            kept = {
+                'CADENCE_REC_URL': prev_url,
+                'CADENCE_REC_INGEST_TOKEN': prev_token,
+                'CADENCE_REC_CERT': prev_cert,
+            }
+            if prev_audio_export:
+                kept['CADENCE_ENABLE_AUDIO_EXPORT'] = prev_audio_export
             return (
-                {
-                    'CADENCE_REC_URL': prev_url,
-                    'CADENCE_REC_INGEST_TOKEN': prev_token,
-                    'CADENCE_REC_CERT': prev_cert,
-                },
+                kept,
                 str(cert_file.resolve()) if prev_cert and cert_file.is_file() else '',
             )
 

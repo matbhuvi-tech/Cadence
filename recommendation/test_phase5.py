@@ -415,6 +415,259 @@ class Phase5ExtractionAndRankingTests(unittest.TestCase):
         bench = benchmark_exact_cosine_cpu(n_tracks=2000, dim=768, trials=5)
         self.assertGreater(bench["p50_ms"], 0.0)
 
+    def test_partial_ttl_expiry_on_quota_pressure_and_inactivity(self):
+        import sqlite3
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            db_path = tmp / "s.sqlite3"
+            stage_dir = tmp / "st"
+            stage = AudioStageStore(db_path, stage_dir, quota_bytes=100, partial_ttl_secs=3600)
+            c1 = b"a" * 60
+            stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t_stale", file_rev="r1",
+                total_bytes=80, offset=0, chunk=c1,
+                chunk_sha256=hashlib.sha256(c1).hexdigest(), is_final=False,
+            )
+            # Recently updated partial cannot be expired under quota pressure.
+            c2 = b"b" * 50
+            with self.assertRaises(AudioQuotaExceeded):
+                stage.ingest_chunk(
+                    library="lib1", generation="g1", track_id="t_new", file_rev="r1",
+                    total_bytes=50, offset=0, chunk=c2,
+                    chunk_sha256=hashlib.sha256(c2).hexdigest(), is_final=True,
+                    final_sha256=hashlib.sha256(c2).hexdigest(),
+                )
+            # Backdate updated_at past TTL (inactivity window) and retry admission.
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "UPDATE audio_staging SET updated_at = ? WHERE track_id = 't_stale'",
+                (time.time() - 7200,),
+            )
+            conn.commit()
+            conn.close()
+            res = stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t_new", file_rev="r1",
+                total_bytes=50, offset=0, chunk=c2,
+                chunk_sha256=hashlib.sha256(c2).hexdigest(), is_final=True,
+                final_sha256=hashlib.sha256(c2).hexdigest(),
+            )
+            self.assertTrue(res["verified"])
+
+    def test_discard_failed_audio_clears_receipt_for_clean_reupload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            stage = AudioStageStore(tmp / "s.sqlite3", tmp / "st")
+            payload = b"hello-world-audio"
+            sha = hashlib.sha256(payload).hexdigest()
+            res1 = stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t1", file_rev="r1",
+                total_bytes=len(payload), offset=0, chunk=payload,
+                chunk_sha256=sha, is_final=True, final_sha256=sha, file_ext="wav",
+            )
+            self.assertTrue(res1["verified"])
+            # discard_failed_audio removes both staged row and completion receipt.
+            self.assertTrue(stage.discard_failed_audio("lib1", "g1", "t1", "r1"))
+            self.assertEqual(stage.list_verified_files(), [])
+            # Re-upload with same file_rev stages fresh instead of returning already_completed.
+            res2 = stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t1", file_rev="r1",
+                total_bytes=len(payload), offset=0, chunk=payload,
+                chunk_sha256=sha, is_final=True, final_sha256=sha, file_ext="wav",
+            )
+            self.assertEqual(res2["status"], "verified")
+            self.assertEqual(len(stage.list_verified_files()), 1)
+
+    def test_legacy_failure_migration_transient_retry_and_library_scoping(self):
+        import sqlite3
+        from audio_worker import reconcile_transient_failures
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            db_path = tmp / "ingest.sqlite3"
+            # Seed legacy schema without library/generation columns.
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE audio_extract_failures (
+                    audio_sha256 TEXT NOT NULL,
+                    track_id TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    preproc_version TEXT NOT NULL,
+                    error_kind TEXT NOT NULL,
+                    error_message TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    PRIMARY KEY (audio_sha256, model_id, preproc_version)
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO audio_extract_failures VALUES (?, ?, ?, 'v1', ?, ?, '2026-12-27T00:00:00Z')",
+                [
+                    ("sha_lock", "t_lock", "mert-v1-95m", "decode_or_extract_error", "database is locked"),
+                    ("sha_miss", "t_miss", "essentia", "decode_or_extract_error", "Audio file not found: C:\\missing.dsf"),
+                    ("sha_perm", "t_perm", "essentia", "decode_or_extract_error", "Not yet implemented in FFmpeg"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            stage = AudioStageStore(db_path, tmp / "st")
+            payload = b"retry-me"
+            sha = hashlib.sha256(payload).hexdigest()
+            stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t_lock", file_rev="r1",
+                total_bytes=len(payload), offset=0, chunk=payload,
+                chunk_sha256=sha, is_final=True, final_sha256=sha, file_ext="wav",
+            )
+            stage.purge_verified_audio("lib1", "g1", "t_lock", "r1")
+
+            # Opening EmbeddingStore migrates columns and reclassifies legacy transient rows.
+            embed = EmbeddingStore(db_path)
+            conn = sqlite3.connect(db_path)
+            kinds = dict(conn.execute("SELECT track_id, error_kind FROM audio_extract_failures").fetchall())
+            conn.close()
+            self.assertEqual(kinds["t_lock"], "transient_lock")
+            self.assertEqual(kinds["t_miss"], "missing_staged_file")
+            self.assertEqual(kinds["t_perm"], "decode_or_extract_error")
+
+            # Reconcile clears transient rows and receipts while keeping permanent failure.
+            cleared = reconcile_transient_failures(embed, stage)
+            self.assertEqual(cleared, 2)
+            # t_lock receipt cleared, so re-upload succeeds as verified.
+            reup = stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t_lock", file_rev="r1",
+                total_bytes=len(payload), offset=0, chunk=payload,
+                chunk_sha256=sha, is_final=True, final_sha256=sha, file_ext="wav",
+            )
+            self.assertEqual(reup["status"], "verified")
+
+            # Record a scoped permanent failure for lib2/g2 and confirm /v1/audio/needed scoping.
+            embed.record_failure(
+                audio_sha256="sha_other", track_id="t_other", model_id="essentia",
+                error_kind="silent_or_short", error_message="Too short",
+                library="lib2", generation="g2",
+            )
+            # Also record a transient failure directly — must NOT be excluded by /v1/audio/needed.
+            embed.record_failure(
+                audio_sha256="sha_t2", track_id="t_transient", model_id="essentia",
+                error_kind="transient_lock", error_message="busy",
+                library="lib1", generation="g1",
+            )
+
+            store = IngestStore(db_path)
+            store.ingest_catalogue_batch({
+                "version": 1,
+                "library": "lib1",
+                "generation": "g1",
+                "revision": 1,
+                "batch_id": "b1",
+                "mode": "snapshot",
+                "page_index": 0,
+                "total_pages": 1,
+                "total_tracks": 3,
+                "tracks": [
+                    {"id": "t_perm", "recording": "r:1", "title": "Perm"},
+                    {"id": "t_other", "recording": "r:2", "title": "OtherLib"},
+                    {"id": "t_transient", "recording": "r:3", "title": "Transient"},
+                ],
+            })
+            ingest_tok = "tok-needed"
+            q_dig = hashlib.sha256(b"query-unused").hexdigest()
+            i_dig = hashlib.sha256(ingest_tok.encode()).hexdigest()
+            app = application(
+                store.current_snapshot(),
+                ["https://cadence.local"],
+                q_dig,
+                ingest_digest=i_dig,
+                store=store,
+                audio_stage=stage,
+            )
+
+            async def check_needed():
+                async with TestClient(TestServer(app)) as client:
+                    resp = await client.post(
+                        "/v1/audio/needed",
+                        headers={"Authorization": f"Bearer {ingest_tok}"},
+                        json={"library": "lib1", "generation": "g1"},
+                    )
+                    self.assertEqual(resp.status, 200)
+                    return await resp.json()
+
+            body = asyncio.run(check_needed())
+            missing = set(body["missing_track_ids"])
+            self.assertNotIn("t_perm", missing)
+            self.assertIn("t_other", missing)
+            self.assertIn("t_transient", missing)
+
+    def test_worker_retries_sqlite_lock_and_discards_missing_staged_file(self):
+        import sqlite3
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            db_path = tmp / "w.sqlite3"
+            stage = AudioStageStore(db_path, tmp / "st")
+            embed = EmbeddingStore(db_path)
+            gpu = GpuCoordinator(db_path)
+            payload = b"lock-test-bytes"
+            sha = hashlib.sha256(payload).hexdigest()
+            stage.ingest_chunk(
+                library="lib1", generation="g1", track_id="t_lock", file_rev="r1",
+                total_bytes=len(payload), offset=0, chunk=payload,
+                chunk_sha256=sha, is_final=True, final_sha256=sha, file_ext="wav",
+            )
+
+            class LockRaisingExtractor:
+                def __init__(self, *args, **kwargs):
+                    self.model = None
+                    self.model_revision = "rev1"
+                def load(self):
+                    self.model = object()
+                def unload(self):
+                    self.model = None
+
+            with mock.patch("audio_worker.decode_audio_mono", return_value=np.ones(24000 * 10, dtype=np.float32)), \
+                 mock.patch("audio_worker.extract_track_with_extractor", side_effect=sqlite3.OperationalError("database is locked")), \
+                 mock.patch.object(gpu, "can_admit_extraction", return_value=(True, "ok")):
+                stats = run_extraction_pass(
+                    stage_store=stage,
+                    embed_store=embed,
+                    gpu_coord=gpu,
+                    models=("mert-v1-95m",),
+                    device="cpu",
+                    extractor_factory=lambda *a, **kw: LockRaisingExtractor(),
+                )
+            self.assertEqual(stats["yielded"], 1)
+            self.assertEqual(stats["failed"], 0)
+            # Staged file must still be verified for retry and not blacklisted.
+            self.assertEqual(len(stage.list_verified_files()), 1)
+            conn = sqlite3.connect(db_path)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audio_extract_failures").fetchone()[0], 0)
+            conn.close()
+
+            # Now remove the staged file on disk and trigger FileNotFoundError.
+            staged_path = Path(stage.list_verified_files()[0]["staging_path"])
+            staged_path.unlink()
+            with mock.patch.object(gpu, "can_admit_extraction", return_value=(True, "ok")):
+                stats2 = run_extraction_pass(
+                    stage_store=stage,
+                    embed_store=embed,
+                    gpu_coord=gpu,
+                    models=("mert-v1-95m",),
+                    device="cpu",
+                    extractor_factory=lambda *a, **kw: LockRaisingExtractor(),
+                )
+            self.assertEqual(stats2["failed"], 1)
+            self.assertEqual(len(stage.list_verified_files()), 0)
+            conn = sqlite3.connect(db_path)
+            kind = conn.execute("SELECT error_kind FROM audio_extract_failures WHERE track_id='t_lock'").fetchone()[0]
+            receipt_cnt = conn.execute("SELECT COUNT(*) FROM audio_completion_receipts WHERE track_id='t_lock'").fetchone()[0]
+            conn.close()
+            self.assertEqual(kind, "missing_staged_file")
+            self.assertEqual(receipt_cnt, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

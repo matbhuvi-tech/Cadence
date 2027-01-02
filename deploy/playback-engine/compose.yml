@@ -29,6 +29,7 @@ services:
       CADENCE_REC_URL: ${CADENCE_REC_URL:-}
       CADENCE_REC_INGEST_TOKEN: ${CADENCE_REC_INGEST_TOKEN:-}
       CADENCE_REC_CERT: ${CADENCE_REC_CERT:-}
+      CADENCE_ENABLE_AUDIO_EXPORT: ${CADENCE_ENABLE_AUDIO_EXPORT:-}
     volumes:
       - type: volume
         source: cadence_data

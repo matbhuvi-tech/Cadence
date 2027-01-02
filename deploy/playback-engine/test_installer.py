@@ -402,11 +402,20 @@ class InstallerTests(unittest.TestCase):
             )
             self.assertIn('target: /etc/cadence/rec-server.pem', compose)
             self.assertIn('read_only: true', compose)
-            # Redeploy preserves existing pairing with a single Enter
+            # Redeploy preserves existing pairing (and opt-in audio export flag) with a single Enter
             with mock.patch('builtins.input', side_effect=['']):
                 kept_env, kept_cert = installer.configure_recommendation_sync(dest, rec_env)
             self.assertEqual(kept_env, rec_env)
             self.assertEqual(kept_cert, cert_host)
+            rec_env_with_export = dict(rec_env, CADENCE_ENABLE_AUDIO_EXPORT='1')
+            with mock.patch('builtins.input', side_effect=['']):
+                kept_export_env, _ = installer.configure_recommendation_sync(dest, rec_env_with_export)
+            self.assertEqual(kept_export_env.get('CADENCE_ENABLE_AUDIO_EXPORT'), '1')
+            # Declining recommendation sync does not emit CADENCE_ENABLE_AUDIO_EXPORT
+            with mock.patch('builtins.input', side_effect=['n']):
+                empty_env, empty_cert = installer.configure_recommendation_sync(dest, {})
+            self.assertEqual(empty_env, {})
+            self.assertEqual(empty_cert, '')
 
     def test_parse_checksums_handles_standard_and_binary_prefixes(self):
         manifest = (

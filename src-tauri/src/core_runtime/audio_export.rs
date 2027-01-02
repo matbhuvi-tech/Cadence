@@ -31,6 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_BPS: u64 = 2 * 1024 * 1024;
+pub const MAX_COMPLETED_REQUEUE_PER_REFRESH: usize = 32;
+pub const MISSING_RETRY_COOLDOWN_MS: i64 = 3_600_000;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -219,6 +221,7 @@ pub fn refresh_export_queue_filtered(
     let mut active_ids = HashSet::with_capacity(rows.len());
     let now = now_epoch_ms() as i64;
     let mut enqueued = 0usize;
+    let mut completed_requeued = 0usize;
 
     for (raw_id, file_path) in rows {
         if !permit.is_valid() {
@@ -226,18 +229,18 @@ pub fn refresh_export_queue_filtered(
         }
         let public_id = super::sanitize_or_hash_token(&raw_id, &mut used_ids);
         active_ids.insert(public_id.clone());
-        let existing: Option<(String, String)> = conn
+        let existing: Option<(String, String, i64)> = conn
             .query_row(
-                "SELECT file_path, status FROM rec_audio_export_queue
+                "SELECT file_path, status, updated_at_ms FROM rec_audio_export_queue
                  WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
                 params![library_id, generation, &public_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some(needed) = needed_ids {
             if !needed.contains(&public_id) {
-                if matches!(existing.as_ref(), Some((_, status)) if status == "pending" || status == "in_progress")
+                if matches!(existing.as_ref(), Some((_, status, _)) if status == "pending" || status == "in_progress")
                 {
                     conn.execute(
                         "UPDATE rec_audio_export_queue
@@ -261,7 +264,7 @@ pub fn refresh_export_queue_filtered(
                 .map_err(|e| e.to_string())?;
                 enqueued += 1;
             }
-            Some((old_path, _status)) if old_path != file_path => {
+            Some((old_path, _status, _updated_at_ms)) if old_path != file_path => {
                 // Path moved/changed: reset transfer cleanly.
                 conn.execute(
                     "UPDATE rec_audio_export_queue
@@ -269,6 +272,39 @@ pub fn refresh_export_queue_filtered(
                          sha256_hex = NULL, status = 'pending', updated_at_ms = ?5
                      WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
                     params![library_id, generation, &public_id, &file_path, now],
+                )
+                .map_err(|e| e.to_string())?;
+                enqueued += 1;
+            }
+            Some((_, ref status, _))
+                if status == "completed"
+                    && needed_ids.is_some()
+                    && completed_requeued < MAX_COMPLETED_REQUEUE_PER_REFRESH =>
+            {
+                // Bounded re-queue when the Recommendation Engine still reports a previously
+                // completed track as missing (capped per refresh round to avoid upload storms).
+                conn.execute(
+                    "UPDATE rec_audio_export_queue
+                     SET file_rev = '', total_bytes = 0, acked_offset = 0,
+                         sha256_hex = NULL, status = 'pending', updated_at_ms = ?4
+                     WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
+                    params![library_id, generation, &public_id, now],
+                )
+                .map_err(|e| e.to_string())?;
+                completed_requeued += 1;
+                enqueued += 1;
+            }
+            Some((_, ref status, updated_at_ms))
+                if status == "missing"
+                    && needed_ids.is_some()
+                    && now.saturating_sub(updated_at_ms) >= MISSING_RETRY_COOLDOWN_MS =>
+            {
+                conn.execute(
+                    "UPDATE rec_audio_export_queue
+                     SET file_rev = '', total_bytes = 0, acked_offset = 0,
+                         sha256_hex = NULL, status = 'pending', updated_at_ms = ?4
+                     WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
+                    params![library_id, generation, &public_id, now],
                 )
                 .map_err(|e| e.to_string())?;
                 enqueued += 1;
@@ -519,15 +555,27 @@ pub async fn export_one_chunk(
     if needs_open {
         *active = None;
         let path = Path::new(&item.file_path);
-        let Ok(mut file) = File::open(path) else {
-            let conn = db.conn.lock();
-            conn.execute(
-                "UPDATE rec_audio_export_queue SET status = 'missing', updated_at_ms = ?4
-                 WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
-                params![&config.library_id, &config.generation, &item.track_id, now_epoch_ms() as i64],
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(ExportStepOutcome::Progressed);
+        let mut file = match File::open(path) {
+            Ok(f) => f,
+            Err(err) => {
+                let parent_reachable = path
+                    .parent()
+                    .map(|p| p.as_os_str().is_empty() || p.is_dir())
+                    .unwrap_or(false);
+                if err.kind() == std::io::ErrorKind::NotFound && parent_reachable {
+                    let conn = db.conn.lock();
+                    conn.execute(
+                        "UPDATE rec_audio_export_queue SET status = 'missing', updated_at_ms = ?4
+                         WHERE library_id = ?1 AND generation = ?2 AND track_id = ?3",
+                        params![&config.library_id, &config.generation, &item.track_id, now_epoch_ms() as i64],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    return Ok(ExportStepOutcome::Progressed);
+                }
+                return Ok(ExportStepOutcome::Backoff(format!(
+                    "Storage path unavailable during audio export ({err}); deferring without marking missing"
+                )));
+            }
         };
         advise_random(&file);
         let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -1222,5 +1270,213 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "backoff did not exit promptly on shutdown: elapsed={elapsed:?}"
         );
+    }
+
+    #[test]
+    fn refresh_requeues_completed_tracks_with_per_refresh_cap() {
+        let dir = std::env::temp_dir().join(format!("cadence_audio_cap_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let db = AppDb::open_dedicated(&db_path).unwrap();
+        let total = MAX_COMPLETED_REQUEUE_PER_REFRESH + 8;
+        let mut needed = HashSet::new();
+        {
+            let conn = db.conn.lock();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS tracks (
+                    id TEXT PRIMARY KEY,
+                    file_path TEXT,
+                    is_online INTEGER DEFAULT 1
+                );",
+            )
+            .unwrap();
+            ensure_audio_export_schema(&conn).unwrap();
+            let now = now_epoch_ms() as i64;
+            for i in 0..total {
+                let tid = format!("trk-{i:03}");
+                let fp = dir.join(format!("{tid}.wav")).to_string_lossy().to_string();
+                conn.execute(
+                    "INSERT INTO tracks(id, file_path, is_online) VALUES (?1, ?2, 1)",
+                    params![&tid, &fp],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO rec_audio_export_queue
+                     (library_id, generation, track_id, file_path, file_rev, total_bytes, acked_offset, sha256_hex, status, retry_count, updated_at_ms)
+                     VALUES ('lib1', 'gen1', ?1, ?2, 'rev1', 100, 100, 'abc', 'completed', 0, ?3)",
+                    params![&tid, &fp, now],
+                )
+                .unwrap();
+                needed.insert(tid);
+            }
+        }
+        let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+        gate.confirm_transport_idle();
+        let conn = db.conn.lock();
+        let enqueued =
+            refresh_export_queue_filtered(&conn, "lib1", "gen1", &gate, Some(&needed)).unwrap();
+        assert_eq!(enqueued, MAX_COMPLETED_REQUEUE_PER_REFRESH);
+        let pending_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM rec_audio_export_queue WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let completed_count: usize = conn
+            .query_row(
+                "SELECT COUNT(*) FROM rec_audio_export_queue WHERE status = 'completed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_count, MAX_COMPLETED_REQUEUE_PER_REFRESH);
+        assert_eq!(completed_count, total - MAX_COMPLETED_REQUEUE_PER_REFRESH);
+    }
+
+    #[test]
+    fn refresh_requeues_missing_tracks_only_after_cooldown() {
+        let dir = std::env::temp_dir().join(format!("cadence_audio_miss_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp_recent = dir.join("recent.wav");
+        let fp_old = dir.join("old.wav");
+        let db = test_db_with_track("trk-recent", &fp_recent);
+        let mut needed = HashSet::new();
+        needed.insert("trk-recent".to_string());
+        needed.insert("trk-old".to_string());
+        let now = now_epoch_ms() as i64;
+        {
+            let conn = db.conn.lock();
+            ensure_audio_export_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO tracks(id, file_path, is_online) VALUES (?1, ?2, 1)",
+                params!["trk-old", fp_old.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rec_audio_export_queue
+                 (library_id, generation, track_id, file_path, file_rev, total_bytes, acked_offset, status, retry_count, updated_at_ms)
+                 VALUES ('lib1', 'gen1', 'trk-recent', ?1, '', 0, 0, 'missing', 0, ?2)",
+                params![fp_recent.to_string_lossy().to_string(), now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rec_audio_export_queue
+                 (library_id, generation, track_id, file_path, file_rev, total_bytes, acked_offset, status, retry_count, updated_at_ms)
+                 VALUES ('lib1', 'gen1', 'trk-old', ?1, '', 0, 0, 'missing', 0, ?2)",
+                params![
+                    fp_old.to_string_lossy().to_string(),
+                    now - MISSING_RETRY_COOLDOWN_MS - 1_000
+                ],
+            )
+            .unwrap();
+        }
+        let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+        gate.confirm_transport_idle();
+        let conn = db.conn.lock();
+        let enqueued =
+            refresh_export_queue_filtered(&conn, "lib1", "gen1", &gate, Some(&needed)).unwrap();
+        assert_eq!(enqueued, 1);
+        let recent_status: String = conn
+            .query_row(
+                "SELECT status FROM rec_audio_export_queue WHERE track_id = 'trk-recent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let old_status: String = conn
+            .query_row(
+                "SELECT status FROM rec_audio_export_queue WHERE track_id = 'trk-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recent_status, "missing");
+        assert_eq!(old_status, "pending");
+    }
+
+    #[test]
+    fn export_one_chunk_marks_missing_only_when_parent_dir_exists() {
+        let dir = std::env::temp_dir().join(format!("cadence_audio_open_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_parent_missing_file = dir.join("deleted.wav");
+        let missing_parent_file = dir.join("unmounted_share").join("song.wav");
+
+        let gate = Arc::new(EnrichmentIdleGate::new(Arc::new(GateRegistry::new())));
+        gate.confirm_transport_idle();
+        let cfg = AudioExportConfig {
+            windows_url: "http://127.0.0.1:9".into(),
+            ingest_token: "tok".into(),
+            cert_pem_path: None,
+            library_id: "lib1".into(),
+            generation: "gen1".into(),
+            chunk_bytes: 16 * 1024,
+            max_bps: 1024 * 1024,
+        };
+        let client = build_http_client(None).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Case (a): parent directory exists, file does not -> marks 'missing', returns Progressed
+        let db_a = test_db_with_track("trk-a", &existing_parent_missing_file);
+        {
+            let conn = db_a.conn.lock();
+            refresh_export_queue(&conn, "lib1", "gen1", &gate).unwrap();
+        }
+        let mut active_a = None;
+        let mut buf_a = vec![0u8; cfg.chunk_bytes];
+        let out_a = rt
+            .block_on(export_one_chunk(
+                &db_a,
+                &gate,
+                &cfg,
+                &client,
+                &mut active_a,
+                &mut buf_a,
+            ))
+            .unwrap();
+        assert_eq!(out_a, ExportStepOutcome::Progressed);
+        let status_a: String = db_a
+            .conn
+            .lock()
+            .query_row(
+                "SELECT status FROM rec_audio_export_queue WHERE track_id = 'trk-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_a, "missing");
+
+        // Case (b): parent directory does not exist -> returns Backoff, stays 'pending'
+        let db_b = test_db_with_track("trk-b", &missing_parent_file);
+        {
+            let conn = db_b.conn.lock();
+            refresh_export_queue(&conn, "lib1", "gen1", &gate).unwrap();
+        }
+        let mut active_b = None;
+        let mut buf_b = vec![0u8; cfg.chunk_bytes];
+        let out_b = rt
+            .block_on(export_one_chunk(
+                &db_b,
+                &gate,
+                &cfg,
+                &client,
+                &mut active_b,
+                &mut buf_b,
+            ))
+            .unwrap();
+        assert!(matches!(out_b, ExportStepOutcome::Backoff(_)));
+        let status_b: String = db_b
+            .conn
+            .lock()
+            .query_row(
+                "SELECT status FROM rec_audio_export_queue WHERE track_id = 'trk-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status_b, "pending");
     }
 }

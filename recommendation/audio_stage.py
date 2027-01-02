@@ -9,7 +9,7 @@ import time
 
 MAX_AUDIO_CHUNK = 512 * 1024
 DEFAULT_STAGE_QUOTA_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB
-DEFAULT_PARTIAL_TTL_SECS = 7 * 24 * 3600
+DEFAULT_PARTIAL_TTL_SECS = 24 * 3600
 
 
 def _utc_now_iso():
@@ -56,9 +56,8 @@ class AudioStageStore:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             with conn:
                 yield conn
@@ -67,6 +66,7 @@ class AudioStageStore:
 
     def _init_schema(self):
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS audio_staging (
@@ -284,9 +284,11 @@ class AudioStageStore:
                         f"Track size ({total_bytes} B) exceeds staging quota ({self.quota_bytes} B)"
                     )
                 if self.staged_disk_bytes() + total_bytes > self.quota_bytes:
-                    raise AudioQuotaExceeded(
-                        "Windows audio staging quota insufficient for incoming file; waiting for worker purge"
-                    )
+                    self._expire_abandoned_partials_conn(conn)
+                    if self.staged_disk_bytes() + total_bytes > self.quota_bytes:
+                        raise AudioQuotaExceeded(
+                            "Windows audio staging quota insufficient for incoming file; waiting for worker purge"
+                        )
                 staging_path = self._staging_file_path(library, generation, track_id, file_rev, file_ext)
                 acked_offset = 0
                 last_off = last_len = last_sha = None
@@ -365,7 +367,9 @@ class AudioStageStore:
 
             # 4. Enforce staging disk quota before writing new bytes.
             if self.staged_disk_bytes() + len(chunk) > self.quota_bytes:
-                raise AudioQuotaExceeded("Windows audio staging quota exhausted")
+                self._expire_abandoned_partials_conn(conn)
+                if self.staged_disk_bytes() + len(chunk) > self.quota_bytes:
+                    raise AudioQuotaExceeded("Windows audio staging quota exhausted")
 
             # 5. Durably append contiguous bytes and fsync before advancing cursor.
             mode = "r+b" if staging_path.is_file() else "wb"
@@ -483,25 +487,99 @@ class AudioStageStore:
             )
             return True
 
-    def expire_abandoned_partials(self, max_age_secs=None):
-        """Delete abandoned incomplete partial files older than TTL."""
+    def discard_failed_audio(self, library, generation, track_id, file_rev):
+        """Remove staged audio and its completion receipt so a retryable failure can be re-uploaded."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT staging_path FROM audio_staging "
+                "WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
+                (library, generation, track_id, file_rev),
+            ).fetchone()
+            if row and row[0]:
+                self._delete_file_quiet(row[0])
+            cur_s = conn.execute(
+                "DELETE FROM audio_staging "
+                "WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
+                (library, generation, track_id, file_rev),
+            )
+            cur_r = conn.execute(
+                "DELETE FROM audio_completion_receipts "
+                "WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
+                (library, generation, track_id, file_rev),
+            )
+            return (cur_s.rowcount or 0) > 0 or (cur_r.rowcount or 0) > 0
+
+    def clear_receipts_for_tracks(self, track_ids, library=None, generation=None):
+        """Clear completion receipts (and non-in-progress staging rows) for tracks cleared from transient failures."""
+        tids = [t for t in track_ids if t]
+        if not tids:
+            return 0
+        removed = 0
+        with self._connect() as conn:
+            for tid in tids:
+                if library and generation:
+                    rows = conn.execute(
+                        "SELECT file_rev, staging_path FROM audio_staging "
+                        "WHERE library=? AND generation=? AND track_id=? AND status!='in_progress'",
+                        (library, generation, tid),
+                    ).fetchall()
+                    for frev, spath in rows:
+                        if spath:
+                            self._delete_file_quiet(spath)
+                        conn.execute(
+                            "DELETE FROM audio_staging "
+                            "WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
+                            (library, generation, tid, frev),
+                        )
+                    cur = conn.execute(
+                        "DELETE FROM audio_completion_receipts "
+                        "WHERE library=? AND generation=? AND track_id=?",
+                        (library, generation, tid),
+                    )
+                else:
+                    rows = conn.execute(
+                        "SELECT library, generation, file_rev, staging_path FROM audio_staging "
+                        "WHERE track_id=? AND status!='in_progress'",
+                        (tid,),
+                    ).fetchall()
+                    for lib, gen, frev, spath in rows:
+                        if spath:
+                            self._delete_file_quiet(spath)
+                        conn.execute(
+                            "DELETE FROM audio_staging "
+                            "WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
+                            (lib, gen, tid, frev),
+                        )
+                    cur = conn.execute(
+                        "DELETE FROM audio_completion_receipts WHERE track_id=?",
+                        (tid,),
+                    )
+                removed += cur.rowcount or 0
+        return removed
+
+    def _expire_abandoned_partials_conn(self, conn, max_age_secs=None):
+        """Delete abandoned incomplete partial files older than TTL based on last-write updated_at."""
         ttl = self.partial_ttl_secs if max_age_secs is None else max_age_secs
         cutoff = time.time() - ttl
         removed = 0
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT library, generation, track_id, file_rev, staging_path "
-                "FROM audio_staging WHERE status='in_progress' AND updated_at < ?",
-                (cutoff,),
-            ).fetchall()
-            for lib, gen, tid, frev, spath in rows:
-                self._delete_file_quiet(spath)
-                conn.execute(
-                    "DELETE FROM audio_staging WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
-                    (lib, gen, tid, frev),
-                )
-                removed += 1
+        rows = conn.execute(
+            "SELECT library, generation, track_id, file_rev, staging_path "
+            "FROM audio_staging WHERE status='in_progress' AND updated_at < ?",
+            (cutoff,),
+        ).fetchall()
+        for lib, gen, tid, frev, spath in rows:
+            self._delete_file_quiet(spath)
+            conn.execute(
+                "DELETE FROM audio_staging WHERE library=? AND generation=? AND track_id=? AND file_rev=?",
+                (lib, gen, tid, frev),
+            )
+            removed += 1
         return removed
+
+    def expire_abandoned_partials(self, max_age_secs=None):
+        """Delete abandoned incomplete partial files older than TTL."""
+        with self._connect() as conn:
+            return self._expire_abandoned_partials_conn(conn, max_age_secs=max_age_secs)
 
     def invalidate_for_catalogue(self, library, generation, active_track_ids):
         """Remove staged audio and receipts for deleted tracks or superseded generations."""
