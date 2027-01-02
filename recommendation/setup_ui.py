@@ -8,6 +8,7 @@ import secrets
 from aiohttp import web
 
 from addon_installer import AddonManager, PACK_ORDER, atomic_write_json, read_json_dict
+from llm_intent import validate_loopback_url
 
 
 SETUP_HTML = """<!doctype html>
@@ -142,6 +143,14 @@ SETUP_HTML = """<!doctype html>
           <label for="quotaInput">Audio Staging Quota (MiB)</label>
           <input type="number" id="quotaInput" min="256" step="256" />
         </div>
+        <div>
+          <label for="llmUrlInput">Local LLM Endpoint</label>
+          <input type="text" id="llmUrlInput" placeholder="http://127.0.0.1:11434 or http://127.0.0.1:47831/v1" />
+        </div>
+        <div>
+          <label for="llmModelInput">Local LLM Model</label>
+          <input type="text" id="llmModelInput" placeholder="e.g. qwen4-35b-a3b-gsq-rco-iq3_s" />
+        </div>
       </div>
       <div class="row">
         <button class="btn" id="saveAdvancedBtn">Save Advanced &amp; Restart</button>
@@ -182,16 +191,23 @@ function render(data) {
   if (document.activeElement.id !== 'quotaInput') {
     document.getElementById('quotaInput').value = data.config.audio_stage_quota_mib || 4096;
   }
+  if (document.activeElement.id !== 'llmUrlInput') {
+    document.getElementById('llmUrlInput').value = data.config.llm_url || '';
+  }
+  if (document.activeElement.id !== 'llmModelInput') {
+    document.getElementById('llmModelInput').value = data.config.llm_model || '';
+  }
 
   const hw = data.hardware;
   const gpuText = hw.gpu.present ? `${hw.gpu.name} (${hw.gpu.vram_mib ? Math.round(hw.gpu.vram_mib / 1024) + ' GB' : 'GPU'})` : 'Not detected (CPU mode)';
   const memText = `${hw.ram_gib != null ? hw.ram_gib + ' GB RAM' : 'RAM ?'} · ${hw.disk_free_gib != null ? hw.disk_free_gib + ' GB free' : 'Disk ?'}`;
+  const llmLabel = hw.ollama.backend === 'openai' ? 'Local LLM (OpenAI)' : 'Ollama';
   const ollamaText = hw.ollama.running ? `Running (${hw.ollama.models.length} models)` : (hw.ollama.installed ? 'Installed (not running)' : 'Not installed');
   const wslText = hw.wsl.essentia_ready ? 'Ubuntu-24.04 + Essentia ready' : (hw.wsl.ubuntu_installed ? 'Ubuntu-24.04 ready' : (hw.wsl.available ? 'WSL2 present (needs Ubuntu)' : 'Not installed'));
   document.getElementById('hwGrid').innerHTML = `
     <div class="stat"><div class="stat-label">NVIDIA GPU</div><div class="stat-val">${escapeHtml(gpuText)}</div></div>
     <div class="stat"><div class="stat-label">Memory / Disk Free</div><div class="stat-val">${escapeHtml(memText)}</div></div>
-    <div class="stat"><div class="stat-label">Ollama</div><div class="stat-val">${escapeHtml(ollamaText)}</div></div>
+    <div class="stat"><div class="stat-label">${escapeHtml(llmLabel)}</div><div class="stat-val">${escapeHtml(ollamaText)}</div></div>
     <div class="stat"><div class="stat-label">WSL2 (Essentia)</div><div class="stat-val">${escapeHtml(wslText)}</div></div>
   `;
 
@@ -289,7 +305,13 @@ document.getElementById('saveOriginsBtn').onclick = () => {
 document.getElementById('saveAdvancedBtn').onclick = () => {
   const maskStr = document.getElementById('maskInput').value.trim();
   const quota = Number(document.getElementById('quotaInput').value || 4096);
-  const patch = { audio_stage_quota_mib: quota };
+  const llmUrl = document.getElementById('llmUrlInput').value.trim();
+  const llmModel = document.getElementById('llmModelInput').value.trim();
+  const patch = {
+    audio_stage_quota_mib: quota,
+    llm_url: llmUrl,
+    llm_model: llmModel || null,
+  };
   if (maskStr) patch.mask = maskStr;
   saveConfig(patch);
 };
@@ -374,6 +396,27 @@ def create_setup_app(
             if quota < 256:
                 return web.json_response({"error": "Quota must be at least 256 MiB"}, status=400)
             cfg["audio_stage_quota_mib"] = quota
+        if "llm_url" in body:
+            raw_url = body["llm_url"]
+            if raw_url is None:
+                cfg.pop("llm_url", None)
+            elif not isinstance(raw_url, str):
+                return web.json_response({"error": "Invalid LLM URL"}, status=400)
+            elif not raw_url.strip():
+                cfg.pop("llm_url", None)
+            else:
+                try:
+                    cfg["llm_url"] = validate_loopback_url(raw_url.strip())
+                except ValueError as exc:
+                    return web.json_response({"error": str(exc)}, status=400)
+        if "llm_model" in body:
+            raw_model = body["llm_model"]
+            if raw_model is None:
+                cfg["llm_model"] = None
+            elif not isinstance(raw_model, str):
+                return web.json_response({"error": "Invalid LLM model"}, status=400)
+            else:
+                cfg["llm_model"] = raw_model.strip() or None
         atomic_write_json(config_path, cfg)
         return web.json_response({"saved": True})
 

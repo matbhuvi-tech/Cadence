@@ -19,6 +19,8 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from llm_intent import is_openai_compatible_url, openai_base_url
+
 WHISPER_REPO_ID = "Systran/faster-whisper-large-v3"
 WHISPER_REVISION = "edaa852ec7e145841d8ffdb056a99866b5f0a478"
 OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434"
@@ -299,7 +301,22 @@ def _detect_wsl() -> dict:
 
 
 def _detect_ollama(url: str = OLLAMA_DEFAULT_URL) -> dict:
-    info = {"installed": bool(shutil.which("ollama")), "running": False, "models": [], "url": url}
+    if is_openai_compatible_url(url):
+        info = {"installed": False, "running": False, "models": [], "url": url, "backend": "openai"}
+        try:
+            req = Request(f"{openai_base_url(url)}/models", method="GET")
+            with urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf8"))
+                info["running"] = True
+                info["installed"] = True
+                info["models"] = [
+                    str(m.get("id", "")) for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")
+                ]
+        except (URLError, OSError, ValueError):
+            pass
+        return info
+
+    info = {"installed": bool(shutil.which("ollama")), "running": False, "models": [], "url": url, "backend": "ollama"}
     try:
         req = Request(f"{url.rstrip('/')}/api/tags", method="GET")
         with urlopen(req, timeout=2.5) as resp:
@@ -628,13 +645,21 @@ class AddonManager:
             },
             {
                 "id": "ollama_qwen",
-                "title": "Natural Language Understanding (Ollama)",
+                "title": (
+                    "Natural Language Understanding (Local OpenAI API)"
+                    if is_openai_compatible_url(cfg.get("llm_url") or OLLAMA_DEFAULT_URL)
+                    else "Natural Language Understanding (Ollama)"
+                ),
                 "description": f"Local Tamil and English query parsing and enrichment using {llm_model}.",
                 "size_hint": "Model size depends on your selection",
                 "installed": has_qwen and hw["ollama"]["running"],
                 "enabled": has_qwen and bool(cfg.get("llm_model")),
                 "can_install": True,
-                "requirements": "Ollama running locally on 127.0.0.1:11434",
+                "requirements": (
+                    f"Local OpenAI-compatible server running on {cfg.get('llm_url') or OLLAMA_DEFAULT_URL}"
+                    if is_openai_compatible_url(cfg.get("llm_url") or OLLAMA_DEFAULT_URL)
+                    else "Ollama running locally on 127.0.0.1:11434"
+                ),
             },
             {
                 "id": "searxng",
@@ -815,6 +840,22 @@ class AddonManager:
         ollama_url = (cfg.get("llm_url") or OLLAMA_DEFAULT_URL).rstrip("/")
         model_name = cfg.get("llm_model") or OLLAMA_DEFAULT_MODEL
         status = _detect_ollama(ollama_url)
+        if is_openai_compatible_url(ollama_url):
+            if not status["running"]:
+                raise RuntimeError(
+                    f"Local OpenAI-compatible server is not running on {ollama_url}. Start your local LLM server and try again."
+                )
+            if _ollama_has_model(status["models"], model_name):
+                job.append(f"Reusing existing local model {model_name} at {ollama_url}.")
+                self._update_config({
+                    "llm_model": model_name,
+                    "llm_url": ollama_url,
+                })
+                return
+            available = ", ".join(status["models"]) or "none"
+            raise RuntimeError(
+                f"Model {model_name} is not loaded on {ollama_url}. Available models: {available}."
+            )
         if not status["running"]:
             if os.name == "nt" and not status["installed"]:
                 installer_path = self.data_dir / "models" / "OllamaSetup.exe"

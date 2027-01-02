@@ -144,4 +144,43 @@ describe('LocalRecommendationManager', () => {
     fireEvent.click(installButtons[0])
     await waitFor(() => expect(installSpy).toHaveBeenCalledWith('whisper_cuda'))
   })
+
+  test('displays Local LLM (OpenAI) label and saves endpoint and model in Advanced Settings', async () => {
+    vi.spyOn(setupService, 'fetchLocalRecommendationStatus').mockResolvedValue({
+      ...sampleStatus,
+      config: {
+        ...sampleStatus.config,
+        llm_url: 'http://127.0.0.1:47831/v1',
+        llm_model: 'qwen4-35b-a3b-gsq-rco-iq3_s',
+      },
+      hardware: {
+        ...sampleStatus.hardware,
+        ollama: {
+          installed: true,
+          running: true,
+          models: ['qwen4-35b-a3b-gsq-rco-iq3_s'],
+          url: 'http://127.0.0.1:47831/v1',
+          backend: 'openai',
+        },
+      },
+    })
+    const configSpy = vi.spyOn(setupService, 'updateLocalRecommendationConfig').mockResolvedValue()
+    vi.spyOn(setupService, 'restartLocalRecommendationEngine').mockResolvedValue()
+
+    render(<LocalRecommendationManager active={true} />)
+
+    await waitFor(() => expect(screen.getByText('Local LLM (OpenAI)')).toBeTruthy())
+    expect(screen.getByLabelText('Local LLM Endpoint')).toHaveProperty('value', 'http://127.0.0.1:47831/v1')
+    expect(screen.getByLabelText('Local LLM Model')).toHaveProperty('value', 'qwen4-35b-a3b-gsq-rco-iq3_s')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Advanced & Restart' }))
+    await waitFor(() =>
+      expect(configSpy).toHaveBeenCalledWith({
+        audio_stage_quota_mib: 4096,
+        mask: '0xf0',
+        llm_url: 'http://127.0.0.1:47831/v1',
+        llm_model: 'qwen4-35b-a3b-gsq-rco-iq3_s',
+      }),
+    )
+  })
 })

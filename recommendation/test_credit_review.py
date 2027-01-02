@@ -132,6 +132,64 @@ class CreditReviewApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(received[0]["keep_alive"], "5m")
             self.assertEqual(received[0]["format"]["required"], ["index"])
 
+    async def test_openai_compatible_credit_reviewer_all_modes(self):
+        from unittest.mock import AsyncMock, patch
+
+        received = []
+        responses = [
+            {"index": 0},
+            {"song0": 0, "song1": None},
+            {"spellings": ["Ratchagan"]},
+            {"f0": {"choice": 0, "confidence": "high"}},
+        ]
+
+        async def chat_completions(request):
+            received.append(await request.json())
+            return web.json_response({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(responses.pop(0)),
+                    },
+                }],
+            })
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", chat_completions)
+        async with TestServer(app) as server:
+            reviewer = make_credit_reviewer("qwen4-35b-a3b-gsq-rco-iq3_s", str(server.make_url("/v1")), search=True)
+            selected = await reviewer({"album": "Roja", "track": "Song", "rows": [{"index": 0, "title": "Song", "artist": "Minmini"}]})
+            self.assertEqual(selected, 0)
+
+            aligned = await reviewer({
+                "mode": "album_alignment",
+                "albumTracks": ["A", "B"],
+                "rows": [{"index": 0, "title": "A", "artist": "Singer"}],
+            })
+            self.assertEqual(aligned, [0, None])
+
+            with patch("credit_review.search_titles", new=AsyncMock(return_value=["Ratchagan"])):
+                spellings = await reviewer({"mode": "film_spellings", "album": "Ratchakan"})
+                self.assertEqual(spellings, ["Ratchagan"])
+
+            with patch("credit_review.search_titles", new=AsyncMock(return_value=[{"page": "Film", "excerpt": "1998 film"}])):
+                research = await reviewer({
+                    "mode": "field_research",
+                    "album": "Film",
+                    "fields": [{"field": "year", "options": [1998, 1997]}],
+                })
+                self.assertEqual(research["decisions"][0]["choice"], 0)
+
+        self.assertEqual(len(received), 4)
+        for req in received:
+            self.assertEqual(req["model"], "qwen4-35b-a3b-gsq-rco-iq3_s")
+            self.assertEqual(req["reasoning_effort"], "none")
+            self.assertEqual(req["response_format"]["type"], "json_schema")
+            self.assertTrue(req["response_format"]["json_schema"]["strict"])
+            self.assertNotIn("think", req)
+            self.assertNotIn("keep_alive", req)
+
     async def test_ingest_authenticated_index_only_review(self):
         calls = []
 

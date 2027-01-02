@@ -411,6 +411,91 @@ class AudioWorkerEnvTests(unittest.TestCase):
         self.assertIs(captured["payload"]["think"], False)
         self.assertEqual(captured["payload"]["keep_alive"], "5m")
 
+    def test_detect_openai_compatible_models_and_reuse(self):
+        from unittest import mock
+
+        class DummyResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "object": "list",
+                    "data": [{"id": "qwen4-35b-a3b-gsq-rco-iq3_s"}],
+                }).encode("utf-8")
+
+        requested = []
+
+        def fake_urlopen(req, timeout=None):
+            requested.append(req.full_url)
+            return DummyResp()
+
+        with mock.patch.object(addon_installer, "urlopen", side_effect=fake_urlopen):
+            info = addon_installer._detect_ollama("http://127.0.0.1:47831/v1")
+
+        self.assertEqual(requested, ["http://127.0.0.1:47831/v1/models"])
+        self.assertTrue(info["running"])
+        self.assertTrue(info["installed"])
+        self.assertEqual(info["backend"], "openai")
+        self.assertEqual(info["models"], ["qwen4-35b-a3b-gsq-rco-iq3_s"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            cfg_path = data_dir / "config.json"
+            addon_installer.atomic_write_json(cfg_path, {
+                "llm_url": "http://127.0.0.1:47831/v1",
+                "llm_model": "qwen4-35b-a3b-gsq-rco-iq3_s",
+            })
+            mgr = addon_installer.AddonManager(data_dir, cfg_path)
+            job = addon_installer.PackJobState(state="running")
+            with mock.patch.object(addon_installer, "_detect_ollama", return_value=info), \
+                 mock.patch.object(addon_installer, "urlopen") as mock_urlopen, \
+                 mock.patch.object(addon_installer.subprocess, "Popen") as mock_popen:
+                mgr._install_ollama_qwen(job)
+                mock_urlopen.assert_not_called()
+                mock_popen.assert_not_called()
+            self.assertTrue(any("Reusing existing local model" in line for line in job.logs))
+            mgr._cached_hw = {
+                "gpu": {"present": False}, "ram_gib": 32, "disk_free_gib": 100,
+                "wsl": {"available": False, "ubuntu_installed": False, "essentia_ready": False},
+                "ollama": info, "python": "python.exe",
+            }
+            pack = next(p for p in mgr.pack_statuses() if p["id"] == "ollama_qwen")
+            self.assertTrue(pack["installed"])
+            self.assertTrue(pack["enabled"])
+            self.assertIn("Local OpenAI API", pack["title"])
+            self.assertIn("http://127.0.0.1:47831/v1", pack["requirements"])
+
+    def test_setup_ui_config_validates_loopback_llm_url(self):
+        import asyncio
+        from aiohttp.test_utils import TestClient, TestServer
+        import setup_ui
+
+        async def run():
+            with tempfile.TemporaryDirectory() as tmp:
+                data_dir = Path(tmp)
+                cfg_path = data_dir / "config.json"
+                cert_path = data_dir / "server.pem"
+                cert_path.write_text("dummy", encoding="utf8")
+                addon_installer.atomic_write_json(cfg_path, {"origins": ["https://localhost"]})
+                app = setup_ui.create_setup_app(data_dir, cfg_path, cert_path, "https://127.0.0.1:8443")
+                async with TestClient(TestServer(app)) as client:
+                    bad = await client.post("/api/config", json={"llm_url": "https://api.openai.com/v1"})
+                    self.assertEqual(bad.status, 400)
+                    good = await client.post("/api/config", json={
+                        "llm_url": "http://127.0.0.1:47831/v1/",
+                        "llm_model": "qwen4-35b-a3b-gsq-rco-iq3_s",
+                    })
+                    self.assertEqual(good.status, 200)
+                cfg = addon_installer.read_json_dict(cfg_path)
+                self.assertEqual(cfg["llm_url"], "http://127.0.0.1:47831/v1")
+                self.assertEqual(cfg["llm_model"], "qwen4-35b-a3b-gsq-rco-iq3_s")
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

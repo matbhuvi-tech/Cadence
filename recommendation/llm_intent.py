@@ -110,6 +110,79 @@ def validate_loopback_url(url):
     return url.rstrip("/")
 
 
+def is_openai_compatible_url(url):
+    """Return True when url points at an OpenAI-compatible /v1 endpoint (e.g. Strata)."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    path = urlsplit(url.strip()).path.rstrip("/")
+    return path.endswith("/v1") or path.endswith("/v1/chat/completions")
+
+
+def openai_base_url(clean_url):
+    """Normalize an OpenAI-compatible URL to its .../v1 base URL."""
+    base = clean_url.rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    return base
+
+
+def build_chat_request(clean_url, model, messages, schema, *, max_tokens=None, num_ctx=None, schema_name="cadence_response"):
+    """Build (endpoint_url, json_payload) for either Ollama native or OpenAI-compatible /v1 servers."""
+    if is_openai_compatible_url(clean_url):
+        payload = {
+            "model": model,
+            "stream": False,
+            "temperature": 0,
+            "reasoning_effort": "none",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+            "messages": messages,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        return f"{openai_base_url(clean_url)}/chat/completions", payload
+
+    options = {"temperature": 0}
+    if max_tokens is not None:
+        options["num_predict"] = max_tokens
+    if num_ctx is not None:
+        options["num_ctx"] = num_ctx
+    payload = {
+        "model": model,
+        "stream": False,
+        "think": False,
+        "keep_alive": "5m",
+        "format": schema,
+        "options": options,
+        "messages": messages,
+    }
+    return f"{clean_url}/api/chat", payload
+
+
+def extract_chat_content(raw, openai_mode):
+    """Extract the assistant message content string from Ollama or OpenAI-compatible JSON."""
+    if not isinstance(raw, dict):
+        raise ValueError("Local LLM returned an empty response")
+    if openai_mode:
+        choices = raw.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("Local LLM returned an empty response")
+        message = choices[0].get("message")
+        content = message.get("content", "") if isinstance(message, dict) else ""
+    else:
+        message = raw.get("message")
+        content = message.get("content", "") if isinstance(message, dict) else ""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Local LLM returned an empty response")
+    return content
+
+
 def _load_canonical_names(snapshot=None, max_composers=60, max_singers=80):
     composers = []
     singers = []
@@ -342,6 +415,7 @@ def normalize_llm_intent(parsed, current=None, exclude=None, raw_text=None, snap
 
 def make_ollama_parser(model, base_url="http://127.0.0.1:11434", timeout=DEFAULT_TIMEOUT_SECONDS):
     clean_url = validate_loopback_url(base_url)
+    openai_mode = is_openai_compatible_url(clean_url)
     if not isinstance(model, str) or not model.strip():
         raise ValueError("Specify an Ollama model name, e.g. qwen2.5:3b")
     model = model.strip()
@@ -353,29 +427,27 @@ def make_ollama_parser(model, base_url="http://127.0.0.1:11434", timeout=DEFAULT
             if prompt_cache["key"] != cache_key:
                 prompt_cache["key"] = cache_key
                 prompt_cache["prompt"] = build_system_prompt(snapshot)
-        payload = json.dumps({
-            "model": model,
-            "stream": False,
-            "think": False,
-            "keep_alive": "5m",
-            "format": INTENT_SCHEMA,
-            "options": {"temperature": 0},
-            "messages": [
-                {"role": "system", "content": prompt_cache["prompt"]},
-                {"role": "user", "content": text},
-            ],
-        }).encode("utf-8")
+        messages = [
+            {"role": "system", "content": prompt_cache["prompt"]},
+            {"role": "user", "content": text},
+        ]
+        endpoint, body_dict = build_chat_request(
+            clean_url,
+            model,
+            messages,
+            INTENT_SCHEMA,
+            schema_name="cadence_intent",
+        )
+        payload = json.dumps(body_dict).encode("utf-8")
         req = Request(
-            f"{clean_url}/api/chat",
+            endpoint,
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         with urlopen(req, timeout=timeout) as resp:
             raw = json.loads(resp.read().decode("utf-8"))
-        content = raw.get("message", {}).get("content", "")
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("Local LLM returned an empty response")
+        content = extract_chat_content(raw, openai_mode)
         parsed = json.loads(content)
         return normalize_llm_intent(
             parsed,

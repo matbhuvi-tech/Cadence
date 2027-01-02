@@ -38,6 +38,8 @@ export const LocalRecommendationManager: React.FC<LocalRecommendationManagerProp
   const [originsInput, setOriginsInput] = useState('')
   const [maskInput, setMaskInput] = useState('')
   const [quotaInput, setQuotaInput] = useState('4096')
+  const [llmUrlInput, setLlmUrlInput] = useState('')
+  const [llmModelInput, setLlmModelInput] = useState('')
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
 
@@ -53,6 +55,8 @@ export const LocalRecommendationManager: React.FC<LocalRecommendationManagerProp
     setQuotaInput((prev) =>
       force || prev === '4096' ? String(data.config.audio_stage_quota_mib || 4096) : prev,
     )
+    setLlmUrlInput((prev) => (force || !prev ? String(data.config.llm_url || '') : prev))
+    setLlmModelInput((prev) => (force || !prev ? String(data.config.llm_model || '') : prev))
   }, [])
 
   const loadStatus = useCallback(
@@ -120,8 +124,15 @@ export const LocalRecommendationManager: React.FC<LocalRecommendationManagerProp
   }
 
   const handleSaveAdvanced = async () => {
-    const patch: { mask?: string; audio_stage_quota_mib?: number } = {
+    const patch: {
+      mask?: string
+      audio_stage_quota_mib?: number
+      llm_url?: string
+      llm_model?: string | null
+    } = {
       audio_stage_quota_mib: Number(quotaInput || 4096),
+      llm_url: llmUrlInput.trim(),
+      llm_model: llmModelInput.trim() || null,
     }
     if (maskInput.trim()) patch.mask = maskInput.trim()
     setBusyAction('advanced')
@@ -250,6 +261,7 @@ export const LocalRecommendationManager: React.FC<LocalRecommendationManagerProp
   const memDiskText = `${hw.ram_gib != null ? `${hw.ram_gib} GB RAM` : 'RAM ?'} · ${
     hw.disk_free_gib != null ? `${hw.disk_free_gib} GB free` : 'Disk ?'
   }`
+  const llmLabel = hw.ollama.backend === 'openai' ? 'Local LLM (OpenAI)' : 'Ollama'
   const ollamaText = hw.ollama.running
     ? `Running (${hw.ollama.models.length} models)`
     : hw.ollama.installed
@@ -411,7 +423,7 @@ export const LocalRecommendationManager: React.FC<LocalRecommendationManagerProp
             <div className="mt-1 text-xs font-medium text-white">{memDiskText}</div>
           </div>
           <div className="rounded-lg border border-white/[0.07] bg-black/40 p-2.5">
-            <div className="text-[10px] uppercase tracking-wider text-white/45">Ollama</div>
+            <div className="text-[10px] uppercase tracking-wider text-white/45">{llmLabel}</div>
             <div className="mt-1 text-xs font-medium text-white">{ollamaText}</div>
           </div>
           <div className="rounded-lg border border-white/[0.07] bg-black/40 p-2.5">
@@ -514,6 +526,32 @@ export const LocalRecommendationManager: React.FC<LocalRecommendationManagerProp
                 value={quotaInput}
                 onChange={(e) => setQuotaInput(e.target.value)}
                 className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 text-xs text-white focus:border-[#D4AF37]/60 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="local-llm-url" className="mb-1 block text-[11px] text-white/70">
+                Local LLM Endpoint
+              </label>
+              <input
+                id="local-llm-url"
+                type="text"
+                value={llmUrlInput}
+                onChange={(e) => setLlmUrlInput(e.target.value)}
+                placeholder="http://127.0.0.1:11434 or http://127.0.0.1:47831/v1"
+                className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 font-mono text-xs text-white placeholder:text-white/35 focus:border-[#D4AF37]/60 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="local-llm-model" className="mb-1 block text-[11px] text-white/70">
+                Local LLM Model
+              </label>
+              <input
+                id="local-llm-model"
+                type="text"
+                value={llmModelInput}
+                onChange={(e) => setLlmModelInput(e.target.value)}
+                placeholder="e.g. qwen4-35b-a3b-gsq-rco-iq3_s"
+                className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 font-mono text-xs text-white placeholder:text-white/35 focus:border-[#D4AF37]/60 focus:outline-none"
               />
             </div>
           </div>

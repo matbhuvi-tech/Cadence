@@ -401,6 +401,67 @@ class Phase4FeedbackApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(b_llm["results"]), 2)
             self.assertEqual(len(llm_calls), 1)
 
+    async def test_openai_compatible_local_llm_parser(self):
+        from aiohttp import web
+        from llm_intent import is_openai_compatible_url, make_ollama_parser, validate_loopback_url
+
+        self.assertTrue(is_openai_compatible_url("http://127.0.0.1:47831/v1"))
+        self.assertTrue(is_openai_compatible_url("http://127.0.0.1:47831/v1/chat/completions"))
+        self.assertFalse(is_openai_compatible_url("http://127.0.0.1:11434"))
+        with self.assertRaises(ValueError):
+            validate_loopback_url("https://api.openai.com/v1")
+
+        received = []
+
+        async def chat_completions(request):
+            received.append((request.path, await request.json()))
+            return web.json_response({
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({
+                            "action": "play_now",
+                            "mode": "search",
+                            "title": "Roja",
+                            "film": None,
+                            "composer": None,
+                            "singers": [],
+                            "years": None,
+                            "duet": None,
+                            "seconds": None,
+                            "limit": None,
+                            "min_days": None,
+                            "mood": None,
+                            "sort": None,
+                            "use_current_seed": False,
+                        }),
+                    },
+                }],
+            })
+
+        app = web.Application()
+        app.router.add_post("/v1/chat/completions", chat_completions)
+        async with TestServer(app) as server:
+            base_url = str(server.make_url("/v1"))
+            parser = make_ollama_parser("qwen4-35b-a3b-gsq-rco-iq3_s", base_url=base_url)
+            # urllib is blocking, run in executor so the TestServer event loop stays responsive
+            import asyncio
+            result = await asyncio.get_running_loop().run_in_executor(None, parser, "Play Roja")
+
+        self.assertEqual(result["title"], "Roja")
+        self.assertEqual(result["mode"], "search")
+        self.assertEqual(len(received), 1)
+        path, payload = received[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(payload["model"], "qwen4-35b-a3b-gsq-rco-iq3_s")
+        self.assertEqual(payload["temperature"], 0)
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(payload["response_format"]["type"], "json_schema")
+        self.assertTrue(payload["response_format"]["json_schema"]["strict"])
+        self.assertNotIn("think", payload)
+        self.assertNotIn("keep_alive", payload)
+
 
 if __name__ == "__main__":
     unittest.main()

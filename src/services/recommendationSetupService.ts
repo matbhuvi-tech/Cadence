@@ -6,7 +6,7 @@ export interface LocalRecHardware {
   ram_gib: number | null
   disk_free_gib: number | null
   wsl: { available: boolean; ubuntu_installed: boolean; essentia_ready: boolean }
-  ollama: { installed: boolean; running: boolean; models: string[]; url: string }
+  ollama: { installed: boolean; running: boolean; models: string[]; url: string; backend?: 'ollama' | 'openai' }
   python?: string
 }
 
@@ -89,6 +89,8 @@ export async function updateLocalRecommendationConfig(patch: {
   origins?: string[]
   mask?: string
   audio_stage_quota_mib?: number
+  llm_url?: string
+  llm_model?: string | null
 }): Promise<void> {
   const res = await callRecSetup('POST', '/api/config', patch)
   if (res.status < 200 || res.status >= 300) {
