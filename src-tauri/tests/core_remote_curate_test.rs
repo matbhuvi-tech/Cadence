@@ -275,14 +275,18 @@ fn playback_and_cooldown_gates_defer_disk_writes_and_recover_across_restart() {
         let play_resp = rt.request_at(&serde_json::to_vec(&play_req).unwrap(), base_time);
         assert_eq!(play_resp["ok"], true);
 
-        // Dry-run during active playback must be blocked by storage-bus silence
+        // Dry-run during active playback uses the zero-disk-I/O deferred path.
+        let deferred_report = rt.dry_run_curate_draft_at("draft-gate", base_time).unwrap();
         assert_eq!(
-            rt.dry_run_curate_draft_at("draft-gate", base_time),
-            Err(RemoteCurateError::TransportNotIdle)
+            deferred_report.file_sha256,
+            cadence_core_lib::core_runtime::curate::DEFERRED_FILE_SHA256
         );
 
-        // Approval rereads files and must be rejected during active playback.
-        assert_eq!(rt.approve_curate_draft_at("draft-gate",&report.approval_hash,"cmd-blocked",base_time),Err(RemoteCurateError::TransportNotIdle));
+        // Re-approving the already-approved hash during playback is still rejected as duplicate.
+        assert_eq!(
+            rt.approve_curate_draft_at("draft-gate", &report.approval_hash, "cmd-blocked", base_time),
+            Err(RemoteCurateError::DuplicateApproval)
+        );
 
         // Executing while playing defers cleanly
         let deferred = rt.execute_pending_curate_jobs_at(base_time).unwrap();
@@ -475,6 +479,72 @@ fn curate_execute_releases_handle_avoids_blob_journal_and_prunes_orphans() {
     assert_eq!(db_artist, "Recovered Artist");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deferred_curate_queues_without_disk_io_and_flushes_when_idle() {
+    use cadence_core_lib::core_runtime::curate::{
+        approve_draft_deferred, dry_run_draft_deferred, ensure_schema, execute_pending_jobs,
+        get_job, save_draft, CurateJobStatus, DEFERRED_FILE_SHA256,
+    };
+
+    let dir = temp_dir("deferred_queue");
+    let db_path = dir.join("cadence.db");
+    let audio_path = dir.join("track_deferred.wav");
+    seed_track_with_audio_file(&db_path, &audio_path, "trk-def", "Before", b"WAV_AUDIO_BYTES_OK");
+    // Temporarily rename the audio file away so any accidental filesystem read during
+    // dry_run_draft_deferred or approve_draft_deferred would fail immediately.
+    let parked_path = dir.join("track_deferred.parked");
+    fs::rename(&audio_path, &parked_path).unwrap();
+
+    let db = AppDb::new(db_path).unwrap();
+    ensure_schema(&db).unwrap();
+    save_draft(
+        &db,
+        CurateDraftInput {
+            draft_id: "draft-def".into(),
+            track_id: "trk-def".into(),
+            expected_revision: None,
+            changes: vec![CurateFieldChange {
+                field: "title".into(),
+                before: "Before".into(),
+                after: "After Deferred".into(),
+            }],
+            updated_by: "test".into(),
+        },
+    )
+    .unwrap();
+
+    let report = dry_run_draft_deferred(&db, "draft-def", false).unwrap();
+    assert!(report.apply_available, "deferred dry-run should succeed without touching disk");
+    assert_eq!(report.file_sha256, DEFERRED_FILE_SHA256);
+
+    let receipt =
+        approve_draft_deferred(&db, "draft-def", &report.approval_hash, "cmd-def-1", false)
+            .unwrap();
+    assert_eq!(receipt.status, CurateJobStatus::ApprovedWaitingIdle);
+    assert_eq!(
+        get_job(&db, &receipt.job_id).unwrap().unwrap().status,
+        CurateJobStatus::ApprovedWaitingIdle
+    );
+
+    // Restore file once idle/cooldown finishes and flush the queued job to disk.
+    fs::rename(&parked_path, &audio_path).unwrap();
+    let executed = execute_pending_jobs(&db, false).unwrap();
+    assert_eq!(executed.len(), 1);
+    assert_eq!(executed[0].status, CurateJobStatus::Verified);
+    assert_eq!(
+        get_job(&db, &receipt.job_id).unwrap().unwrap().status,
+        CurateJobStatus::Verified
+    );
+
+    let saved_title: String = db
+        .conn
+        .lock()
+        .query_row("SELECT title FROM tracks WHERE id = 'trk-def'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(saved_title, "After Deferred");
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

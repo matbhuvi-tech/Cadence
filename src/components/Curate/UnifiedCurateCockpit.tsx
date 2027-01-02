@@ -80,6 +80,7 @@ import { federatedResolversService, type ProviderResult } from '../../services/f
 import { compilationCanonicalizerService } from '../../services/compilationCanonicalizerService'
 import { behavioralLearningService } from '../../services/behavioralLearningService'
 import { useOptionalEngineController } from '../../context/EngineControllerContext'
+import { useOptionalAudioPlayer } from '../../context/AudioPlayerContext'
 import { stripCoreReleasePrefix } from '../../services/engineClient'
 import type {
   EngineEnrichmentAlbumDetail,
@@ -761,6 +762,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   onStopPlayback,
 }) => {
   const engine = useOptionalEngineController()
+  const audioPlayer = useOptionalAudioPlayer()
   const engineClient = engine?.engineClient ?? null
   const activeEngineId = engine?.state.activeProfile?.engineId
   const activeLibraryId = engine?.state.activeProfile?.libraryId
@@ -2214,12 +2216,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   // keeps writable PCM albums queued for Commit All (N), and advances to the next album.
   const handleStage = useCallback(async (preview?: ReturnType<typeof albumChoices>) => {
     if (!selectedAlbum || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || batchAbort.current) return
-    if (transportBusy) {
-      showToast(
-        isPlaying
-          ? 'Stop playback first to stage or commit metadata (Bus Silent protects active/paused playback).'
-          : 'Waiting for the 30s post-playback bus-silence cooldown to finish before saving.',
-      )
+    if (transportBusy && engineClient && !cachedEnrichmentDetail) {
+      showToast('Stop playback to load album evidence before saving.')
       return
     }
 
@@ -2288,10 +2286,15 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           next.set(selectedAlbum.id, mergeDetailPreservingManualEdits(current, err.savedDetail))
           return next
         })
-        void engine?.coreRefreshCatalog().catch(() => {})
+        if (!transportBusy) void engine?.coreRefreshCatalog().catch(() => {})
       }
       console.warn('[UnifiedCurateCockpit] Stage cache save failed:', err)
-      showToast(`Could not finish saving: ${String(err instanceof Error ? err.message : err)}`)
+      const message = String(err instanceof Error ? err.message : err)
+      showToast(
+        message.includes('transport_busy')
+          ? 'This Playback Engine requires stopping playback before saving. Update the Engine to save while listening.'
+          : `Could not finish saving: ${message}`,
+      )
       return
     } finally {
       setStagingAlbumId(null)
@@ -2308,7 +2311,11 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
 
     if (!isDsdOnly && !isEngineReadOnly) {
       setStagedIds(prev => new Set(prev).add(selectedAlbum.id))
-      showToast(`✓ Staged "${selectedAlbum.albumTitle.selected}" in Cadence Cache — live in Listen & ready to commit.`)
+      showToast(
+        transportBusy
+          ? `✓ Saved "${selectedAlbum.albumTitle.selected}" in Cadence Cache — syncs after playback stops.`
+          : `✓ Staged "${selectedAlbum.albumTitle.selected}" in Cadence Cache — live in Listen & ready to commit.`,
+      )
     } else {
       setStagedIds(prev => {
         if (!prev.has(selectedAlbum.id)) return prev
@@ -2316,10 +2323,14 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         next.delete(selectedAlbum.id)
         return next
       })
-      showToast(`✓ Staged "${selectedAlbum.albumTitle.selected}" in Cadence Cache (live in Listen; files untouched).`)
+      showToast(
+        transportBusy
+          ? `✓ Saved "${selectedAlbum.albumTitle.selected}" in Cadence Cache — files untouched; syncs after playback stops.`
+          : `✓ Staged "${selectedAlbum.albumTitle.selected}" in Cadence Cache (live in Listen; files untouched).`,
+      )
     }
 
-    if (engineClient) {
+    if (engineClient && !transportBusy) {
       void engine?.coreRefreshCatalog().catch(() => {})
       void refreshEnrichmentState()
     }
@@ -2355,7 +2366,6 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
     showToast,
     cachedEnrichmentDetail,
     transportBusy,
-    isPlaying,
   ])
 
   const activeUndoDecision = useMemo(() => {
@@ -2426,12 +2436,8 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   // then diffs staged metadata against the true raw embedded file tags and writes to disk.
   const handleCommitAlbum = async () => {
     if (!selectedAlbum || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || batchAbort.current) return
-    if (transportBusy) {
-      showToast(
-        isPlaying
-          ? 'Stop playback first to stage or commit metadata (Bus Silent protects active/paused playback).'
-          : 'Waiting for the 30s post-playback bus-silence cooldown to finish before saving.',
-      )
+    if (transportBusy && engineClient && !cachedEnrichmentDetail) {
+      showToast('Stop playback to load album evidence before committing.')
       return
     }
     setQueuingAlbumId(selectedAlbum.id)
@@ -2502,13 +2508,19 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       markDraftsQueued(drafts)
       setEnrichmentRefreshNonce((n) => n + 1)
       showToast(
-        blockedReasons.length > 0
-          ? `Queued ${submittedJobs.length} track(s) on Engine (${blockedReasons.length} skipped: ${blockedReasons[0]}).`
-          : `Queued ${submittedJobs.length} track(s) for tag writing on Engine.`,
+        transportBusy
+          ? blockedReasons.length > 0
+            ? `Queued ${submittedJobs.length} track(s) in Commit Queue — files update after playback stops and 30s cooldown (${blockedReasons.length} skipped: ${blockedReasons[0]}).`
+            : `Queued ${submittedJobs.length} track(s) in Commit Queue — files update after playback stops and 30s cooldown.`
+          : blockedReasons.length > 0
+            ? `Queued ${submittedJobs.length} track(s) on Engine (${blockedReasons.length} skipped: ${blockedReasons[0]}).`
+            : `Queued ${submittedJobs.length} track(s) for tag writing on Engine.`,
       )
       await onCommitQueued?.(submittedJobs)
-      void engine?.coreRefreshCatalog().catch(() => {})
-      void refreshEnrichmentState()
+      if (!transportBusy) {
+        void engine?.coreRefreshCatalog().catch(() => {})
+        void refreshEnrichmentState()
+      }
     } catch (err) {
       if (err instanceof CuratePartialSaveError) {
         setCachedEnrichmentDetail(err.savedDetail)
@@ -2519,7 +2531,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           next.set(selectedAlbum.id, mergeDetailPreservingManualEdits(current, err.savedDetail))
           return next
         })
-        void engine?.coreRefreshCatalog().catch(() => {})
+        if (!transportBusy) void engine?.coreRefreshCatalog().catch(() => {})
       }
       showToast(`Could not queue album: ${String(err)}`)
     } finally {
@@ -2538,7 +2550,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
   const previewSourceRefs = useRef<Map<string, { tracks: Track[]; release?: Release }>>(new Map())
 
   const openCommitPreview = async () => {
-    if (stagingAlbumId || queuingAlbumId || transportBusy || batchAbort.current) return
+    if (stagingAlbumId || queuingAlbumId || batchAbort.current) return
     const controller = new AbortController()
     batchAbort.current = controller
     setIsBatchCommitting(true)
@@ -2559,7 +2571,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
         const draft = drafts[albumId]
         if (!album) continue
         let anchoredAlbum = album
-        if (engineClient) {
+        if (engineClient && !transportBusy) {
           const detail = await engineClient.getEnrichmentAlbumDetail(albumId).catch(() => null)
           controller.signal.throwIfAborted()
           if (detail) {
@@ -2659,13 +2671,19 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       setCommitPreviewError(null)
       setEnrichmentRefreshNonce((n) => n + 1)
       showToast(
-        blockedReasons.length > 0
-          ? `Queued ${submittedJobs.length} track(s) (${blockedReasons.length} skipped: ${blockedReasons[0]}).`
-          : `Queued ${drafts.length} staged album(s) for tag writing on Engine.`,
+        transportBusy
+          ? blockedReasons.length > 0
+            ? `Queued ${submittedJobs.length} track(s) in Commit Queue — files update after playback stops and 30s cooldown (${blockedReasons.length} skipped: ${blockedReasons[0]}).`
+            : `Queued ${drafts.length} staged album(s) in Commit Queue — files update after playback stops and 30s cooldown.`
+          : blockedReasons.length > 0
+            ? `Queued ${submittedJobs.length} track(s) (${blockedReasons.length} skipped: ${blockedReasons[0]}).`
+            : `Queued ${drafts.length} staged album(s) for tag writing on Engine.`,
       )
       await onCommitQueued?.(submittedJobs)
-      void engine?.coreRefreshCatalog().catch(() => {})
-      void refreshEnrichmentState()
+      if (!transportBusy) {
+        void engine?.coreRefreshCatalog().catch(() => {})
+        void refreshEnrichmentState()
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       setCommitPreviewError(message)
@@ -3121,7 +3139,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
             )}
             <div className="ml-auto" ref={commitQueueHostRef} />
             {stagedIds.size > 0 && (
-              <button disabled={transportBusy || isBatchCommitting} onClick={() => void openCommitPreview()}>
+              <button disabled={isBatchCommitting} onClick={() => void openCommitPreview()}>
                 Review file writes ({stagedIds.size})
               </button>
             )}
@@ -3202,33 +3220,96 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                         )
                       }}
                       blocked={
-                        transportBusy
-                          ? 'Save after playback and cooldown'
-                          : !engineClient
-                            ? 'Connect a playback engine'
+                        !engineClient
+                          ? 'Connect a playback engine'
+                          : transportBusy && !cachedEnrichmentDetail
+                            ? 'Stop playback to load album details'
                             : stagingAlbumId || queuingAlbumId || isBatchCommitting
                               ? 'Saving…'
                               : selectedCommitReconciled
                                 ? 'Already saved'
                                 : ''
                       }
+                      activeTrackId={
+                        engine?.isCoreActive
+                          ? (engine.activeCoreSnapshot?.queue.currentEntryId
+                              ? (engine.activeCoreSnapshot.queue.entries.find(
+                                  (e) => e.entryId === engine.activeCoreSnapshot?.queue.currentEntryId,
+                                )?.trackId ?? null)
+                              : null)
+                          : (audioPlayer?.currentTrack?.id ?? null)
+                      }
+                      isTrackPlaying={
+                        engine?.isCoreActive
+                          ? engine.activeCoreSnapshot?.playback.activity === 'playing'
+                          : Boolean(audioPlayer?.isPlaying)
+                      }
+                      loadingTrackId={audioPlayer?.pendingPlay?.track.id ?? null}
+                      onPlayTrack={(trackId) => {
+                        const norm = (id?: string | null) => (id ? id.replace(/^core_trk_/, '') : '')
+                        const targetNorm = norm(trackId)
+                        const track = selectedAlbum.rawTracks.find(
+                          (t) => t.id === trackId || norm(t.id) === targetNorm,
+                        )
+                        if (!track) return
+                        const coreActiveTrackId = engine?.activeCoreSnapshot?.queue.currentEntryId
+                          ? (engine.activeCoreSnapshot.queue.entries.find(
+                              (e) => e.entryId === engine.activeCoreSnapshot?.queue.currentEntryId,
+                            )?.trackId ?? null)
+                          : null
+                        const activeId = engine?.isCoreActive
+                          ? coreActiveTrackId
+                          : (audioPlayer?.currentTrack?.id ?? null)
+                        const activity = engine?.isCoreActive
+                          ? engine.activeCoreSnapshot?.playback.activity
+                          : audioPlayer?.isPlaying
+                            ? 'playing'
+                            : audioPlayer?.isPaused
+                              ? 'paused'
+                              : 'idle'
+                        if (activeId && norm(activeId) === targetNorm && (activity === 'playing' || activity === 'paused')) {
+                          if (engine?.isCoreActive) {
+                            void engine.coreTogglePlayPause().catch((err) => {
+                              showToast(err instanceof Error ? err.message : 'Unable to toggle playback.')
+                            })
+                          } else if (audioPlayer) {
+                            void audioPlayer.togglePlayPause().catch((err) => {
+                              showToast(err instanceof Error ? err.message : 'Unable to toggle playback.')
+                            })
+                          }
+                          return
+                        }
+                        if (audioPlayer) {
+                          void audioPlayer.playTrack(track, [track], selectedAlbum.rawRelease).catch((err) => {
+                            showToast(err instanceof Error ? err.message : 'Unable to play track.')
+                          })
+                        } else if (engine?.isCoreActive) {
+                          void engine.corePlayTrack(track.id, [track.id]).catch((err) => {
+                            showToast(err instanceof Error ? err.message : 'Unable to play track.')
+                          })
+                        } else {
+                          showToast('Playback is unavailable.')
+                        }
+                      }}
                       onStopPlayback={
-                        engine?.isCoreActive &&
-                        (engine.activeCoreSnapshot?.playback.activity === 'paused' ||
-                          engine.activeCoreSnapshot?.playback.activity === 'playing')
-                          ? () => {
-                              void engine.coreStop().catch((err) => {
-                                console.error('[Curate] Stop playback failed:', err)
-                                const message =
-                                  err instanceof Error && err.message
-                                    ? err.message
-                                    : 'Unable to stop playback on the engine.'
-                                if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
-                                  window.dispatchEvent(new CustomEvent('cadence:toast', { detail: message }))
-                                }
-                              })
-                            }
-                          : undefined
+                        isPlaying && onStopPlayback
+                          ? () => void handleStopPlayback()
+                          : engine?.isCoreActive &&
+                              (engine.activeCoreSnapshot?.playback.activity === 'paused' ||
+                                engine.activeCoreSnapshot?.playback.activity === 'playing')
+                            ? () => {
+                                void engine.coreStop().catch((err) => {
+                                  console.error('[Curate] Stop playback failed:', err)
+                                  const message =
+                                    err instanceof Error && err.message
+                                      ? err.message
+                                      : 'Unable to stop playback on the engine.'
+                                  if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+                                    window.dispatchEvent(new CustomEvent('cadence:toast', { detail: message }))
+                                  }
+                                })
+                              }
+                            : undefined
                       }
                       save={(preview) => void handleStage(preview)}
                       fetching={isSteeringLoading}
@@ -3858,13 +3939,11 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
           <div className="p-3 border-b border-white/[0.06] flex items-center justify-end">
             <button
               onClick={openCommitPreview}
-              disabled={isBatchCommitting || transportBusy || Boolean(stagingAlbumId || queuingAlbumId)}
+              disabled={isBatchCommitting || Boolean(stagingAlbumId || queuingAlbumId)}
               title={
-                isPlaying
-                  ? 'Stop playback to unlock Curate (Bus Silent protects active/paused playback)'
-                  : cooldown
-                    ? 'Waiting for the 30s post-playback bus-silence cooldown to finish'
-                    : undefined
+                transportBusy
+                  ? 'Queue staged albums — files update after playback stops and the 30s cooldown finishes'
+                  : undefined
               }
               className={`px-2.5 py-1 rounded font-semibold text-[11px] cursor-pointer transition-colors shadow-sm disabled:opacity-50 ${
                 stagedIds.size > 0
@@ -4160,14 +4239,14 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 )}
                 <button
                   onClick={() => void handleStage()}
-                  disabled={Boolean(transportBusy || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
+                  disabled={Boolean((transportBusy && engineClient && !cachedEnrichmentDetail) || stagingAlbumId || queuingAlbumId || selectedCommitReconciled || isBatchCommitting)}
                   data-testid="btn-stage-next"
                   className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-white font-medium text-xs border border-white/20 transition-all cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
                   title={
-                    isPlaying
-                      ? 'Stop playback to unlock Curate (Bus Silent protects active/paused playback)'
-                      : cooldown
-                        ? 'Waiting for the 30s post-playback bus-silence cooldown to finish'
+                    transportBusy && engineClient && !cachedEnrichmentDetail
+                      ? 'Stop playback to load album evidence before saving'
+                      : transportBusy
+                        ? 'Save to Cadence Cache (syncs after playback stops)'
                         : 'Save to Cadence Cache (live in Listen; audio files untouched)'
                   }
                 >
@@ -4178,18 +4257,18 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
                 {/* Commit staged/selected metadata directly to audio files */}
                 <button
                   onClick={handleCommitAlbum}
-                  disabled={Boolean(transportBusy || isEngineReadOnly || isSelectedAlbumDsdOnly || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || isBatchCommitting)}
+                  disabled={Boolean((transportBusy && engineClient && !cachedEnrichmentDetail) || isEngineReadOnly || isSelectedAlbumDsdOnly || stagingAlbumId || queuingAlbumId || selectedCommitConfirmed || isBatchCommitting)}
                   data-testid="btn-commit-album"
                   className="px-4 py-1.5 rounded-lg bg-[#D4AF37] hover:bg-[#c29e2f] text-black font-semibold text-xs transition-colors cursor-pointer shadow-md flex items-center gap-1.5 disabled:opacity-50"
                   title={
-                    isPlaying
-                      ? 'Stop playback to unlock Curate (Bus Silent protects active/paused playback)'
-                      : cooldown
-                        ? 'Waiting for the 30s post-playback bus-silence cooldown to finish'
-                        : isEngineReadOnly
-                          ? 'Read-Only Media Root — Tag writes disabled on this Engine'
-                          : isSelectedAlbumDsdOnly
-                            ? 'DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Stage & Next to save in Cadence Cache'
+                    transportBusy && engineClient && !cachedEnrichmentDetail
+                      ? 'Stop playback to load album evidence before committing'
+                      : isEngineReadOnly
+                        ? 'Read-Only Media Root — Tag writes disabled on this Engine'
+                        : isSelectedAlbumDsdOnly
+                          ? 'DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Stage & Next to save in Cadence Cache'
+                          : transportBusy
+                            ? 'Queue commit — files will be updated after playback stops and the 30s cooldown finishes'
                             : 'Write the staged/selected metadata into embedded audio file tags'
                   }
                 >
@@ -4946,7 +5025,7 @@ export const UnifiedCurateCockpit: React.FC<UnifiedCurateCockpitProps> = ({
       <CurateCommitPreviewModal
         isOpen={preview !== null}
         albumsToCommit={preview ?? []}
-        isTransportBusy={isPlaying}
+        isTransportBusy={transportBusy}
         isCommitting={isBatchCommitting}
         commitProgress={commitProgress}
         errorMessage={commitPreviewError}

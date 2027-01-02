@@ -387,17 +387,14 @@ pub fn handle_enrichment_request(
             }
         }
         "enrichment.decisions.save" => {
-            if !gate.is_transport_storage_idle() {
-                return fail("transport_busy", "Saving decisions requires idle transport and cooldown".into());
-            }
+            // User-initiated metadata overlay saves write only to the local SQLite
+            // database (cadence.db); library cache invalidation and catalog reloads
+            // remain strictly deferred by the caller until transport idle + cooldown.
             let Some(raw_rid) = req.get("releaseId").and_then(Value::as_str) else {
                 return fail("invalid_payload", "Missing releaseId".into());
             };
             let rid = strip_core_release_prefix(raw_rid).to_string();
             let mut conn = db.conn.lock();
-            if !gate.is_transport_storage_idle() {
-                return fail("transport_busy", "Saving decisions requires idle transport and cooldown".into());
-            }
             if let Err(e) = schema::ensure_schema(&conn) {
                 return fail("invalid_payload", e.to_string());
             }

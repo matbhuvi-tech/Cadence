@@ -286,6 +286,8 @@ fn compute_approval_hash(
     sha256_hex(payload.to_string().as_bytes())
 }
 
+pub const DEFERRED_FILE_SHA256: &str = "deferred_until_idle";
+
 fn resolve_track_file_path(db: &AppDb, track_id: &str) -> Result<PathBuf, RemoteCurateError> {
     let conn = db.conn.lock();
     let path_str: Option<String> = conn
@@ -298,6 +300,25 @@ fn resolve_track_file_path(db: &AppDb, track_id: &str) -> Result<PathBuf, Remote
         .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
     match path_str {
         Some(p) if !p.trim().is_empty() => Ok(PathBuf::from(p)),
+        _ => Err(RemoteCurateError::TrackNotFound),
+    }
+}
+
+fn resolve_track_metadata_sqlite_only(
+    db: &AppDb,
+    track_id: &str,
+) -> Result<(PathBuf, u64), RemoteCurateError> {
+    let conn = db.conn.lock();
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT file_path, file_size FROM tracks WHERE id = ?1",
+            params![track_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+    match row {
+        Some((p, sz)) if !p.trim().is_empty() => Ok((PathBuf::from(p), sz.max(0) as u64)),
         _ => Err(RemoteCurateError::TrackNotFound),
     }
 }
@@ -490,6 +511,177 @@ pub fn dry_run_draft(
         file_sha256,
         file_size_bytes: file_bytes.len() as u64,
         changes,
+    })
+}
+
+/// SQLite-only dry-run used during active/paused playback and the post-playback
+/// cooldown. Performs zero filesystem reads on music library drives; actual
+/// container writability and audio-payload verification happen in
+/// `execute_pending_jobs` once transport is idle and cooldown has elapsed.
+pub fn dry_run_draft_deferred(
+    db: &AppDb,
+    draft_id: &str,
+    read_only: bool,
+) -> Result<CurateDryRunReport, RemoteCurateError> {
+    ensure_schema(db)?;
+    let (track_id, draft_revision, changes_json): (String, i64, String) = {
+        let conn = db.conn.lock();
+        conn.query_row(
+            "SELECT track_id, revision, changes_json FROM remote_curate_drafts WHERE draft_id = ?1",
+            params![draft_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?
+        .ok_or(RemoteCurateError::DraftNotFound)?
+    };
+    let changes: Vec<CurateFieldChange> = serde_json::from_str(&changes_json)
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+    let (file_path, file_size) = resolve_track_metadata_sqlite_only(db, &track_id)?;
+    let is_dsd = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff"));
+    let approval_hash = compute_approval_hash(
+        draft_id,
+        draft_revision,
+        &track_id,
+        DEFERRED_FILE_SHA256,
+        &changes,
+    );
+    let block_reason = if read_only {
+        Some("Apply is unavailable because the Core music root is mounted read-only; drafts remain saved for review.".to_string())
+    } else if is_dsd {
+        Some("DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Save to Cache instead.".to_string())
+    } else if file_size > MAX_COMMIT_FILE_BYTES {
+        Some("Track exceeds the 256 MiB file-write safety limit — use Save to Cache instead.".to_string())
+    } else {
+        changes
+            .iter()
+            .find_map(|c| crate::curation::tag_writer::key(&c.field).err())
+    };
+    Ok(CurateDryRunReport {
+        draft_id: draft_id.to_string(),
+        draft_revision,
+        track_id,
+        approval_hash,
+        read_only,
+        apply_available: block_reason.is_none(),
+        block_reason,
+        file_sha256: DEFERRED_FILE_SHA256.to_string(),
+        file_size_bytes: file_size,
+        changes,
+    })
+}
+
+/// SQLite-only approval used during active/paused playback and the post-playback
+/// cooldown. Queues the job as `approved_waiting_idle` with zero filesystem I/O
+/// on music library drives; `run_curate_worker_loop` flushes it to disk only
+/// after playback stops and the 30-second cooldown completes.
+pub fn approve_draft_deferred(
+    db: &AppDb,
+    draft_id: &str,
+    expected_approval_hash: &str,
+    command_id: &str,
+    read_only: bool,
+) -> Result<CurateApprovalReceipt, RemoteCurateError> {
+    ensure_schema(db)?;
+    if read_only {
+        return Err(RemoteCurateError::ReadOnlyRoot(
+            "Cannot approve Apply while music root is mounted read-only.".into(),
+        ));
+    }
+    {
+        let conn = db.conn.lock();
+        let existing_cmd: Option<String> = conn
+            .query_row(
+                "SELECT job_id FROM remote_curate_jobs WHERE command_id = ?1 OR approval_hash = ?2",
+                params![command_id, expected_approval_hash],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+        if existing_cmd.is_some() {
+            return Err(RemoteCurateError::DuplicateApproval);
+        }
+    }
+    let (track_id, draft_revision, changes_json): (String, i64, String) = {
+        let conn = db.conn.lock();
+        conn.query_row(
+            "SELECT track_id, revision, changes_json FROM remote_curate_drafts WHERE draft_id = ?1",
+            params![draft_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?
+        .ok_or(RemoteCurateError::DraftNotFound)?
+    };
+    let changes: Vec<CurateFieldChange> = serde_json::from_str(&changes_json)
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+    let (file_path, file_size) = resolve_track_metadata_sqlite_only(db, &track_id)?;
+    let is_dsd = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff"));
+    if is_dsd {
+        return Err(RemoteCurateError::PayloadVerificationFailed(
+            "DSD files (.dsf/.dff) cannot have embedded tags rewritten — use Save to Cache instead.".into(),
+        ));
+    }
+    if file_size > MAX_COMMIT_FILE_BYTES {
+        return Err(RemoteCurateError::PayloadVerificationFailed(
+            "Track exceeds the 256 MiB file-write safety limit — use Save to Cache instead.".into(),
+        ));
+    }
+    for change in &changes {
+        crate::curation::tag_writer::key(&change.field)
+            .map_err(RemoteCurateError::PayloadVerificationFailed)?;
+    }
+    let deferred_approval_hash = compute_approval_hash(
+        draft_id,
+        draft_revision,
+        &track_id,
+        DEFERRED_FILE_SHA256,
+        &changes,
+    );
+    if deferred_approval_hash != expected_approval_hash {
+        return Err(RemoteCurateError::RevisionConflict);
+    }
+
+    let job_id = format!("job_{}", uuid::Uuid::new_v4());
+    let mut conn = db.conn.lock();
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO remote_curate_jobs (job_id, draft_id, track_id, draft_revision, command_id, approval_hash, expected_file_sha256, changes_json, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'approved_waiting_idle')",
+        params![
+            &job_id,
+            draft_id,
+            &track_id,
+            draft_revision,
+            command_id,
+            &deferred_approval_hash,
+            DEFERRED_FILE_SHA256,
+            &changes_json
+        ],
+    )
+    .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+    tx.execute(
+        "UPDATE remote_curate_drafts SET status = 'approved_waiting_idle', approval_hash = ?2, updated_at = CURRENT_TIMESTAMP WHERE draft_id = ?1",
+        params![draft_id, &deferred_approval_hash],
+    )
+    .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+    tx.commit()
+        .map_err(|e| RemoteCurateError::Database(e.to_string()))?;
+
+    Ok(CurateApprovalReceipt {
+        job_id,
+        draft_id: draft_id.to_string(),
+        approval_hash: deferred_approval_hash,
+        status: CurateJobStatus::ApprovedWaitingIdle,
+        error_message: None,
     })
 }
 
@@ -843,13 +1035,20 @@ pub fn execute_pending_jobs(
                 .as_ref()
                 .map(|(original, _)| original.clone())
                 .unwrap_or_else(|| disk_bytes.clone());
-            let disk_valid = disk_sha == expected_sha
-                || journal
-                    .as_ref()
-                    .is_some_and(|(_, result)| sha256_hex(result) == disk_sha);
-            if !disk_valid || sha256_hex(&original_bytes) != expected_sha {
-                mark_job_failed(db, &job_id, "external_file_changed")?;
-                return Err(RemoteCurateError::ExternalFileChanged);
+            if expected_sha == DEFERRED_FILE_SHA256 {
+                if let Err(message) = crate::curation::tag_writer::writable(&original_bytes) {
+                    mark_job_failed(db, &job_id, &message)?;
+                    continue;
+                }
+            } else {
+                let disk_valid = disk_sha == expected_sha
+                    || journal
+                        .as_ref()
+                        .is_some_and(|(_, result)| sha256_hex(result) == disk_sha);
+                if !disk_valid || sha256_hex(&original_bytes) != expected_sha {
+                    mark_job_failed(db, &job_id, "external_file_changed")?;
+                    return Err(RemoteCurateError::ExternalFileChanged);
+                }
             }
 
             // Prepare real tags in RAM and verify exact payload hashes, container

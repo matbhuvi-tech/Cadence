@@ -6,7 +6,7 @@ import { UnifiedCurateCockpit } from './UnifiedCurateCockpit'
 import { saveUiCurateDraft } from '../../services/engineCurateBridge'
 import type { EngineEnrichmentAlbumDetail } from '../../core/coreProtocol'
 
-const { controller } = vi.hoisted(() => ({
+const { controller, audioPlayerMock } = vi.hoisted(() => ({
   controller: {
     state: { activeProfile: { engineId: 'test', libraryId: 'synthetic' } },
     coreRefreshCatalog: vi.fn(async () => {}),
@@ -23,15 +23,30 @@ const { controller } = vi.hoisted(() => ({
       approveCurateDraft: vi.fn(),
     },
   },
+  audioPlayerMock: {
+    current: null as null | {
+      currentTrack: { id: string } | null
+      isPlaying: boolean
+      isPaused: boolean
+      pendingPlay: { track: { id: string } } | null
+      playTrack: ReturnType<typeof vi.fn>
+      togglePlayPause: ReturnType<typeof vi.fn>
+    },
+  },
 }))
 vi.mock('../../context/EngineControllerContext', async importOriginal => ({
   ...await importOriginal<typeof import('../../context/EngineControllerContext')>(),
   useOptionalEngineController: () => controller,
 }))
+vi.mock('../../context/AudioPlayerContext', async importOriginal => ({
+  ...await importOriginal<typeof import('../../context/AudioPlayerContext')>(),
+  useOptionalAudioPlayer: () => audioPlayerMock.current,
+}))
 
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
+  audioPlayerMock.current = null
   controller.engineClient.listEnrichmentAlbums.mockResolvedValue([])
   controller.engineClient.listEnrichmentReview.mockResolvedValue({ items: [], nextOffset: null })
 })
@@ -243,12 +258,12 @@ test('Stop Playback button replaces Bus Silent badge and unlocks Curate immediat
   expect(screen.getByTestId('btn-stage-next')).toBeDisabled()
   expect(screen.getByTestId('btn-stage-next')).toHaveAttribute(
     'title',
-    'Stop playback to unlock Curate (Bus Silent protects active/paused playback)',
+    'Stop playback to load album evidence before saving',
   )
   expect(screen.getByTestId('btn-commit-album')).toBeDisabled()
   expect(screen.getByTestId('btn-commit-album')).toHaveAttribute(
     'title',
-    'Stop playback to unlock Curate (Bus Silent protects active/paused playback)',
+    'Stop playback to load album evidence before committing',
   )
   fireEvent.click(stopBtn)
   await waitFor(() => expect(onStopPlayback).toHaveBeenCalledTimes(1))
@@ -974,6 +989,7 @@ test('filename titles preserve manual edits, punctuation, Unicode and missing fi
   fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
   fireEvent.click(screen.getByRole('button', { name: 'Use filenames as track titles' }))
   expect(screen.getByText('My corrected title')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Apply 4 changes' })).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Apply 4 changes' }))
   await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalled())
   expect(controller.engineClient.saveEnrichmentDecisions.mock.calls[0][0].changes).toEqual([
@@ -982,4 +998,142 @@ test('filename titles preserve manual edits, punctuation, Unicode and missing fi
     { trackId: tracks[2].id, field: 'track_title', operation: 'set', value: 'No extension', selectionSource: 'filename' },
     { trackId: tracks[3].id, field: 'track_title', operation: 'set', value: 'My corrected title', selectionSource: 'manual' },
   ])
+})
+
+test('Album Review inline play button plays single track and toggles pause', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const playTrack = vi.fn<(track: { id: string }, queue: { id: string }[], release?: { id: string }) => Promise<void>>(async () => {})
+  const togglePlayPause = vi.fn(async () => {})
+  audioPlayerMock.current = {
+    currentTrack: null,
+    isPlaying: false,
+    isPaused: false,
+    pendingPlay: null,
+    playTrack,
+    togglePlayPause,
+  }
+  const view = render(
+    <UnifiedCurateCockpit
+      albumFirst
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={raw}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  fireEvent.click(await screen.findByRole('button', { name: /All tracks/i }))
+  const playBtn = await screen.findByTestId('album-review-play-r0-0')
+  expect(playBtn).toHaveAttribute('aria-label', 'Play track 1')
+  fireEvent.click(playBtn)
+  await waitFor(() => expect(playTrack).toHaveBeenCalledTimes(1))
+  const [playedTrack, playedQueue, playedRelease] = playTrack.mock.calls[0]
+  expect(playedTrack.id).toBe('r0-0')
+  expect(playedQueue).toHaveLength(1)
+  expect(playedQueue[0].id).toBe('r0-0')
+  expect(playedRelease?.id).toBe('r0')
+
+  // Once playing the same track, clicking toggles pause in place.
+  audioPlayerMock.current = {
+    ...audioPlayerMock.current,
+    currentTrack: { id: 'r0-0' },
+    isPlaying: true,
+  }
+  view.rerender(
+    <UnifiedCurateCockpit
+      albumFirst
+      isPlaying
+      initialSelectedAlbumId="r0"
+      tracks={tracks}
+      rawTracks={raw}
+      releases={releases}
+      showToast={vi.fn()}
+      onBackToLibrary={vi.fn()}
+    />,
+  )
+  const pauseBtn = await screen.findByTestId('album-review-play-r0-0')
+  expect(pauseBtn).toHaveAttribute('aria-label', 'Pause track 1')
+  fireEvent.click(pauseBtn)
+  await waitFor(() => expect(togglePlayPause).toHaveBeenCalledTimes(1))
+})
+
+test('Apply changes succeeds during playback when album evidence is loaded without extra reads', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const detail = {
+    releaseId: 'r0', rawTitle: 'Fixture 00', rawArtist: 'Ensemble', rawAlbumArtist: 'Ensemble',
+    rawYear: 2004, rawComposer: 'Composer', rawGenre: 'Soundtrack', status: 'needs_review',
+    provider: null, externalReleaseId: null, distance: null, runnerUpDistance: null,
+    vetoes: [], proposal: null, overlays: [], tracks: raw.filter(t => t.releaseId === 'r0').map(t => ({
+      trackId: t.id, title: t.title, artist: t.artistCredit,
+    })), artworkStatus: null, artworkSource: null, artworkWidth: null, artworkHeight: null,
+    artworkTrace: [], userActions: [], decisionRevision: 'rev', sourceSignature: 'sig',
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue(detail)
+  const showToast = vi.fn()
+  const props = {
+    albumFirst: true,
+    initialSelectedAlbumId: 'r0',
+    tracks,
+    rawTracks: raw,
+    releases,
+    showToast,
+    onBackToLibrary: vi.fn(),
+  }
+  const view = render(<UnifiedCurateCockpit {...props} isPlaying={false} />)
+  await waitFor(() => expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalledTimes(1))
+
+  // Start playback after evidence is loaded.
+  view.rerender(<UnifiedCurateCockpit {...props} isPlaying />)
+  fireEvent.click(await screen.findByRole('button', { name: /All tracks/i }))
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit track 1' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Track title' }))
+  fireEvent.change(screen.getByLabelText('Edit Track title'), { target: { value: 'Auditioned Title' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }))
+  const applyBtn = screen.getByRole('button', { name: 'Apply 1 change' })
+  expect(applyBtn).toBeEnabled()
+  fireEvent.click(applyBtn)
+
+  await waitFor(() => expect(controller.engineClient.saveEnrichmentDecisions).toHaveBeenCalledTimes(1))
+  expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalledTimes(1)
+  expect(controller.coreRefreshCatalog).not.toHaveBeenCalled()
+  expect(showToast).toHaveBeenCalledWith(expect.stringContaining('syncs after playback stops'))
+})
+
+test('Commit Album queues commit during playback without extra detail or catalog reads', async () => {
+  const { tracks, releases, raw } = reviewFixture()
+  const fileTracks = raw.map(track => ({ ...track, filePath: `C:/fixture/${track.id}.flac`, storageMountId: 'disk', format: 'FLAC' as const }))
+  const detail = {
+    releaseId: 'r0', rawTitle: 'Fixture 00', rawArtist: 'Ensemble', rawAlbumArtist: 'Ensemble',
+    rawYear: 2004, rawComposer: 'Composer', rawGenre: 'Soundtrack', status: 'needs_review',
+    provider: null, externalReleaseId: null, distance: null, runnerUpDistance: null,
+    vetoes: [], proposal: null, overlays: [], tracks: fileTracks.filter(t => t.releaseId === 'r0').map(t => ({
+      trackId: t.id, title: t.title, artist: t.artistCredit,
+    })), artworkStatus: null, artworkSource: null, artworkWidth: null, artworkHeight: null,
+    artworkTrace: [], userActions: [], decisionRevision: 'rev', sourceSignature: 'sig',
+  } as unknown as EngineEnrichmentAlbumDetail
+  controller.engineClient.getEnrichmentAlbumDetail.mockResolvedValue(detail)
+  controller.engineClient.saveEnrichmentDecisions.mockResolvedValue(detail)
+  controller.engineClient.saveCurateDraft.mockResolvedValue({ revision: 1 })
+  controller.engineClient.dryRunCurateDraft.mockResolvedValue({ applyAvailable: true, readOnly: false, approvalHash: 'hash' })
+  controller.engineClient.approveCurateDraft.mockResolvedValue({ jobId: 'job', draftId: 'curate_r0-1', status: 'approved_waiting_idle' })
+  const showToast = vi.fn()
+  const props = { tracks, rawTracks: fileTracks, releases, showToast, onBackToLibrary: vi.fn() }
+  const view = render(<UnifiedCurateCockpit {...props} isPlaying={false} />)
+  await waitFor(() => expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalledTimes(1))
+
+  view.rerender(<UnifiedCurateCockpit {...props} isPlaying />)
+  const cell = await screen.findByTestId('track-cell-1-selected')
+  fireEvent.click(within(cell).getByTitle('Edit Title'))
+  fireEvent.change(within(cell).getByPlaceholderText('Edit title'), { target: { value: 'Queued Title' } })
+  fireEvent.click(within(cell).getByText('Save'))
+  const commitBtn = screen.getByTestId('btn-commit-album')
+  expect(commitBtn).toBeEnabled()
+  fireEvent.click(commitBtn)
+
+  await waitFor(() => expect(controller.engineClient.approveCurateDraft).toHaveBeenCalledTimes(1))
+  expect(controller.engineClient.getEnrichmentAlbumDetail).toHaveBeenCalledTimes(1)
+  expect(controller.coreRefreshCatalog).not.toHaveBeenCalled()
+  expect(showToast).toHaveBeenCalledWith(expect.stringContaining('after playback stops and 30s cooldown'))
 })

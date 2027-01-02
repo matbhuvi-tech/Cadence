@@ -1058,16 +1058,22 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             }
         }
         if operation.starts_with("curate.") && operation!="curate.draft.list" {
-            if let Err(error) = self.ensure_storage_idle_at(now) {
-                return self.curate_storage_error(error, "deferred_until_idle");
-            }
+            let storage_idle = self.ensure_storage_idle_at(now).is_ok()
+                && self.idle_gate.is_transport_storage_idle();
             // Authorize the stored path, never trust a frontend-supplied file path.
-            let track_id = if operation=="curate.draft.save" {request["draft"]["trackId"].as_str().map(str::to_string)} else {
+            // During active playback or cooldown, authorize purely against the in-memory
+            // track map with zero music-drive syscalls; `execute_pending_jobs` verifies
+            // `authorized_target` on disk once idle + cooldown complete.
+            let track_id = if operation=="curate.draft.save" {request["draft"]["trackId"].as_str().map(str::to_string)} else if operation=="curate.job.status" {None} else {
                 self.db.as_ref().and_then(|db| db.conn.lock().query_row("SELECT track_id FROM remote_curate_drafts WHERE draft_id=?1",rusqlite::params![request["draftId"].as_str().unwrap_or_default()],|r|r.get::<_,String>(0)).ok())
             };
             if let Some(id)=track_id {
                 let public=public_ids.get(&id).unwrap_or(&id);
-                let authorized=self.track_files.get(public).and_then(|path| self.library.as_ref().map(|lib|lib.open_path(path).is_ok())).unwrap_or(false);
+                let authorized = if storage_idle {
+                    self.track_files.get(public).and_then(|path| self.library.as_ref().map(|lib|lib.open_path(path).is_ok())).unwrap_or(false)
+                } else {
+                    self.track_files.contains_key(public)
+                };
                 if !authorized {return json!({"ok":false,"error":{"code":"unauthorized_path"}});}
             }
             let mut response=self.handle_curate_request_at(&request,now);
@@ -1078,7 +1084,6 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             if matches!(
                 operation.as_str(),
                 "enrichment.review.list"
-                    | "enrichment.decisions.save"
                     | "enrichment.decisions.undo"
                     | "enrichment.restore.preview"
             ) && self.ensure_storage_idle_at(now).is_err()
@@ -1096,11 +1101,11 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
                 &self.track_db_ids,
             );
             if catalog_changed {
-                if let Some(library) = &mut self.library {
-                    library.clear_art_cache();
-                }
-                if self.ensure_storage_idle_at(now).is_ok() {
+                if self.ensure_storage_idle_at(now).is_ok()
+                    && self.idle_gate.is_transport_storage_idle()
+                {
                     if let Some(library) = &mut self.library {
+                        library.clear_art_cache();
                         let _ = library.metadata_changed();
                     }
                     let _ = self.reload_catalog_at(now);
@@ -1205,12 +1210,16 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         draft_id: &str,
         now: Instant,
     ) -> Result<curate::CurateDryRunReport, curate::RemoteCurateError> {
-        self.map_idle_gate(now)?;
+        let storage_idle = self.ensure_storage_idle_at(now).is_ok();
         let db = self
             .db
             .as_ref()
             .ok_or_else(|| curate::RemoteCurateError::Database("runtime closed".into()))?;
-        curate::dry_run_draft(db, draft_id, self.music_read_only)
+        if storage_idle {
+            curate::dry_run_draft(db, draft_id, self.music_read_only)
+        } else {
+            curate::dry_run_draft_deferred(db, draft_id, self.music_read_only)
+        }
     }
 
     pub fn approve_curate_draft_at(
@@ -1220,20 +1229,31 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         command_id: &str,
         now: Instant,
     ) -> Result<curate::CurateApprovalReceipt, curate::RemoteCurateError> {
-        // Approval rereads the source for optimistic concurrency; it needs the
-        // same protected-phase guard as execution, not just the eventual writer.
-        self.map_idle_gate(now)?;
+        // When idle, approval rereads the source for optimistic concurrency.
+        // During active/paused playback or cooldown, queue the job in SQLite only
+        // (`deferred_until_idle`); the worker flushes and verifies on disk after cooldown.
+        let storage_idle = self.ensure_storage_idle_at(now).is_ok();
         let db = self
             .db
             .as_ref()
             .ok_or_else(|| curate::RemoteCurateError::Database("runtime closed".into()))?;
-        let receipt = curate::approve_draft(
-            db,
-            draft_id,
-            expected_approval_hash,
-            command_id,
-            self.music_read_only,
-        )?;
+        let receipt = if storage_idle {
+            curate::approve_draft(
+                db,
+                draft_id,
+                expected_approval_hash,
+                command_id,
+                self.music_read_only,
+            )?
+        } else {
+            curate::approve_draft_deferred(
+                db,
+                draft_id,
+                expected_approval_hash,
+                command_id,
+                self.music_read_only,
+            )?
+        };
         self.curate_pending = true;
         self.idle_gate.wake_curate();
         Ok(receipt)
@@ -1273,18 +1293,6 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
             .as_ref()
             .ok_or_else(|| curate::RemoteCurateError::Database("runtime closed".into()))?;
         curate::get_job(db, job_id)
-    }
-
-    fn map_idle_gate(&self, now: Instant) -> Result<(), curate::RemoteCurateError> {
-        match self.ensure_storage_idle_at(now) {
-            Ok(()) => Ok(()),
-            Err(RuntimeError::TransportNotIdle) => Err(curate::RemoteCurateError::TransportNotIdle),
-            Err(RuntimeError::CooldownActive { remaining_ms }) => {
-                Err(curate::RemoteCurateError::CooldownActive { remaining_ms })
-            }
-            Err(RuntimeError::Closed) => Err(curate::RemoteCurateError::Database("runtime closed".into())),
-            Err(e) => Err(curate::RemoteCurateError::Database(format!("{:?}", e))),
-        }
     }
 
     fn build_diagnostics_snapshot_data_with_opts(
@@ -1948,23 +1956,6 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         }
     }
 
-    fn curate_storage_error(&self, error: RuntimeError, code: &str) -> Value {
-        let message = match error {
-            RuntimeError::TransportNotIdle if self.owner.activity() == "paused" => {
-                "Playback is paused on the engine. Stop playback before committing metadata.".into()
-            }
-            RuntimeError::TransportNotIdle => {
-                "Playback is active on the engine. Stop playback before committing metadata.".into()
-            }
-            RuntimeError::CooldownActive { remaining_ms } => format!(
-                "Playback cooldown is active. Try again in {} s.",
-                remaining_ms.div_ceil(1000)
-            ),
-            _ => "Engine storage is unavailable.".into(),
-        };
-        json!({"ok": false, "error": {"code": code, "message": message}})
-    }
-
     pub(crate) fn try_prepare_async_discovery(
         &mut self,
         body_bytes: &[u8],
@@ -2095,13 +2086,10 @@ impl<R: Renderer, P: PlatformProbe, L: MemoryLocker> HeadlessCoreRuntime<R, P, L
         {
             return Some(Err(json!({ "ok": false, "error": { "code": "identity_mismatch" } })));
         }
-        if let Err(error) = self.ensure_storage_idle_at(now) {
-            let code = if protocol_version == 2 {
-                "deferred_until_idle"
-            } else {
-                "not_ready"
-            };
-            return Some(Err(self.curate_storage_error(error, code)));
+        if self.ensure_storage_idle_at(now).is_err() {
+            // Fall through to the synchronous, zero-music-disk-I/O deferred path
+            // in `handle_curate_request_at` so commits queue in SQLite immediately.
+            return None;
         }
 
         let Some(draft_id) = parsed.get("draftId").and_then(Value::as_str) else {
@@ -3012,15 +3000,17 @@ mod tests {
         assert_eq!(undone["ok"], true, "{undone}");
         assert_eq!(undone["data"]["overlays"].as_array().unwrap().len(), 0);
 
-        // Active playback and cooldown block decision writes and restore previews.
+        // Active playback allows user decision saves into SQLite (deferring catalog reload
+        // until idle + cooldown), while restore previews and undo remain idle-gated.
+        let dirty_before = rt.idle_gate.catalog_dirty_version();
         rt.idle_gate.set_transport_active(true);
-        let blocked = rt.request_v2_at(json!({
+        let saved_during_play = rt.request_v2_at(json!({
             "engineId":"dec","libraryId":"library","operation":"enrichment.decisions.save",
-            "releaseId":"r","expectedRevision":undone["data"]["decisionRevision"],"sourceSignature":sig,"idempotencyKey":"hl-blocked",
-            "changes":[{"trackId":"pub-t2","field":"track_title","operation":"set","value":"Nope"}]
+            "releaseId":"r","expectedRevision":undone["data"]["decisionRevision"],"sourceSignature":sig,"idempotencyKey":"hl-during-play",
+            "changes":[{"trackId": pub_t2,"field":"track_title","operation":"set","value":"Kanaa While Playing"}]
         }), Instant::now());
-        assert_eq!(blocked["ok"], false);
-        assert_eq!(blocked["error"]["code"], "transport_busy");
+        assert_eq!(saved_during_play["ok"], true, "{saved_during_play}");
+        assert!(rt.idle_gate.catalog_dirty_version() > dirty_before, "decision save during playback must defer catalog reload via dirty flag");
         assert_eq!(rt.request_v2_at(json!({
             "engineId":"dec","libraryId":"library","operation":"enrichment.restore.preview",
             "releaseId":"r","scope":"album"
@@ -3028,7 +3018,7 @@ mod tests {
         rt.idle_gate.set_transport_active(false);
         assert_eq!(rt.request_v2_at(json!({
             "engineId":"dec","libraryId":"library","operation":"enrichment.decisions.undo",
-            "releaseId":"r","expectedRevision":undone["data"]["decisionRevision"]
+            "releaseId":"r","expectedRevision":saved_during_play["data"]["decisionRevision"]
         }), Instant::now())["error"]["code"], "transport_busy");
 
         drop(rt);
@@ -3079,14 +3069,26 @@ mod tests {
             [],
             |row| row.get(0),
         ).unwrap();
-        let blocked = rt.request_v2_at(request.clone(), Instant::now());
+        let blocked_enrichment = rt.request_v2_at(
+            json!({
+                "engineId": "eng_guard",
+                "libraryId": "lib_guard",
+                "operation": "enrichment.restore.preview",
+                "releaseId": "r1",
+                "scope": "album",
+            }),
+            Instant::now(),
+        );
+        // Curate draft/queue operations remain allowed to stage intent in SQLite during cooldown
+        // (zero music-drive I/O); execution waits until cooldown completes.
+        let during_cooldown = rt.request_v2_at(request.clone(), Instant::now());
         let after_deadline = rt.request_v2_at(request, Instant::now() + Duration::from_secs(16));
         drop(rt);
         std::fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(persisted_stop, stopped_ms);
-        assert_eq!(blocked["error"]["code"], "deferred_until_idle");
-        assert!(blocked["error"]["message"].as_str().unwrap().contains("cooldown"));
+        assert_eq!(blocked_enrichment["error"]["code"], "transport_busy");
+        assert_ne!(during_cooldown["error"]["code"], "deferred_until_idle");
         assert_ne!(after_deadline["error"]["code"], "deferred_until_idle");
     }
 

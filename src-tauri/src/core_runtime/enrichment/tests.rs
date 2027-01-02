@@ -5347,19 +5347,19 @@ fn decision_safety_scopes_restore_preview_undo_and_idle_guard() {
     assert_eq!(d6["overlays"].as_array().unwrap().len(), 3);
     assert_eq!(d6["rejectedFields"].as_array().unwrap().len(), 1);
 
-    // 5. Playback idle guard blocks save, undo, and restore preview with transport_busy.
+    // 5. During playback, user decision saves persist in SQLite while undo and restore preview remain idle-gated.
     gate.set_transport_active(true);
     let busy_save = req("enrichment.decisions.save", json!({
         "releaseId":"r",
         "expectedRevision": d6["decisionRevision"],
         "sourceSignature": d6["sourceSignature"],
         "idempotencyKey": "busy-save",
-        "changes": [{"trackId":"pub-02","field":"track_title","operation":"set","value":"Blocked"}]
+        "changes": [{"trackId":"pub-02","field":"track_title","operation":"set","value":"Queued During Play"}]
     }));
-    assert_eq!(busy_save["ok"], false);
-    assert_eq!(busy_save["error"]["code"], "transport_busy");
+    assert_eq!(busy_save["ok"], true, "{busy_save}");
+    let d7 = busy_save["data"].clone();
     assert_eq!(req("enrichment.restore.preview", json!({"releaseId":"r","scope":"album"}))["error"]["code"], "transport_busy");
-    assert_eq!(req("enrichment.decisions.undo", json!({"releaseId":"r","expectedRevision": d6["decisionRevision"]}))["error"]["code"], "transport_busy");
+    assert_eq!(req("enrichment.decisions.undo", json!({"releaseId":"r","expectedRevision": d7["decisionRevision"]}))["error"]["code"], "transport_busy");
     gate.set_transport_active(false);
 
     drop(db);

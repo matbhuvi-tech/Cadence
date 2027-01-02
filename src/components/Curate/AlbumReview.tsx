@@ -1,6 +1,6 @@
 import { isMissingTrackArtist } from '../../core/taxonomyUtils'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, Copy, Disc, FolderOpen, Image as ImageIcon, Loader2, Pencil, X } from 'lucide-react'
+import { Check, Copy, Disc, FolderOpen, Image as ImageIcon, Loader2, Pause, Pencil, Play, X } from 'lucide-react'
 import { sources, type Choice, type Provider } from './albumChoices'
 import { CurateArtworkThumbnail } from './CurateArtworkThumbnail'
 
@@ -21,6 +21,10 @@ type Props = {
   recovery?: ReactNode
   formatSummary?: string
   folderPath?: string
+  activeTrackId?: string | null
+  isTrackPlaying?: boolean
+  loadingTrackId?: string | null
+  onPlayTrack?: (trackId: string) => void
 }
 
 function splitFolderPathParts(folderPath: string): { prefixParts: string[]; leaf: string } {
@@ -89,6 +93,10 @@ export function AlbumReview({
   recovery,
   formatSummary,
   folderPath,
+  activeTrackId = null,
+  isTrackPlaying = false,
+  loadingTrackId = null,
+  onPlayTrack,
 }: Props) {
   const trackMeta = numbers.map((number, i) => {
     const titleIndex = 6 + i * 2
@@ -143,6 +151,45 @@ export function AlbumReview({
   const pending = rows.filter((r) => r.key === 'artists' && isMissingTrackArtist(r.value)).length
   const coverRow = rows[5]
   const coverValue = coverRow ? coverRow.value : ''
+  const [seenCoverValue, setSeenCoverValue] = useState<string>(() => (!busy && coverValue ? coverValue : ''))
+  if (!busy && coverValue && seenCoverValue !== coverValue) {
+    setSeenCoverValue(coverValue)
+  }
+  const canRenderCover = !busy || (Boolean(coverValue) && coverValue === seenCoverValue)
+  const normalizeTrackId = (id?: string) => (id ? id.replace(/^core_trk_/, '') : '')
+  const normalizedActiveTrackId = normalizeTrackId(activeTrackId ?? undefined)
+  const normalizedLoadingTrackId = normalizeTrackId(loadingTrackId ?? undefined)
+  const renderPlayButton = (trackId: string | undefined, number: number) => {
+    if (!onPlayTrack || !trackId) return null
+    const normId = normalizeTrackId(trackId)
+    const isActive = Boolean(normalizedActiveTrackId) && normId === normalizedActiveTrackId
+    const isThisPlaying = isActive && isTrackPlaying
+    const isThisLoading = Boolean(normalizedLoadingTrackId) && normId === normalizedLoadingTrackId
+    const label = isThisPlaying ? `Pause track ${number}` : `Play track ${number}`
+    return (
+      <button
+        type="button"
+        data-testid={`album-review-play-${trackId}`}
+        aria-label={label}
+        aria-pressed={isThisPlaying}
+        title={label}
+        onClick={() => onPlayTrack(trackId)}
+        className={`p-1.5 rounded-full transition-colors shrink-0 ${
+          isActive
+            ? 'text-[#f7d56b] bg-[#e6c257]/15 hover:bg-[#e6c257]/25'
+            : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08]'
+        }`}
+      >
+        {isThisLoading ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+        ) : isThisPlaying ? (
+          <Pause className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+        ) : (
+          <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+        )}
+      </button>
+    )
+  }
   const cadencePopulatedCount = rows.filter((r) => Boolean(r.original)).length
   const showCadencePill = available.some((p) => p !== 'wikimedia')
 
@@ -349,11 +396,15 @@ export function AlbumReview({
         <tbody className="divide-y divide-white/[0.06]">
           {visibleTracks.map(({ number, title, artist }) => {
             const selectedCol = resolveSelectedColumn(artist, available, activeSource)
+            const isActiveRow =
+              Boolean(normalizedActiveTrackId) &&
+              normalizeTrackId(title.trackId) === normalizedActiveTrackId
             return (
-              <tr key={title.trackId}>
+              <tr key={title.trackId} className={isActiveRow ? 'bg-white/[0.04]' : undefined}>
                 <td className="py-2.5 px-3 align-middle">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-mono tabular-nums text-zinc-400 w-6 shrink-0">
+                  <div className="flex items-center gap-2">
+                    {renderPlayButton(title.trackId, number)}
+                    <span className={`text-xs font-mono tabular-nums w-6 shrink-0 ${isActiveRow ? 'text-[#f7d56b]' : 'text-zinc-400'}`}>
                       {String(number).padStart(2, '0')}
                     </span>
                     <span className="text-sm text-zinc-100 truncate">{title.value}</span>
@@ -386,7 +437,7 @@ export function AlbumReview({
         <aside className="album-review-art">
           <div className="album-art-canvas">
             <div className="album-art-canvas-inner">
-              {!busy ? (
+              {canRenderCover ? (
                 <CurateArtworkThumbnail
                   src={coverValue}
                   alt={rows[0].value || 'Album cover'}
@@ -630,10 +681,17 @@ export function AlbumReview({
                   const artistDiff = artist.value !== artist.original
                   const artistMissing = isMissingTrackArtist(artist.value)
                   const isRowEditing = editing === titleIndex || editing === artistIndex
+                  const isActiveRow =
+                    Boolean(normalizedActiveTrackId) &&
+                    normalizeTrackId(title.trackId) === normalizedActiveTrackId
                   return (
-                    <section key={title.trackId} className="px-4 py-2.5">
-                      <div className="flex items-center gap-3">
-                        <span className="w-6 shrink-0 text-xs font-mono tabular-nums text-zinc-400">
+                    <section
+                      key={title.trackId}
+                      className={`px-4 py-2.5 transition-colors ${isActiveRow ? 'bg-white/[0.04]' : ''}`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        {renderPlayButton(title.trackId, number)}
+                        <span className={`w-6 shrink-0 text-xs font-mono tabular-nums ${isActiveRow ? 'text-[#f7d56b]' : 'text-zinc-400'}`}>
                           {String(number).padStart(2, '0')}
                         </span>
                         <div className="flex-1 min-w-0 flex items-center gap-2.5 flex-wrap text-sm">
@@ -752,7 +810,7 @@ export function AlbumReview({
               <span className="text-xs text-zinc-400" role="status">
                 {blocked || (fetching ? 'Finding matches…' : 'Original files unchanged')}
               </span>
-              {blocked && onStopPlayback && (
+              {onStopPlayback && (
                 <button
                   type="button"
                   className="secondary text-xs px-2.5 py-1"

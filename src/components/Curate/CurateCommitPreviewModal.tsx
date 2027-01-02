@@ -46,7 +46,7 @@ export function buildCommitPreviewSummary(
     eligibleAlbumIds: previews.filter(album => album.tracks.length > 0).map(album => album.albumId),
     modifiedTrackCount: previews.reduce((count, album) => count + album.tracks.length, 0),
     transportMessage: isTransportBusy
-      ? 'Playback Active — writes will wait in Commit Queue until playback stops.'
+      ? 'Playback Active — writes will wait in Commit Queue until playback stops and the 30s cooldown finishes.'
       : 'Engine Idle — writes can begin when the batch is queued.',
   }
 }
